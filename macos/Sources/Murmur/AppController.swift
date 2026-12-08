@@ -84,6 +84,10 @@ final class AppController: NSObject, NSMenuDelegate {
         hotkeys.onCancel = { [weak self] in self?.onCancel() }
         fnMonitor.onDown = { [weak self] in self?.onHoldDown() }
         fnMonitor.onUp = { [weak self] in self?.onHoldUp() }
+        fnMonitor.onEscape = { [weak self] in
+            guard let self, self.settings.escapeCancels else { return }
+            self.onCancel()
+        }
         applyShortcut(settings.hotkey, announceFailure: false)
 
         requestMicrophoneAccess()
@@ -238,6 +242,8 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private func onCancel() {
+        pendingHoldStart?.cancel()
+        pendingHoldStart = nil
         guard takeId != 0 else { return }
         let id = takeId
         engine.cancelTake(id)

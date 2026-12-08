@@ -10,10 +10,12 @@ final class Hotkeys {
 
     private var mainRef: EventHotKeyRef?
     private var escapeRef: EventHotKeyRef?
+    private var fnEscapeRef: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private static let signature: OSType = 0x4D52_4D52 // 'MRMR'
     private static let mainId: UInt32 = 1
     private static let escapeId: UInt32 = 2
+    private static let fnEscapeId: UInt32 = 3
 
     init() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -25,7 +27,7 @@ final class Hotkeys {
                               MemoryLayout<EventHotKeyID>.size, nil, &id)
             let me = Unmanaged<Hotkeys>.fromOpaque(userData).takeUnretainedValue()
             DispatchQueue.main.async {
-                if id.id == Hotkeys.mainId { me.onPressed?() } else if id.id == Hotkeys.escapeId { me.onCancel?() }
+                if id.id == Hotkeys.mainId { me.onPressed?() } else if id.id == Hotkeys.escapeId || id.id == Hotkeys.fnEscapeId { me.onCancel?() }
             }
             return noErr
         }, 1, &spec, selfPtr, &handler)
@@ -53,6 +55,8 @@ final class Hotkeys {
         mainRef = nil
     }
 
+    /// Hot keys match modifiers exactly, so Esc pressed while Fn is held (a
+    /// push-to-talk take) needs its own Fn+Esc registration.
     @discardableResult
     func setCancelActive(_ active: Bool) -> Bool {
         if active {
@@ -62,10 +66,16 @@ final class Hotkeys {
                                              GetApplicationEventTarget(), 0, &ref)
             guard status == noErr else { return false }
             escapeRef = ref
+            var fnRef: EventHotKeyRef?
+            if RegisterEventHotKey(UInt32(kVK_Escape), UInt32(kEventKeyModifierFnMask),
+                                   EventHotKeyID(signature: Hotkeys.signature, id: Hotkeys.fnEscapeId),
+                                   GetApplicationEventTarget(), 0, &fnRef) == noErr { fnEscapeRef = fnRef }
             return true
         }
         if let escapeRef { UnregisterEventHotKey(escapeRef) }
+        if let fnEscapeRef { UnregisterEventHotKey(fnEscapeRef) }
         escapeRef = nil
+        fnEscapeRef = nil
         return true
     }
 
@@ -91,8 +101,12 @@ final class Hotkeys {
 final class FnHoldMonitor {
     var onDown: (() -> Void)?
     var onUp: (() -> Void)?
+    /// Esc pressed while Fn is held. Fallback for when the Fn+Esc hot key does
+    /// not match; a global monitor observes but cannot consume the key.
+    var onEscape: (() -> Void)?
     private var global: Any?
     private var local: Any?
+    private var globalKeys: Any?
     private var isDown = false
 
     var isRunning: Bool { global != nil }
@@ -100,14 +114,20 @@ final class FnHoldMonitor {
     func start() {
         guard global == nil else { return }
         global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in self?.handle(e) }
+        globalKeys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, self.isDown, e.keyCode == UInt16(kVK_Escape) else { return }
+            self.onEscape?()
+        }
         local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] e in self?.handle(e); return e }
     }
 
     func stop() {
         if let global { NSEvent.removeMonitor(global) }
         if let local { NSEvent.removeMonitor(local) }
+        if let globalKeys { NSEvent.removeMonitor(globalKeys) }
         global = nil
         local = nil
+        globalKeys = nil
         isDown = false
     }
 
