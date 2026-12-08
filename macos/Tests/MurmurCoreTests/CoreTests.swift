@@ -183,6 +183,28 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(h.items.isEmpty)
     }
 
+    func testClearDeletesFileImmediatelyWhileKeychainPromptIsPending() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let key = SymmetricKey(size: .bits256)
+        let first = TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key))
+        first.add("old take")
+        first.flush()
+        let gate = GatedKeyStore(key: key)
+        gate.block = true
+        let h = TranscriptHistory(path: path, limit: 10, keys: gate, loadNow: false)
+        h.loadInBackground() // existing file: waits on the Keychain "prompt"
+        XCTAssertTrue(gate.entered.wait(timeout: .now() + 2) == .success)
+        h.clear()
+        // Before the prompt is answered (or if the app quits now), the file is already gone.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key)).items.isEmpty)
+        gate.release.signal()
+        h.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(h.items.isEmpty)
+    }
+
     func testDeniedThenGrantedMergesInsteadOfOverwriting() throws {
         let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -334,6 +356,17 @@ final class ClaudeAuthTests: XCTestCase {
 }
 
 final class ProfileTests: XCTestCase {
+    func testNewRootAppearsWithItsMarkerAndNoStagingLeftovers() throws {
+        let parent = NSTemporaryDirectory() + "murmur-parent-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: parent) }
+        let root = parent + "/claude"
+        let session = try ProfileSession(root: root, exportCommand: "/x")
+        session.dispose()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/.murmur-owned-root"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent), ["claude"])
+        XCTAssertNoThrow(try ProfileSession.existingProfile(root: root))
+    }
+
     func testCreatesOwnedRootAndIsolatedEnvironment() throws {
         let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: root) }

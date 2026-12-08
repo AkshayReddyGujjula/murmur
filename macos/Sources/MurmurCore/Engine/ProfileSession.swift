@@ -46,11 +46,8 @@ public final class ProfileSession: EngineSession {
         let fm = FileManager.default
         let root = (root as NSString).standardizingPath
         try ProfileSession.validateOwnedRoot(root)
-        let marker = (root as NSString).appendingPathComponent(".murmur-owned-root")
-        try fm.createDirectory(atPath: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if !fm.fileExists(atPath: marker) {
-            try Data((ProfileSession.ownerMarker + "\n").utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)
-        }
+        if !fm.fileExists(atPath: root) { try ProfileSession.createOwnedRoot(root) }
+        try ProfileSession.validateOwnedRoot(root)
 
         self.root = root
         profileDirectory = ProfileSession.profileDirectory(root: root)
@@ -130,6 +127,21 @@ public final class ProfileSession: EngineSession {
         guard fm.fileExists(atPath: root), fm.fileExists(atPath: profile) else { return nil }
         try rejectLinkedProfileFiles(profile)
         return profile
+    }
+
+    /// Builds the root beside its final path and renames it into place, so it never
+    /// exists without its marker (a concurrent sign-in check would refuse it).
+    static func createOwnedRoot(_ root: String) throws {
+        let fm = FileManager.default
+        let parent = (root as NSString).deletingLastPathComponent
+        try fm.createDirectory(atPath: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let staging = root + ".new-" + UUID().uuidString
+        try fm.createDirectory(atPath: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(atPath: staging) }
+        let marker = (staging as NSString).appendingPathComponent(".murmur-owned-root")
+        try Data((ownerMarker + "\n").utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)
+        // Fails harmlessly if another instance created the root first (it is validated next).
+        _ = rename(staging, root)
     }
 
     /// An existing root must carry Murmur's ownership marker; no links on the path.

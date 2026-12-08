@@ -125,14 +125,16 @@ public final class TranscriptHistory {
         io.async { self.persistOnQueue() }
     }
 
+    /// Forgets every transcript. The file is gone from disk when this returns, even
+    /// while a Keychain prompt holds up a save: writes happen under the same lock
+    /// and re-read the entries, so a save that resumes later cannot restore them.
     public func clear() {
         lock.lock()
         entries.removeAll()
         clears += 1
         fileMerged = true // the old file is discarded, never merged back
+        try? FileManager.default.removeItem(atPath: path)
         lock.unlock()
-        // Queued after any save already in flight, so the deletion lands last.
-        io.async { try? FileManager.default.removeItem(atPath: self.path) }
     }
 
     public static func deleteFile(path: String) { try? FileManager.default.removeItem(atPath: path) }
@@ -186,14 +188,19 @@ public final class TranscriptHistory {
 
     private func persistOnQueue() {
         mergeFileOnQueue()
+        // The key may need a Keychain prompt, so get it before taking the lock.
+        guard let key = key() else { return }
+        // Snapshot and write under the lock so clear() (which deletes under the
+        // same lock) is never undone by a write that started before it.
         lock.lock()
-        let ready = fileMerged
-        let snapshot = entries
-        lock.unlock()
-        guard ready else { return }
-        let list = snapshot.map { ["t": $0.time.timeIntervalSince1970, "x": $0.text] as [String: Any] }
+        defer { lock.unlock() }
+        guard fileMerged else { return }
+        if entries.isEmpty {
+            try? FileManager.default.removeItem(atPath: path)
+            return
+        }
+        let list = entries.map { ["t": $0.time.timeIntervalSince1970, "x": $0.text] as [String: Any] }
         guard let plain = try? JSONSerialization.data(withJSONObject: list),
-              let key = key(),
               let sealed = try? AES.GCM.seal(plain, using: key).combined else { return }
         var out = TranscriptHistory.magic
         out.append(sealed)

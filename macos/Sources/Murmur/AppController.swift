@@ -235,7 +235,7 @@ final class AppController: NSObject, NSMenuDelegate {
         engine.onTakeFailed = { [weak self] id, msg in DispatchQueue.main.async { self?.onTakeFailed(id, msg) } }
         engine.onTakeDiscarded = { [weak self] id in DispatchQueue.main.async { self?.onTakeDiscarded(id) } }
         engine.onFailed = { [weak self] msg in DispatchQueue.main.async { self?.onEngineFailed(msg) } }
-        engine.onSuspended = { [weak self] in DispatchQueue.main.async { self?.onSuspended() } }
+        engine.onSuspended = { [weak self] closed in DispatchQueue.main.async { self?.onSuspended(childClosed: closed) } }
         engine.onDiagnostic = { [weak self] line in self?.log.info(line) }
         engine.onWarning = { [weak self] msg in DispatchQueue.main.async { self?.log.info(msg); self?.lastNotice = msg } }
     }
@@ -745,9 +745,19 @@ final class AppController: NSObject, NSMenuDelegate {
         engine.suspend() // continues in onSuspended
     }
 
-    private func onSuspended() {
+    private func onSuspended(childClosed: Bool) {
         guard accountPending, let claude = claudePath else { return }
         accountPending = false
+        guard childClosed else {
+            // Never run two Claude processes on Murmur's profile at once.
+            log.error("Claude Code did not close in time; account window not opened.")
+            accountFirstRun = false
+            lastNotice = "Claude Code was still closing. Try again."
+            overlay.show(.message("Claude Code was still closing — try again", isError: true))
+            engine.resume()
+            if settings.engine != .onDemand { warmEngine() }
+            return
+        }
         do {
             let session = try ProfileSession(root: claudeRoot, exportCommand: Bundle.main.executablePath ?? "/usr/bin/true")
             let marker = (session.sessionDirectory as NSString).appendingPathComponent("account.done")

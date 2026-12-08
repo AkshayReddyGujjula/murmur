@@ -434,6 +434,25 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(fake.disposed)
     }
 
+    func testSuspendReportsWhetherOldChildExited() {
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        engine.onSuspended = { [unowned self] closed in self.record("suspended:\(closed)") }
+        engine.suspend()
+        waitEvent("suspended:true")
+    }
+
+    func testSuspendReportsAChildThatWouldNotExit() {
+        configure = { $0.exitDelay = 10 }
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        engine.onSuspended = { [unowned self] closed in self.record("suspended:\(closed)") }
+        engine.suspend()
+        waitEvent("suspended:false", timeout: 6)
+    }
+
     func testSuspendRefusesTakesUntilResume() {
         makeEngine()
         engine.warm()

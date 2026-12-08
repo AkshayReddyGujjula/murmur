@@ -42,7 +42,9 @@ public final class DictationEngine {
     public var onFailed: ((String) -> Void)?
     public var onDiagnostic: ((String) -> Void)?
     public var onWarning: ((String) -> Void)?
-    public var onSuspended: (() -> Void)?
+    /// Called once suspended. `false` means the old Claude child did not exit in
+    /// time, so its profile must not be opened by another Claude process yet.
+    public var onSuspended: ((Bool) -> Void)?
 
     private let options: EngineOptions
     private let makeTerminal: () -> TerminalHost
@@ -308,7 +310,7 @@ public final class DictationEngine {
         let deadline = Date().addingTimeInterval(2.5)
         for host in closingTerminals { _ = host.waitForExit(timeout: max(0, deadline.timeIntervalSinceNow)) }
         closingTerminals.removeAll { $0.waitForExit(timeout: 0) }
-        onSuspended?()
+        onSuspended?(closingTerminals.isEmpty)
     }
 
     private func handleUnload() {
