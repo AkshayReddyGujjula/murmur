@@ -30,6 +30,7 @@ public final class DictationEngine {
     public static let signInMessage = "Sign in needed \u{2014} open the Murmur menu and choose Sign in"
     public static let setupMessage = "Claude needs one-time setup \u{2014} open the Murmur menu and choose Account, then Set up Claude (first run)"
     public static let suspendedMessage = "Finish the Claude sign-in window first"
+    public static let stillClosingMessage = "Claude Code is still closing. Try again"
     private static let maxExportBytes = 1_048_576
 
     // MARK: Events (set before first use)
@@ -407,6 +408,16 @@ public final class DictationEngine {
         let gen = generation
         beginAfterDiscard = false
         setState(.starting)
+        // Never run two Claude processes on Murmur's profile: let earlier children
+        // be reaped first (the reaper escalates to SIGKILL within about 1.5 s).
+        let deadline = Date().addingTimeInterval(2.5)
+        for host in closingTerminals { _ = host.waitForExit(timeout: max(0, deadline.timeIntervalSinceNow)) }
+        closingTerminals.removeAll { $0.waitForExit(timeout: 0) }
+        guard closingTerminals.isEmpty else {
+            onDiagnostic?("Start refused: previous Claude child has not exited.")
+            failFaulted(DictationEngine.stillClosingMessage)
+            return
+        }
         do {
             let session = try makeSession()
             self.session = session

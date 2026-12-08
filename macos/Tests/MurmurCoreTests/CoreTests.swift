@@ -205,6 +205,21 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(h.items.isEmpty)
     }
 
+    func testDenyThenAllowOnTheNextPromptSavesTheTake() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let key = SymmetricKey(size: .bits256)
+        let first = TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key))
+        first.add("old take")
+        first.flush()
+        let h = TranscriptHistory(path: path, limit: 10, keys: FlakyKeyStore(key: key, denials: 1), loadNow: false)
+        h.loadInBackground() // denied
+        h.add("new take")    // allowed on this prompt
+        h.flush()
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key)).items.map(\.text),
+                       ["new take", "old take"])
+    }
+
     func testDeniedThenGrantedMergesInsteadOfOverwriting() throws {
         let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -230,6 +245,18 @@ final class HistoryTests: XCTestCase {
 }
 
 /// Key store that can deny, or block until released (a pending Keychain prompt).
+/// Denies the first `denials` lookups, then returns the key.
+final class FlakyKeyStore: HistoryKeyStore {
+    let key: SymmetricKey
+    var denials: Int
+    init(key: SymmetricKey, denials: Int) { self.key = key; self.denials = denials }
+    func loadOrCreateKey() -> SymmetricKey? {
+        if denials > 0 { denials -= 1; return nil }
+        return key
+    }
+    func deleteKey() {}
+}
+
 final class GatedKeyStore: HistoryKeyStore {
     let key: SymmetricKey
     var deny = false

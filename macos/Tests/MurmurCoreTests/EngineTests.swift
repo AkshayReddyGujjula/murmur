@@ -364,7 +364,7 @@ final class EngineTests: XCTestCase {
         makeEngine()
         engine.warm()
         waitEvent("engineFailed:\(DictationEngine.setupMessage)")
-        XCTAssertEqual(engine.state, .faulted)
+        waitFor("faulted") { engine.state == .faulted }
     }
 
     func testStartupTimeout() {
@@ -451,6 +451,19 @@ final class EngineTests: XCTestCase {
         engine.onSuspended = { [unowned self] closed in self.record("suspended:\(closed)") }
         engine.suspend()
         waitEvent("suspended:false", timeout: 6)
+    }
+
+    func testRestartRefusedWhileOldChildIsAlive() {
+        configure = { $0.exitDelay = 10 }
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        engine.suspend()
+        waitFor("stopped") { engine.state == .stopped }
+        engine.resume()
+        engine.warm()
+        waitEvent("engineFailed:\(DictationEngine.stillClosingMessage)", timeout: 6)
+        XCTAssertEqual(fakeCount, 1, "no second Claude started on the same profile")
     }
 
     func testSuspendRefusesTakesUntilResume() {

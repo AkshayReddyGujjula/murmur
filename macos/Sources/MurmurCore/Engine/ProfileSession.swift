@@ -48,6 +48,10 @@ public final class ProfileSession: EngineSession {
         try ProfileSession.validateOwnedRoot(root)
         if !fm.fileExists(atPath: root) { try ProfileSession.createOwnedRoot(root) }
         try ProfileSession.validateOwnedRoot(root)
+        // Everything below lives inside the root; never create it unmarked.
+        guard fm.fileExists(atPath: (root as NSString).appendingPathComponent(".murmur-owned-root")) else {
+            throw ProfileError.notOwned(root)
+        }
 
         self.root = root
         profileDirectory = ProfileSession.profileDirectory(root: root)
@@ -140,8 +144,11 @@ public final class ProfileSession: EngineSession {
         defer { try? fm.removeItem(atPath: staging) }
         let marker = (staging as NSString).appendingPathComponent(".murmur-owned-root")
         try Data((ownerMarker + "\n").utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)
-        // Fails harmlessly if another instance created the root first (it is validated next).
-        _ = rename(staging, root)
+        if rename(staging, root) != 0 {
+            let error = errno
+            // Losing a race to another Murmur is fine (the root is validated next).
+            guard fm.fileExists(atPath: root) else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        }
     }
 
     /// An existing root must carry Murmur's ownership marker; no links on the path.

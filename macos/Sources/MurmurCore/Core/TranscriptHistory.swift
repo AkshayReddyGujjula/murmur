@@ -144,6 +144,7 @@ public final class TranscriptHistory {
 
     // MARK: - io queue only
 
+    /// A denied lookup is not cached, so the next save asks again.
     private func key() -> SymmetricKey? {
         if let cachedKey { return cachedKey }
         cachedKey = keys.loadOrCreateKey()
@@ -187,9 +188,10 @@ public final class TranscriptHistory {
     }
 
     private func persistOnQueue() {
-        mergeFileOnQueue()
-        // The key may need a Keychain prompt, so get it before taking the lock.
+        // The key may need a Keychain prompt, so get it before taking the lock, and
+        // before merging: one answer then covers both reading old history and writing.
         guard let key = key() else { return }
+        mergeFileOnQueue()
         // Snapshot and write under the lock so clear() (which deletes under the
         // same lock) is never undone by a write that started before it.
         lock.lock()
