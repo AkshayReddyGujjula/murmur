@@ -466,6 +466,33 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(fakeCount, 1, "no second Claude started on the same profile")
     }
 
+    func testReplacementEngineWaitsForReplacedChild() {
+        configure = { $0.exitDelay = 10 }
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        let closing = engine.dispose()
+        XCTAssertEqual(closing.count, 1, "old child still exiting is handed over")
+        makeEngine()
+        engine.adoptClosingChildren(closing)
+        engine.warm()
+        waitEvent("engineFailed:\(DictationEngine.stillClosingMessage)", timeout: 6)
+        XCTAssertEqual(fakeCount, 1, "no second Claude on the same profile")
+    }
+
+    func testReplacementEngineStartsOnceReplacedChildExited() {
+        configure = { $0.exitDelay = 0.3 }
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        let closing = engine.dispose()
+        makeEngine()
+        engine.adoptClosingChildren(closing)
+        engine.warm()
+        waitFor("ready", timeout: 4) { engine.state == .ready }
+        XCTAssertEqual(fakeCount, 2)
+    }
+
     func testSuspendRefusesTakesUntilResume() {
         makeEngine()
         engine.warm()

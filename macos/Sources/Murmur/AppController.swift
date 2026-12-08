@@ -718,8 +718,10 @@ final class AppController: NSObject, NSMenuDelegate {
         if takeId != 0 { engine.cancelTake(takeId) }
         endTakeUI(hideOverlay: true)
         claudePath = ClaudeLocator.find()
-        engine.dispose()
+        let closing = engine.dispose()
         createEngine()
+        // The new engine shares the profile: it waits for the old child before starting.
+        engine.adoptClosingChildren(closing)
         if settings.engine != .onDemand { warmEngine() }
         log.info("Engine restarted from menu.")
     }

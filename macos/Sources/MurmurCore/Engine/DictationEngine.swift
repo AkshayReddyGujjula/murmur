@@ -127,7 +127,9 @@ public final class DictationEngine {
     /// Closes the owned child. Blocks briefly unless called from the engine queue.
     /// Stops everything. With `waitForChild`, also blocks (bounded) until the
     /// Claude child is reaped, so quitting never leaves it running.
-    public func dispose(waitForChild: TimeInterval = 0) {
+    /// Returns children that may still be exiting, for a replacement engine to adopt.
+    @discardableResult
+    public func dispose(waitForChild: TimeInterval = 0) -> [TerminalHost] {
         var hosts: [TerminalHost] = []
         let work = {
             if self.disposed { return }
@@ -144,7 +146,7 @@ public final class DictationEngine {
             self.closingTerminals = []
         }
         if DispatchQueue.getSpecific(key: queueKey) == true { work() } else { queue.sync(execute: work) }
-        guard waitForChild > 0 else { return }
+        guard waitForChild > 0 else { return hosts.filter { !$0.waitForExit(timeout: 0) } }
         // Includes children closed earlier by unload, suspend or recycle whose
         // reaping may still be pending.
         let deadline = Date().addingTimeInterval(waitForChild)
@@ -152,6 +154,14 @@ public final class DictationEngine {
             onDiagnostic?("Claude child did not exit within \(waitForChild) s")
             break
         }
+        return hosts.filter { !$0.waitForExit(timeout: 0) }
+    }
+
+    /// Children of a replaced engine on the same profile: no new child starts
+    /// until they have exited.
+    public func adoptClosingChildren(_ hosts: [TerminalHost]) {
+        guard !hosts.isEmpty else { return }
+        post { self.closingTerminals.append(contentsOf: hosts) }
     }
 
     // MARK: - Inbox
