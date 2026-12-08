@@ -666,7 +666,7 @@ final class AppController: NSObject, NSMenuDelegate {
         account.submenu!.addItem(item("Sign in to Claude…") { [weak self] in self?.requestAccount(login: true) })
         if accountBusy {
             account.submenu!.addItem(.separator())
-            account.submenu!.addItem(item("I'm done — resume Murmur") { [weak self] in self?.finishAccount() })
+            account.submenu!.addItem(item("I'm done — resume Murmur") { [weak self] in self?.resumeFromMenu() })
         }
         menu.addItem(account)
 
@@ -797,6 +797,17 @@ final class AppController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Manual escape hatch. Refused while the Terminal script (and so its Claude)
+    /// is still running: Murmur would otherwise start a second Claude on the profile.
+    private func resumeFromMenu() {
+        if let marker = accountMarker, !FileManager.default.fileExists(atPath: marker),
+           AccountScript.isRunning(pidFile: AccountScript.pidFile(forMarker: marker)) {
+            overlay.show(.message("Claude is still open in Terminal — finish or close that window first", isError: true))
+            return
+        }
+        finishAccount()
+    }
+
     private func finishAccount() {
         accountTimer?.invalidate()
         accountTimer = nil
@@ -874,6 +885,7 @@ enum AccountScript {
                      // The trap body is itself quoted: the marker path contains "Application Support".
                      "trap \(q("touch " + q(marker))) EXIT",
                      "trap 'exit 130' HUP INT TERM",
+                     "echo $$ > \(q(pidFile(forMarker: marker)))",
                      "for v in ${(k)parameters[(I)(CLAUDE|ANTHROPIC|CODEX|MURMUR)*]}; do unset $v; done"]
         for (key, value) in session.environment.sorted(by: { $0.key < $1.key }) {
             guard let value else { continue }
@@ -893,5 +905,16 @@ enum AccountScript {
         lines.append("echo 'Done. You can close this window — Murmur will resume.'")
         try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: path))
         chmod(path, 0o700)
+    }
+
+    static func pidFile(forMarker marker: String) -> String {
+        ((marker as NSString).deletingLastPathComponent as NSString).appendingPathComponent("account.pid")
+    }
+
+    /// True while the sign-in script's shell is alive (Claude runs inside it).
+    static func isRunning(pidFile: String) -> Bool {
+        guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
+              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 }
