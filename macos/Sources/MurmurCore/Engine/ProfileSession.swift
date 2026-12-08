@@ -61,7 +61,7 @@ public final class ProfileSession: EngineSession {
         }
 
         self.root = root
-        profileDirectory = (root as NSString).appendingPathComponent("profile")
+        profileDirectory = ProfileSession.profileDirectory(root: root)
         let sessions = (root as NSString).appendingPathComponent("sessions")
         sessionDirectory = (sessions as NSString).appendingPathComponent(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
         // One stable workspace: Claude's folder-trust answer persists across launches,
@@ -132,6 +132,11 @@ public final class ProfileSession: EngineSession {
     /// A brand-new owned profile skips Claude's theme picker and folder-trust prompt
     /// for Murmur's own empty workspace (safe mode, no tools), so a new user only has
     /// to sign in. An existing profile is never modified.
+    /// Murmur's CLAUDE_CONFIG_DIR under an owned data root.
+    public static func profileDirectory(root: String) -> String {
+        ((root as NSString).standardizingPath as NSString).appendingPathComponent("profile")
+    }
+
     static func seedNewProfile(_ profileDirectory: String, trusted workspace: String) {
         let config = (profileDirectory as NSString).appendingPathComponent(".claude.json")
         // Claude keys trust by the canonical cwd (e.g. /private/var, not /var).

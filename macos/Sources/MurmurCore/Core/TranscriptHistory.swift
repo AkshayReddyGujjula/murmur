@@ -24,9 +24,13 @@ public struct KeychainKeyStore: HistoryKeyStore {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecAttrAccount as String: account, kSecReturnData as String: true]
         var item: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data, data.count == 32 {
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data, data.count == 32 {
             return SymmetricKey(data: data)
         }
+        // Only a missing key is replaced. A denied or cancelled Keychain prompt
+        // must not delete the existing key (that would lose the saved history).
+        guard status == errSecItemNotFound || (status == errSecSuccess && (item as? Data)?.count != 32) else { return nil }
         let key = SymmetricKey(size: .bits256)
         let data = key.withUnsafeBytes { Data($0) }
         let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -58,6 +62,11 @@ public final class TranscriptHistory {
     private let keys: HistoryKeyStore
     private var entries: [HistoryEntry] = []
     private let lock = NSLock()
+    /// False until the stored file has been read; nothing is written before
+    /// then, so an early add can never overwrite older history.
+    private var loaded = false
+    private var clears = 0
+    private var cachedKey: SymmetricKey?
 
     public var limit: Int {
         didSet {
@@ -70,11 +79,39 @@ public final class TranscriptHistory {
         }
     }
 
-    public init(path: String, limit: Int, keys: HistoryKeyStore = KeychainKeyStore()) {
+    /// With `loadNow: false`, call loadInBackground(): reading the key may show
+    /// a Keychain prompt (e.g. after an ad-hoc rebuild) that must not block launch.
+    public init(path: String, limit: Int, keys: HistoryKeyStore = KeychainKeyStore(), loadNow: Bool = true) {
         self.path = path
         self.keys = keys
         self.limit = min(max(limit, 1), 200)
-        entries = load()
+        if loadNow {
+            entries = load()
+            loaded = true
+        }
+    }
+
+    public var isLoaded: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return loaded
+    }
+
+    /// Reads stored history off the calling thread, merging any takes added
+    /// meanwhile (newest first), then calls `done` on the main queue.
+    public func loadInBackground(_ done: @escaping () -> Void = {}) {
+        lock.lock()
+        let clearsAtStart = clears
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            let stored = self.load()
+            self.lock.lock()
+            let pending = self.entries
+            self.entries = Array((pending + (self.clears == clearsAtStart ? stored : [])).prefix(self.limit))
+            self.loaded = true
+            self.lock.unlock()
+            if !pending.isEmpty { self.persist() }
+            DispatchQueue.main.async(execute: done)
+        }
     }
 
     public var items: [HistoryEntry] {
@@ -94,6 +131,7 @@ public final class TranscriptHistory {
     public func clear() {
         lock.lock()
         entries.removeAll()
+        clears += 1
         lock.unlock()
         try? FileManager.default.removeItem(atPath: path)
     }
@@ -103,7 +141,7 @@ public final class TranscriptHistory {
     private func load() -> [HistoryEntry] {
         guard let data = FileManager.default.contents(atPath: path), data.count > TranscriptHistory.magic.count,
               data.prefix(TranscriptHistory.magic.count) == TranscriptHistory.magic,
-              let key = keys.loadOrCreateKey(),
+              let key = key(),
               let box = try? AES.GCM.SealedBox(combined: data.dropFirst(TranscriptHistory.magic.count)),
               let plain = try? AES.GCM.open(box, using: key),
               let list = try? JSONSerialization.jsonObject(with: plain) as? [[String: Any]] else { return [] }
@@ -115,11 +153,26 @@ public final class TranscriptHistory {
         return Array(result.prefix(limit))
     }
 
+    private func key() -> SymmetricKey? {
+        lock.lock()
+        if let cachedKey { lock.unlock(); return cachedKey }
+        lock.unlock()
+        let found = keys.loadOrCreateKey()
+        lock.lock()
+        if cachedKey == nil { cachedKey = found }
+        lock.unlock()
+        return found
+    }
+
     private func persist() {
+        lock.lock()
+        let ready = loaded
+        lock.unlock()
+        guard ready else { return }
         let snapshot = items
         let list = snapshot.map { ["t": $0.time.timeIntervalSince1970, "x": $0.text] as [String: Any] }
         guard let plain = try? JSONSerialization.data(withJSONObject: list),
-              let key = keys.loadOrCreateKey(),
+              let key = key(),
               let sealed = try? AES.GCM.seal(plain, using: key).combined else { return }
         var out = TranscriptHistory.magic
         out.append(sealed)

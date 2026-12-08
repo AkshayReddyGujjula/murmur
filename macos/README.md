@@ -34,11 +34,13 @@ Murmur for macOS is built from source on your own Mac. It's free, and a build ma
    macos/scripts/install.sh
    ```
 
-   This builds `Murmur.app` for your Mac (Apple Silicon or Intel), copies it to `~/Applications` and opens it. Node.js is not needed.
+   This builds `Murmur.app` for your Mac (Apple Silicon or Intel), copies it to `~/Applications` and opens it. Node.js is not needed. If something is missing (Command Line Tools, Claude Code, or a Claude Code older than 2.1.326), the script says exactly what to run.
 
 **Update:** from the same `murmur` folder, run `git pull && macos/scripts/install.sh`. After an update, macOS may ask for Accessibility again (see below).
 
 ### First run
+
+Murmur opens the Claude sign-in window by itself the first time, and its menu-bar menu shows a **Finish setting up Murmur** checklist (✅/⚠️) until everything below is done. Click any ⚠️ item to fix it.
 
 1. Allow **Microphone** when macOS asks. Claude Code runs as Murmur's child process, so macOS attributes its microphone use to Murmur.
 2. Allow **Accessibility** (*System Settings › Privacy & Security › Accessibility*). Fn hold and auto paste both need it. Murmur arms the Fn key as soon as the permission is granted.

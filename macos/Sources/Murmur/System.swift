@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ServiceManagement
 
 enum LoginItem {
@@ -57,5 +58,49 @@ enum StatusIcon {
         }
         image.isTemplate = !recording
         return image
+    }
+}
+
+/// System Settings › Keyboard › "Press 🌐 key to". Fn hold needs "Do Nothing",
+/// otherwise macOS also opens the emoji picker or Apple Dictation.
+enum GlobeKey {
+    private static let domain = "com.apple.HIToolbox" as CFString
+    private static let key = "AppleFnUsageType" as CFString
+
+    /// 0 is "Do Nothing"; a missing value is the macOS default, which is not.
+    static var doesNothing: Bool {
+        (CFPreferencesCopyAppValue(key, domain) as? Int) == 0
+    }
+
+    /// Writes the same preference System Settings writes, then asks macOS to
+    /// apply it. Only called after the user confirms.
+    @discardableResult
+    static func setDoNothing() -> Bool {
+        guard run("/usr/bin/defaults", ["write", "com.apple.HIToolbox", "AppleFnUsageType", "-int", "0"]) else { return false }
+        let activate = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings"
+        if FileManager.default.isExecutableFile(atPath: activate) { _ = run(activate, ["-u"]) }
+        CFPreferencesAppSynchronize(domain)
+        return true
+    }
+
+    private static func run(_ path: String, _ arguments: [String]) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+}
+
+enum Microphone {
+    static var status: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+
+    static func openSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }

@@ -45,6 +45,11 @@ final class AppController: NSObject, NSMenuDelegate {
     private var accountMarker: String?
     private var accountTimer: Timer?
 
+    // Murmur's own Claude sign-in, from `claude auth status` (nil = unknown).
+    private var signedIn: Bool?
+    private var signInCheckedAt = Date.distantPast
+    private var signInChecking = false
+
     override init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.path
         dataRoot = (support as NSString).appendingPathComponent("Murmur")
@@ -56,7 +61,9 @@ final class AppController: NSObject, NSMenuDelegate {
         log = AppLog(path: (appDir as NSString).appendingPathComponent("murmur.log"))
         settings = AppSettings.load(path: settingsPath)
         if !settings.keepHistory { TranscriptHistory.deleteFile(path: historyPath) }
-        history = TranscriptHistory(path: historyPath, limit: settings.historyLimit)
+        // Loaded after launch: the Keychain prompt for the history key (shown
+        // again after an ad-hoc rebuild) must not keep Murmur from starting.
+        history = TranscriptHistory(path: historyPath, limit: settings.historyLimit, loadNow: false)
         super.init()
     }
 
@@ -68,6 +75,7 @@ final class AppController: NSObject, NSMenuDelegate {
         if claudePath == nil { log.info("Claude Code not found.") }
         ProfileSession.pruneStaleHandoffs(root: claudeRoot)
         createEngine()
+        history.loadInBackground()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = StatusIcon.image(recording: false)
@@ -94,6 +102,72 @@ final class AppController: NSObject, NSMenuDelegate {
         if settings.engine != .onDemand { warmEngine() }
         idleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.checkIdle() }
         if !background { overlay.show(.message(launchHint(), isError: !launchOK)) }
+        refreshSignIn(offerFirstRun: true)
+    }
+
+    // MARK: - Setup
+
+    /// Refreshes the cached sign-in state. On the very first run, a signed-out
+    /// profile opens the sign-in window once, like the Windows guided first run.
+    private func refreshSignIn(offerFirstRun: Bool = false) {
+        guard let claude = claudePath, !signInChecking else { return }
+        signInChecking = true
+        ClaudeAuth.check(claude: claude, profileDirectory: ProfileSession.profileDirectory(root: claudeRoot)) { [weak self] result in
+            guard let self else { return }
+            self.signInChecking = false
+            self.signInCheckedAt = Date()
+            if let result { self.signedIn = result }
+            guard offerFirstRun, result == false, !self.settings.signInOffered, !self.accountBusy else { return }
+            self.settings.signInOffered = true
+            self.save()
+            self.log.info("First run: opening Claude sign-in.")
+            self.overlay.show(.message("Welcome to Murmur — sign in to Claude in the window that opens", isError: false))
+            self.requestAccount(login: true)
+        }
+    }
+
+    /// Unfinished setup steps, each with a one-click fix. Empty when all done.
+    private func setupItems() -> [NSMenuItem] {
+        var steps: [(done: Bool, title: String, fix: () -> Void)] = []
+        steps.append((claudePath != nil, "Install Claude Code", {
+            if let url = URL(string: "https://code.claude.com/docs/en/setup") { NSWorkspace.shared.open(url) }
+        }))
+        steps.append((Microphone.status == .authorized, "Allow the microphone", { [weak self] in
+            if Microphone.status == .notDetermined { self?.requestMicrophoneAccess() } else { Microphone.openSettings() }
+        }))
+        if settings.hotkey.isHold || settings.autoPaste {
+            steps.append((Accessibility.isTrusted, settings.hotkey.isHold ? "Allow Accessibility (Fn key, auto paste)" : "Allow Accessibility (auto paste)", {
+                Accessibility.request()
+                Accessibility.openSettings()
+            }))
+        }
+        if settings.hotkey.isHold {
+            steps.append((GlobeKey.doesNothing, "Set the 🌐 key to Do Nothing", { [weak self] in self?.confirmGlobeKey() }))
+        }
+        if claudePath != nil, let signedIn {
+            steps.append((signedIn, "Sign in to Claude", { [weak self] in self?.requestAccount(login: true) }))
+        }
+        guard steps.contains(where: { !$0.done }) else { return [] }
+        return steps.map { step in
+            if step.done {
+                let done = header("✅ " + step.title)
+                return done
+            }
+            return item("⚠️ " + step.title + "…", step.fix)
+        }
+    }
+
+    private func confirmGlobeKey() {
+        let alert = NSAlert()
+        alert.messageText = "Set the 🌐 key to Do Nothing?"
+        alert.informativeText = "Holding Fn dictates with Murmur. Otherwise macOS also opens the emoji picker or Apple Dictation when you press it. This changes System Settings › Keyboard › “Press 🌐 key to”; you can change it back there."
+        alert.addButton(withTitle: "Set to Do Nothing")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let ok = GlobeKey.setDoNothing()
+        log.info(ok ? "🌐 key set to Do Nothing." : "Could not change the 🌐 key setting.")
+        overlay.show(.message(ok ? "🌐 key set to Do Nothing" : "Couldn't change it — use System Settings › Keyboard", isError: !ok))
     }
 
     func shutdown() {
@@ -379,6 +453,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func onTakeFailed(_ id: Int, _ message: String) {
         lastTakeFailure = message
+        if message == DictationEngine.signInMessage { signedIn = false }
         log.info("Take \(id) failed: \(message)")
         guard id == takeId else { return }
         lastNotice = message
@@ -395,6 +470,7 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private func onEngineFailed(_ message: String) {
+        if message == DictationEngine.signInMessage { signedIn = false }
         if takeId != 0 { return } // reported through onTakeFailed
         if lastTakeFailure == message { lastTakeFailure = nil; return }
         log.info("Engine failed: \(message)")
@@ -485,6 +561,14 @@ final class AppController: NSObject, NSMenuDelegate {
         menu.addItem(header(hotkeyReady ? launchHint() : "Shortcut unavailable — choose another below"))
         if claudePath == nil { menu.addItem(header("Claude Code not found (~/.local/bin/claude)")) }
         if let notice = lastNotice, !notice.isEmpty { menu.addItem(header(notice)) }
+        if Date().timeIntervalSince(signInCheckedAt) > 30 { refreshSignIn() }
+        let setup = setupItems()
+        if !setup.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(header("Finish setting up Murmur"))
+            setup.forEach(menu.addItem)
+            menu.addItem(.separator())
+        }
         menu.addItem(item(takeId == 0 ? "Start dictation" : "Stop dictation") { [weak self] in self?.onHotkey() })
         if takeId != 0 { menu.addItem(item("Cancel dictation") { [weak self] in self?.onCancel() }) }
         menu.addItem(choice("Auto paste", settings.autoPaste) { [weak self] in
@@ -499,7 +583,8 @@ final class AppController: NSObject, NSMenuDelegate {
         let recent = submenu("Recent")
         if settings.keepHistory {
             let items = history.items
-            if items.isEmpty { recent.submenu!.addItem(header("Nothing yet")) }
+            if !history.isLoaded { recent.submenu!.addItem(header("Loading… (allow Keychain access if macOS asks)")) }
+            else if items.isEmpty { recent.submenu!.addItem(header("Nothing yet")) }
             for entry in items.prefix(12) { recent.submenu!.addItem(copyItem(entry.text, ago(entry.time))) }
             if !items.isEmpty {
                 recent.submenu!.addItem(.separator())
@@ -695,6 +780,7 @@ final class AppController: NSObject, NSMenuDelegate {
         accountPending = false
         lastNotice = nil
         log.info("Claude account window finished.")
+        refreshSignIn()
         engine.resume()
         if settings.engine != .onDemand { warmEngine() }
     }

@@ -41,7 +41,8 @@ Run the offline suite with `node scripts/build.mjs test`, then build and install
 with `macos/scripts/install.sh` (builds, copies to `~/Applications/Murmur.app` and launches it). Quit any older
 Murmur first. The app has no Dock icon; look for the black waveform in the menu bar.
 
-0. **Permissions and sign-in**: allow Microphone when asked. In *System Settings › Privacy & Security ›
+0. **Permissions and sign-in**: on a brand-new install, a Terminal sign-in window opens by itself once, and
+   the Murmur menu lists *Finish setting up Murmur* with ⚠️ items until each is done. Allow Microphone when asked. In *System Settings › Privacy & Security ›
    Accessibility*, turn on Murmur (Fn hold and auto paste need it). Within about 2 s the pill should say
    *Hold Fn to dictate*. Set *Keyboard › "Press 🌐 key to"* to *Do Nothing*. Then **Account → Sign in to
    Claude…** in the Murmur menu: a Terminal window opens Claude with Murmur's own profile. There should be

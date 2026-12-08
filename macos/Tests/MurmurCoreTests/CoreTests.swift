@@ -78,6 +78,7 @@ final class SettingsTests: XCTestCase {
         s.pasteInto = .originalWindow
         s.placement = .topCenter
         s.historyLimit = 9999
+        s.signInOffered = true
         try s.save(path: path)
         let loaded = AppSettings.load(path: path)
         XCTAssertEqual(loaded, s)
@@ -95,7 +96,46 @@ final class SettingsTests: XCTestCase {
     }
 }
 
+/// Returns nil like a denied Keychain prompt; counts lookups.
+final class DeniedKeyStore: HistoryKeyStore {
+    private(set) var lookups = 0
+    func loadOrCreateKey() -> SymmetricKey? { lookups += 1; return nil }
+    func deleteKey() {}
+}
+
 final class HistoryTests: XCTestCase {
+    func testBackgroundLoadMergesEarlyTakesWithoutOverwriting() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = StaticKeyStore(key: SymmetricKey(size: .bits256))
+        TranscriptHistory(path: path, limit: 10, keys: store).add("older take")
+
+        let h = TranscriptHistory(path: path, limit: 10, keys: store, loadNow: false)
+        XCTAssertFalse(h.isLoaded)
+        h.add("early take")
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["older take"],
+                       "nothing is written before the stored history is read")
+        let done = expectation(description: "loaded")
+        h.loadInBackground { done.fulfill() }
+        wait(for: [done], timeout: 3)
+        XCTAssertTrue(h.isLoaded)
+        XCTAssertEqual(h.items.map(\.text), ["early take", "older take"])
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["early take", "older take"])
+    }
+
+    func testDeniedKeyNeverOverwritesStoredHistory() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = StaticKeyStore(key: SymmetricKey(size: .bits256))
+        TranscriptHistory(path: path, limit: 10, keys: store).add("kept")
+        let before = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        let denied = TranscriptHistory(path: path, limit: 10, keys: DeniedKeyStore())
+        denied.add("new")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), before, "file untouched without the key")
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["kept"])
+    }
+
     func testEncryptedRoundTripLimitAndCorruption() throws {
         let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -141,6 +181,53 @@ final class MotionTests: XCTestCase {
         XCTAssertEqual(OverlayMotion.spring(0), 0)
         XCTAssertEqual(OverlayMotion.spring(1), 1)
         XCTAssertLessThan(OverlayMotion.spring(0.3), 1.02)
+    }
+}
+
+final class ClaudeAuthTests: XCTestCase {
+    func testParsesLoggedIn() {
+        XCTAssertEqual(ClaudeAuth.parseLoggedIn(Data(#"{"loggedIn": true, "authMethod": "claude.ai"}"#.utf8)), true)
+        XCTAssertEqual(ClaudeAuth.parseLoggedIn(Data(#"{"loggedIn": false, "authMethod": "none"}"#.utf8)), false)
+        XCTAssertNil(ClaudeAuth.parseLoggedIn(Data("Logged in as someone".utf8)))
+        XCTAssertNil(ClaudeAuth.parseLoggedIn(Data(#"{"other": 1}"#.utf8)))
+    }
+
+    func testEnvironmentUsesOnlyMurmursProfile() {
+        let env = ClaudeAuth.environment(profileDirectory: "/m/profile",
+                                         base: ["CLAUDE_CONFIG_DIR": "/Users/me/.claude", "ANTHROPIC_API_KEY": "k",
+                                                "CLAUDE_CODE_OAUTH_TOKEN": "t", "PATH": "/usr/bin"])
+        XCTAssertEqual(env["CLAUDE_CONFIG_DIR"], "/m/profile")
+        XCTAssertNil(env["ANTHROPIC_API_KEY"])
+        XCTAssertNil(env["CLAUDE_CODE_OAUTH_TOKEN"])
+        XCTAssertEqual(env["PATH"], "/usr/bin")
+    }
+
+    func testMissingProfileIsSignedOutWithoutLaunchingClaude() {
+        let done = expectation(description: "checked")
+        ClaudeAuth.check(claude: "/nonexistent/claude", profileDirectory: NSTemporaryDirectory() + "nope-" + UUID().uuidString) { result in
+            XCTAssertEqual(result, false)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 3)
+    }
+
+    func testRunsStatusAgainstGivenProfile() throws {
+        let dir = NSTemporaryDirectory() + "murmur-auth-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: dir + "/profile", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        // Fake CLI: signed in only when asked for `auth status` with Murmur's profile.
+        let fake = dir + "/claude"
+        try Data("""
+        #!/bin/sh
+        if [ "$1 $2" = "auth status" ] && [ "$CLAUDE_CONFIG_DIR" = "\(dir)/profile" ]; then echo '{"loggedIn": true}'; else echo '{"loggedIn": false}'; fi
+        """.utf8).write(to: URL(fileURLWithPath: fake))
+        chmod(fake, 0o755)
+        let done = expectation(description: "checked")
+        ClaudeAuth.check(claude: fake, profileDirectory: dir + "/profile") { result in
+            XCTAssertEqual(result, true)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
     }
 }
 

@@ -36,6 +36,8 @@ public struct AppSettings: Equatable {
     public var autoPaste = false
     public var pasteInto = PasteDestination.currentWindow
     public var escapeCancels = true
+    /// The first-run sign-in window has been opened once; never opened again automatically.
+    public var signInOffered = false
 
     public init() {}
 
@@ -58,6 +60,7 @@ public struct AppSettings: Equatable {
             case "autopaste": if let v = bool(value) { result.autoPaste = v }
             case "pasteinto": if let v = enumValue(PasteDestination.self, value) { result.pasteInto = v }
             case "escapecancels": if let v = bool(value) { result.escapeCancels = v }
+            case "signinoffered": if let v = bool(value) { result.signInOffered = v }
             default: continue
             }
         }
@@ -76,6 +79,7 @@ public struct AppSettings: Equatable {
             "AutoPaste=\(autoPaste)",
             "PasteInto=\(pasteInto.rawValue)",
             "EscapeCancels=\(escapeCancels)",
+            "SignInOffered=\(signInOffered)",
         ]
         try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
