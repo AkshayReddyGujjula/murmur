@@ -18,6 +18,7 @@ final class AppController: NSObject, NSMenuDelegate {
     private let hotkeys = Hotkeys()
     private let fnMonitor = FnHoldMonitor()
     private var trustTimer: Timer?
+    private var pendingHoldStart: DispatchWorkItem?
     private var engine: DictationEngine!
     private var statusItem: NSStatusItem!
     private var claudePath: String?
@@ -28,7 +29,7 @@ final class AppController: NSObject, NSMenuDelegate {
     private var takeRecording = false
     private var stopping = false
     private var takeStartedAt = Date()
-    private var startPid: pid_t?
+    private var startTarget: PasteTarget?
     private var hotkeyReady = false
     private var unloadWhenReady = false
     private var lastActivity = Date()
@@ -100,7 +101,7 @@ final class AppController: NSObject, NSMenuDelegate {
         hotkeys.setCancelActive(false)
         fnMonitor.stop()
         mic.stop()
-        engine?.dispose()
+        engine?.dispose(waitForChild: 2.5)
         accountSession?.dispose()
         log.info("Murmur exited.")
     }
@@ -177,17 +178,33 @@ final class AppController: NSObject, NSMenuDelegate {
         stopTake()
     }
 
+    /// Fn must stay down this long before a take starts, so a tap shows nothing.
+    private static let holdThreshold: TimeInterval = 0.3
+
     private func onHoldDown() {
-        guard settings.hotkey.isHold, takeId == 0 else { return }
-        cancelPendingPaste()
-        lastActivity = Date()
-        startTake()
+        guard settings.hotkey.isHold, takeId == 0, pendingHoldStart == nil else { return }
+        let start = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingHoldStart != nil else { return }
+            self.pendingHoldStart = nil
+            guard self.settings.hotkey.isHold, self.takeId == 0 else { return }
+            self.cancelPendingPaste()
+            self.lastActivity = Date()
+            self.startTake()
+        }
+        pendingHoldStart = start
+        DispatchQueue.main.asyncAfter(deadline: .now() + AppController.holdThreshold, execute: start)
     }
 
     private func onHoldUp() {
+        if let pending = pendingHoldStart {
+            // A quick tap is not a dictation.
+            pending.cancel()
+            pendingHoldStart = nil
+            return
+        }
         guard settings.hotkey.isHold, takeId != 0, !stopping else { return }
-        // A quick tap is not a dictation; also covers Claude never starting to listen.
-        if Date().timeIntervalSince(takeStartedAt) < 0.3 || (!takeRecording && engine.state != .ready && engine.state != .recording) {
+        // Claude never started listening: nothing was said.
+        if !takeRecording && engine.state != .ready && engine.state != .recording {
             onCancel()
             return
         }
@@ -204,7 +221,7 @@ final class AppController: NSObject, NSMenuDelegate {
         stopping = false
         lastNotice = nil
         takeStartedAt = Date()
-        startPid = AutoPaste.frontmostPid
+        startTarget = PasteTarget.current()
         overlay.show(.starting)
         setCancelKey(true)
         takeId = engine.beginTake()
@@ -267,7 +284,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func onTakeTranscript(_ id: Int, _ text: String) {
         guard id > 0, id == takeId else { return }
-        let originalPid = startPid
+        let originalTarget = startTarget
         lastActivity = Date()
         endTakeUI(hideOverlay: false)
         if !settings.keepHistory { lastTranscript = text }
@@ -285,14 +302,14 @@ final class AppController: NSObject, NSMenuDelegate {
         log.info("Copied transcript of take \(id) (\(text.count) chars).")
         lastNotice = nil
         if settings.autoPaste {
-            let target = settings.pasteInto == .originalWindow ? originalPid : AutoPaste.frontmostPid
-            beginAutoPaste(targetPid: target, changeCount: changeCount)
+            let target = settings.pasteInto == .originalWindow ? originalTarget : PasteTarget.current()
+            beginAutoPaste(target: target, changeCount: changeCount)
         } else {
             overlay.show(.result(true))
         }
     }
 
-    private func beginAutoPaste(targetPid: pid_t?, changeCount: Int) {
+    private func beginAutoPaste(target: PasteTarget?, changeCount: Int) {
         cancelPendingPaste()
         if !Accessibility.isTrusted {
             Accessibility.request()
@@ -308,9 +325,14 @@ final class AppController: NSObject, NSMenuDelegate {
                 self.finishPaste(sent: false, stillCopied: false)
                 return true
             }
-            // Briefly wait for the stop shortcut's modifiers to be released.
-            if AutoPaste.modifiersHeld && Date().timeIntervalSince(started) < 1.5 { return false }
-            guard let target = targetPid, AutoPaste.frontmostPid == target else {
+            // Briefly wait for the stop shortcut's modifiers to be released;
+            // still held after that, skip rather than send a modified ⌘V.
+            if AutoPaste.modifiersHeld {
+                if Date().timeIntervalSince(started) < 1.5 { return false }
+                self.finishPaste(sent: false, stillCopied: true)
+                return true
+            }
+            guard let target, target.isFocused else {
                 self.finishPaste(sent: false, stillCopied: true)
                 return true
             }
@@ -405,8 +427,17 @@ final class AppController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// A take started with the old shortcut could not be finished with the new
+    /// one (e.g. an Fn release after switching to a toggle), so it is cancelled.
+    private func endTakeForShortcutChange(_ choice: HotkeyChoice) {
+        pendingHoldStart?.cancel()
+        pendingHoldStart = nil
+        if takeId != 0 && choice != settings.hotkey { onCancel() }
+    }
+
     private func applyShortcut(_ choice: HotkeyChoice, announceFailure: Bool) {
         if choice.isHold {
+            endTakeForShortcutChange(choice)
             hotkeys.unregisterMain()
             fnMonitor.start()
             hotkeyReady = Accessibility.isTrusted
@@ -418,10 +449,12 @@ final class AppController: NSObject, NSMenuDelegate {
             save()
             return
         }
-        trustTimer?.invalidate()
-        trustTimer = nil
-        fnMonitor.stop()
+        // Register the replacement first: on failure the current binding stays intact.
         if hotkeys.register(choice) {
+            endTakeForShortcutChange(choice)
+            trustTimer?.invalidate()
+            trustTimer = nil
+            fnMonitor.stop()
             hotkeyReady = true
             settings.hotkey = choice
             save()
@@ -710,7 +743,8 @@ enum AccountScript {
         let q = ProfileSession.shellQuote
         var lines = ["#!/bin/zsh",
                      "# Murmur: Claude sign-in/setup for Murmur's own profile (your normal Claude login is untouched).",
-                     "trap 'touch \(q(marker))' EXIT",
+                     // The trap body is itself quoted: the marker path contains "Application Support".
+                     "trap \(q("touch " + q(marker))) EXIT",
                      "trap 'exit 130' HUP INT TERM",
                      "for v in ${(k)parameters[(I)(CLAUDE|ANTHROPIC|CODEX|MURMUR)*]}; do unset $v; done"]
         for (key, value) in session.environment.sorted(by: { $0.key < $1.key }) {

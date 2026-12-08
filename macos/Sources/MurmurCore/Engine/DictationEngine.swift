@@ -121,9 +121,13 @@ public final class DictationEngine {
     public func unload() { post { self.handleUnload() } }
 
     /// Closes the owned child. Blocks briefly unless called from the engine queue.
-    public func dispose() {
+    /// Stops everything. With `waitForChild`, also blocks (bounded) until the
+    /// Claude child is reaped, so quitting never leaves it running.
+    public func dispose(waitForChild: TimeInterval = 0) {
+        var host: TerminalHost?
         let work = {
             if self.disposed { return }
+            host = self.terminal
             self.stopAllTimers()
             self.generation += 1
             self.phase = .none
@@ -135,6 +139,9 @@ public final class DictationEngine {
             self.disposed = true
         }
         if DispatchQueue.getSpecific(key: queueKey) == true { work() } else { queue.sync(execute: work) }
+        if waitForChild > 0, let host, !host.waitForExit(timeout: waitForChild) {
+            onDiagnostic?("Claude child did not exit within \(waitForChild) s")
+        }
     }
 
     // MARK: - Inbox

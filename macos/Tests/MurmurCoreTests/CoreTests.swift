@@ -185,6 +185,24 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: config, encoding: .utf8), #"{"userID":"kept"}"#, "existing profile untouched")
     }
 
+    func testRefusesLinkedProfileFilesAndSeedsOnlyNewProfiles() throws {
+        let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let first = try ProfileSession(root: root, exportCommand: "/x")
+        first.dispose()
+        let config = first.profileDirectory + "/.claude.json"
+        try FileManager.default.removeItem(atPath: config)
+        let again = try ProfileSession(root: root, exportCommand: "/x")
+        again.dispose()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config), "an existing profile is never seeded")
+
+        let elsewhere = root + "-other.json"
+        defer { try? FileManager.default.removeItem(atPath: elsewhere) }
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: elsewhere))
+        try FileManager.default.createSymbolicLink(atPath: config, withDestinationPath: elsewhere)
+        XCTAssertThrowsError(try ProfileSession(root: root, exportCommand: "/x"))
+    }
+
     func testRefusesUnownedExistingRoot() throws {
         let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
@@ -220,6 +238,30 @@ final class OwnedTerminalSmokeTests: XCTestCase {
         while Date() < gone && kill(pid, 0) == 0 { usleep(20_000) }
         XCTAssertNotEqual(kill(pid, 0), 0, "child terminated")
         XCTAssertFalse(terminal.tryWrite("x"))
+    }
+
+    func testDisposeReapsChildAndGroupThatIgnoreHangup() throws {
+        let terminal = OwnedTerminal()
+        let dir = NSTemporaryDirectory()
+        // The leader and a background group member both ignore HUP and TERM.
+        try terminal.start(executable: "/bin/sh", arguments: ["-c", "trap '' HUP TERM; sleep 30 & echo $!; wait"],
+                           workingDirectory: dir, environment: [:])
+        var output = ""
+        let lock = NSLock()
+        terminal.onOutput = { text in lock.lock(); output += text; lock.unlock() }
+        let deadline = Date().addingTimeInterval(3)
+        var member: pid_t = 0
+        while Date() < deadline && member == 0 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            lock.lock(); member = pid_t(output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0; lock.unlock()
+        }
+        XCTAssertGreaterThan(member, 0)
+        let leader = terminal.processIdentifier
+        terminal.dispose()
+        XCTAssertTrue(terminal.waitForExit(timeout: 3), "reaped within the quit budget")
+        XCTAssertNotEqual(kill(leader, 0), 0, "leader gone")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNotEqual(kill(member, 0), 0, "group member gone")
     }
 
     func testClosedRaisedWhenChildExits() throws {

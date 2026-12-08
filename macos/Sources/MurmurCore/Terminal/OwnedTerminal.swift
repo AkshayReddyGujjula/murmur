@@ -8,6 +8,12 @@ public protocol TerminalHost: AnyObject {
     func start(executable: String, arguments: [String], workingDirectory: String, environment: [String: String?]) throws
     func tryWrite(_ text: String) -> Bool
     func dispose()
+    /// Blocks up to `timeout` until the disposed child has been reaped. True when gone.
+    func waitForExit(timeout: TimeInterval) -> Bool
+}
+
+public extension TerminalHost {
+    func waitForExit(timeout: TimeInterval) -> Bool { true }
 }
 
 public enum OwnedTerminalError: Error, CustomStringConvertible {
@@ -48,7 +54,7 @@ public final class OwnedTerminal: TerminalHost {
     private var queuedWrites = 0
     private var closedRaised = false
     private var disposed = false
-    private var reaped = false
+    private let reapedSignal = DispatchSemaphore(value: 0)
 
     public init() {}
 
@@ -107,6 +113,11 @@ public final class OwnedTerminal: TerminalHost {
 
         let read = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
         read.setEventHandler { [weak self] in self?.drain() }
+        // The descriptor is closed only after the read source has stopped (no
+        // drain in flight) and queued writes have finished, so a recycled fd
+        // number is never read or written by this terminal.
+        let writes = writeQueue
+        read.setCancelHandler { writes.async { close(fd) } }
         let exit = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: ioQueue)
         exit.setEventHandler { [weak self] in
             self?.drain()
@@ -155,29 +166,46 @@ public final class OwnedTerminal: TerminalHost {
         let fd = master
         lock.unlock()
 
-        read?.cancel()
         exit?.cancel()
+        if let read { read.cancel() } else if fd >= 0 { writeQueue.async { close(fd) } }
         if child > 0 {
             kill(-child, SIGHUP)
             kill(child, SIGTERM)
         }
-        // Close the master after the write queue finishes with it; reap the child
-        // in the background, escalating to SIGKILL if it does not exit promptly.
-        writeQueue.async {
-            if fd >= 0 { close(fd) }
-        }
-        guard child > 0 else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        guard child > 0 else { reapedSignal.signal(); return }
+        // Reap in the background, escalating to SIGKILL if the leader does not
+        // exit promptly. Callers that must not outlive the child (quit) use
+        // waitForExit. The group id stays reserved while any member lives, so
+        // the final group kill reaches only leftovers that ignored HUP.
+        let signal = reapedSignal
+        // Wall-clock deadline at user-initiated QoS: sleeps on a utility queue
+        // are coalesced (30 × 50 ms measured 5 s), which would outlast quit.
+        DispatchQueue.global(qos: .userInitiated).async {
             var status: Int32 = 0
-            for _ in 0..<30 {
-                if waitpid(child, &status, WNOHANG) == child { self?.markReaped(); return }
-                usleep(50_000)
+            var reaped = false
+            let deadline = DispatchTime.now() + .milliseconds(1_500)
+            while DispatchTime.now() < deadline {
+                if waitpid(child, &status, WNOHANG) == child { reaped = true; break }
+                usleep(25_000)
+            }
+            if !reaped {
+                kill(-child, SIGKILL)
+                kill(child, SIGKILL)
+                _ = waitpid(child, &status, 0)
             }
             kill(-child, SIGKILL)
-            kill(child, SIGKILL)
-            _ = waitpid(child, &status, 0)
-            self?.markReaped()
+            signal.signal()
         }
+    }
+
+    public func waitForExit(timeout: TimeInterval) -> Bool {
+        lock.lock()
+        let started = disposed
+        lock.unlock()
+        guard started else { return false }
+        guard reapedSignal.wait(timeout: .now() + timeout) == .success else { return false }
+        reapedSignal.signal() // later waiters see it too
+        return true
     }
 
     deinit { dispose() }
@@ -187,12 +215,6 @@ public final class OwnedTerminal: TerminalHost {
     private var isLive: Bool {
         lock.lock(); defer { lock.unlock() }
         return !disposed
-    }
-
-    private func markReaped() {
-        lock.lock()
-        reaped = true
-        lock.unlock()
     }
 
     private func drain() {

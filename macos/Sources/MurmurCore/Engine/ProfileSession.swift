@@ -28,6 +28,7 @@ public enum ProfileError: Error, CustomStringConvertible {
 /// fresh per-launch session folder (settings, temp files, handoff). The user's existing Claude profile is never read, copied or used.
 public final class ProfileSession: EngineSession {
     static let ownerMarker = "Murmur profile v1"
+    static let profileFiles = [".claude.json", ".credentials.json", "settings.json", "settings.local.json"]
 
     public let root: String
     public let profileDirectory: String
@@ -69,10 +70,17 @@ public final class ProfileSession: EngineSession {
         exportPath = (sessionDirectory as NSString).appendingPathComponent("handoff.txt")
         try ProfileSession.rejectLinks(profileDirectory)
         try ProfileSession.rejectLinks(workspace)
+        let profileIsNew = !fm.fileExists(atPath: profileDirectory)
+        // Linked config or credential files could point Claude at another profile.
+        for name in ProfileSession.profileFiles {
+            var info = stat()
+            let file = (profileDirectory as NSString).appendingPathComponent(name)
+            if lstat(file, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK { throw ProfileError.link(file) }
+        }
         try fm.createDirectory(atPath: profileDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(atPath: workspace, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(atPath: sessionDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        ProfileSession.seedNewProfile(profileDirectory, trusted: workspace)
+        if profileIsNew { ProfileSession.seedNewProfile(profileDirectory, trusted: workspace) }
 
         let settings = (sessionDirectory as NSString).appendingPathComponent("settings.json")
         let mcp = (sessionDirectory as NSString).appendingPathComponent("mcp.json")

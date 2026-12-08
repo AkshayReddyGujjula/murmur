@@ -34,8 +34,30 @@ enum Accessibility {
     }
 }
 
+/// The focused window of the frontmost app, compared by Accessibility element
+/// identity (the macOS counterpart of the Windows foreground window handle), so
+/// a different window of the same app is never pasted into.
+struct PasteTarget {
+    let pid: pid_t
+    let window: AXUIElement
+
+    static func current() -> PasteTarget? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return PasteTarget(pid: app.processIdentifier, window: value as! AXUIElement)
+    }
+
+    /// False when the focus moved to another app or window, or cannot be read.
+    var isFocused: Bool {
+        guard let now = PasteTarget.current() else { return false }
+        return now.pid == pid && CFEqual(now.window, window)
+    }
+}
+
 enum AutoPaste {
-    static var frontmostPid: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     static var modifiersHeld: Bool {
         let flags = CGEventSource.flagsState(.combinedSessionState)
