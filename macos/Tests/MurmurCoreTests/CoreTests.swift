@@ -108,13 +108,16 @@ final class HistoryTests: XCTestCase {
         let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: path) }
         let store = StaticKeyStore(key: SymmetricKey(size: .bits256))
-        TranscriptHistory(path: path, limit: 10, keys: store).add("older take")
+        let first = TranscriptHistory(path: path, limit: 10, keys: store)
+        first.add("older take")
+        first.flush()
 
         let h = TranscriptHistory(path: path, limit: 10, keys: store, loadNow: false)
         XCTAssertFalse(h.isLoaded)
         h.add("early take")
-        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["older take"],
-                       "nothing is written before the stored history is read")
+        h.flush()
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["early take", "older take"],
+                       "the first save merges the stored history instead of overwriting it")
         let done = expectation(description: "loaded")
         h.loadInBackground { done.fulfill() }
         wait(for: [done], timeout: 3)
@@ -127,11 +130,14 @@ final class HistoryTests: XCTestCase {
         let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: path) }
         let store = StaticKeyStore(key: SymmetricKey(size: .bits256))
-        TranscriptHistory(path: path, limit: 10, keys: store).add("kept")
+        let first = TranscriptHistory(path: path, limit: 10, keys: store)
+        first.add("kept")
+        first.flush()
         let before = try Data(contentsOf: URL(fileURLWithPath: path))
 
         let denied = TranscriptHistory(path: path, limit: 10, keys: DeniedKeyStore())
         denied.add("new")
+        denied.flush()
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), before, "file untouched without the key")
         XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: store).items.map(\.text), ["kept"])
     }
@@ -145,6 +151,7 @@ final class HistoryTests: XCTestCase {
         history.add("   ")
         history.add("second")
         history.add("third")
+        history.flush()
         XCTAssertEqual(history.items.map(\.text), ["third", "second"])
         let raw = try Data(contentsOf: URL(fileURLWithPath: path))
         XCTAssertNil(raw.range(of: Data("second".utf8)), "encrypted at rest")
@@ -155,8 +162,64 @@ final class HistoryTests: XCTestCase {
         try Data("junk".utf8).write(to: URL(fileURLWithPath: path))
         XCTAssertTrue(TranscriptHistory(path: path, limit: 5, keys: keys).items.isEmpty)
         history.clear()
+        history.flush()
         XCTAssertFalse(FileManager.default.fileExists(atPath: path))
     }
+
+    func testClearDuringPendingSaveNeverRestoresTranscripts() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let gate = GatedKeyStore(key: SymmetricKey(size: .bits256))
+        gate.block = true
+        let h = TranscriptHistory(path: path, limit: 10, keys: gate, loadNow: false)
+        h.loadInBackground() // no file yet: merged without needing the key
+        h.flush()
+        h.add("secret take")   // save waits on the key
+        XCTAssertTrue(gate.entered.wait(timeout: .now() + 2) == .success)
+        h.clear()
+        gate.release.signal()
+        h.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path), "cleared history stays deleted")
+        XCTAssertTrue(h.items.isEmpty)
+    }
+
+    func testDeniedThenGrantedMergesInsteadOfOverwriting() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let key = SymmetricKey(size: .bits256)
+        let first = TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key))
+        first.add("old take")
+        first.flush()
+
+        let gate = GatedKeyStore(key: key)
+        gate.deny = true
+        let h = TranscriptHistory(path: path, limit: 10, keys: gate, loadNow: false)
+        h.loadInBackground()
+        h.flush()
+        XCTAssertFalse(h.isLoaded, "denied: not merged")
+        h.add("new take")
+        h.flush()
+        gate.deny = false       // user allows on a later prompt
+        h.add("newer take")
+        h.flush()
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 10, keys: StaticKeyStore(key: key)).items.map(\.text),
+                       ["newer take", "new take", "old take"])
+    }
+}
+
+/// Key store that can deny, or block until released (a pending Keychain prompt).
+final class GatedKeyStore: HistoryKeyStore {
+    let key: SymmetricKey
+    var deny = false
+    var block = false
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    init(key: SymmetricKey) { self.key = key }
+    func loadOrCreateKey() -> SymmetricKey? {
+        if block { block = false; entered.signal(); release.wait() }
+        return deny ? nil : key
+    }
+    func deleteKey() {}
 }
 
 final class MotionTests: XCTestCase {
@@ -204,30 +267,69 @@ final class ClaudeAuthTests: XCTestCase {
 
     func testMissingProfileIsSignedOutWithoutLaunchingClaude() {
         let done = expectation(description: "checked")
-        ClaudeAuth.check(claude: "/nonexistent/claude", profileDirectory: NSTemporaryDirectory() + "nope-" + UUID().uuidString) { result in
+        ClaudeAuth.check(claude: "/nonexistent/claude", root: NSTemporaryDirectory() + "nope-" + UUID().uuidString) { result in
             XCTAssertEqual(result, false)
             done.fulfill()
         }
         wait(for: [done], timeout: 3)
     }
 
-    func testRunsStatusAgainstGivenProfile() throws {
-        let dir = NSTemporaryDirectory() + "murmur-auth-" + UUID().uuidString
-        try FileManager.default.createDirectory(atPath: dir + "/profile", withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        // Fake CLI: signed in only when asked for `auth status` with Murmur's profile.
-        let fake = dir + "/claude"
-        try Data("""
-        #!/bin/sh
-        if [ "$1 $2" = "auth status" ] && [ "$CLAUDE_CONFIG_DIR" = "\(dir)/profile" ]; then echo '{"loggedIn": true}'; else echo '{"loggedIn": false}'; fi
-        """.utf8).write(to: URL(fileURLWithPath: fake))
-        chmod(fake, 0o755)
+    func testUnownedRootIsNeverChecked() throws {
+        let root = NSTemporaryDirectory() + "murmur-unowned-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: root + "/profile", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
         let done = expectation(description: "checked")
-        ClaudeAuth.check(claude: fake, profileDirectory: dir + "/profile") { result in
-            XCTAssertEqual(result, true)
+        ClaudeAuth.check(claude: "/usr/bin/true", root: root) { result in
+            XCTAssertNil(result, "a root without Murmur's ownership marker is refused")
             done.fulfill()
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: 3)
+    }
+
+    /// An owned root with a profile, plus a fake CLI written from `body`.
+    private func ownedRoot(fake body: String) throws -> (root: String, claude: String) {
+        let root = NSTemporaryDirectory() + "murmur-auth-" + UUID().uuidString
+        try ProfileSession(root: root, exportCommand: "/x").dispose()
+        let claude = root + "-claude"
+        try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: URL(fileURLWithPath: claude))
+        chmod(claude, 0o755)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root); try? FileManager.default.removeItem(atPath: claude) }
+        return (root, claude)
+    }
+
+    private func checkResult(_ claude: String, _ root: String, timeout: TimeInterval = 10) -> Bool?? {
+        var outcome: Bool?? = .none
+        let done = expectation(description: "checked")
+        ClaudeAuth.check(claude: claude, root: root, timeout: timeout) { outcome = .some($0); done.fulfill() }
+        wait(for: [done], timeout: timeout + 5)
+        return outcome
+    }
+
+    func testRunsStatusAgainstMurmursProfile() throws {
+        // Signed in only when invoked as `auth status` against this root's own profile directory.
+        let (root, claude) = try ownedRoot(fake: """
+        case "$CLAUDE_CONFIG_DIR" in "$(dirname "$0")"/murmur-auth-*/profile) ;; *) echo '{"loggedIn": false}'; exit 0;; esac
+        [ "$1 $2" = "auth status" ] && echo '{"loggedIn": true}'
+        """)
+        XCTAssertEqual(checkResult(claude, root), .some(true))
+    }
+
+    func testValidOutputCountsEvenIfADescendantKeepsStdoutOpen() throws {
+        let (root, claude) = try ownedRoot(fake: #"echo '{"loggedIn": false}'; (sleep 5 &) ; exit 0"#)
+        let started = Date()
+        XCTAssertEqual(checkResult(claude, root), .some(false))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
+    }
+
+    func testTimeoutKillsAStuckCheck() throws {
+        let (root, claude) = try ownedRoot(fake: "trap '' TERM; echo $$ > \"$0.pid\"; sleep 30")
+        let started = Date()
+        XCTAssertEqual(checkResult(claude, root, timeout: 0.5), .some(nil))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        let pid = pid_t((try? String(contentsOfFile: claude + ".pid", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        try? FileManager.default.removeItem(atPath: claude + ".pid")
+        XCTAssertGreaterThan(pid, 0)
+        XCTAssertNotEqual(kill(pid, 0), 0, "stuck check was killed")
     }
 }
 

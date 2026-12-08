@@ -49,6 +49,7 @@ final class AppController: NSObject, NSMenuDelegate {
     private var signedIn: Bool?
     private var signInCheckedAt = Date.distantPast
     private var signInChecking = false
+    private var accountFirstRun = false
 
     override init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.path
@@ -112,16 +113,16 @@ final class AppController: NSObject, NSMenuDelegate {
     private func refreshSignIn(offerFirstRun: Bool = false) {
         guard let claude = claudePath, !signInChecking else { return }
         signInChecking = true
-        ClaudeAuth.check(claude: claude, profileDirectory: ProfileSession.profileDirectory(root: claudeRoot)) { [weak self] result in
+        ClaudeAuth.check(claude: claude, root: claudeRoot) { [weak self] result in
             guard let self else { return }
             self.signInChecking = false
             self.signInCheckedAt = Date()
             if let result { self.signedIn = result }
             guard offerFirstRun, result == false, !self.settings.signInOffered, !self.accountBusy else { return }
-            self.settings.signInOffered = true
-            self.save()
+            // signInOffered is saved only once the window has really opened.
             self.log.info("First run: opening Claude sign-in.")
             self.overlay.show(.message("Welcome to Murmur — sign in to Claude in the window that opens", isError: false))
+            self.accountFirstRun = true
             self.requestAccount(login: true)
         }
     }
@@ -165,9 +166,20 @@ final class AppController: NSObject, NSMenuDelegate {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let ok = GlobeKey.setDoNothing()
-        log.info(ok ? "🌐 key set to Do Nothing." : "Could not change the 🌐 key setting.")
-        overlay.show(.message(ok ? "🌐 key set to Do Nothing" : "Couldn't change it — use System Settings › Keyboard", isError: !ok))
+        GlobeKey.setDoNothing { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .applied:
+                self.log.info("🌐 key set to Do Nothing.")
+                self.overlay.show(.message("🌐 key set to Do Nothing", isError: false))
+            case .savedNotApplied:
+                self.log.info("🌐 key saved as Do Nothing; macOS did not confirm applying it.")
+                self.overlay.show(.message("Saved — log out and back in if the 🌐 key still opens emoji", isError: false))
+            case .failed:
+                self.log.info("Could not change the 🌐 key setting.")
+                self.overlay.show(.message("Couldn't change it — use System Settings › Keyboard", isError: true))
+            }
+        }
     }
 
     func shutdown() {
@@ -746,11 +758,17 @@ final class AppController: NSObject, NSMenuDelegate {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+            let firstRun = accountFirstRun
+            accountFirstRun = false
             NSWorkspace.shared.open([URL(fileURLWithPath: script)], withApplicationAt: terminal, configuration: config) { [weak self] _, error in
-                if let error {
-                    DispatchQueue.main.async {
-                        self?.log.error("Could not open Terminal.", error)
-                        self?.finishAccount()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let error {
+                        self.log.error("Could not open Terminal.", error)
+                        self.finishAccount()
+                    } else if firstRun {
+                        self.settings.signInOffered = true
+                        self.save()
                     }
                 }
             }

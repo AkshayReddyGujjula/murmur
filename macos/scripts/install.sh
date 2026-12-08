@@ -11,6 +11,11 @@ major=$(sw_vers -productVersion | cut -d. -f1)
 xcode-select -p >/dev/null 2>&1 && xcrun --find swift >/dev/null 2>&1 ||
   fail "Apple's Command Line Tools are missing. Run:  xcode-select --install
   then run this script again once the installer finishes."
+swift_version=$(xcrun swift --version 2>/dev/null | sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1 || true)
+if [[ -n $swift_version ]] && ! printf '5.10\n%s\n' "$swift_version" | sort -V -C; then
+  fail "Swift $swift_version is too old; Murmur needs Swift 5.10 or later (Xcode 15.3+ or current Command Line Tools).
+  Update them in System Settings › General › Software Update, or run:  xcode-select --install"
+fi
 
 claude=""
 for candidate in ~/.local/bin/claude ~/.claude/local/claude /opt/homebrew/bin/claude /usr/local/bin/claude; do

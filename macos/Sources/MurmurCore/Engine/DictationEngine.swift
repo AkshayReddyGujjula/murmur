@@ -303,6 +303,11 @@ public final class DictationEngine {
         cleanupResources()
         setState(.stopped)
         suspended = true
+        // The account window uses the same profile: let the old child exit first
+        // (bounded; the reaper escalates to SIGKILL within about 1.5 s).
+        let deadline = Date().addingTimeInterval(2.5)
+        for host in closingTerminals { _ = host.waitForExit(timeout: max(0, deadline.timeIntervalSinceNow)) }
+        closingTerminals.removeAll { $0.waitForExit(timeout: 0) }
         onSuspended?()
     }
 

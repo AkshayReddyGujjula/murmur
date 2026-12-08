@@ -45,16 +45,8 @@ public final class ProfileSession: EngineSession {
     public init(root: String, exportCommand: String, baseEnvironment: [String: String] = ProcessInfo.processInfo.environment) throws {
         let fm = FileManager.default
         let root = (root as NSString).standardizingPath
-        try ProfileSession.rejectLinks(root)
+        try ProfileSession.validateOwnedRoot(root)
         let marker = (root as NSString).appendingPathComponent(".murmur-owned-root")
-        if fm.fileExists(atPath: root) && !fm.fileExists(atPath: marker) { throw ProfileError.notOwned(root) }
-        if fm.fileExists(atPath: marker) {
-            try ProfileSession.rejectLinks(marker)
-            let data = (try? Data(contentsOf: URL(fileURLWithPath: marker))) ?? Data()
-            guard data.count <= 128, String(decoding: data, as: UTF8.self).split(separator: "\n").first.map(String.init) == ProfileSession.ownerMarker else {
-                throw ProfileError.badMarker
-            }
-        }
         try fm.createDirectory(atPath: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if !fm.fileExists(atPath: marker) {
             try Data((ProfileSession.ownerMarker + "\n").utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)
@@ -71,12 +63,7 @@ public final class ProfileSession: EngineSession {
         try ProfileSession.rejectLinks(profileDirectory)
         try ProfileSession.rejectLinks(workspace)
         let profileIsNew = !fm.fileExists(atPath: profileDirectory)
-        // Linked config or credential files could point Claude at another profile.
-        for name in ProfileSession.profileFiles {
-            var info = stat()
-            let file = (profileDirectory as NSString).appendingPathComponent(name)
-            if lstat(file, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK { throw ProfileError.link(file) }
-        }
+        try ProfileSession.rejectLinkedProfileFiles(profileDirectory)
         try fm.createDirectory(atPath: profileDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(atPath: workspace, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(atPath: sessionDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -132,6 +119,43 @@ public final class ProfileSession: EngineSession {
     /// A brand-new owned profile skips Claude's theme picker and folder-trust prompt
     /// for Murmur's own empty workspace (safe mode, no tools), so a new user only has
     /// to sign in. An existing profile is never modified.
+    /// Same checks as init, without creating anything: the profile directory of
+    /// an existing owned root, or nil when Murmur has not created it yet.
+    public static func existingProfile(root: String) throws -> String? {
+        let fm = FileManager.default
+        let root = (root as NSString).standardizingPath
+        try validateOwnedRoot(root)
+        let profile = profileDirectory(root: root)
+        try rejectLinks(profile)
+        guard fm.fileExists(atPath: root), fm.fileExists(atPath: profile) else { return nil }
+        try rejectLinkedProfileFiles(profile)
+        return profile
+    }
+
+    /// An existing root must carry Murmur's ownership marker; no links on the path.
+    static func validateOwnedRoot(_ root: String) throws {
+        let fm = FileManager.default
+        try rejectLinks(root)
+        let marker = (root as NSString).appendingPathComponent(".murmur-owned-root")
+        if fm.fileExists(atPath: root) && !fm.fileExists(atPath: marker) { throw ProfileError.notOwned(root) }
+        if fm.fileExists(atPath: marker) {
+            try rejectLinks(marker)
+            let data = (try? Data(contentsOf: URL(fileURLWithPath: marker))) ?? Data()
+            guard data.count <= 128, String(decoding: data, as: UTF8.self).split(separator: "\n").first.map(String.init) == ownerMarker else {
+                throw ProfileError.badMarker
+            }
+        }
+    }
+
+    /// Linked config or credential files could point Claude at another profile.
+    static func rejectLinkedProfileFiles(_ profile: String) throws {
+        for name in profileFiles {
+            var info = stat()
+            let file = (profile as NSString).appendingPathComponent(name)
+            if lstat(file, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK { throw ProfileError.link(file) }
+        }
+    }
+
     /// Murmur's CLAUDE_CONFIG_DIR under an owned data root.
     public static func profileDirectory(root: String) -> String {
         ((root as NSString).standardizingPath as NSString).appendingPathComponent("profile")

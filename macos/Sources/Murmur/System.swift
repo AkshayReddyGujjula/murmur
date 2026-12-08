@@ -72,25 +72,41 @@ enum GlobeKey {
         (CFPreferencesCopyAppValue(key, domain) as? Int) == 0
     }
 
+    enum Outcome { case applied, savedNotApplied, failed }
+
     /// Writes the same preference System Settings writes, then asks macOS to
-    /// apply it. Only called after the user confirms.
-    @discardableResult
-    static func setDoNothing() -> Bool {
-        guard run("/usr/bin/defaults", ["write", "com.apple.HIToolbox", "AppleFnUsageType", "-int", "0"]) else { return false }
-        let activate = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings"
-        if FileManager.default.isExecutableFile(atPath: activate) { _ = run(activate, ["-u"]) }
-        CFPreferencesAppSynchronize(domain)
-        return true
+    /// apply it. Runs off the main thread with deadlines; `done` runs on main.
+    /// Only called after the user confirms.
+    static func setDoNothing(_ done: @escaping (Outcome) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: Outcome
+            if !run("/usr/bin/defaults", ["write", "com.apple.HIToolbox", "AppleFnUsageType", "-int", "0"]) {
+                outcome = .failed
+            } else {
+                let activate = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings"
+                let applied = FileManager.default.isExecutableFile(atPath: activate) && run(activate, ["-u"])
+                CFPreferencesAppSynchronize(domain)
+                outcome = applied ? .applied : .savedNotApplied
+            }
+            DispatchQueue.main.async { done(outcome) }
+        }
     }
 
-    private static func run(_ path: String, _ arguments: [String]) -> Bool {
+    /// Runs a system tool for at most `timeout` seconds; true on exit status 0.
+    private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 5) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do { try process.run() } catch { return false }
-        process.waitUntilExit()
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = exited.wait(timeout: .now() + 1)
+            return false
+        }
         return process.terminationStatus == 0
     }
 }

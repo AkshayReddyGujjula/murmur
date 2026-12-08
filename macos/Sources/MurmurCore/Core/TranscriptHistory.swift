@@ -56,62 +56,49 @@ public struct StaticKeyStore: HistoryKeyStore {
 }
 
 /// Recent transcripts, newest first, encrypted with AES-GCM. Corrupt -> empty, never throws.
+///
+/// All file reads, writes and deletes run in order on one serial queue, off the
+/// caller's thread (a Keychain prompt for the key can take as long as the user
+/// does). Nothing is written until the existing file has been read and merged,
+/// so a denied or slow Keychain prompt can never overwrite older history.
 public final class TranscriptHistory {
     private static let magic = Data("MURH1".utf8)
     private let path: String
     private let keys: HistoryKeyStore
-    private var entries: [HistoryEntry] = []
+    private let io = DispatchQueue(label: "murmur.history.io")
     private let lock = NSLock()
-    /// False until the stored file has been read; nothing is written before
-    /// then, so an early add can never overwrite older history.
-    private var loaded = false
+    // Guarded by lock.
+    private var entries: [HistoryEntry] = []
+    private var storedLimit: Int
+    /// The file on disk (if any) has been merged into entries, or deliberately discarded.
+    private var fileMerged = false
     private var clears = 0
+    // Touched only on io, so key lookup is single-flight.
     private var cachedKey: SymmetricKey?
 
     public var limit: Int {
-        didSet {
-            limit = min(max(limit, 1), 200)
+        get { lock.lock(); defer { lock.unlock() }; return storedLimit }
+        set {
             lock.lock()
-            let trimmed = entries.count > limit
-            if trimmed { entries.removeLast(entries.count - limit) }
+            storedLimit = min(max(newValue, 1), 200)
+            let trimmed = entries.count > storedLimit
+            if trimmed { entries.removeLast(entries.count - storedLimit) }
             lock.unlock()
-            if trimmed { persist() }
+            if trimmed { io.async { self.persistOnQueue() } }
         }
     }
 
-    /// With `loadNow: false`, call loadInBackground(): reading the key may show
-    /// a Keychain prompt (e.g. after an ad-hoc rebuild) that must not block launch.
+    /// With `loadNow: false`, call loadInBackground() so a Keychain prompt never blocks launch.
     public init(path: String, limit: Int, keys: HistoryKeyStore = KeychainKeyStore(), loadNow: Bool = true) {
         self.path = path
         self.keys = keys
-        self.limit = min(max(limit, 1), 200)
-        if loadNow {
-            entries = load()
-            loaded = true
-        }
+        storedLimit = min(max(limit, 1), 200)
+        if loadNow { io.sync { mergeFileOnQueue() } }
     }
 
     public var isLoaded: Bool {
         lock.lock(); defer { lock.unlock() }
-        return loaded
-    }
-
-    /// Reads stored history off the calling thread, merging any takes added
-    /// meanwhile (newest first), then calls `done` on the main queue.
-    public func loadInBackground(_ done: @escaping () -> Void = {}) {
-        lock.lock()
-        let clearsAtStart = clears
-        lock.unlock()
-        DispatchQueue.global(qos: .utility).async {
-            let stored = self.load()
-            self.lock.lock()
-            let pending = self.entries
-            self.entries = Array((pending + (self.clears == clearsAtStart ? stored : [])).prefix(self.limit))
-            self.loaded = true
-            self.lock.unlock()
-            if !pending.isEmpty { self.persist() }
-            DispatchQueue.main.async(execute: done)
-        }
+        return fileMerged
     }
 
     public var items: [HistoryEntry] {
@@ -119,65 +106,98 @@ public final class TranscriptHistory {
         return entries
     }
 
+    /// Reads stored history in the background, merging takes added meanwhile, then
+    /// calls `done` on the main queue. If the key is unavailable (prompt denied),
+    /// the next save retries the read before writing anything.
+    public func loadInBackground(_ done: @escaping () -> Void = {}) {
+        io.async {
+            self.mergeFileOnQueue()
+            DispatchQueue.main.async(execute: done)
+        }
+    }
+
     public func add(_ text: String) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         lock.lock()
         entries.insert(HistoryEntry(time: Date(), text: text), at: 0)
-        if entries.count > limit { entries.removeLast(entries.count - limit) }
+        if entries.count > storedLimit { entries.removeLast(entries.count - storedLimit) }
         lock.unlock()
-        persist()
+        io.async { self.persistOnQueue() }
     }
 
     public func clear() {
         lock.lock()
         entries.removeAll()
         clears += 1
+        fileMerged = true // the old file is discarded, never merged back
         lock.unlock()
-        try? FileManager.default.removeItem(atPath: path)
+        // Queued after any save already in flight, so the deletion lands last.
+        io.async { try? FileManager.default.removeItem(atPath: self.path) }
     }
 
     public static func deleteFile(path: String) { try? FileManager.default.removeItem(atPath: path) }
 
-    private func load() -> [HistoryEntry] {
-        guard let data = FileManager.default.contents(atPath: path), data.count > TranscriptHistory.magic.count,
-              data.prefix(TranscriptHistory.magic.count) == TranscriptHistory.magic,
-              let key = key(),
-              let box = try? AES.GCM.SealedBox(combined: data.dropFirst(TranscriptHistory.magic.count)),
-              let plain = try? AES.GCM.open(box, using: key),
-              let list = try? JSONSerialization.jsonObject(with: plain) as? [[String: Any]] else { return [] }
-        var result: [HistoryEntry] = []
-        for item in list {
-            guard let t = item["t"] as? Double, let text = item["x"] as? String else { continue }
-            result.append(HistoryEntry(time: Date(timeIntervalSince1970: t), text: text))
-        }
-        return Array(result.prefix(limit))
-    }
+    /// Waits for queued reads and writes (tests).
+    func flush() { io.sync {} }
+
+    // MARK: - io queue only
 
     private func key() -> SymmetricKey? {
-        lock.lock()
-        if let cachedKey { lock.unlock(); return cachedKey }
-        lock.unlock()
-        let found = keys.loadOrCreateKey()
-        lock.lock()
-        if cachedKey == nil { cachedKey = found }
-        lock.unlock()
-        return found
+        if let cachedKey { return cachedKey }
+        cachedKey = keys.loadOrCreateKey()
+        return cachedKey
     }
 
-    private func persist() {
+    private func mergeFileOnQueue() {
         lock.lock()
-        let ready = loaded
+        let skip = fileMerged
+        let clearsAtStart = clears
+        lock.unlock()
+        if skip { return }
+        var stored: [HistoryEntry] = []
+        if let data = FileManager.default.contents(atPath: path) {
+            guard data.count > TranscriptHistory.magic.count, data.prefix(TranscriptHistory.magic.count) == TranscriptHistory.magic else {
+                return markMerged([], clearsAtStart) // corrupt: start empty
+            }
+            guard let key = key() else { return } // key unavailable: stay unmerged, write nothing
+            stored = TranscriptHistory.decode(data.dropFirst(TranscriptHistory.magic.count), key: key)
+        }
+        markMerged(stored, clearsAtStart)
+    }
+
+    private func markMerged(_ stored: [HistoryEntry], _ clearsAtStart: Int) {
+        lock.lock()
+        if clears == clearsAtStart && !fileMerged {
+            entries = Array((entries + stored).prefix(storedLimit))
+            fileMerged = true
+        }
+        lock.unlock()
+    }
+
+    private static func decode(_ sealed: Data, key: SymmetricKey) -> [HistoryEntry] {
+        guard let box = try? AES.GCM.SealedBox(combined: sealed),
+              let plain = try? AES.GCM.open(box, using: key),
+              let list = try? JSONSerialization.jsonObject(with: plain) as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let t = item["t"] as? Double, let text = item["x"] as? String else { return nil }
+            return HistoryEntry(time: Date(timeIntervalSince1970: t), text: text)
+        }
+    }
+
+    private func persistOnQueue() {
+        mergeFileOnQueue()
+        lock.lock()
+        let ready = fileMerged
+        let snapshot = entries
         lock.unlock()
         guard ready else { return }
-        let snapshot = items
         let list = snapshot.map { ["t": $0.time.timeIntervalSince1970, "x": $0.text] as [String: Any] }
         guard let plain = try? JSONSerialization.data(withJSONObject: list),
               let key = key(),
               let sealed = try? AES.GCM.seal(plain, using: key).combined else { return }
         var out = TranscriptHistory.magic
         out.append(sealed)
-        let url = URL(fileURLWithPath: path)
-        try? out.write(to: url, options: [.atomic])
+        try? out.write(to: URL(fileURLWithPath: path), options: [.atomic])
         chmod(path, 0o600)
     }
 }
