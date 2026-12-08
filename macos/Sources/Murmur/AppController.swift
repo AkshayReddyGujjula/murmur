@@ -192,6 +192,11 @@ final class AppController: NSObject, NSMenuDelegate {
         fnMonitor.stop()
         mic.stop()
         engine?.dispose(waitForChild: 2.5)
+        // Like Windows, quitting ends an unfinished sign-in, so a relaunch never
+        // runs its own Claude alongside it.
+        if let marker = accountMarker, !FileManager.default.fileExists(atPath: marker) {
+            AccountScript.stop(pidFile: AccountScript.pidFile(forMarker: marker), timeout: 1.5)
+        }
         accountSession?.dispose()
         log.info("Murmur exited.")
     }
@@ -909,6 +914,29 @@ enum AccountScript {
 
     static func pidFile(forMarker marker: String) -> String {
         ((marker as NSString).deletingLastPathComponent as NSString).appendingPathComponent("account.pid")
+    }
+
+    /// Hangs up the sign-in script's children (Claude) and then the script itself,
+    /// as closing its Terminal window would. Bounded; escalates to SIGKILL.
+    static func stop(pidFile: String, timeout: TimeInterval) {
+        guard isRunning(pidFile: pidFile),
+              let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
+              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return }
+        let signalChildren = { (signal: String) in
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-" + signal, "-P", String(pid)]
+            try? pkill.run()
+            pkill.waitUntilExit()
+        }
+        signalChildren("HUP")
+        kill(pid, SIGHUP)
+        let deadline = Date().addingTimeInterval(timeout)
+        while kill(pid, 0) == 0 && Date() < deadline { usleep(50_000) }
+        if kill(pid, 0) == 0 {
+            signalChildren("KILL")
+            kill(pid, SIGKILL)
+        }
     }
 
     /// True while the sign-in script's shell is alive (Claude runs inside it).
