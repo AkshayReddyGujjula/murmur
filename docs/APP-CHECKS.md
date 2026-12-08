@@ -37,8 +37,8 @@ Report anything odd with the last lines of `build\data\app\murmur.log` (tray →
 
 ## macOS
 
-Build and install from the repository root: `node scripts/build.mjs test`, `node scripts/build.mjs build`,
-then `macos/scripts/install.sh` (copies to `~/Applications/Murmur.app` and launches it). Quit any older
+Run the offline suite with `node scripts/build.mjs test`, then build and install from the repository root
+with `macos/scripts/install.sh` (builds, copies to `~/Applications/Murmur.app` and launches it). Quit any older
 Murmur first. The app has no Dock icon; look for the black waveform in the menu bar.
 
 0. **Permissions and sign-in**: allow Microphone when asked. In *System Settings › Privacy & Security ›

@@ -81,11 +81,15 @@ Murmur is silent. It plays no sounds; the pill shows you what's happening.
 
 A native Swift build for macOS 13+ lives in [`macos/`](macos/README.md). It works the same way, using a separate Murmur-owned Claude sign-in, a silent pill and the clipboard, plus optional auto paste. It runs from the menu bar. The default shortcut is **hold Fn (🌐)**: hold to speak, release to finish. Toggle shortcuts such as ⌥ Space are in the menu.
 
+It's built from source on your Mac: free, and no Apple warning. Install Apple's Command Line Tools once with `xcode-select --install`, then:
+
 ```sh
-node scripts/build.mjs test && node scripts/build.mjs build && macos/scripts/install.sh
+git clone https://github.com/AkshayReddyGujjula/murmur
+cd murmur
+macos/scripts/install.sh
 ```
 
-Murmur needs **Microphone** and **Accessibility** permission (for Fn hold and auto paste). See [macos/README.md](macos/README.md) for first-run steps and limits.
+To update later, run `git pull && macos/scripts/install.sh` in the same folder. Murmur needs **Microphone** and **Accessibility** permission (for Fn hold and auto paste). See [macos/README.md](macos/README.md) for first-run steps and limits.
 
 ## Troubleshooting
 

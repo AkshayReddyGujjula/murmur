@@ -16,17 +16,27 @@ Transcription comes from **Claude Code's voice dictation**, running in a separat
 - A Claude.ai account. Voice dictation needs one; an API key alone isn't enough. See [voice requirements](https://code.claude.com/docs/en/voice-dictation).
 - Xcode or the Command Line Tools, to build.
 
-## Build and install
+## Install
 
-From the repository root:
+Murmur for macOS is built from source on your own Mac. It's free, and a build made on your own Mac opens without Apple's "unidentified developer" warning.
 
-```sh
-node scripts/build.mjs test        # offline Swift suite (same as: cd macos && swift test)
-node scripts/build.mjs build       # macos/build/Murmur.app, ad-hoc signed
-macos/scripts/install.sh           # copies to ~/Applications and launches
-```
+1. Install Apple's Command Line Tools (once; skip if you already have Xcode):
 
-`scripts/build.mjs` detects macOS and runs the Swift build; on Windows it is unchanged.
+   ```sh
+   xcode-select --install
+   ```
+
+2. Download, build and install Murmur:
+
+   ```sh
+   git clone https://github.com/AkshayReddyGujjula/murmur
+   cd murmur
+   macos/scripts/install.sh
+   ```
+
+   This builds `Murmur.app` for your Mac (Apple Silicon or Intel), copies it to `~/Applications` and opens it. Node.js is not needed.
+
+**Update:** from the same `murmur` folder, run `git pull && macos/scripts/install.sh`. After an update, macOS may ask for Accessibility again (see below).
 
 ### First run
 
@@ -36,7 +46,7 @@ macos/scripts/install.sh           # copies to ~/Applications and launches
 4. Open the menu-bar icon → **Account → Sign in to Claude…**. A Terminal window opens Claude against *Murmur's own* profile. Sign in, then type `/exit`. Your normal Claude login is untouched. Murmur pre-answers the theme and folder-trust questions for its own empty workspace, so sign-in is usually the only step. If Claude still asks, use **Account → Set up Claude (first run)…**.
 5. Click into any text field, hold **Fn**, wait for the bars, speak, and let go. Paste with **⌘V**.
 
-The build is ad-hoc signed, so macOS may ask for Microphone or Accessibility again after a rebuild. Remove the old Murmur entry from the Accessibility list and add the new one if Fn stops responding.
+The build is ad-hoc signed, so macOS may ask for Accessibility (and the history Keychain item) again after each rebuild or update. If Fn or auto paste stops working, or Murmur keeps saying auto paste needs Accessibility, remove every Murmur entry from the Accessibility list with **−**, add `~/Applications/Murmur.app` with **+**, then quit and reopen Murmur. Removing an entry closes Murmur immediately; that's macOS, not a crash.
 
 ## Using Murmur
 
@@ -106,6 +116,8 @@ Quit Murmur, turn off **Open at login** first if it's on, then delete `~/Applica
 ## Development
 
 ```sh
+node scripts/build.mjs test                           # from the repo root: runs the Swift suite on macOS
+node scripts/build.mjs build                          # from the repo root: macos/build/Murmur.app, ad-hoc signed
 cd macos
 swift test                                            # offline suite (no Claude, mic or clipboard)
 MURMUR_LIVE_CLAUDE=~/.local/bin/claude swift test --filter LiveStartupTests

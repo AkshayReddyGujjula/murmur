@@ -1,8 +1,9 @@
 #!/bin/zsh
-# Installs build/Murmur.app into ~/Applications and launches it.
+# Builds Murmur.app from this checkout, installs it into ~/Applications and launches it.
+# Always rebuilds, so running it again after `git pull` installs the update.
 set -euo pipefail
 cd "${0:A:h}/.."
-[[ -d build/Murmur.app ]] || scripts/build.sh
+scripts/build.sh
 osascript -e 'tell application id "io.github.akshayreddygujjula.murmur" to quit' >/dev/null 2>&1 || true
 sleep 1
 mkdir -p ~/Applications
