@@ -135,7 +135,7 @@ public final class ProfileSession: EngineSession {
     static func seedNewProfile(_ profileDirectory: String, trusted workspace: String) {
         let config = (profileDirectory as NSString).appendingPathComponent(".claude.json")
         // Claude keys trust by the canonical cwd (e.g. /private/var, not /var).
-        let canonical = realpath(workspace, nil).map { defer { free($0) }; return String(cString: $0) } ?? workspace
+        let canonical = realpath(workspace, nil).map { resolved in defer { free(resolved) }; return String(cString: resolved) } ?? workspace
         let seed: [String: Any] = ["hasCompletedOnboarding": true, "theme": "dark",
                                    "projects": [canonical: ["hasTrustDialogAccepted": true]]]
         guard let data = try? JSONSerialization.data(withJSONObject: seed, options: [.withoutEscapingSlashes]) else { return }
