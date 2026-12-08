@@ -7,6 +7,14 @@ session. The current UI has 27 bars, a 132 × 41.58 logical-pixel pill, optional
 paste, and compact success/failure results. Completion polling uses 50 ms while
 finalizing/exporting a transcript; the 700 ms settling guard remains intact.
 
+A native macOS port lives in `macos/` (Swift package: `MurmurCore` library, `Murmur`
+menu-bar app, XCTest suite). It mirrors the Windows engine: `forkpty` instead of ConPTY,
+the same isolated profile rules, screen parser (sharing `tests/App/fixtures`), state
+machine and `--export-prompt` handoff. On macOS, `node scripts/build.mjs build|test` runs
+the Swift build; CI has a `macos-latest` job beside the Windows job. When ScreenParser
+changes, port the change to `macos/Sources/MurmurCore/Engine/ScreenParser.swift` too.
+Mac live checks are in docs/APP-CHECKS.md#macos.
+
 Use README.md for setup, configuration, privacy and known limits. Component
 contracts are in docs/APP-CONTRACTS.md. Earlier repair notes are historical evidence,
 not current instructions to block approved releases or change user permissions.

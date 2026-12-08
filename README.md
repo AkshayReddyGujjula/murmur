@@ -14,6 +14,7 @@
   <a href="https://github.com/AkshayReddyGujjula/murmur/releases/latest/download/Murmur-Setup.exe">⬇ Download Murmur for Windows</a>
 </h2>
 <p align="center"><sub>Murmur-Setup.exe · free · Windows 10 and 11 · beta</sub></p>
+<p align="center"><sub>On a Mac? See <a href="#macos">Murmur for macOS</a> (beta, build from source).</sub></p>
 
 <p align="center">
   <a href="#install">Install</a> · <a href="#how-to-use">How to use</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#for-the-curious">How it works</a>
@@ -75,6 +76,20 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | **Quit Murmur** | Close Murmur and its owned Claude child. |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.
+
+## macOS
+
+A native Swift build for macOS 13+ lives in [`macos/`](macos/README.md). It works the same way, using a separate Murmur-owned Claude sign-in, a silent pill and the clipboard, plus optional auto paste. It runs from the menu bar. The default shortcut is **hold Fn (🌐)**: hold to speak, release to finish. Toggle shortcuts such as ⌥ Space are in the menu.
+
+It's built from source on your Mac: free, and no Apple warning. Install Apple's Command Line Tools once with `xcode-select --install`, then:
+
+```sh
+git clone https://github.com/AkshayReddyGujjula/murmur
+cd murmur
+macos/scripts/install.sh
+```
+
+To update later, run `git pull && macos/scripts/install.sh` in the same folder. Murmur needs **Microphone** and **Accessibility** permission (for Fn hold and auto paste). See [macos/README.md](macos/README.md) for first-run steps and limits.
 
 ## Troubleshooting
 

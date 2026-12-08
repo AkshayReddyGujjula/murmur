@@ -1,4 +1,4 @@
-name: Windows checks
+name: Build and checks
 
 on:
   push:
@@ -31,4 +31,24 @@ jobs:
             release/*.zip
             release/Murmur-Setup.exe
             release/*.sha256
+          if-no-files-found: error
+
+  macos-test-and-build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Offline checks
+        run: node scripts/build.mjs test
+      - name: Build Murmur.app
+        run: node scripts/build.mjs build
+      - name: Package
+        run: cd macos/build && ditto -c -k --keepParent Murmur.app Murmur-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Murmur-macos
+          path: macos/build/Murmur-macos-arm64.zip
           if-no-files-found: error
