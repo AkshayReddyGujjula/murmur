@@ -521,3 +521,72 @@ final class OwnedTerminalSmokeTests: XCTestCase {
         terminal.dispose()
     }
 }
+
+final class AccountScriptTests: XCTestCase {
+    private var root = ""
+    private var session: ProfileSession!
+    private var account: AccountScript!
+    private var ran = ""
+
+    override func setUpWithError() throws {
+        root = NSTemporaryDirectory() + "murmur-account-" + UUID().uuidString
+        session = try ProfileSession(root: root, exportCommand: "/x")
+        account = AccountScript(sessionDirectory: session.sessionDirectory)
+        ran = root + "/claude-ran"
+        let claude = root + "/fake-claude"
+        try Data("#!/bin/sh\ntouch \"\(ran)\"\nexec sleep 30\n".utf8).write(to: URL(fileURLWithPath: claude))
+        chmod(claude, 0o755)
+        try account.write(claude: claude, session: session, login: true)
+    }
+
+    override func tearDown() {
+        account?.stop(timeout: 0.5)
+        try? FileManager.default.removeItem(atPath: root)
+        super.tearDown()
+    }
+
+    /// Runs the script like Terminal does (kernel shebang: argv = zsh, script).
+    private func launch() throws -> Process {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: account.script)
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        return p
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 3, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline { usleep(20_000) }
+        return condition()
+    }
+
+    func testQuitStopsARunningSignIn() throws {
+        let p = try launch()
+        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: self.ran) && self.account.isRunning })
+        account.stop(timeout: 1.5)
+        XCTAssertTrue(waitUntil { !p.isRunning })
+        XCTAssertFalse(account.isRunning)
+    }
+
+    func testStalePidOfAnotherProcessIsNeverSignalled() throws {
+        let other = Process()
+        other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        other.arguments = ["30"]
+        try other.run()
+        defer { other.terminate() }
+        try Data("\(other.processIdentifier)\n".utf8).write(to: URL(fileURLWithPath: account.sessionDirectory + "/account.pid"))
+        XCTAssertFalse(account.isRunning, "a reused PID does not match the script")
+        account.stop(timeout: 0.3)
+        usleep(200_000)
+        XCTAssertTrue(other.isRunning, "unrelated process untouched")
+    }
+
+    func testWindowOpenedAfterQuitDoesNothing() throws {
+        account.stop(timeout: 0.5) // quit before Terminal started the script
+        let p = try launch()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ran), "Claude never started")
+    }
+}

@@ -194,10 +194,12 @@ final class AppController: NSObject, NSMenuDelegate {
         engine?.dispose(waitForChild: 2.5)
         // Like Windows, quitting ends an unfinished sign-in, so a relaunch never
         // runs its own Claude alongside it.
-        if let marker = accountMarker, !FileManager.default.fileExists(atPath: marker) {
-            AccountScript.stop(pidFile: AccountScript.pidFile(forMarker: marker), timeout: 1.5)
+        if let session = accountSession {
+            let account = AccountScript(sessionDirectory: session.sessionDirectory)
+            account.stop(timeout: 1.5) // also disarms a window Terminal has not started yet
+            account.removeFiles()
+            session.dispose()
         }
-        accountSession?.dispose()
         log.info("Murmur exited.")
     }
 
@@ -767,9 +769,10 @@ final class AppController: NSObject, NSMenuDelegate {
         }
         do {
             let session = try ProfileSession(root: claudeRoot, exportCommand: Bundle.main.executablePath ?? "/usr/bin/true")
-            let marker = (session.sessionDirectory as NSString).appendingPathComponent("account.done")
-            let script = (session.sessionDirectory as NSString).appendingPathComponent("Claude sign-in.command")
-            try AccountScript.write(to: script, claude: claude, session: session, login: accountLogin, marker: marker)
+            let account = AccountScript(sessionDirectory: session.sessionDirectory)
+            let marker = account.doneMarker
+            let script = account.script
+            try account.write(claude: claude, session: session, login: accountLogin)
             accountSession = session
             accountMarker = marker
             let config = NSWorkspace.OpenConfiguration()
@@ -805,8 +808,8 @@ final class AppController: NSObject, NSMenuDelegate {
     /// Manual escape hatch. Refused while the Terminal script (and so its Claude)
     /// is still running: Murmur would otherwise start a second Claude on the profile.
     private func resumeFromMenu() {
-        if let marker = accountMarker, !FileManager.default.fileExists(atPath: marker),
-           AccountScript.isRunning(pidFile: AccountScript.pidFile(forMarker: marker)) {
+        if let session = accountSession, let marker = accountMarker, !FileManager.default.fileExists(atPath: marker),
+           AccountScript(sessionDirectory: session.sessionDirectory).isRunning {
             overlay.show(.message("Claude is still open in Terminal — finish or close that window first", isError: true))
             return
         }
@@ -818,7 +821,7 @@ final class AppController: NSObject, NSMenuDelegate {
         accountTimer = nil
         if let marker = accountMarker { try? FileManager.default.removeItem(atPath: marker) }
         if let session = accountSession {
-            try? FileManager.default.removeItem(atPath: (session.sessionDirectory as NSString).appendingPathComponent("Claude sign-in.command"))
+            AccountScript(sessionDirectory: session.sessionDirectory).removeFiles()
             session.dispose()
         }
         accountSession = nil
@@ -882,67 +885,3 @@ final class ClosureMenuItem: NSMenuItem {
 }
 
 /// Builds the Terminal script that runs Claude against Murmur's own profile.
-enum AccountScript {
-    static func write(to path: String, claude: String, session: ProfileSession, login: Bool, marker: String) throws {
-        let q = ProfileSession.shellQuote
-        var lines = ["#!/bin/zsh",
-                     "# Murmur: Claude sign-in/setup for Murmur's own profile (your normal Claude login is untouched).",
-                     // The trap body is itself quoted: the marker path contains "Application Support".
-                     "trap \(q("touch " + q(marker))) EXIT",
-                     "trap 'exit 130' HUP INT TERM",
-                     "echo $$ > \(q(pidFile(forMarker: marker)))",
-                     "for v in ${(k)parameters[(I)(CLAUDE|ANTHROPIC|CODEX|MURMUR)*]}; do unset $v; done"]
-        for (key, value) in session.environment.sorted(by: { $0.key < $1.key }) {
-            guard let value else { continue }
-            if key.hasPrefix("MURMUR_") || key == "VISUAL" || key == "EDITOR" { continue }
-            lines.append("export \(key)=\(q(value))")
-        }
-        lines.append("cd \(q(session.workspace)) || exit 1")
-        lines.append("clear")
-        if login {
-            lines.append("echo 'Signing in to Claude for Murmur…'")
-            lines.append("\(q(claude)) auth login")
-        } else {
-            lines.append("echo 'Complete any Claude prompts (theme, trust), then type /exit.'")
-            lines.append(([q(claude)] + session.arguments.map(q)).joined(separator: " "))
-        }
-        lines.append("echo")
-        lines.append("echo 'Done. You can close this window — Murmur will resume.'")
-        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: path))
-        chmod(path, 0o700)
-    }
-
-    static func pidFile(forMarker marker: String) -> String {
-        ((marker as NSString).deletingLastPathComponent as NSString).appendingPathComponent("account.pid")
-    }
-
-    /// Hangs up the sign-in script's children (Claude) and then the script itself,
-    /// as closing its Terminal window would. Bounded; escalates to SIGKILL.
-    static func stop(pidFile: String, timeout: TimeInterval) {
-        guard isRunning(pidFile: pidFile),
-              let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
-              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return }
-        let signalChildren = { (signal: String) in
-            let pkill = Process()
-            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            pkill.arguments = ["-" + signal, "-P", String(pid)]
-            try? pkill.run()
-            pkill.waitUntilExit()
-        }
-        signalChildren("HUP")
-        kill(pid, SIGHUP)
-        let deadline = Date().addingTimeInterval(timeout)
-        while kill(pid, 0) == 0 && Date() < deadline { usleep(50_000) }
-        if kill(pid, 0) == 0 {
-            signalChildren("KILL")
-            kill(pid, SIGKILL)
-        }
-    }
-
-    /// True while the sign-in script's shell is alive (Claude runs inside it).
-    static func isRunning(pidFile: String) -> Bool {
-        guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
-              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return false }
-        return kill(pid, 0) == 0 || errno == EPERM
-    }
-}
