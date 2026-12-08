@@ -27,6 +27,17 @@ enum Accessibility {
         return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
     }
 
+    private static var prompted = false
+
+    /// Automatic prompts (launch, auto paste, Fn) ask at most once per launch,
+    /// so an untrusted build never nags after every take. The Permissions menu
+    /// item uses request() to ask on demand.
+    static func requestOnce() {
+        guard !prompted, !isTrusted else { return }
+        prompted = true
+        request()
+    }
+
     static func openSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)

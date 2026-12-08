@@ -319,7 +319,7 @@ final class AppController: NSObject, NSMenuDelegate {
     private func beginAutoPaste(target: PasteTarget?, changeCount: Int) {
         cancelPendingPaste()
         if !Accessibility.isTrusted {
-            Accessibility.request()
+            Accessibility.requestOnce()
             lastNotice = "Copied — allow Murmur in Accessibility for auto paste"
             overlay.show(.message("Copied — press ⌘V (auto paste needs Accessibility)", isError: false))
             return
@@ -454,7 +454,7 @@ final class AppController: NSObject, NSMenuDelegate {
             fnMonitor.start()
             hotkeyReady = Accessibility.isTrusted
             if !hotkeyReady {
-                Accessibility.request()
+                Accessibility.requestOnce()
                 waitForAccessibility()
             }
             settings.hotkey = choice
@@ -492,7 +492,7 @@ final class AppController: NSObject, NSMenuDelegate {
             self.settings.autoPaste.toggle()
             self.cancelPendingPaste()
             self.save()
-            if self.settings.autoPaste && !Accessibility.isTrusted { Accessibility.request() }
+            if self.settings.autoPaste && !Accessibility.isTrusted { Accessibility.requestOnce() }
         })
         menu.addItem(.separator())
 
