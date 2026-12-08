@@ -221,7 +221,8 @@ final class AppController: NSObject, NSMenuDelegate {
         stopping = false
         lastNotice = nil
         takeStartedAt = Date()
-        startTarget = PasteTarget.current()
+        // Only the "window where dictation started" mode needs the start window.
+        startTarget = settings.autoPaste && settings.pasteInto == .originalWindow ? PasteTarget.current() : nil
         overlay.show(.starting)
         setCancelKey(true)
         takeId = engine.beginTake()
@@ -334,6 +335,11 @@ final class AppController: NSObject, NSMenuDelegate {
             }
             guard let target, target.isFocused else {
                 self.finishPaste(sent: false, stillCopied: true)
+                return true
+            }
+            // The focus lookup can take a moment: re-check what it may have outlasted.
+            if Clipboard.changeCount != changeCount || AutoPaste.modifiersHeld {
+                self.finishPaste(sent: false, stillCopied: Clipboard.changeCount == changeCount)
                 return true
             }
             self.finishPaste(sent: AutoPaste.sendCmdV(), stillCopied: true)

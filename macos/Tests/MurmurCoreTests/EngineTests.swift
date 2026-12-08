@@ -45,7 +45,17 @@ final class FakeClaude: TerminalHost {
         return true
     }
 
-    func dispose() { disposed = true }
+    /// Simulated reaping delay after dispose, like a child that ignores HUP.
+    var exitDelay: TimeInterval = 0
+    private var disposedAt: Date?
+    func dispose() { disposed = true; disposedAt = Date() }
+    func waitForExit(timeout: TimeInterval) -> Bool {
+        guard let disposedAt else { return false }
+        let gone = disposedAt.addingTimeInterval(exitDelay)
+        if gone.timeIntervalSinceNow > timeout { return false }
+        Thread.sleep(until: gone)
+        return true
+    }
 
     // Test controls
     func becomeReady() { render() }
@@ -257,6 +267,18 @@ final class EngineTests: XCTestCase {
         waitEvent("transcript:\(id):the whole long take")
         waitFor("ready") { engine.state == .ready }
         XCTAssertEqual(fakeCount, 1)
+    }
+
+    func testDisposeWaitsForChildClosedEarlierByUnload() {
+        configure = { $0.exitDelay = 0.3 }
+        makeEngine()
+        engine.warm()
+        waitFor("ready") { engine.state == .ready }
+        engine.unload()
+        waitFor("unloaded") { engine.state == .stopped }
+        let started = Date()
+        engine.dispose(waitForChild: 2)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.2, "quit waited for the unloaded child")
     }
 
     func testBeginDuringStartingStartsWhenReady() {

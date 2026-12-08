@@ -242,13 +242,12 @@ final class OwnedTerminalSmokeTests: XCTestCase {
 
     func testDisposeReapsChildAndGroupThatIgnoreHangup() throws {
         let terminal = OwnedTerminal()
-        let dir = NSTemporaryDirectory()
-        // The leader and a background group member both ignore HUP and TERM.
-        try terminal.start(executable: "/bin/sh", arguments: ["-c", "trap '' HUP TERM; sleep 30 & echo $!; wait"],
-                           workingDirectory: dir, environment: [:])
         var output = ""
         let lock = NSLock()
         terminal.onOutput = { text in lock.lock(); output += text; lock.unlock() }
+        // The leader and a background group member both ignore HUP and TERM.
+        try terminal.start(executable: "/bin/sh", arguments: ["-c", "trap '' HUP TERM; sleep 30 & echo $!; wait"],
+                           workingDirectory: NSTemporaryDirectory(), environment: [:])
         let deadline = Date().addingTimeInterval(3)
         var member: pid_t = 0
         while Date() < deadline && member == 0 {

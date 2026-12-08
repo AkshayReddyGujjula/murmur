@@ -60,6 +60,7 @@ public final class DictationEngine {
     private var terminal: TerminalHost?
     private var session: EngineSession?
     private var screen: TerminalScreen?
+    private var closingTerminals: [TerminalHost] = []
     private var pollItem: DispatchWorkItem?
     private var holdItem: DispatchWorkItem?
 
@@ -124,10 +125,9 @@ public final class DictationEngine {
     /// Stops everything. With `waitForChild`, also blocks (bounded) until the
     /// Claude child is reaped, so quitting never leaves it running.
     public func dispose(waitForChild: TimeInterval = 0) {
-        var host: TerminalHost?
+        var hosts: [TerminalHost] = []
         let work = {
             if self.disposed { return }
-            host = self.terminal
             self.stopAllTimers()
             self.generation += 1
             self.phase = .none
@@ -137,10 +137,17 @@ public final class DictationEngine {
             self.cleanupResources()
             self.setState(.stopped)
             self.disposed = true
+            hosts = self.closingTerminals
+            self.closingTerminals = []
         }
         if DispatchQueue.getSpecific(key: queueKey) == true { work() } else { queue.sync(execute: work) }
-        if waitForChild > 0, let host, !host.waitForExit(timeout: waitForChild) {
+        guard waitForChild > 0 else { return }
+        // Includes children closed earlier by unload, suspend or recycle whose
+        // reaping may still be pending.
+        let deadline = Date().addingTimeInterval(waitForChild)
+        for host in hosts where !host.waitForExit(timeout: max(0, deadline.timeIntervalSinceNow)) {
             onDiagnostic?("Claude child did not exit within \(waitForChild) s")
+            break
         }
     }
 
@@ -896,6 +903,9 @@ public final class DictationEngine {
         t?.onClosed = nil
         t?.dispose()
         s?.dispose()
+        // Remember closed children until reaped, so dispose(waitForChild:) covers them.
+        closingTerminals.removeAll { $0.waitForExit(timeout: 0) }
+        if let t { closingTerminals.append(t) }
     }
 
     private func armPoll(_ gen: Int) {
