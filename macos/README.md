@@ -135,7 +135,7 @@ MURMUR_LIVE_CLAUDE=~/.local/bin/claude swift test --filter LiveStartupTests
 | `Sources/MurmurCore/Ui` | Waveform maths and animation curves | `src/App/Ui` |
 | `Sources/Murmur` | AppKit app: menu bar, overlay, hotkeys, Fn monitor, mic meter, paste, sign-in | `src/App` |
 
-The parser tests reuse the real Claude screen captures from `tests/App/fixtures`. When Claude Code's terminal UI changes, update the shared fixtures and both parsers together.
+The parser tests use copies of the real Claude screen captures from `tests/App/fixtures`, bundled in `Tests/MurmurCoreTests/Fixtures`. The two sets are not linked, so keep them identical. When Claude Code's terminal UI changes, update both fixture folders and both parsers together.
 
 ## Status and limits
 

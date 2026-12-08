@@ -3,9 +3,10 @@
 </p>
 
 <h1 align="center">Murmur</h1>
-<p align="center"><strong>A tiny Windows dictation companion.</strong><br>Press Ctrl+Space. Speak. Your words, wherever you're working.</p>
+<p align="center"><strong>A tiny dictation companion for Windows and macOS.</strong><br>Press Ctrl+Space on Windows, or hold Fn on a Mac. Speak. Your words, wherever you're working.</p>
 <p align="center">
   <a href="https://github.com/AkshayReddyGujjula/murmur/releases"><img alt="Windows x64 beta" src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square"></a>
+  <a href="#macos"><img alt="macOS 13+ beta" src="https://img.shields.io/badge/macOS-13%2B-000000?style=flat-square"></a>
   <a href="https://github.com/AkshayReddyGujjula/murmur/actions/workflows/checks.yml"><img alt="Build and checks" src="https://github.com/AkshayReddyGujjula/murmur/actions/workflows/checks.yml/badge.svg"></a>
   <a href="https://github.com/AkshayReddyGujjula/murmur/releases"><img alt="Release" src="https://img.shields.io/github/v/release/AkshayReddyGujjula/murmur?include_prereleases&style=flat-square"></a>
 </p>
@@ -17,17 +18,17 @@
 <p align="center"><sub>On a Mac? See <a href="#macos">Murmur for macOS</a> (beta, build from source).</sub></p>
 
 <p align="center">
-  <a href="#install">Install</a> · <a href="#how-to-use">How to use</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#for-the-curious">How it works</a>
+  <a href="#install">Install</a> · <a href="#how-to-use">How to use</a> · <a href="#macos">macOS</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#for-the-curious">How it works</a>
 </p>
 
 <p align="center"><img src="assets/demo.gif" width="620" alt="Murmur opens into a recording waveform, shows loading dots, then collapses into a green tick"></p>
 <p align="center"><sub>Native renderer preview with simulated audio. The app follows your microphone level.</sub></p>
 
-Murmur lets you talk instead of type, in any app. Press a shortcut, speak, and your words are ready to paste. It sits quietly next to the clock until you need it.
+Murmur lets you talk instead of type, in any app. Press a shortcut, speak, and your words are ready to paste. It sits quietly next to the clock (or in the menu bar on a Mac) until you need it.
 
 ## What you need
 
-- A Windows 10 or Windows 11 computer (64-bit).
+- A Windows 10 or Windows 11 computer (64-bit), or a Mac with macOS 13 or later (see [macOS](#macos)).
 - A microphone.
 - An internet connection once, to download the offline speech model during setup.
 
@@ -94,6 +95,8 @@ The macOS build has no offline engine yet: it still transcribes with Claude Code
 To update later, run `git pull && macos/scripts/install.sh` in the same folder. Murmur needs **Microphone** and **Accessibility** permission (for Fn hold and auto paste). See [macos/README.md](macos/README.md) for first-run steps and limits.
 
 ## Troubleshooting
+
+These answers are for Windows. On a Mac, see [first run](macos/README.md#first-run) and [uninstall](macos/README.md#uninstall) in the macOS guide.
 
 <details>
 <summary><strong>I can't find the Murmur icon</strong></summary>
@@ -167,7 +170,7 @@ If you turned Claude on, Claude Code is a separate program and stays installed.
 
 ## For the curious
 
-Everything below is technical detail. You don't need it to use Murmur.
+Everything below is technical detail about the Windows app. You don't need it to use Murmur. The macOS equivalents (how it works, privacy, development) are in [macos/README.md](macos/README.md).
 
 Murmur lives in the system tray and turns a global shortcut into dictation for the text field you're already using. A small black pill shows when it's listening. Finish your take and it collapses into a green tick; enable **Auto paste** to have the words pasted for you.
 
@@ -271,7 +274,7 @@ node scripts/install.mjs --launch      # installs your local build
 
 The source installer preserves an existing `build\data` location through `data-location.txt`. Keep that folder in place after installation.
 
-The native regression launches only its own test child. Offline checks do not start Claude, open a microphone or write the clipboard. GitHub Actions runs the checks and packages a downloadable artifact on Windows. Pushing a `v*` tag that matches `VERSION` publishes a GitHub release with `Murmur-Setup.exe`, the ZIP and checksums.
+The native regression launches only its own test child. Offline checks do not start Claude, open a microphone or write the clipboard. GitHub Actions runs the checks and packages a downloadable artifact on Windows, and runs the Swift tests and builds `Murmur.app` on macOS. Pushing a `v*` tag that matches `VERSION` publishes a GitHub release with `Murmur-Setup.exe`, the ZIP and checksums. Releases are Windows-only for now; the macOS app is built from source (see [macos/README.md](macos/README.md#development)).
 
 | Folder | Responsibility |
 | --- | --- |
@@ -289,8 +292,8 @@ For details, see [module contracts](docs/APP-CONTRACTS.md), [manual acceptance c
 
 ### Beta status
 
-The current implementation has **492 engine assertions**, **389 UI checks**, and startup, audio, clipboard-guard and handoff coverage. One existing link/reparse fixture is skipped when link creation is unavailable. These are offline checks, not an accuracy benchmark.
+The current implementation has **492 engine assertions**, **389 UI checks**, and startup, audio, clipboard-guard and handoff coverage. One existing link/reparse fixture is skipped when link creation is unavailable. The macOS build has **87 XCTest tests**; one opt-in live-Claude test is skipped by default. These are offline checks, not an accuracy benchmark.
 
 Short and 2+ minute live dictation and the desktop flow have been exercised. Recognition accuracy depends on the chosen engine and model and the recording environment. Continuous 5–7 minute capture, actual frame pacing and end-to-end latency improvements are not guaranteed. The integration depends on Claude's terminal behavior and may need updates when its CLI changes.
 
-Murmur is an independent project and is not affiliated with Anthropic. To report an issue, include Windows and Claude Code versions, the affected step, and a sanitized error message. Keep transcripts and account data out of public issue reports.
+Murmur is an independent project and is not affiliated with Anthropic. To report an issue, include your Windows or macOS version, your Claude Code version, the affected step, and a sanitized error message. Keep transcripts and account data out of public issue reports.

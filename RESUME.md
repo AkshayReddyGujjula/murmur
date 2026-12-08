@@ -14,7 +14,8 @@ finalizing/exporting a transcript; the 700 ms settling guard remains intact.
 
 A native macOS port lives in `macos/` (Swift package: `MurmurCore` library, `Murmur`
 menu-bar app, XCTest suite). It mirrors the Windows engine: `forkpty` instead of ConPTY,
-the same isolated profile rules, screen parser (sharing `tests/App/fixtures`), state
+the same isolated profile rules, screen parser (tested against copies of `tests/App/fixtures` in
+`macos/Tests/MurmurCoreTests/Fixtures`; keep both folders identical), state
 machine and `--export-prompt` handoff. On macOS, `node scripts/build.mjs build|test` runs
 the Swift build; CI has a `macos-latest` job beside the Windows job. When ScreenParser
 changes, port the change to `macos/Sources/MurmurCore/Engine/ScreenParser.swift` too.
