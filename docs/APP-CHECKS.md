@@ -1,5 +1,9 @@
 # Tray app acceptance checks (user-run)
 
+Windows checks come first. The [macOS checks](#macos) follow the same steps with Mac controls.
+
+## Windows
+
 Build first: `node scripts/build.mjs build`. Close any running `Murmur.Probe.exe`. Then run
 `build\Murmur.exe`. It should briefly show a shortcut hint pill and a black waveform
 icon in the tray (^ hidden icons). Reopening should reveal status without a second
@@ -30,3 +34,42 @@ Report anything odd with the last lines of `build\data\app\murmur.log` (tray →
 
 12. **Silence**: starting, stopping, copying, errors, tray notifications and reopening
     Murmur should provide visual feedback without playing a sound.
+
+## macOS
+
+Build and install from the repository root: `node scripts/build.mjs test`, `node scripts/build.mjs build`,
+then `macos/scripts/install.sh` (copies to `~/Applications/Murmur.app` and launches it). Quit any older
+Murmur first. The app has no Dock icon; look for the black waveform in the menu bar.
+
+0. **Permissions and sign-in**: allow Microphone when asked. In *System Settings › Privacy & Security ›
+   Accessibility*, turn on Murmur (Fn hold and auto paste need it). Within about 2 s the pill should say
+   *Hold Fn to dictate*. Set *Keyboard › "Press 🌐 key to"* to *Do Nothing*. Then **Account → Sign in to
+   Claude…** in the Murmur menu: a Terminal window opens Claude with Murmur's own profile. There should be
+   no theme or folder-trust question. Sign in, type `/exit`. Your normal `claude` login must be unchanged
+   (`claude` in a new Terminal still shows your own account).
+1. **Startup**: the menu's status line should read *Ready* after about 10 s.
+2. **Short take**: click into TextEdit, hold Fn. Dots appear, then the live waveform (the bars should
+   move with your voice). Say a sentence, release Fn. The shimmer shows, then *Copied*. ⌘V in TextEdit
+   pastes the sentence. TextEdit keeps focus and the text cursor throughout. A quick Fn tap (< 0.3 s)
+   does nothing.
+3. **Second take straight after**: same again. The text must be only the new sentence.
+4. **Cancel**: hold Fn, speak, press Esc while still holding. The pill disappears and the clipboard is
+   unchanged.
+5. **Early release**: set the engine to *Start on demand*, hold Fn and release while the dots still show.
+   The pill disappears and nothing is copied.
+6. **No speech**: hold Fn, stay silent 3 s, release. You should see *No speech detected*.
+7. **Recent**: menu → Recent lists the takes; clicking one copies it again.
+8. **Long take**: 2–7 minutes; opening and closing sentences both present. Past roughly 1,500
+   characters Claude scrolls the prompt ("↑ N more"); the take must still finish and copy everything.
+9. **Options**: switch the overlay to top, toggle auto paste, and switch the shortcut to ⌥ Space and back.
+   With ⌥ Space, press to start and press again to finish. Each takes effect immediately and survives a
+   quit and relaunch. With auto paste on, the text arrives in TextEdit without ⌘V and without a Return.
+10. **Resources**: Activity Monitor while idle. Murmur should be ~0% CPU. Note its memory and the
+    `claude` child's memory.
+11. **Quit**: menu → Quit Murmur. Murmur and its `claude` child both disappear
+    (`pgrep -fl "Application Support/Murmur"` prints nothing).
+12. **Silence**: starting, stopping, copying and errors give visual feedback without any sound.
+13. **Privacy**: `grep` the log for a distinctive word you dictated; it must not appear.
+
+Report anything odd with the last lines of `~/Library/Application Support/Murmur/app/murmur.log`
+(menu → Open logs folder).

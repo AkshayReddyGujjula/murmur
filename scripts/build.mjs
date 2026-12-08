@@ -4,6 +4,16 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// macOS: the native Swift app lives in macos/ and builds with SwiftPM.
+if (process.platform === 'darwin') {
+  const command = process.argv[2] || 'build';
+  if (!['build', 'test'].includes(command)) throw new Error('Usage on macOS: node scripts/build.mjs [build|test]');
+  const mac = join(root, 'macos');
+  const [exe, args] = command === 'test' ? ['swift', ['test']] : [join(mac, 'scripts', 'build.sh'), []];
+  const result = spawnSync(exe, args, { cwd: mac, stdio: 'inherit', shell: false });
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
 const compiler = join(process.env.WINDIR || 'C:\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
 if (!existsSync(compiler)) throw new Error('Windows .NET Framework x64 compiler is required. Nothing was installed.');
 const command = process.argv[2] || 'build';

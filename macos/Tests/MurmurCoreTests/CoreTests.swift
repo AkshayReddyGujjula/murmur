@@ -1,0 +1,233 @@
+import CryptoKit
+import XCTest
+@testable import MurmurCore
+
+final class HandoffTests: XCTestCase {
+    private var session: String!
+
+    override func setUp() {
+        super.setUp()
+        session = NSTemporaryDirectory() + "murmur-handoff-" + UUID().uuidString
+        try! FileManager.default.createDirectory(atPath: session + "/tmp", withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(atPath: session)
+        super.tearDown()
+    }
+
+    func testCopiesBytesExactly() throws {
+        let prompt = session + "/tmp/prompt.md"
+        let bytes = Data([0xEF, 0xBB, 0xBF] + Array("Héllo ❯ world\r\n  ".utf8))
+        try bytes.write(to: URL(fileURLWithPath: prompt))
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: session, destination: session + "/handoff.txt"), 0)
+        XCTAssertEqual(FileManager.default.contents(atPath: session + "/handoff.txt"), bytes)
+        XCTAssertEqual(FileManager.default.contents(atPath: prompt), bytes, "source untouched")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: session).filter { $0.hasSuffix(".staging") }
+        XCTAssertTrue(leftovers.isEmpty)
+    }
+
+    func testRejections() throws {
+        let prompt = session + "/tmp/prompt.md"
+        try Data("hi".utf8).write(to: URL(fileURLWithPath: prompt))
+        let dest = session + "/handoff.txt"
+        XCTAssertEqual(PromptHandoff.export(promptPath: "relative", sessionDirectory: session, destination: dest), 10)
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: nil, destination: dest), 11)
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: session + "/missing", destination: session + "/missing/x"), 13)
+        XCTAssertEqual(PromptHandoff.export(promptPath: "/etc/hosts", sessionDirectory: session, destination: dest), 14)
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: session, destination: session + "/../x"), 12)
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: session, destination: prompt), 15)
+        try Data("x".utf8).write(to: URL(fileURLWithPath: dest))
+        XCTAssertEqual(PromptHandoff.export(promptPath: prompt, sessionDirectory: session, destination: dest), 17)
+    }
+
+    func testRejectsSymlinkAndInvalidUTF8AndLargeInput() throws {
+        let link = session + "/tmp/link.md"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/etc/hosts")
+        XCTAssertEqual(PromptHandoff.export(promptPath: link, sessionDirectory: session, destination: session + "/a.txt"), 16)
+
+        let bad = session + "/tmp/bad.md"
+        try Data([0x66, 0xFF, 0x67]).write(to: URL(fileURLWithPath: bad))
+        XCTAssertEqual(PromptHandoff.export(promptPath: bad, sessionDirectory: session, destination: session + "/b.txt"), 20)
+
+        let big = session + "/tmp/big.md"
+        try Data(repeating: 0x61, count: PromptHandoff.maxInputBytes + 1).write(to: URL(fileURLWithPath: big))
+        XCTAssertEqual(PromptHandoff.export(promptPath: big, sessionDirectory: session, destination: session + "/c.txt"), 19)
+    }
+
+    func testExportCommandClearsPromptWhenAsked() throws {
+        let prompt = session + "/tmp/prompt.md"
+        try Data("dictated".utf8).write(to: URL(fileURLWithPath: prompt))
+        let env = ["MURMUR_SESSION_DIRECTORY": session!, "MURMUR_HANDOFF_PATH": session + "/handoff.txt", "MURMUR_CLEAR_PROMPT": "1"]
+        XCTAssertEqual(PromptHandoff.runExportCommand(promptPath: prompt, environment: env), 0)
+        XCTAssertEqual(FileManager.default.contents(atPath: prompt)?.count, 0)
+        XCTAssertEqual(String(data: FileManager.default.contents(atPath: session + "/handoff.txt")!, encoding: .utf8), "dictated")
+    }
+}
+
+final class SettingsTests: XCTestCase {
+    func testRoundTripAndDefaults() throws {
+        let path = NSTemporaryDirectory() + "murmur-settings-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertEqual(AppSettings.load(path: path), AppSettings())
+        XCTAssertEqual(AppSettings().hotkey, .fnHold)
+        var s = AppSettings()
+        s.hotkey = .optionSpace
+        s.engine = .onDemand
+        s.autoPaste = true
+        s.pasteInto = .originalWindow
+        s.placement = .topCenter
+        s.historyLimit = 9999
+        try s.save(path: path)
+        let loaded = AppSettings.load(path: path)
+        XCTAssertEqual(loaded, s)
+        XCTAssertEqual(loaded.historyLimit, 200)
+    }
+
+    func testCorruptAndUnknownKeys() throws {
+        let path = NSTemporaryDirectory() + "murmur-settings-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try Data("garbage\nHotkey=Nope\nAutoPaste=yes\nFoo=bar\n# c\nIdleUnloadMinutes=0\n".utf8).write(to: URL(fileURLWithPath: path))
+        let s = AppSettings.load(path: path)
+        XCTAssertEqual(s.hotkey, .fnHold)
+        XCTAssertTrue(s.autoPaste)
+        XCTAssertEqual(s.idleUnloadMinutes, 1)
+    }
+}
+
+final class HistoryTests: XCTestCase {
+    func testEncryptedRoundTripLimitAndCorruption() throws {
+        let path = NSTemporaryDirectory() + "murmur-history-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let keys = StaticKeyStore(key: SymmetricKey(size: .bits256))
+        let history = TranscriptHistory(path: path, limit: 2, keys: keys)
+        history.add("first secret")
+        history.add("   ")
+        history.add("second")
+        history.add("third")
+        XCTAssertEqual(history.items.map(\.text), ["third", "second"])
+        let raw = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertNil(raw.range(of: Data("second".utf8)), "encrypted at rest")
+
+        XCTAssertEqual(TranscriptHistory(path: path, limit: 5, keys: keys).items.map(\.text), ["third", "second"])
+        XCTAssertTrue(TranscriptHistory(path: path, limit: 5, keys: StaticKeyStore(key: SymmetricKey(size: .bits256))).items.isEmpty, "wrong key -> empty")
+
+        try Data("junk".utf8).write(to: URL(fileURLWithPath: path))
+        XCTAssertTrue(TranscriptHistory(path: path, limit: 5, keys: keys).items.isEmpty)
+        history.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+}
+
+final class MotionTests: XCTestCase {
+    func testLevelMath() {
+        XCTAssertEqual(LevelMath.toMeter(0), 0)
+        XCTAssertEqual(LevelMath.toMeter(1), 1)
+        XCTAssertEqual(LevelMath.toMeter(0.1), 2.0 / 3.0, accuracy: 0.001)
+        let samples: [Float] = [0.5, -0.5, 0.5, -0.5]
+        samples.withUnsafeBufferPointer { XCTAssertEqual(LevelMath.rms($0), 0.5, accuracy: 0.0001) }
+    }
+
+    func testWaveHistoryRisesFastFallsSlowly() {
+        let w = WaveHistory(bars: 4)
+        w.push(1)
+        XCTAssertEqual(w.snapshot().last!, 0.65, accuracy: 0.001)
+        w.push(0)
+        XCTAssertEqual(w.snapshot().last!, 0.65 * 0.78, accuracy: 0.001)
+        XCTAssertEqual(w.snapshot().count, 4)
+    }
+
+    func testSpring() {
+        XCTAssertEqual(OverlayMotion.spring(0), 0)
+        XCTAssertEqual(OverlayMotion.spring(1), 1)
+        XCTAssertLessThan(OverlayMotion.spring(0.3), 1.02)
+    }
+}
+
+final class ProfileTests: XCTestCase {
+    func testCreatesOwnedRootAndIsolatedEnvironment() throws {
+        let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let base = ["CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y", "PATH": "/usr/bin", "HOME": "/Users/me"]
+        let s = try ProfileSession(root: root, exportCommand: "/Applications/Murmur Mac.app/Contents/MacOS/Murmur", baseEnvironment: base)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/.murmur-owned-root"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: s.workspace))
+        XCTAssertEqual(s.environment["CLAUDE_CODE_OAUTH_TOKEN"], .some(nil))
+        XCTAssertEqual(s.environment["ANTHROPIC_API_KEY"], .some(nil))
+        XCTAssertEqual(s.environment["CLAUDE_CONFIG_DIR"], .some(s.profileDirectory))
+        XCTAssertEqual(s.environment["MURMUR_CLEAR_PROMPT"], .some("1"))
+        XCTAssertEqual(s.environment["VISUAL"], .some("'/Applications/Murmur Mac.app/Contents/MacOS/Murmur' --export-prompt"))
+        XCTAssertTrue(s.arguments.contains("--safe-mode"))
+        let settings = s.arguments[s.arguments.firstIndex(of: "--settings")! + 1]
+        let json = try String(contentsOfFile: settings, encoding: .utf8)
+        XCTAssertTrue(json.contains(#""mode":"hold""#) && json.contains(#""autoSubmit":false"#))
+        s.dispose()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.sessionDirectory))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: s.profileDirectory), "profile (auth) preserved")
+    }
+
+    func testSeedsOnlyANewProfile() throws {
+        let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let s = try ProfileSession(root: root, exportCommand: "/x")
+        defer { s.dispose() }
+        let config = s.profileDirectory + "/.claude.json"
+        let seeded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: config))) as? [String: Any])
+        XCTAssertEqual(seeded["hasCompletedOnboarding"] as? Bool, true)
+        let projects = try XCTUnwrap(seeded["projects"] as? [String: [String: Bool]])
+        let canonical = try XCTUnwrap(URL(fileURLWithPath: s.workspace).resolvingSymlinksInPath().path.replacingOccurrences(of: "/var/", with: "/private/var/"))
+        XCTAssertEqual(projects[canonical]?["hasTrustDialogAccepted"], true, "trusts only Murmur's canonical workspace")
+        XCTAssertEqual(projects.count, 1)
+
+        try Data(#"{"userID":"kept"}"#.utf8).write(to: URL(fileURLWithPath: config))
+        let again = try ProfileSession(root: root, exportCommand: "/x")
+        again.dispose()
+        XCTAssertEqual(try String(contentsOfFile: config, encoding: .utf8), #"{"userID":"kept"}"#, "existing profile untouched")
+    }
+
+    func testRefusesUnownedExistingRoot() throws {
+        let root = NSTemporaryDirectory() + "murmur-profile-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        XCTAssertThrowsError(try ProfileSession(root: root, exportCommand: "/x"))
+    }
+}
+
+final class OwnedTerminalSmokeTests: XCTestCase {
+    /// Launches only /bin/cat (never Claude) in a real pseudoterminal.
+    func testEchoesThroughPtyAndDisposes() throws {
+        let terminal = OwnedTerminal()
+        var output = ""
+        let lock = NSLock()
+        let closed = expectation(description: "closed or disposed")
+        closed.isInverted = true
+        terminal.onOutput = { lock.lock(); output += $0; lock.unlock() }
+        terminal.onClosed = { _ in closed.fulfill() }
+        try terminal.start(executable: "/bin/cat", arguments: [], workingDirectory: NSTemporaryDirectory(),
+                           environment: ["TERM": "xterm-256color"])
+        XCTAssertTrue(terminal.tryWrite("ping ❯\n"))
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            lock.lock(); let done = output.contains("ping ❯"); lock.unlock()
+            if done { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        lock.lock(); XCTAssertTrue(output.contains("ping ❯"), output); lock.unlock()
+        let pid = terminal.processIdentifier
+        terminal.dispose()
+        wait(for: [closed], timeout: 0.2) // dispose never raises Closed
+        let gone = Date().addingTimeInterval(3)
+        while Date() < gone && kill(pid, 0) == 0 { usleep(20_000) }
+        XCTAssertNotEqual(kill(pid, 0), 0, "child terminated")
+        XCTAssertFalse(terminal.tryWrite("x"))
+    }
+
+    func testClosedRaisedWhenChildExits() throws {
+        let terminal = OwnedTerminal()
+        let closed = expectation(description: "closed")
+        terminal.onClosed = { _ in closed.fulfill() }
+        try terminal.start(executable: "/usr/bin/true", arguments: [], workingDirectory: "/", environment: [:])
+        wait(for: [closed], timeout: 3)
+        terminal.dispose()
+    }
+}
