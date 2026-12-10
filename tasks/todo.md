@@ -233,4 +233,58 @@ Each item can be done independently, roughly in order of value.
 
 ## Review
 
-(to be filled in as phases complete)
+### Status (2026-12-10): approved scope built; awaiting the user's manual checks
+
+Branch `murmur-0.2`, 12 local commits on top of `main` (never pushed), ~36.6k lines across 99 files. Every offline test group passes, the live local-engine test passes, and `node scripts/build.mjs build` succeeds.
+
+| Phase | State | Notes |
+|---|---|---|
+| 0 Spikes + model research | done | transcribe.cpp 0.6.0 chosen; Cohere 2.0 Q8 (Vulkan) default, Nano Q8 CPU/low VRAM, Nano Q4 low-end; per-app mic routing spike = works (Phase 8 parked) |
+| 1 Text pipeline + delivery | done | clean WER 14.62% → 10.77% on take1 after rules; review fixes 1e |
+| 2 Settings window | done | separate `--settings` process |
+| 3 Shortcut engine | done | Toggle/Hold/Hybrid (default Hybrid), paste-last Ctrl+Alt+V (always pastes), RegisterHotKey kept for elevated windows |
+| 4 Audio capture | done | WASAPI shared + waveIn fallback; always follows the Windows default mic |
+| 5 Local engine + fallback | done | worker process, Auto = Claude first then local, take rescue, SHA-256-pinned runtime, fail-closed ACL |
+| 6 Model manager | done | pinned catalogue, recommended download, resume/verify, private-DACL runtime install, safe delete |
+| 7 Meetings (local) | done | Ctrl+Alt+M, You/Them tracks, crash-safe WAV, disk-backed queue, recovery, md/srt/vtt, retention |
+| 8 Claude for meetings | spike only | parked until local meetings are proven (user decision) |
+
+Measured: 2B Q8 Vulkan RTF 0.028 (81 s take in 2.3 s), Nano Q8 CPU RTF 0.077; tray startup ~37 ms of app work, 0 idle timer wakeups apart from the 1 s shortcut-hook watchdog (contract).
+
+Final independent review (2 Opus reviewers) found and we fixed: meetings stopping ~0.5 s after start (critical; regression test fails on the old code), spill queue replay/loss when its file can't be deleted, recovered segment glued to a torn JSONL line, runtime-folder DLL planting race (now fail closed), UI freeze in `LocalTranscriber.Configure`, half-deleted in-use models, NaN restart loop, bench.json nulls, Hello re-check ordering, worker clean-shutdown exit-code race, meeting chunk lost to a dictation cancel.
+
+Known, deliberately not changed: shortcut hook 1 s watchdog (contract; Raw Input alternative noted), `LocalTranscriber.Dispose` can wait for an in-progress model load at quit, `models.json` in the store root may override URLs+hashes (documented).
+
+Open for the user: default meetings folder is Documents (uploads if OneDrive syncs it); fast take still to record; Phase 8/9 discussion.
+
+### Manual checklist (needs the user; the new build replaces the installed beta, so ask first)
+
+Setup
+- [ ] Settings → Meetings: set the meetings folder to D:\ before the first meeting.
+- [ ] Settings → Models: "Download recommended model" (desktop: Cohere 2.0 Q8 on Vulkan) completes, "Use this model" works; Test passes.
+
+Shortcuts
+- [ ] Ctrl+Space tap = toggle, hold = push-to-talk (Hybrid); release under 300 ms keeps recording.
+- [ ] Right Ctrl (modifier-only) binding; Alt alone still opens app menus.
+- [ ] Ctrl+Alt+V pastes the last transcript; a mouse side-button binding works.
+- [ ] Shortcuts work while an elevated window (admin Notepad) is focused.
+
+Delivery
+- [ ] Notepad, Chrome text box, Windows Terminal (no Enter sent, newlines flattened).
+- [ ] Elevated Notepad: copy-only with a notice; password box: refused.
+- [ ] Holding Shift/Ctrl while the take finishes does not corrupt the paste.
+
+Engines
+- [ ] Auto: normal take via Claude; Wi-Fi off → local fallback; Claude signed out → local.
+- [ ] Local only: Claude child unloads; take is local.
+- [ ] Kill the Claude child mid-take → rescue transcribes locally and says so.
+- [ ] Claude sleeps after 1 h idle and the next take still works.
+
+Meetings (no other people recorded without consent)
+- [ ] YouTube playing + you speaking: You/Them both transcribed; quiet start keeps recording.
+- [ ] Speakers vs headphones (echo dedup), unplug the headset mid-meeting.
+- [ ] Kill Murmur mid-meeting, restart → recovered and finished.
+- [ ] meeting.md / .srt / .vtt open correctly.
+
+Settings window
+- [ ] Opens fast, edits apply live to the tray, history pane, text rules pane.
