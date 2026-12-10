@@ -42,6 +42,7 @@ namespace Murmur.Tests.App
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckTrayIconConstruction();
+                CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
                 return 0;
             }
@@ -77,7 +78,8 @@ namespace Murmur.Tests.App
                 Color centre = bitmap.GetPixel(32, 32);
                 Check(centre.R > 220 && centre.G > 220 && centre.B > 220, "logo centre bar is white");
                 Color body = bitmap.GetPixel(32, 58);
-                Check(body.R < 10 && body.G < 10 && body.B < 10, "logo surface is black");
+                Check(Math.Abs(body.R - Theme.Window.R) <= 4 && Math.Abs(body.G - Theme.Window.G) <= 4 && Math.Abs(body.B - Theme.Window.B) <= 4,
+                    "logo surface matches the theme window colour (clean on the dark caption)");
             }
 
             using (Bitmap bitmap = new Bitmap(64, 64, PixelFormat.Format32bppArgb))
@@ -806,6 +808,69 @@ namespace Murmur.Tests.App
 
                 ToolStripMenuItem historyOption = menu.Items[3] as ToolStripMenuItem;
                 Check(historyOption != null && historyOption.Checked, "checked state reaches the real menu item");
+            }
+        }
+
+        private static void CheckThemeContrastAndPainting()
+        {
+            // Disabled text must stay legible on every surface it can sit on.
+            Check(Theme.ContrastRatio(Color.Black, Color.White) > 20.9, "contrast ratio sanity (black/white is 21)");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Window) >= 4.5, "disabled text vs Window >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Sidebar) >= 4.5, "disabled text vs Sidebar >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Card) >= 4.5, "disabled text vs Card >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Raised) >= 4.5, "disabled text vs Raised >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Selection) >= 4.5, "disabled text vs Selection >= 4.5:1");
+            // Checked blue reads against the window; the white tick reads against the blue.
+            Check(Theme.ContrastRatio(Theme.CheckBlue, Theme.Window) >= 3.0, "checked blue vs Window >= 3:1");
+            Check(Theme.ContrastRatio(Theme.CheckBlue, Theme.Card) >= 3.0, "checked blue vs Card >= 3:1");
+            Check(Theme.ContrastRatio(Color.White, Theme.CheckBlue) >= 3.0, "white tick vs checked blue >= 3:1");
+            Check(Theme.ContrastRatio(Theme.CheckBorder, Theme.Window) >= 4.5, "unchecked outline vs Window >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.CheckBorderDisabled, Theme.Window) >= 3.0, "disabled unchecked outline vs Window >= 3:1");
+            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Window) >= 3.0, "disabled border vs Window >= 3:1");
+            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Sidebar) >= 3.0, "disabled border vs Sidebar >= 3:1");
+            Check(Theme.ContrastRatio(Theme.Text, Theme.Window) >= 7.0, "caption text vs Window >= 7:1");
+            // Windows 11 DWM caption attributes: 34 text, 35 caption, 36 border.
+            Check(Theme.DwmTextColorAttribute == 34, "DWM text colour attribute is 34");
+            Check(Theme.DwmCaptionColorAttribute == 35, "DWM caption colour attribute is 35");
+            Check(Theme.DwmBorderColorAttribute == 36, "DWM border colour attribute is 36");
+
+            using (Panel panel = new Panel())
+            {
+                Button button = new Button { Text = "Copy", Enabled = false };
+                CheckBox check = new CheckBox { Text = "Ask to record", AutoSize = true, Checked = true, Enabled = false };
+                RadioButton radio = new RadioButton { Text = "Always ready", AutoSize = true, Checked = true };
+                Label label = new Label { Text = "Note", Enabled = false };
+                TextBox textBox = new TextBox { Text = "value", Enabled = false };
+                NumericUpDown number = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 25, Enabled = false };
+                LinkLabel link = new LinkLabel { Text = "Open folder", Enabled = false };
+                panel.Controls.Add(button);
+                panel.Controls.Add(check);
+                panel.Controls.Add(radio);
+                panel.Controls.Add(label);
+                panel.Controls.Add(textBox);
+                panel.Controls.Add(number);
+                panel.Controls.Add(link);
+                Theme.StyleTree(panel);
+                Check(Theme.IsPaintWired(button), "button gets the owner-draw painter");
+                Check(button.FlatStyle == FlatStyle.Flat, "stock button restyled flat");
+                Check(Theme.IsPaintWired(check), "checkbox gets the owner-draw painter");
+                Check(check.Appearance == Appearance.Normal, "checkbox appearance unchanged (Normal)");
+                Check(check.AutoSize, "checkbox AutoSize preserved");
+                Check(Theme.IsPaintWired(radio), "radio button gets the owner-draw painter");
+                Check(Theme.IsPaintWired(label), "label gets the disabled painter");
+                Check(Theme.IsPaintWired(textBox), "text box gets the disabled painter");
+                Check(Theme.IsPaintWired(number), "numeric up-down gets the disabled painter");
+                Check(Theme.IsPaintWired(link), "link label gets the disabled painter");
+                Check(link.DisabledLinkColor == Theme.DisabledText, "disabled link colour is the legible token");
+                bool editWired = false;
+                bool buttonsWired = false;
+                foreach (Control child in number.Controls)
+                {
+                    if (child.GetType().Name == "UpDownEdit") editWired = Theme.IsPaintWired(child);
+                    if (child.GetType().Name == "UpDownButtons") buttonsWired = Theme.IsPaintWired(child);
+                }
+                Check(editWired, "numeric up-down edit child gets the disabled painter");
+                Check(buttonsWired, "numeric up-down spinner child gets the painter");
             }
         }
 
