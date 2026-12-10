@@ -83,6 +83,8 @@ namespace Murmur.App.Core
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
+        public bool MeetingCaptureAppOnly = false; // false = all system audio for the Them track
+        public string MeetingCaptureApp = "";      // exe file name, e.g. Zoom.exe; kept while AppOnly is off
         public bool SetupCompleted = false;     // first-run setup finished; existing files without the key: true
         public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
 
@@ -306,6 +308,15 @@ namespace Murmur.App.Core
                             bool parsedConsent;
                             if (TryParseBool(value, out parsedConsent)) result.MeetingConsentAcknowledged = parsedConsent;
                         }
+                        else if (string.Equals(key, "MeetingCaptureAppOnly", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedAppOnly;
+                            if (TryParseBool(value, out parsedAppOnly)) result.MeetingCaptureAppOnly = parsedAppOnly;
+                        }
+                        else if (string.Equals(key, "MeetingCaptureApp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.MeetingCaptureApp = CleanExeName(value);
+                        }
                         else if (string.Equals(key, "SetupCompleted", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedSetup;
@@ -383,6 +394,9 @@ namespace Murmur.App.Core
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
+            MeetingCaptureApp = CleanExeName(MeetingCaptureApp);
+            lines.Add("MeetingCaptureAppOnly=" + MeetingCaptureAppOnly.ToString());
+            lines.Add("MeetingCaptureApp=" + MeetingCaptureApp);
             lines.Add("SetupCompleted=" + SetupCompleted.ToString());
             lines.Add("SetupPrompts=" + SetupPrompts.ToString());
             string directory = Path.GetDirectoryName(path);
@@ -455,6 +469,15 @@ namespace Murmur.App.Core
                 return root.Length > 1 && (root.EndsWith("\\") || root.StartsWith("\\\\")) ? trimmed : null;
             }
             catch (ArgumentException) { return null; }
+        }
+
+        // A bare executable file name (Zoom.exe), or "" when absent or invalid.
+        private static string CleanExeName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string trimmed = value.Trim();
+            if (trimmed.Length <= 4 || trimmed.Length > 260 || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return "";
+            return trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : "";
         }
 
         // A model id is a file name without extension; anything else means "recommended".

@@ -35,6 +35,8 @@ namespace Murmur.App.Meetings
         public Func<string[]> VocabularyProvider;
         public Func<IAudioStreamBackend> MicBackendFactory;
         public Func<IAudioStreamBackend> LoopbackBackendFactory;
+        public string CaptureApp = "";     // exe when the Them track records one app only
+        public string CaptureAppName = "";
     }
 
     public sealed class MeetingChunkJob
@@ -454,6 +456,12 @@ namespace Murmur.App.Meetings
             manifest.DurationMs = 0;
             manifest.Status = MeetingManifest.StatusRecording;
             manifest.RetentionDays = options.RetentionDays;
+            if (!string.IsNullOrEmpty(options.CaptureApp))
+            {
+                manifest.CaptureMode = MeetingManifest.CaptureAppOnly;
+                manifest.CaptureApp = options.CaptureApp;
+                manifest.CaptureAppName = options.CaptureAppName ?? "";
+            }
             SaveManifestSafe();
 
             string micPath = Path.Combine(folderPath, MeetingPaths.MicWavName);
@@ -753,6 +761,12 @@ namespace Murmur.App.Meetings
                 {
                     loopbackOpened = true;
                     if (!string.IsNullOrEmpty(info.FriendlyName)) manifest.SystemDevice = info.FriendlyName;
+                    string appExe;
+                    if (manifest.CaptureMode == MeetingManifest.CaptureAppOnly && manifest.CaptureSwitchedMs < 0
+                        && !ProcessLoopbackNative.TryParseDeviceId(info.DeviceId, out appExe))
+                    {
+                        manifest.CaptureSwitchedMs = (long)Elapsed.TotalMilliseconds;
+                    }
                 }
                 else
                 {
