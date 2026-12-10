@@ -789,13 +789,13 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | Message | Sent with | Tray action |
 |---|---|---|
 | `Murmur.SettingsChanged` | PostMessage | reload settings.ini and text rules; re-apply `SettingsDiff.Compare(old, new)` |
-| `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID belongs to a process with the tray's image name |
+| `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID is another process (never the tray itself) whose full image path equals the tray's (`IpcPeer.IsSiblingProcess`) |
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateCheck` | PostMessage | manual update check (at most one per 30 s); the tray shows the result (see Updates) |
 | `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). Never installs by itself |
-| `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window belongs to a process with the tray's image name |
+| `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -944,7 +944,12 @@ earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsD
 4 Busy (account window open), 5 Installing) to that window after `claude auth status` on a pool thread
 (the same `QueryClaudeAuth` that `CheckSignIn` uses; signed out also blocks Claude in `ClaudeHealth`).
 Install starts the existing installer without the tray's question (the click is the consent); sign-in
-and first-time setup use `RequestAccount`. The wizard re-checks when it is activated again (at most every
+and first-time setup use `RequestAccount` (`SetupIpc.Route`): install, sign-in and first-time setup are
+refused while settings say Local only (reply Unknown), and sign-in/first-time setup reply Busy instead of
+cancelling a take in progress or opening a second account window. Because of that, before asking for
+install, sign-in or first-time setup the wizard saves a Claude-capable Transcriber choice over a saved
+Local only (`SaveClaudeChoice`, then `SettingsChanged`, posted before the request so the tray reloads
+first); its other choices still wait for Finish. The wizard re-checks when it is activated again (at most every
 5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
 as if no tray runs (layout checks beside a real tray).
 

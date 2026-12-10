@@ -18,7 +18,6 @@ namespace Murmur.App
         private bool _settingsFileExisted, _usedBefore;   // read in the constructor, before any write
 
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr window);
-        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
         [DllImport("user32.dll", SetLastError = true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
         // Start calls this before its own Claude checks. True when the wizard opens: it then
@@ -63,20 +62,27 @@ namespace Murmur.App
             }
         }
 
-        // Murmur.SetupRequest from the wizard. Only a window of a process with this image name
-        // may ask; anything else is ignored.
+        // Murmur.SetupRequest from the wizard. Only the top-level "Murmur Setup" window of another
+        // process running this same Murmur.exe may ask (IpcPeer); anything else is ignored.
         private void OnSetupRequest(int action, IntPtr window)
         {
-            if (_disposed || !SetupIpc.IsKnownAction(action) || !IsOwnWindow(window)) return;
+            if (_disposed || !SetupIpc.IsKnownAction(action) || !IpcPeer.IsSetupWindow(window)) return;
             _autoSignInTried = _autoSetupTried = true; // the wizard is guiding the user now
-            if (action == SetupIpc.CheckClaude) CheckClaudeForSetup(window);
-            else if (action == SetupIpc.InstallClaude)
+            switch (SetupIpc.Route(action, ClaudeAllowed, File.Exists(_claudePath), _takeId != 0, AccountBusy()))
             {
-                if (!File.Exists(_claudePath) && _installProcess == null) StartClaudeInstall();
-                CheckClaudeForSetup(window);
+                case SetupRoute.Check: CheckClaudeForSetup(window); break;
+                case SetupRoute.Install:
+                    if (!File.Exists(_claudePath) && _installProcess == null) StartClaudeInstall();
+                    CheckClaudeForSetup(window);
+                    break;
+                case SetupRoute.Account: RequestAccount(action == SetupIpc.SignIn); break;
+                case SetupRoute.NotInstalled: ReplySetup(window, ClaudeStatus.NotInstalled); break;
+                case SetupRoute.Busy: ReplySetup(window, ClaudeStatus.Busy); break;
+                case SetupRoute.NotAllowed:
+                    _log.Info("Setup asked to install or sign in to Claude while Local only is set; ignored.");
+                    ReplySetup(window, ClaudeStatus.Unknown);
+                    break;
             }
-            else if (File.Exists(_claudePath)) RequestAccount(action == SetupIpc.SignIn);
-            else ReplySetup(window, ClaudeStatus.NotInstalled);
         }
 
         private void CheckClaudeForSetup(IntPtr window)
@@ -95,20 +101,6 @@ namespace Murmur.App
         {
             uint id = Murmur.App.Settings.SettingsIpc.Id(SetupIpc.ClaudeStatusReply);
             if (id != 0 && IsWindow(window)) PostMessage(window, id, new IntPtr((int)status), IntPtr.Zero);
-        }
-
-        private static bool IsOwnWindow(IntPtr window)
-        {
-            if (window == IntPtr.Zero || !IsWindow(window)) return false;
-            uint pid;
-            GetWindowThreadProcessId(window, out pid);
-            try
-            {
-                using (Process owner = Process.GetProcessById((int)pid))
-                using (Process self = Process.GetCurrentProcess())
-                    return String.Equals(owner.ProcessName, self.ProcessName, StringComparison.OrdinalIgnoreCase);
-            }
-            catch (Exception) { return false; }
         }
 
         // `claude auth status` against Murmur's own profile, on a pool thread; done runs on the UI

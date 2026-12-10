@@ -372,6 +372,7 @@ namespace Murmur.App.Setup
         internal void AskTray(int action)
         {
             _claudeAskedTick = Environment.TickCount;
+            if (action != SetupIpc.CheckClaude) SaveClaudeChoice();
             NoTray = !PostTray(SetupIpc.SetupRequest, new IntPtr(action), Handle);
             ClaudeAsked = true;
             ClaudeChecking = !NoTray;
@@ -486,6 +487,23 @@ namespace Murmur.App.Setup
         }
 
         // ---- Saving ----
+
+        // The tray refuses to install or sign in to Claude while settings.ini says Local only, so
+        // asking for that first saves a Claude-capable transcriber choice (the tray reloads it before
+        // the request, both being posted to its window in order). Other choices wait for Finish.
+        private void SaveClaudeChoice()
+        {
+            if (Choices.Transcriber == TranscriberMode.Local) return;
+            try
+            {
+                AppSettings fresh = AppSettings.Load(SettingsPath);
+                if (fresh.Transcriber != TranscriberMode.Local) return;
+                fresh.Transcriber = Choices.Transcriber;
+                fresh.Save(SettingsPath);
+            }
+            catch (Exception error) { ShowError("Couldn't save settings: " + error.Message); return; }
+            PostTray(SettingsIpc.SettingsChanged, IntPtr.Zero, IntPtr.Zero);
+        }
 
         // Re-reads settings.ini, writes the wizard's changed choices over it atomically and tells
         // the tray to reload. False (and why) when the file could not be written.

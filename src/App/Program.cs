@@ -797,9 +797,9 @@ namespace Murmur.App
             Process owner = null;
             try
             {
+                // Only another process running this same Murmur.exe (never the tray itself).
+                if (!IpcPeer.IsSiblingProcess(processId)) return;
                 owner = Process.GetProcessById(processId);
-                using (Process self = Process.GetCurrentProcess())
-                    if (!String.Equals(owner.ProcessName, self.ProcessName, StringComparison.OrdinalIgnoreCase)) { owner.Dispose(); return; }
             }
             catch (Exception)
             {
