@@ -57,6 +57,8 @@ namespace Murmur.Tests.App
         private static void CancelDelayedPaste()
         {
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            typeof(TrayApp).GetField("_clipboardRestore", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(app, new Murmur.App.Core.ClipboardRestore());
             Timer pending = new Timer();
             pending.Interval = 60000;
             pending.Start();

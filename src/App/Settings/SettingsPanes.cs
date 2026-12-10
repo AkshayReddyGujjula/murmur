@@ -460,7 +460,7 @@ namespace Murmur.App.Settings
 
     internal sealed class PastePane : SettingsPane
     {
-        private CheckBox _auto, _enter, _private;
+        private CheckBox _auto, _enter, _private, _restore;
         private ComboBox _into;
 
         public PastePane(SettingsForm host) : base(host) { }
@@ -469,12 +469,14 @@ namespace Murmur.App.Settings
         {
             Section("After a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoPaste = on; }); Enable(); });
-            Note("Murmur always copies the transcript. With this on, it also pastes it for you. Password fields are never pasted into.");
+            Note("Pastes the transcript into the target app when possible. Password fields are never pasted into.");
             _into = Combo("Paste destination", new string[] { "Window focused when transcription finishes", "Window where dictation started" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = index == 1 ? PasteDestination.OriginalWindow : PasteDestination.CurrentWindow; }); });
             Row("Paste into", _into);
             _enter = Check("Press Enter after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.SendEnterAfterPaste = on; }); });
             Note("Sends the message straight away in chat apps and terminals.");
+            _restore = Check("Restore my clipboard after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreClipboardAfterPaste = on; }); });
+            Note("Puts back what you copied before an automatic paste or Paste last.");
             Section("Privacy");
             _private = Check("Keep transcripts out of clipboard history", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.PrivateClipboard = on; }); });
             Note("Hides transcripts from Win+V history and cloud clipboard sync.");
@@ -493,6 +495,7 @@ namespace Murmur.App.Settings
             Select(_into, s.PasteInto == PasteDestination.OriginalWindow ? 1 : 0);
             _enter.Checked = s.SendEnterAfterPaste;
             _private.Checked = s.PrivateClipboard;
+            _restore.Checked = s.RestoreClipboardAfterPaste;
             Enable();
         }
     }

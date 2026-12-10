@@ -243,14 +243,15 @@ public static class AutoPaste {                    // SendInput, only when user 
 
 ### Transcript delivery
 
-Test file: `tests/App/DeliveryTests.cs` (group `Delivery`, compiles `src/App/Core`). It renders the
-clipboard data object in-process and never writes the real clipboard or sends input.
+Test file: `tests/App/DeliveryTests.cs` (group `Delivery`, compiles `src/App/Core`). The default tests
+render the clipboard data object in-process. Set `MURMUR_TEST_LIVE_CLIPBOARD=1` and run the group
+in a disposable Windows test session to exercise the real clipboard on an STA thread. Those fixtures
+replace that session's clipboard. Neither test mode sends input.
 
-- **Clipboard privacy.** `ClipboardWriter` keeps the WinForms `Clipboard.SetDataObject(..., copy: true,
-  10, 60)` path. With `PrivateClipboard` it adds the three registered formats as `MemoryStream`s holding a
-  DWORD 0; WinForms renders them as GMEM_MOVEABLE HGLOBALs when the clipboard is flushed. Windows then
-  keeps the transcript out of Win+V history, cloud clipboard sync and clipboard monitors. Recent-menu
-  copies use the same setting.
+- **Clipboard privacy.** `ClipboardWriter` uses the flushed WinForms data object for ordinary copies
+  and a native clipboard write for capture-and-paste. With `PrivateClipboard`, both publish the three
+  registered formats as GMEM_MOVEABLE HGLOBALs holding a DWORD 0. Windows then keeps the transcript
+  out of Win+V history, cloud clipboard sync and clipboard monitors. Recent-menu copies use the same setting.
 - **Destination checks before copying (auto paste on).** Murmur picks the target window
   (`PasteInto`), inspects it, and refuses a focused classic password edit (`ES_PASSWORD` on Edit,
   RichEdit or WinForms edit classes) before writing the clipboard: "Not pasted into a password field".
@@ -280,6 +281,20 @@ clipboard data object in-process and never writes the real clipboard or sends in
   GUID. The sequence number is baselined after the write (cheap per-tick check), and right before the
   chord is injected Murmur reopens the clipboard and requires its GUID. If another app replaced the
   clipboard between Murmur's write and the baseline, nothing is pasted ("Clipboard changed").
+- **Restore my clipboard after pasting.** `RestoreClipboardAfterPaste` defaults on, including in older
+  settings files. Before an eligible automatic or Paste last delivery, Murmur clones the previous data
+  under the same clipboard lock it uses for the transcript write. The snapshot keeps flat HGLOBAL
+  formats (including text, RTF, HTML, file drops, DIB/DIBV5 and registered binary formats) and bitmap
+  data. It skips unavailable delayed formats, owner-specific handles and other GDI objects. A snapshot
+  whose copies would exceed 64 MiB is discarded and logged.
+- **Restore timing.** After Windows accepts the paste chord, a tray timer allows 650 ms for the target
+  to read the clipboard, with up to another 500 ms if a reader still holds the clipboard open. Windows
+  can request delayed rendering on behalf of any clipboard reader, so its render message cannot confirm
+  the paste target consumed the transcript. The timed approach can still be early for an unusually slow
+  target. Murmur checks the original write's sequence and marker with the clipboard open before
+  restoring and excludes the restored item from history and sync to avoid duplicating it. Adjacent
+  successful pastes carry forward the original snapshot while the temporary write is still current.
+  Copy-only routes and failed or skipped injections keep the transcript available for a manual paste.
 - **Enter after paste** (`SendEnterAfterPaste`, off by default) is sent 150 ms after a successful
   injection. It needs the same foreground window, the same focused control as right after the paste
   (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.

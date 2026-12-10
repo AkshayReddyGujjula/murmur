@@ -293,6 +293,7 @@ namespace Murmur.App
         private bool _overlayFailed;
         private System.Windows.Forms.Timer _trayRetry;
         private System.Windows.Forms.Timer _pasteTimer;
+        private readonly ClipboardRestore _clipboardRestore = new ClipboardRestore();
         private IntPtr _pasteWindow;
         // _takeId: engine id of the take in progress (0 = none), from the start press until it is
         // copied, failed, cancelled or discarded. _takeRecording: Claude confirmed listening.
@@ -1071,8 +1072,10 @@ namespace Murmur.App
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
         private void Deliver(string text, IntPtr pasteWindow, string what, bool explicitPaste)
         {
+            CancelPendingPaste();
             string error;
             Guid marker;
+            uint sequence;
             // With auto paste the destination is known before copying, so a
             // password field is refused before the clipboard is written and
             // terminals receive single-line text. History keeps the original.
@@ -1092,14 +1095,16 @@ namespace Murmur.App
                 _overlay.ShowResult(false, "Not pasted into a password field");
                 if (_overlayFailed && _tray != null) _tray.Notify("Not pasted", "The focused field is a password box. Copy the transcript from Recent in the Murmur tray menu.");
             }
-            else if (ClipboardWriter.TrySetText(clipboardText, _settings.PrivateClipboard, out marker, out error))
+            else if (_clipboardRestore.TryWrite(clipboardText, _settings.PrivateClipboard, _settings.RestoreClipboardAfterPaste,
+                decision == null || window == IntPtr.Zero ? (PasteRoute?)null : decision.Route,
+                _ui.Handle, _log, out marker, out sequence, out error))
             {
                 _log.Info("Copied " + what + " (" + clipboardText.Length + " chars).");
                 _lastResultNotice = null;
                 // The sequence baseline is read after the write; the marker proves the
                 // clipboard still holds this write when the paste is sent.
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence, marker), decision, explicitPaste);
+                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste);
                 else _overlay.ShowResult(true, "Copied" + _resultNote);
             }
             else
@@ -1113,6 +1118,7 @@ namespace Murmur.App
 
         private void CancelPendingPaste()
         {
+            _clipboardRestore.CancelUnsent();
             System.Windows.Forms.Timer timer = _pasteTimer;
             _pasteTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
@@ -1155,7 +1161,6 @@ namespace Murmur.App
 
         private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste)
         {
-            CancelPendingPaste();
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
             {
@@ -1188,6 +1193,7 @@ namespace Murmur.App
                     delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, false, out message); },
                     delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, true, out message); }, out error);
                 if (progress == PasteProgress.WaitingForKeys) return;
+                _clipboardRestore.FinishPaste(progress, _log);
                 CancelPendingPaste();
                 if (progress == PasteProgress.Sent)
                 {
@@ -2210,6 +2216,7 @@ namespace Murmur.App
             _disposed = true;
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
             CancelPendingPaste();
+            _clipboardRestore.Dispose();
             StopMeetingUiTimer();
             _overlay.ShowMode(OverlayMode.Hidden, "");
             if (_idleTimer != null) { _idleTimer.Stop(); _idleTimer.Dispose(); _idleTimer = null; }

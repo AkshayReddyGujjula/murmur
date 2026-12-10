@@ -2,6 +2,7 @@ using System;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -23,22 +24,16 @@ namespace Murmur.App.Core
         private static readonly byte[] ZeroDword = new byte[4];
 
         [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool OpenClipboard(IntPtr owner);
+        internal static extern bool OpenClipboard(IntPtr owner);
 
         [DllImport("user32.dll")]
-        private static extern bool CloseClipboard();
+        internal static extern bool CloseClipboard();
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetClipboardData(uint format);
+        internal static extern uint GetClipboardSequenceNumber();
 
-        [DllImport("kernel32.dll")]
-        private static extern IntPtr GlobalLock(IntPtr handle);
-
-        [DllImport("kernel32.dll")]
-        private static extern bool GlobalUnlock(IntPtr handle);
-
-        [DllImport("kernel32.dll")]
-        private static extern UIntPtr GlobalSize(IntPtr handle);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetClipboardOwner();
 
         public static bool TrySetText(string text, out string error)
         {
@@ -76,6 +71,77 @@ namespace Murmur.App.Core
             }
         }
 
+        // Capture and replace under one clipboard lock, so the old contents cannot
+        // change between the snapshot and the transcript write.
+        internal static bool TrySetTextForPaste(string text, bool privateClipboard, IntPtr owner,
+            ClipboardSnapshot previous, uint previousSequence, out ClipboardSnapshot snapshot,
+            out bool capped, out Guid marker, out uint sequence, out string error)
+        {
+            snapshot = null;
+            capped = false;
+            marker = Guid.Empty;
+            sequence = 0;
+            error = "Couldn't write the clipboard.";
+            if (string.IsNullOrEmpty(text))
+            {
+                error = "Nothing to copy.";
+                return false;
+            }
+            try
+            {
+                Guid id = Guid.NewGuid();
+                using (ClipboardSnapshot transcript = new ClipboardSnapshot())
+                {
+                    uint exclusionFormat = ClipboardSnapshot.RegisterClipboardFormat(PrivacyFormats[0]);
+                    if (privateClipboard)
+                    {
+                        foreach (string name in PrivacyFormats)
+                            if (!transcript.TryAddBytes(ClipboardSnapshot.RegisterClipboardFormat(name), ZeroDword)) return false;
+                    }
+                    if (!transcript.TryAddBytes(ClipboardSnapshot.RegisterClipboardFormat(MarkerFormat), id.ToByteArray())
+                        || !transcript.TryAddBytes(ClipboardSnapshot.UnicodeText, Encoding.Unicode.GetBytes(text + '\0'))) return false;
+                    for (int attempt = 0; attempt <= 10; attempt++)
+                    {
+                        if (attempt > 0) Thread.Sleep(60);
+                        if (!OpenClipboard(owner)) continue;
+                        ClipboardSnapshot captured = null;
+                        try
+                        {
+                            bool inherit = previous != null && GetClipboardOwner() == owner
+                                && previousSequence == GetClipboardSequenceNumber();
+                            if (!inherit) captured = ClipboardSnapshot.CaptureOpen(exclusionFormat, ZeroDword, out capped);
+                            if (!ClipboardSnapshot.EmptyClipboard()) return false;
+                            if (!transcript.PublishOpen())
+                            {
+                                ClipboardSnapshot recover = inherit ? previous : captured;
+                                if (recover != null && ClipboardSnapshot.EmptyClipboard()) recover.PublishOpen();
+                                return false;
+                            }
+                            snapshot = inherit ? previous : captured;
+                            captured = null;
+                            marker = id;
+                            error = null;
+                            return true;
+                        }
+                        finally
+                        {
+                            CloseClipboard();
+                            // Closing can add Windows' synthesized text formats and advance the sequence.
+                            if (marker != Guid.Empty) sequence = GetClipboardSequenceNumber();
+                            if (captured != null) captured.Dispose();
+                        }
+                    }
+                    error = "The clipboard is busy.";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         public static DataObject BuildDataObject(string text, bool privateClipboard)
         {
             return BuildDataObject(text, privateClipboard, Guid.Empty);
@@ -100,29 +166,31 @@ namespace Murmur.App.Core
         public static bool HasMarker(Guid marker)
         {
             if (marker == Guid.Empty) return false;
-            uint format = (uint)DataFormats.GetFormat(MarkerFormat).Id;
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 if (attempt > 0) Thread.Sleep(10);
                 if (!OpenClipboard(IntPtr.Zero)) continue;
-                try
-                {
-                    IntPtr handle = GetClipboardData(format);
-                    if (handle == IntPtr.Zero) return false;
-                    if ((long)GlobalSize(handle).ToUInt64() < 16) return false;
-                    IntPtr pointer = GlobalLock(handle);
-                    if (pointer == IntPtr.Zero) return false;
-                    try
-                    {
-                        byte[] bytes = new byte[16];
-                        Marshal.Copy(pointer, bytes, 0, 16);
-                        return new Guid(bytes) == marker;
-                    }
-                    finally { GlobalUnlock(handle); }
-                }
+                try { return HasMarkerOpen(marker); }
                 finally { CloseClipboard(); }
             }
             return false;
+        }
+
+        internal static bool HasMarkerOpen(Guid marker)
+        {
+            uint format = ClipboardSnapshot.RegisterClipboardFormat(MarkerFormat);
+            if (format == 0 || marker == Guid.Empty) return false;
+            IntPtr handle = ClipboardSnapshot.GetClipboardData(format);
+            if (handle == IntPtr.Zero || ClipboardSnapshot.GlobalSize(handle).ToUInt64() < 16) return false;
+            IntPtr pointer = ClipboardSnapshot.GlobalLock(handle);
+            if (pointer == IntPtr.Zero) return false;
+            try
+            {
+                byte[] bytes = new byte[16];
+                Marshal.Copy(pointer, bytes, 0, 16);
+                return new Guid(bytes) == marker;
+            }
+            finally { ClipboardSnapshot.GlobalUnlock(handle); }
         }
     }
 }
