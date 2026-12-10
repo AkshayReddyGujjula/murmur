@@ -34,7 +34,10 @@ namespace Murmur.App
             if (StartupArguments.IsPromptExport(args)) return ExportPrompt(args[1]);
             // The settings window is its own process: no tray mutex, self-install or Claude.
             if (StartupArguments.IsSettings(args)) return Murmur.App.Settings.SettingsProgram.Run();
+            if (StartupArguments.IsSettingsFiles(args)) return Murmur.App.Settings.SettingsProgram.RunPane("Files");
             if (StartupArguments.IsHardwareSummary(args)) return Murmur.App.Settings.SettingsProgram.HardwareSummary();
+            // Offline file transcription CLI: no tray, mutex, self-install or Claude.
+            if (StartupArguments.IsTranscribe(args)) return Murmur.App.Files.FileTranscriptionCli.Run(args);
 
             try
             {
@@ -611,6 +614,22 @@ namespace Murmur.App
             {
                 _messages = null;
                 _log.Error("Settings window messages unavailable.", error);
+            }
+        }
+
+        private void OpenTranscribeFiles()
+        {
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, StartupArguments.SettingsFilesSwitch);
+                info.UseShellExecute = false;
+                info.WorkingDirectory = _dataDir;
+                using (Process.Start(info)) { }
+            }
+            catch (Exception error)
+            {
+                _log.Error("Could not open file transcription.", error);
+                if (_tray != null) _tray.Notify("Murmur", "Could not open file transcription.");
             }
         }
 
@@ -1886,6 +1905,7 @@ namespace Murmur.App
             menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
+            menu.Add(Item("Transcribe a file…", OpenTranscribeFiles));
             menu.Add(Choice("Auto paste", _settings.AutoPaste, delegate {
                 _settings.AutoPaste = !_settings.AutoPaste;
                 CancelPendingPasteFromSettings(); Save();

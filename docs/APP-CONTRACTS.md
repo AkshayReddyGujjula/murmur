@@ -914,3 +914,62 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
   (open `meeting.md`, open folder, delete to Recycle Bin).
+
+## File transcription (`src/App/Files/`, namespace `Murmur.App.Files`)
+
+Test file: `tests/App/FilesTests.cs` (group `Files`). Offline only: the configured local model
+through `LocalTranscriber`/`AsrClient`; this feature never uses Claude. No ffmpeg is bundled -
+decoding is Windows Media Foundation, built into Windows 10/11.
+
+- **Decoder (`MediaFoundationDecoder`).** `IMFSourceReader` via manual COM vtable calls on a
+  dedicated MTA thread (no RCW interfaces). It first asks the reader's converters for float32
+  mono 16 kHz (`SetCurrentMediaType` with `MFAudioFormat_Float`); when that is refused it reads
+  the native decoded PCM type (PCM 8/16/24/32 or float32, any channel count) and downmixes +
+  resamples with `PcmResampler`. Samples stream to the caller in small blocks - a long file is
+  never loaded whole. `Probe` reports duration (`MF_PD_DURATION`, 100 ns units) and native format
+  without decoding. Unsupported/damaged/DRM files raise `MediaDecodeException` with a user-facing
+  message (no-audio-stream and unsupported-format HRESULTs are named; the raw HRESULT is appended).
+  Verified formats: wav, mp3, m4a/AAC, flac, mp4 audio (video ignored); mkv/webm/wma decode
+  wherever Windows has the codecs.
+- **Job (`FileTranscriptionJob`).** Streams the decode into a scratch 16 kHz WAV
+  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory()` =
+  `MURMUR_FILES_SCRATCH` or `%TEMP%\murmur-files`, deleted when the run ends) while feeding
+  `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
+  speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
+  Each chunk is read back from the WAV by sample offset and transcribed one at a time through
+  `IFileTranscriber` (`LocalFileTranscriber` adapts `LocalTranscriber`); chunk text gets the
+  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on,
+  snippets/fillers/self-corrections off) via the caller's post-processor, and contiguous chunks
+  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). Progress is reported
+  as `FileTranscriptionProgress` (stage, overall fraction with decode weighted 25%, ETA, chunk
+  counts) on the job thread. `Cancel()` is thread-safe: it stops the decode, cancels the engine
+  run in flight, and abandons the job before any output is written.
+- **Memory.** At most one file transcription runs at a time. Before loading a model, the CLI and
+  the pane call `FileTranscriptionEngine.CheckMemory`: it resolves the same plan as
+  `LocalTranscriber` (`LocalModelResolver` + bench.json), estimates the load with
+  `MemoryGate.EstimateLoadBytes`, and refuses with a clear message when the projected system RAM
+  exceeds 90% (`LocalMemory.CheckSystem`) - the same ceiling the worker enforces at Load, so the
+  tray worker and a file worker cannot both load a 2B model on a tight machine. No model/runtime
+  is the same refusal, pointed at Settings > Models/Engine. The pane also stops its worker
+  (`LocalTranscriber.Stop`) when its queue finishes.
+- **Output (`FileExporter`).** `.txt` (`[HH:MM:SS] text` lines), `.md`, `.srt` and `.vtt` with
+  cue timestamps, written next to the source file or into a chosen folder. Existing transcripts
+  are never overwritten: the stem gains ` (2)`, ` (3)`, ... shared across formats. Writing is
+  atomic (temp sibling + replace). Time formatting/escaping reuse `MeetingExporter`; file
+  transcripts carry no You/Them speaker labels.
+- **CLI.** `Murmur.exe --transcribe <file> [--out <folder>] [--format txt|md|srt|vtt|all]`
+  (also `--format=txt,srt`, comma lists). Prints progress to stdout; Ctrl+C cancels. Exit codes:
+  0 ok/help, 1 usage, 2 input not found, 3 decode failed, 4 engine not ready (incl. the RAM
+  pre-check), 5 transcription failed, 6 cancelled, 7 output write failed. `StartupArguments`
+  gains `TranscribeSwitch`/`IsTranscribe` (bare `--transcribe` is a usage error, never the tray).
+- **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
+  select), a queue processed one file at a time, output-format checkboxes, next-to-source or a
+  chosen folder, progress bar with ETA, Cancel, and Open result. With no model/runtime it shows
+  why and a **Go to Models…** button. The tray menu item "Transcribe a file…" launches
+  `Murmur.exe --settings-files`, which opens Settings directly on the Files pane
+  (`SettingsProgram.RunPane("Files")`). Pane colours/fonts come only from the shared
+  `SettingsForm` statics.
+- **Live test.** Gates on `MURMUR_LIVE_ASR=1` like `LocalTests`: private runtime + models under
+  `D:\murmur-dev` by default (`MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`
+  overrides; the default wav is a LibriSpeech test asset, never a user recording), run through
+  the real job + `LocalTranscriber`, asserting segments, all four outputs and a sane RTF.

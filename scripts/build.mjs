@@ -48,6 +48,7 @@ const appGroups = {
   Ui: () => sources('src/App/Ui'),
   Local: () => [...sources('src/App/Local')],
   Meetings: () => [...sources('src/App/Meetings'), ...sources('src/App/Audio'), ...sources('src/App/Core')],
+  Files: () => [...sources('src/App/Files'), ...sources('src/App/Meetings'), ...sources('src/App/Audio'), ...sources('src/App/Core'), ...sources('src/App/Local'), 'src/App/MeetingWiring.cs', 'src/App/AppDataLocation.cs', 'src/App/SelfInstall.cs', 'src/App/StartupFailure.cs', 'src/App/StartupSupport.cs', 'src/App/Models/ModelPaths.cs'],
   Startup: () => [...sources('src/App'), ...backend],
   Wiring: () => [...sources('src/App'), ...backend],
   Settings: () => [...sources('src/App'), ...backend],
