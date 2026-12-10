@@ -40,6 +40,9 @@ namespace Murmur.Tests.App
                 TestParseTextRules();
                 TestTextPipelineEquivalence();
                 TestTextEvaluation();
+                TestVoiceCommands();
+                TestVoiceCommandRules(baseDir);
+                TestVocabularyTeaching();
                 Console.WriteLine("PASS: text rules, transcript cleanup, fuzzy vocabulary and bounded JSON persistence.");
                 TestHistory(baseDir);
                 TestLog(baseDir);
@@ -528,6 +531,156 @@ namespace Murmur.Tests.App
                 (double)before / referenceWords.Length, before, referenceWords.Length, (double)after / referenceWords.Length, after));
             Check(after < before && after * 10000 <= 1077 * referenceWords.Length,
                 "pipeline improves the Cohere eval's normalised clean WER and stays at or below 10.77%");
+        }
+
+        private static string Say(TextPipeline pipeline, string spoken)
+        {
+            bool enter;
+            return pipeline.Apply(spoken, out enter);
+        }
+
+        private static void TestVoiceCommands()
+        {
+            TextPipeline p = new TextPipeline(new TextRules());
+            string nl = "\r\n";
+            Check(Say(p, "The end. New paragraph. Next part.") == "The end." + nl + nl + "Next part.", "new paragraph between sentences");
+            Check(Say(p, "Dear Bob, new line, thanks for the update.") == "Dear Bob" + nl + "thanks for the update.", "new line between commas drops the dangling comma");
+            Check(Say(p, "Hello. NEW LINE! World") == "Hello." + nl + "World", "casing and trailing punctuation variants");
+            Check(Say(p, "Hello.new line") == "Hello.new line", "a boundary needs whitespace after punctuation");
+            Check(Say(p, "Hello. New-line. World") == "Hello." + nl + "World", "hyphenated trigger");
+            Check(Say(p, "Hello. Newline. World") == "Hello." + nl + "World", "joined newline");
+            Check(Say(p, "Hello. Um, new line. World") == "Hello." + nl + "World", "fillers around a command are ignored");
+            Check(Say(p, "I need a new line of code.") == "I need a new line of code.", "a phrase inside a sentence never triggers");
+            Check(Say(p, "Add a new line.") == "Add a new line.", "a sentence ending in the phrase never triggers");
+            Check(Say(p, "He said \"new line\" twice.") == "He said \"new line\" twice.", "quoted phrases never trigger");
+            Check(Say(p, "Type 'new line.'") == "Type 'new line.'", "quoted clause never triggers");
+            Check(Say(p, "New line.") == nl, "a command alone gives the break");
+            Check(Say(p, "New paragraph. Hello, um, world.") == nl + nl + "Hello, world.", "leading break kept and the rest cleaned");
+            Check(Say(p, "One. New line. New line. Two.") == "One." + nl + nl + "Two.", "two breaks in a row");
+            Check(Say(p, "um I was going home. New line. the the next thing") == "I was going home." + nl + "the next thing",
+                "each line is cleaned up on its own");
+            Check(Say(p, "Visit example.com. New line. Done.") == "Visit example.com." + nl + "Done.", "protected text before a command");
+
+            // Scratch that
+            Check(Say(p, "I want pizza. Scratch that. I want pasta.") == "I want pasta.", "scratch that removes the previous sentence");
+            Check(Say(p, "I like cats, scratch that, I like dogs.") == "I like dogs.", "scratch that removes the clause it follows");
+            Check(Say(p, "we like cats. Scratch that, we like dogs.") == "we like dogs.", "no capital invented when the removed sentence had none");
+            Check(Say(p, "First thing. I like cats, scratch that, i like dogs.") == "First thing. I like dogs.", "the following word takes the removed sentence's capital");
+            Check(Say(p, "Scratch that. Hello there.") == "Hello there.", "scratch that at the start removes only itself");
+            Check(Say(p, "Hello there. Wrong part. Scratch that.") == "Hello there.", "scratch that at the end");
+            Check(Say(p, "One. Two. Three. Scratch that. Scratch that.") == "One.", "scratch that twice in a row");
+            Check(Say(p, "One. Scratch that. Scratch that. Two.") == "Two.", "scratch that with nothing left is harmless");
+            Check(Say(p, "Keep this. Delete this. Um. Scratch that.") == "Keep this.", "a filler-only sentence does not count");
+            Check(Say(p, "Hello. New paragraph. Scratch that. World.") == "Hello. World.", "scratch that removes a line break");
+            Check(Say(p, "Don't scratch that surface.") == "Don't scratch that surface.", "scratch inside a sentence is text");
+
+            // Press Enter
+            bool enter;
+            Check(p.Apply("Looks good to me. Send.", out enter) == "Looks good to me." && enter, "send at the end presses Enter");
+            Check(p.Apply("Looks good to me, press enter", out enter) == "Looks good to me" && enter, "press enter at the end without punctuation");
+            Check(p.Apply("Looks good. Press Enter. Um.", out enter) == "Looks good." && enter, "trailing fillers after press enter");
+            Check(p.Apply("Send. Then wait for a reply.", out enter) == "Send. Then wait for a reply." && !enter, "send in the middle is ordinary text");
+            Check(p.Apply("Please send the file.", out enter) == "Please send the file." && !enter, "send inside a sentence is text");
+            Check(p.Apply("Hi. New line. Thanks. Send.", out enter) == "Hi." + nl + "Thanks." && enter, "commands combine");
+            Check(p.Apply("No commands here.", out enter) == "No commands here." && !enter, "no command, no Enter");
+
+            // Custom phrases: snippets that also work inside a dictation
+            TextRules custom = new TextRules();
+            custom.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "Thanks," + nl + "Alex", Anywhere = true });
+            custom.Snippets.Add(new SnippetRule { Trigger = "whole only", Text = "WHOLE" });
+            TextPipeline c = new TextPipeline(custom);
+            Check(Say(c, "See you soon. My signature.") == "See you soon. Thanks," + nl + "Alex", "custom phrase inside a dictation");
+            Check(Say(c, "My signature") == "Thanks," + nl + "Alex", "custom phrase alone");
+            Check(Say(c, "Add my signature here.") == "Add my signature here.", "custom phrase inside a sentence is text");
+            Check(Say(c, "Hello. Whole only.") == "Hello. Whole only.", "ordinary snippets still need the whole dictation");
+            Check(Say(c, "Whole only.") == "WHOLE", "ordinary snippet still works alone");
+
+            // Disabled and edited commands
+            TextRules edited = new TextRules();
+            edited.VoiceCommands[(int)VoiceCommand.NewLine].Enabled = false;
+            edited.VoiceCommands[(int)VoiceCommand.ScratchThat].Phrases = new[] { "delete that" };
+            TextPipeline e = new TextPipeline(edited);
+            Check(Say(e, "A. New line. B.") == "A. New line. B.", "a disabled command is text");
+            Check(Say(e, "A. Scratch that. B.") == "A. Scratch that. B." && Say(e, "A. Delete that. B.") == "B.", "edited trigger phrases");
+            Check(Say(new TextPipeline(new TextRules { Verbatim = true }), "A. New line. B.") == "A. New line. B.", "verbatim skips commands");
+            Check(Say(p, "Hello. Um new line uh. World") == "Hello." + nl + "World" &&
+                  Say(new TextPipeline(new TextRules { RemoveFillers = false }), "Hello. Um new line. World") == "Hello. Um new line. World",
+                "fillers are only skipped when filler removal is on");
+
+            // Meetings never act on commands.
+            Check(Murmur.App.Core.TextRules.Load(Path.Combine(Path.GetTempPath(), "missing-" + Guid.NewGuid().ToString("N") + ".json")).VoiceCommands.Count == 4,
+                "missing rules file has the four default commands");
+        }
+
+        private static void TestVoiceCommandRules(string baseDir)
+        {
+            string path = Path.Combine(baseDir, "voice-rules.json");
+            TextRules rules = new TextRules();
+            rules.VoiceCommands[(int)VoiceCommand.PressEnter].Phrases = new[] { "submit", "go ahead" };
+            rules.VoiceCommands[(int)VoiceCommand.NewParagraph].Enabled = false;
+            rules.Snippets.Add(new SnippetRule { Trigger = "sig", Text = "Alex", Anywhere = true });
+            rules.Save(path);
+            TextRules loaded = TextRules.Load(path);
+            Check(loaded.VoiceCommands.Count == 4, "round trip keeps four commands");
+            Check(String.Join("|", loaded.VoiceCommands[(int)VoiceCommand.PressEnter].Phrases) == "submit|go ahead", "round trip keeps edited phrases");
+            Check(!loaded.VoiceCommands[(int)VoiceCommand.NewParagraph].Enabled && loaded.VoiceCommands[(int)VoiceCommand.NewLine].Enabled, "round trip keeps toggles");
+            Check(loaded.Snippets.Count == 1 && loaded.Snippets[0].Anywhere, "round trip keeps Anywhere snippets");
+
+            // A file from before voice commands: defaults, and snippets stay whole-dictation only.
+            string old = "{\"Verbatim\":false,\"Snippets\":[{\"Trigger\":\"sig\",\"Text\":\"Alex\",\"Enabled\":true}]}";
+            TextRules legacy;
+            string error;
+            Check(TextRules.TryParse(old, out legacy, out error), "old rules file parses");
+            Check(legacy.VoiceCommands.Count == 4 && legacy.VoiceCommands[(int)VoiceCommand.NewLine].Enabled &&
+                  String.Join("|", legacy.VoiceCommands[(int)VoiceCommand.NewLine].Phrases) == "new line|newline", "old file gets default commands");
+            Check(!legacy.Snippets[0].Anywhere, "old snippets stay whole-dictation only");
+
+            // Partial and unknown entries.
+            string partial = "{\"VoiceCommands\":[{\"Command\":\"scratchthat\",\"Phrases\":[],\"Enabled\":true},{\"Command\":\"Undo\",\"Phrases\":[\"undo\"]},null]}";
+            Check(TextRules.TryParse(partial, out legacy, out error), "partial command list parses");
+            Check(legacy.VoiceCommands.Count == 4 && legacy.VoiceCommands[(int)VoiceCommand.ScratchThat].Phrases.Length == 0 &&
+                  legacy.VoiceCommands[(int)VoiceCommand.PressEnter].Phrases.Length == 2, "missing commands get defaults, emptied phrases stay empty");
+            Check(Say(new TextPipeline(legacy), "A. Scratch that. B.") == "A. Scratch that. B.", "a command without phrases never triggers");
+            Check(TextRules.TryParse("{\"VoiceCommands\":null}", out legacy, out error) && legacy.VoiceCommands[0].Phrases.Length == 2, "null list gets defaults");
+
+            TextRules meeting = Murmur.App.Core.TextRules.Load(path);
+            Check(meeting.VoiceCommands[0].Enabled, "loaded rules have commands on");
+        }
+
+        private static void TestVocabularyTeaching()
+        {
+            Check(VocabularyTeaching.NormalizeHeard("  Cooper net, ease. ") == "cooper net ease", "normalise heard attempt");
+            Check(VocabularyTeaching.NormalizeHeard("\"Next.js!\"") == "next.js", "inner punctuation kept, outer dropped");
+            Check(VocabularyTeaching.NormalizeHeard("...") == "", "punctuation-only attempt is empty");
+            Check(VocabularyTeaching.SameAsTerm("Kubernetes", "kubernetes.") && !VocabularyTeaching.SameAsTerm("Kubernetes", "cooper net ease"), "same as term");
+            System.Collections.Generic.List<string> variants = VocabularyTeaching.Variants("Kubernetes",
+                new[] { "Cooper net ease.", "cooper  net ease", "Kubernetes!", "", "  ", "Kuber Nettis" });
+            Check(String.Join("|", variants.ToArray()) == "cooper net ease|kuber nettis", "variants are normalised and de-duplicated");
+
+            TextRules rules = new TextRules();
+            Check(VocabularyTeaching.AddSoundsLike(rules, " Kubernetes ", variants) == null && rules.Vocabulary.Count == 1 &&
+                  rules.Vocabulary[0].Term == "Kubernetes" && rules.Vocabulary[0].SoundsLike.Length == 2, "teach adds a new term");
+            Check(VocabularyTeaching.AddSoundsLike(rules, "kubernetes", new[] { "Cooper Net Ease", "cube rnetes" }) == null &&
+                  rules.Vocabulary.Count == 1 && rules.Vocabulary[0].SoundsLike.Length == 3, "teach merges into the existing term");
+            rules.Vocabulary[0].Enabled = false;
+            Check(VocabularyTeaching.AddSoundsLike(rules, "Kubernetes", new string[0]) == null && rules.Vocabulary[0].Enabled, "teach turns a disabled term on");
+            Check(new TextPipeline(rules).Apply("We deploy to cooper net ease today.") == "We deploy to Kubernetes today.", "taught variant is used");
+            Check(VocabularyTeaching.AddSoundsLike(rules, "  ", variants) != null, "empty term rejected");
+            string[] many = new string[20];
+            for (int i = 0; i < many.Length; i++) many[i] = "variant " + i;
+            Check(VocabularyTeaching.AddSoundsLike(rules, "Kubernetes", many) != null && rules.Vocabulary[0].SoundsLike.Length == 3, "alias limit leaves rules unchanged");
+
+            string path = Path.Combine(Path.GetTempPath(), "murmur-teach-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Check(VocabularyTeaching.AddToFile(path, "PyTorch", new[] { "pie torch" }) == null, "add to a missing rules file");
+                Check(VocabularyTeaching.AddToFile(path, "PyTorch", new[] { "pi torch" }) == null, "add again");
+                TextRules saved = TextRules.Load(path);
+                Check(saved.Vocabulary.Count == 1 && String.Join("|", saved.Vocabulary[0].SoundsLike) == "pie torch|pi torch", "saved into rules");
+                File.WriteAllText(path, "{ broken");
+                Check(VocabularyTeaching.AddToFile(path, "PyTorch", new[] { "x" }) != null && File.ReadAllText(path) == "{ broken", "an unreadable file is never overwritten");
+            }
+            finally { File.Delete(path); }
         }
 
         private static string EvaluationLine(string markdown, string heading)

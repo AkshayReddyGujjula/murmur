@@ -50,8 +50,8 @@ namespace Murmur.App
     }
 
     // Builds a faithful TextPipeline for meetings: keeps user Replacements and Vocabulary
-    // (and FormatTechnicalText/FuzzyVocabulary), while disabling Snippets, RemoveFillers,
-    // and FixSelfCorrections so meeting transcripts stay faithful to what was spoken.
+    // (and FormatTechnicalText/FuzzyVocabulary), while disabling Snippets, voice commands,
+    // RemoveFillers and FixSelfCorrections so meeting transcripts stay faithful to what was spoken.
     internal static class MeetingTextRules
     {
         public static TextRules CreateSafeRules(TextRules source)
@@ -60,6 +60,7 @@ namespace Murmur.App
             safe.RemoveFillers = false;
             safe.FixSelfCorrections = false;
             safe.Snippets = new List<SnippetRule>();
+            foreach (VoiceCommandRule command in safe.VoiceCommands) command.Enabled = false; // no "new line" or "scratch that" in meetings
             if (source == null) return safe;
 
             safe.Verbatim = source.Verbatim;

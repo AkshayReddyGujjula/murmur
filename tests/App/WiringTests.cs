@@ -19,6 +19,7 @@ namespace Murmur.Tests.App
                 CancelDelayedPaste();
                 PasteRules();
                 IdleTimerStopsWhenIdle();
+                MeetingsIgnoreVoiceCommands();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes.");
                 return 0;
             }
@@ -27,6 +28,15 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error);
                 return 1;
             }
+        }
+
+        private static void MeetingsIgnoreVoiceCommands()
+        {
+            Murmur.App.Core.TextRules rules = new Murmur.App.Core.TextRules();
+            rules.Snippets.Add(new Murmur.App.Core.SnippetRule { Trigger = "sig", Text = "Alex", Anywhere = true });
+            string spoken = "We agreed. New line. Scratch that. Sig. Send.";
+            if (MeetingTextRules.CreateSafePipeline(rules).Apply(spoken) != spoken)
+                throw new Exception("meeting transcripts must not act on voice commands or custom phrases");
         }
 
         private static void RejectLateTranscript(int current, int delivered, string scenario)

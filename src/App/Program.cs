@@ -270,6 +270,7 @@ namespace Murmur.App
         private AppSettings _settings;    // replaced when the settings window saves
         private TextRules _textRules;
         private TextPipeline _textPipeline;
+        private bool _voiceEnter;          // set only while DeliverTake delivers a take that ended with "press Enter"
         private DateTime? _textRulesWriteTimeUtc;
         private TranscriptHistory _history;
         private readonly Control _ui;
@@ -1010,11 +1011,12 @@ namespace Murmur.App
         {
             IntPtr pasteWindow = _pasteWindow;
             bool rescued = _takeLocal && _takeRescued;
+            bool pressEnter = false;
             _lastActivityUtc = DateTime.UtcNow;
             try
             {
                 ReloadTextRules(true);
-                text = _textPipeline.Apply(text);
+                text = _textPipeline.Apply(text, out pressEnter);
             }
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
             if (String.IsNullOrWhiteSpace(text))
@@ -1038,9 +1040,11 @@ namespace Murmur.App
             // Keep the in-memory recovery text immediately. Persist encrypted
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
+            _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try { Deliver(text, pasteWindow, "take " + id, false); }
             finally
             {
+                _voiceEnter = false;
                 // Clipboard failure still leaves the take available in Recent.
                 if (_settings.KeepHistory) EnsureHistory().Add(text);
                 _takeAudio.Discard();
@@ -1180,6 +1184,7 @@ namespace Murmur.App
             paste.Interval = 25;
             Stopwatch elapsed = Stopwatch.StartNew();
             AutoPasteDelivery delivery = new AutoPasteDelivery();
+            bool voiceEnter = _voiceEnter;
             EventHandler attempt = delegate {
                 if (_disposed || _pasteTimer != paste) return;
                 if (_takeId != 0 || !DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste)) { CancelPendingPaste(); return; }
@@ -1193,7 +1198,7 @@ namespace Murmur.App
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote);
                     // Never into terminals: Enter there runs the pasted text as a command.
-                    if (_settings.SendEnterAfterPaste && !decision.IsTerminal) BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle));
+                    if ((_settings.SendEnterAfterPaste || voiceEnter) && !decision.IsTerminal) BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), voiceEnter);
                 }
                 else
                 {
@@ -1218,7 +1223,7 @@ namespace Murmur.App
 
         // Some targets (browsers) paste asynchronously, so Enter follows after a short
         // delay and only into the same window and focused control (pastedFocus).
-        private void BeginEnterAfterPaste(AutoPasteTarget target, IntPtr pastedFocus)
+        private void BeginEnterAfterPaste(AutoPasteTarget target, IntPtr pastedFocus, bool voiceEnter)
         {
             System.Windows.Forms.Timer enter = new System.Windows.Forms.Timer();
             _pasteTimer = enter;
@@ -1226,7 +1231,7 @@ namespace Murmur.App
             enter.Tick += delegate {
                 if (_disposed || _pasteTimer != enter) return;
                 CancelPendingPaste();
-                if (_takeId != 0 || !_settings.AutoPaste || !_settings.SendEnterAfterPaste) return;
+                if (_takeId != 0 || !_settings.AutoPaste || !(_settings.SendEnterAfterPaste || voiceEnter)) return;
                 string error;
                 if (!AutoPaste.TrySendEnter(target, pastedFocus, out error)) _log.Info("Enter after paste skipped: " + error);
             };
