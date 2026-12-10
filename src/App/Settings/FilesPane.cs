@@ -9,6 +9,7 @@ using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Files;
 using Murmur.App.Local;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -28,7 +29,7 @@ namespace Murmur.App.Settings
         private Label _error;
         private string _outputFolder;
         private string _lastResultPath;
-        private bool _running;
+        private bool _running, _modelReady;
         private FileTranscriptionJob _job;
         private LocalTranscriber _local;
         private LocalHardwareFacts _facts;
@@ -103,7 +104,7 @@ namespace Murmur.App.Settings
             Add(formats);
 
             Section("Transcribe");
-            _progress = new ProgressBar { Width = Host.Px(400), Maximum = 1000, Value = 0, AccessibleName = "Transcription progress" };
+            _progress = new ProgressBar { Width = Host.Px(400), Maximum = 1000, Value = 0, Visible = false, AccessibleName = "Transcription progress" };
             _progress.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             Add(_progress);
             _status = NoteLabel("Add a file to get started.");
@@ -114,6 +115,11 @@ namespace Murmur.App.Settings
             _cancel = MakeButton("Cancel", delegate { CancelRun(); });
             _openResult = MakeButton("Open result", delegate { OpenLastResult(); });
             _start.Font = Host.SectionFont;
+            _start.BackColor = Theme.Text;
+            _start.ForeColor = Theme.OnText;
+            _start.FlatAppearance.BorderColor = Theme.Text;
+            _start.FlatAppearance.MouseOverBackColor = Color.FromArgb(0xD2, 0xD2, 0xD7);
+            _start.FlatAppearance.MouseDownBackColor = Theme.Muted;
             actions.Controls.Add(_start);
             actions.Controls.Add(_cancel);
             actions.Controls.Add(_openResult);
@@ -158,7 +164,8 @@ namespace Murmur.App.Settings
             string root = ModelsPane.StoreRoot(settings);
             bool hasModel = LocalModels.Scan(root).Count > 0;
             bool hasRuntime = LocalRuntime.Resolve(settings.RuntimeDirectory, root) != null;
-            if (hasModel && hasRuntime)
+            _modelReady = hasModel && hasRuntime;
+            if (_modelReady)
             {
                 _modelStatus.Text = "Local speech model ready. Transcription runs entirely on this PC.";
                 _modelStatus.ForeColor = SettingsForm.Muted;
@@ -172,22 +179,25 @@ namespace Murmur.App.Settings
                 _modelStatus.ForeColor = SettingsForm.ErrorRed;
                 _goModels.Visible = true;
             }
+            UpdateButtons();
+        }
+
+        internal static string OutputFolderText(bool nextToSource, string folder)
+        {
+            if (nextToSource) return "Saved next to each source file.";
+            return String.IsNullOrEmpty(folder) ? "Choose an output folder with the button below." : "Transcripts are saved in: " + folder;
         }
 
         private void UpdateOutputFolderLabel()
         {
-            _outputFolderLabel.Text = _nextToSource.Checked
-                ? "Transcripts are saved next to each source file."
-                : "Transcripts are saved in: " + (_outputFolder ?? "(choose a folder)");
+            _outputFolderLabel.Text = OutputFolderText(_nextToSource.Checked, _outputFolder);
         }
 
         private void UpdateOutputFolderEnabled()
         {
             bool nextToSource = _nextToSource.Checked;
             _changeOutput.Enabled = !nextToSource && !_running;
-            _outputFolderLabel.Text = nextToSource
-                ? "Transcripts are saved next to each source file."
-                : "Transcripts are saved in: " + (_outputFolder ?? "(choose a folder)");
+            _outputFolderLabel.Text = OutputFolderText(nextToSource, _outputFolder);
             _outputFolderLabel.ForeColor = SettingsForm.Ink;
         }
 
@@ -493,13 +503,15 @@ namespace Murmur.App.Settings
         {
             if (_start == null) return;
             bool hasFiles = _queue.Items.Count > 0;
-            _start.Enabled = !_running && hasFiles;
+            _start.Enabled = !_running && hasFiles && _modelReady;
             _cancel.Enabled = _running;
             _browse.Enabled = !_running;
             _remove.Enabled = !_running && _queue.SelectedItems.Count > 0;
             _openResult.Enabled = !String.IsNullOrEmpty(_lastResultPath);
             _nextToSource.Enabled = !_running;
             _changeOutput.Enabled = !_nextToSource.Checked && !_running;
+            _fmtTxt.Enabled = _fmtMd.Enabled = _fmtSrt.Enabled = _fmtVtt.Enabled = !_running;
+            _progress.Visible = _running;
         }
 
         private void PostUi(MethodInvoker action)

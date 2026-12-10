@@ -37,6 +37,7 @@ namespace Murmur.App.Settings
     internal sealed class HistoryPane : SettingsPane
     {
         private TextBox _search, _preview;
+        private SearchHintPainter _searchHint;
         private ListView _list;
         private Button _copy, _delete, _clear, _addWord;
         private Label _empty;
@@ -52,6 +53,8 @@ namespace Murmur.App.Settings
         {
             _search = new TextBox { Width = Host.Px(320), AccessibleName = "Search transcripts" };
             _search.HandleCreated += delegate { SendMessage(_search.Handle, 0x1501 /* EM_SETCUEBANNER */, new IntPtr(1), "Search transcripts"); };
+            _searchHint = new SearchHintPainter(_search);
+            _search.HandleCreated += delegate { _searchHint.Attach(); };
             _search.TextChanged += delegate { Fill(); };
             Row("Search", _search);
             _list = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Height = Host.Px(200), AccessibleName = "Recent transcripts", HeaderStyle = ColumnHeaderStyle.Nonclickable };
@@ -67,7 +70,7 @@ namespace Murmur.App.Settings
             Add(_list);
             _empty = NoteLabel("");
             Add(_empty);
-            _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = Host.Px(90), BackColor = Theme.Card, AccessibleName = "Selected transcript" };
+            _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.None, Height = Host.Px(90), BackColor = Theme.Card, AccessibleName = "Selected transcript" };
             _preview.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             Add(_preview);
             Note("Spot a misheard word? Select it in the transcript above, then choose Add to vocabulary (or right-click).");
@@ -143,6 +146,7 @@ namespace Murmur.App.Settings
         {
             HistoryEntry entry = Selected();
             _preview.Text = entry == null ? "" : entry.Text.Replace("\r\n", "\n").Replace("\n", "\r\n");
+            _preview.ScrollBars = entry == null ? ScrollBars.None : ScrollBars.Vertical;
             _copy.Enabled = entry != null;
             _delete.Enabled = entry != null;
             _addWord.Enabled = entry != null;
@@ -189,6 +193,59 @@ namespace Murmur.App.Settings
             int end = line.IndexOfAny(new char[] { '\r', '\n' });
             if (end >= 0) line = line.Substring(0, end).TrimEnd() + " …";
             return line.Length > 160 ? line.Substring(0, 159) + "…" : line;
+        }
+
+        // The cue banner colour is fixed by the system (#838383, the faintest text in
+        // the pane), so while the box is empty and unfocused repaint the cue in Muted
+        // over a BackColor fill, on WM_PAINT and on WM_PRINTCLIENT (which TextBox does
+        // not turn into a Paint event) so PrintWindow captures match the screen.
+        private sealed class SearchHintPainter : NativeWindow
+        {
+            private const int WmPaint = 0x000F;
+            private const int WmPrintClient = 0x0318;
+            private readonly TextBox _search;
+
+            internal SearchHintPainter(TextBox search) { _search = search; }
+
+            internal void Attach()
+            {
+                try
+                {
+                    if (_search == null || _search.IsDisposed || !_search.IsHandleCreated) return;
+                    if (Handle == _search.Handle) return;
+                    if (Handle != IntPtr.Zero) ReleaseHandle();
+                    AssignHandle(_search.Handle);
+                }
+                catch (InvalidOperationException) { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (_search == null || _search.IsDisposed) return;
+                try
+                {
+                    if (m.Msg == WmPaint)
+                    {
+                        using (Graphics graphics = Graphics.FromHwnd(_search.Handle)) PaintHint(graphics);
+                    }
+                    else if (m.Msg == WmPrintClient)
+                    {
+                        using (Graphics graphics = Graphics.FromHdc(m.WParam)) PaintHint(graphics);
+                    }
+                }
+                catch (Exception) { }
+            }
+
+            private void PaintHint(Graphics graphics)
+            {
+                if (_search.Text.Length > 0 || _search.Focused) return;
+                using (SolidBrush back = new SolidBrush(_search.BackColor))
+                    graphics.FillRectangle(back, 1, 1, Math.Max(0, _search.Width - 2), Math.Max(0, _search.Height - 2));
+                TextRenderer.DrawText(graphics, "Search transcripts", _search.Font,
+                    new Rectangle(3, 0, Math.Max(0, _search.Width - 6), _search.Height), SettingsForm.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            }
         }
     }
 }

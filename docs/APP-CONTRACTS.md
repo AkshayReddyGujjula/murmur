@@ -860,7 +860,17 @@ with size and delete, .gguf import with progress and cancel, disabled download b
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
 right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
 average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
-from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections.
+from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections. A row caption, inline
+suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
+is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
+problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
+draws the last 29 days in Muted, today in Link blue with a "today" caption under the axis; the Shortcuts preset
+combo carries an inline "preset" suffix and an idle `RecorderBox` shows a muted "— click to record" hint after
+its binding; Text's Remove selected buttons enable only when a real (non-new) row is selected, the tab control
+is tall enough for the Vocabulary button bar to wrap its fifth button onto a second row, and the read-only Test
+output is drawn in Muted on Sidebar so it cannot be mistaken for the editable input; History's preview shows a
+scrollbar only when a transcript is selected, and the empty search cue banner is repainted in Muted (the native
+cue colour cannot be set).
 
 **Vocabulary edits from dialogs.** Add word, Teach a word and History's Add to vocabulary go through
 `SettingsForm.AddVocabulary`: when the Text pane is built it merges into its grid and saves (so its next
@@ -869,8 +879,8 @@ save cannot drop the addition; a row with an error blocks it with a message), el
 
 **Teach a word** (`TeachWord.cs`). The user types the word and records it up to three times. Capture uses
 `MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker); `RecordingStopPolicy` stops at
-3 s, or after 0.7 s below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` shows
-the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
+3 s, or after 0.7 s below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` (Card
+track, centred in its button row; all dialog buttons share one 30 px height) shows the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
 `LocalTranscriber` owned by the dialog (a worker child of the settings process, configured from settings.ini
 exactly like Test local engine, with the user's local style and no vocabulary boost), then zeroed
 (`WordTeacher`). Silent recordings never reach the engine. Nothing is written to disk. The dialog prewarms
@@ -1682,7 +1692,12 @@ decoding is Windows Media Foundation, built into Windows 10/11.
 - **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
   select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
   default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result
-  (opens the `.md`, falling back to `.txt`). With no model/runtime it shows
+  (opens the `.md`, falling back to `.txt`). During a run the format checkboxes disable (the job snapshots
+  the formats at start) and the progress bar is visible; while idle the bar is hidden. **Transcribe** is the
+  white primary button and stays disabled until files are queued and a model and runtime are ready
+  (Browse… stays enabled so files can be queued while a model installs). The output-folder label reads
+  "Saved next to each source file." under its checkbox, "Choose an output folder with the button below."
+  until one is picked, then the chosen path. With no model/runtime it shows
   why and a **Go to Models…** button. The tray menu item "Transcribe a file…" launches
   `Murmur.exe --settings-files`, which opens Settings directly on the Files pane
   (`SettingsProgram.RunPane("Files")`). Pane colours/fonts come only from the shared
