@@ -44,7 +44,7 @@ namespace Murmur.App.Ui
             menu = new ContextMenuStrip();
             menu.Font = menuFont;
             menu.Renderer = new DarkRenderer();
-            menu.BackColor = Theme.Window;
+            menu.BackColor = Theme.Card;
             menu.ForeColor = Theme.Text;
             menu.ShowCheckMargin = true;
             menu.ShowImageMargin = false;
@@ -214,7 +214,7 @@ namespace Murmur.App.Ui
             {
                 item.DropDown.Renderer = menu.Renderer;
                 item.DropDown.Font = menuFont;
-                item.DropDown.BackColor = Theme.Window;
+                item.DropDown.BackColor = Theme.Card;
                 item.DropDown.ForeColor = Theme.Text;
                 item.DropDown.ShowItemToolTips = false;
             }
@@ -246,17 +246,18 @@ namespace Murmur.App.Ui
 
         private sealed class DarkColorTable : ProfessionalColorTable
         {
-            private static readonly Color Black = Theme.Window;
+            // Card matches the in-app context menus (ThemeMenuRenderer): one menu surface.
+            private static readonly Color Surface = Theme.Card;
             private static readonly Color Hover = Theme.Raised;
             private static readonly Color Line = Theme.Line;
 
-            public override Color ToolStripDropDownBackground { get { return Black; } }
-            public override Color ImageMarginGradientBegin { get { return Black; } }
-            public override Color ImageMarginGradientMiddle { get { return Black; } }
-            public override Color ImageMarginGradientEnd { get { return Black; } }
-            public override Color ImageMarginRevealedGradientBegin { get { return Black; } }
-            public override Color ImageMarginRevealedGradientMiddle { get { return Black; } }
-            public override Color ImageMarginRevealedGradientEnd { get { return Black; } }
+            public override Color ToolStripDropDownBackground { get { return Surface; } }
+            public override Color ImageMarginGradientBegin { get { return Surface; } }
+            public override Color ImageMarginGradientMiddle { get { return Surface; } }
+            public override Color ImageMarginGradientEnd { get { return Surface; } }
+            public override Color ImageMarginRevealedGradientBegin { get { return Surface; } }
+            public override Color ImageMarginRevealedGradientMiddle { get { return Surface; } }
+            public override Color ImageMarginRevealedGradientEnd { get { return Surface; } }
             public override Color MenuBorder { get { return Line; } }
             public override Color MenuItemBorder { get { return Hover; } }
             public override Color MenuItemSelected { get { return Hover; } }
@@ -277,7 +278,6 @@ namespace Murmur.App.Ui
         {
             private static readonly Color Hover = Theme.Raised;
             private static readonly Color Line = Theme.Line;
-            private static readonly Color Dim = Theme.Muted;
 
             public DarkRenderer() : base(new DarkColorTable())
             {
@@ -285,7 +285,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
             {
-                using (SolidBrush brush = new SolidBrush(Theme.Window))
+                using (SolidBrush brush = new SolidBrush(Theme.Card))
                 {
                     e.Graphics.FillRectangle(brush, e.AffectedBounds);
                 }
@@ -293,7 +293,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
             {
-                using (SolidBrush brush = new SolidBrush(Theme.Window))
+                using (SolidBrush brush = new SolidBrush(Theme.Card))
                 {
                     e.Graphics.FillRectangle(brush, e.AffectedBounds);
                 }
@@ -314,8 +314,18 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                e.TextColor = e.Item.Enabled && !IsHeader(e.Item) ? Theme.Text : Dim;
-                base.OnRenderItemText(e);
+                // Draw directly with the intended token: the base renderer blends
+                // disabled text toward the background, which left headers at ~3.8:1.
+                // Headers keep Muted (5.9:1 on Card), genuinely disabled items use
+                // DisabledText (4.6:1 on Card), enabled items use Text.
+                Color color = IsHeader(e.Item) ? Theme.Muted
+                    : (e.Item != null && e.Item.Enabled ? Theme.Text : Theme.DisabledText);
+                Rectangle rect = e.TextRectangle;
+                if (rect.Width <= 0 || rect.Height <= 0 || String.IsNullOrEmpty(e.Text)) return;
+                Font font = e.Item != null && e.Item.Font != null ? e.Item.Font : Control.DefaultFont;
+                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoClipping;
+                if (e.Item != null && e.Item.RightToLeft == RightToLeft.Yes) flags |= TextFormatFlags.RightToLeft;
+                TextRenderer.DrawText(e.Graphics, e.Text, font, rect, color, flags);
             }
 
             protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
@@ -376,7 +386,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
             {
-                e.ArrowColor = e.Item.Enabled ? Theme.Text : Dim;
+                e.ArrowColor = e.Item.Enabled ? Theme.Text : Theme.DisabledText;
                 base.OnRenderArrow(e);
             }
 

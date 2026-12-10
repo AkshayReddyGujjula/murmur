@@ -46,9 +46,9 @@ namespace Murmur.App.Meetings
         // reference Theme directly.
         private static readonly Color Surface = Color.FromArgb(0x0B, 0x0B, 0x0D);
         private static readonly Color SecondaryFill = Color.FromArgb(0x16, 0x16, 0x1A);
-        private static readonly Color Line = Color.FromArgb(0x3F, 0x3F, 0x48);
+        private static readonly Color Line = Color.FromArgb(0x5C, 0x5C, 0x68);
         private static readonly Color Hover = Color.FromArgb(0x1F, 0x1F, 0x26);
-        private static readonly Color Dim = Color.FromArgb(0x8B, 0x8B, 0x95);
+        private static readonly Color Dim = Color.FromArgb(0x93, 0x93, 0x9E);
         private static readonly Color TextSoft = Color.FromArgb(0xF4, 0xF4, 0xF5);
 
         private readonly MeetingPromptText _text;

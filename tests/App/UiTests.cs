@@ -815,21 +815,39 @@ namespace Murmur.Tests.App
 
         private static void CheckThemeContrastAndPainting()
         {
-            // Disabled text must stay legible on every surface it can sit on.
+            // Disabled text stays >= 4.5:1 on the surfaces disabled controls sit on
+            // (Window/Sidebar/Card/DisabledSurface/menu Card), and the hierarchy is
+            // Text > Muted (hints) > DisabledText on every surface: disabled text must
+            // never outrank enabled secondary text. On Raised/Selection it keeps the
+            // 3:1+ graphic floor those surfaces allow under that hierarchy.
             Check(Theme.ContrastRatio(Color.Black, Color.White) > 20.9, "contrast ratio sanity (black/white is 21)");
             Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Window) >= 4.5, "disabled text vs Window >= 4.5:1");
             Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Sidebar) >= 4.5, "disabled text vs Sidebar >= 4.5:1");
             Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Card) >= 4.5, "disabled text vs Card >= 4.5:1");
-            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Raised) >= 4.5, "disabled text vs Raised >= 4.5:1");
-            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Selection) >= 4.5, "disabled text vs Selection >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Raised) >= 4.0, "disabled text vs Raised >= 4:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Selection) >= 3.0, "disabled text vs Selection >= 3:1");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Window) < Theme.ContrastRatio(Theme.Muted, Theme.Window), "disabled text dimmer than Muted on Window");
+            Check(Theme.ContrastRatio(Theme.DisabledText, Theme.Card) < Theme.ContrastRatio(Theme.Muted, Theme.Card), "disabled text dimmer than Muted on Card");
+            Check(Theme.ContrastRatio(Theme.Muted, Theme.Selection) >= 4.5, "Muted vs Selection >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.Muted, Theme.Window) >= 6.0, "Muted vs Window >= 6:1 (guidance above disabled text)");
             // Checked blue reads against the window; the white tick reads against the blue.
             Check(Theme.ContrastRatio(Theme.CheckBlue, Theme.Window) >= 3.0, "checked blue vs Window >= 3:1");
             Check(Theme.ContrastRatio(Theme.CheckBlue, Theme.Card) >= 3.0, "checked blue vs Card >= 3:1");
             Check(Theme.ContrastRatio(Color.White, Theme.CheckBlue) >= 3.0, "white tick vs checked blue >= 3:1");
+            // Disabled checked: dimmer blue than enabled, but the fill still clears
+            // 3:1 against its surfaces and the (white) tick clears 4.5:1 on the fill.
+            Check(Theme.ContrastRatio(Theme.CheckBlueDisabled, Theme.Window) >= 3.0, "disabled checked fill vs Window >= 3:1");
+            Check(Theme.ContrastRatio(Theme.CheckBlueDisabled, Theme.Card) >= 3.0, "disabled checked fill vs Card >= 3:1");
+            Check(Theme.ContrastRatio(Color.White, Theme.CheckBlueDisabled) >= 4.5, "white tick vs disabled checked fill >= 4.5:1");
+            Check(Theme.ContrastRatio(Theme.CheckBlueDisabled, Theme.CheckBlue) >= 1.4, "disabled checked fill clearly dimmer than enabled blue");
             Check(Theme.ContrastRatio(Theme.CheckBorder, Theme.Window) >= 4.5, "unchecked outline vs Window >= 4.5:1");
             Check(Theme.ContrastRatio(Theme.CheckBorderDisabled, Theme.Window) >= 3.0, "disabled unchecked outline vs Window >= 3:1");
-            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Window) >= 3.0, "disabled border vs Window >= 3:1");
-            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Sidebar) >= 3.0, "disabled border vs Sidebar >= 3:1");
+            // Enabled borders are the strong edge (~3:1); disabled borders are visibly
+            // weaker but still perceptible, never stronger than enabled.
+            Check(Theme.ContrastRatio(Theme.LineStrong, Theme.Window) >= 2.9, "enabled border (LineStrong) vs Window >= 2.9:1");
+            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Window) >= 1.8, "disabled border vs Window >= 1.8:1");
+            Check(Theme.ContrastRatio(Theme.DisabledBorder, Theme.Window) < Theme.ContrastRatio(Theme.LineStrong, Theme.Window), "disabled border weaker than enabled border");
+            Check(Theme.ContrastRatio(Theme.LineStrong, Theme.Card) > Theme.ContrastRatio(Theme.DisabledBorder, Theme.Card), "enabled border stronger than disabled border on Card");
             Check(Theme.ContrastRatio(Theme.Text, Theme.Window) >= 7.0, "caption text vs Window >= 7:1");
             // Windows 11 DWM caption attributes: 34 text, 35 caption, 36 border.
             Check(Theme.DwmTextColorAttribute == 34, "DWM text colour attribute is 34");
@@ -855,6 +873,7 @@ namespace Murmur.Tests.App
                 Theme.StyleTree(panel);
                 Check(Theme.IsPaintWired(button), "button gets the owner-draw painter");
                 Check(button.FlatStyle == FlatStyle.Flat, "stock button restyled flat");
+                Check(button.FlatAppearance.BorderColor == Theme.LineStrong, "stock button gets the strong enabled border");
                 Check(Theme.IsPaintWired(check), "checkbox gets the owner-draw painter");
                 Check(check.Appearance == Appearance.Normal, "checkbox appearance unchanged (Normal)");
                 Check(check.AutoSize, "checkbox AutoSize preserved");

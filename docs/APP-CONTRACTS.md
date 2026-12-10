@@ -661,9 +661,10 @@ public sealed class TrayIcon : IDisposable {
     public TrayIcon(Func<List<TrayItem>> buildMenu);  // menu rebuilt on every open
     public void SetState(bool recording, string tooltip);
     public void Notify(string title, string text);    // silent balloon (NIIF_NOSOUND)
-    // Left and right click both open the menu (dark renderer from Theme: Window bg,
-    // Raised hover, Text/Muted lettering, Line separators, 10.75pt Segoe UI).
-    // Headers render dimmed and non-clickable.
+    // Left and right click both open the menu (dark renderer from Theme: Card bg —
+    // the same surface as the in-app context menus — Raised hover, Text/Muted
+    // lettering drawn unblended so headers stay >= 4.5:1, Line separators,
+    // 10.75pt Segoe UI). Headers render dimmed (Muted) and non-clickable.
 }
 ```
 
@@ -671,12 +672,17 @@ public sealed class TrayIcon : IDisposable {
 
 Every Murmur window is very dark; there is no light theme and no `SystemColors`
 fallback. Palette: Window `#0B0B0D`, Sidebar `#111114`, Card `#16161A` (inputs,
-secondary buttons), Raised `#1F1F26` (hover), Line `#26262B`, Text `#F4F4F5`,
-Muted `#8B8B95`, Link `#84B8FF`, Error `#FF6A5E`, Saved `#4ADE80`, Warning
-`#FFB224`, Recording `#FF453A`. Checkable controls use CheckBlue `#2B88D8` (white tick,
-5.26:1 against Window) with a `#A1A1AA` unchecked outline; DisabledText `#A1A1AA` and
-DisabledBorder `#63636E` keep disabled controls legible (>= 4.5:1 / >= 3:1 — see Theme).
-Text pairings on Window/Card meet WCAG AA.
+secondary buttons), Raised `#1F1F26` (hover), Line `#26262B`, LineStrong `#5C5C68`,
+Text `#F4F4F5`, Muted `#93939E`, Link `#84B8FF`, Error `#FF6A5E`, Saved `#4ADE80`,
+Warning `#FFB224`, Recording `#FF453A`. Checkable controls use CheckBlue `#2B88D8`
+(white tick, 5.26:1 against Window) with a `#A1A1AA` unchecked outline; the disabled
+checked fill is the dimmer CheckBlueDisabled `#246A9F` with the same white tick
+(5.8:1 on the fill). One hierarchy on every channel: enabled borders are LineStrong
+(~3:1 on Window), disabled borders the weaker DisabledBorder `#3F3F48`; enabled text
+is Text, secondary/hint text is Muted, and DisabledText `#80808B` (>= 4.5:1 on
+Window/Sidebar/Card) sits below Muted on every surface, so a disabled control is
+never more prominent than an enabled one. Text pairings on Window/Card meet WCAG AA;
+Muted also meets AA on Selection.
 The accent is soft white: primary fills are Text with near-black lettering.
 `SettingsForm`'s Ink/Muted/Surface/Line/Link/... members point here, and the
 setup wizard and every pane read them, so one retoken restyles all windows.
@@ -703,11 +709,18 @@ public static class Theme {
 Body text is the system message font **one point larger** (9 pt -> 10 pt typical),
 scaled by the window DPI ratio; headings/sections scale proportionally (`HeadingScale`,
 `SectionScale` in SettingsForm). Layouts are AutoSize/scroll-based, so nothing clips
-at 100% or 150% DPI. Stock buttons are restyled flat-dark (the wizard's already-flat
-primary/secondary pair keeps its colours); scrollable controls get
+at 100% or 150% DPI. Stock buttons are restyled flat-dark with the LineStrong enabled
+border; the wizard's already-flat pair keeps its (token-identical) colours — Ink fill
+for the one footer primary, Card fill + LineStrong edge for every in-page secondary —
+and Theme's button painter still owns its disabled/focus painting. Scrollable controls get
 `SetWindowTheme(hwnd, "DarkMode_Explorer", null)` once they have a handle, and stock
-`ProgressBar`s are repainted smooth in theme colours (Raised track, Text fill) because
-the native chunky fill and light track ignore control colours. CheckBoxes, RadioButtons
+`ProgressBar`s are repainted smooth in theme colours (Raised track, CheckBlue fill,
+LineStrong border) because the native chunky fill and light track ignore control colours.
+Inputs share one border system: enabled TextBox/RichTextBox/NumericUpDown/ComboBox/
+ListView/ListBox/DataGridView borders are painted over the native frame in LineStrong
+(DisabledBorder while disabled; borderless controls keep their caller's framing instead),
+combo dropdown faces and EDIT/pane scrollbars are owner-painted in theme colours, and
+focus rings are solid LineStrong rectangles rather than the dotted native rectangle. CheckBoxes, RadioButtons
 and Buttons are owner-drawn by Theme (blue checked fill with white tick, light unchecked
 outline, blue radio ring/dot; disabled states in DisabledText/DisabledBorder) because
 FlatStyle cannot paint a blue check and WinForms paints disabled text in a system grey
