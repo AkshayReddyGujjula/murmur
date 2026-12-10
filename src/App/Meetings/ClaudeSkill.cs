@@ -40,7 +40,8 @@ namespace Murmur.App.Meetings
             sb.AppendLine("---");
             sb.AppendLine("name: " + SkillName);
             sb.AppendLine("description: " + Description);
-            sb.AppendLine("allowed-tools: Read Grep Glob");
+            string readRule = ScopedReadRule(root);
+            if (readRule != null) sb.AppendLine("allowed-tools: \"" + readRule + "\"");
             sb.AppendLine("---");
             sb.AppendLine(MarkerLine);
             sb.AppendLine();
@@ -146,6 +147,26 @@ namespace Murmur.App.Meetings
             if (!HasMarker(skillPath)) return false;
             Write(skillPath, meetingsRoot);
             return true;
+        }
+
+        // The skill pre-approves Read only under the meetings root, in Claude Code's Windows rule form
+        // (D:\Meetings -> Read(//d/Meetings/**)). Grep and Glob cannot be path-scoped, so they are not
+        // pre-approved (Claude asks). A root whose rule could be misparsed (spaces, gitignore specials,
+        // UNC, a bare drive) gets no allowed-tools at all rather than a wider or broken grant.
+        internal static string ScopedReadRule(string root)
+        {
+            if (root == null || root.Length < 4 || root[1] != ':' || root[2] != '\\') return null;
+            char drive = Char.ToLowerInvariant(root[0]);
+            if (drive < 'a' || drive > 'z') return null;
+            StringBuilder path = new StringBuilder("//").Append(drive);
+            foreach (string part in root.Substring(3).Split('\\'))
+            {
+                if (part.Length == 0 || part == "." || part == "..") return null;
+                foreach (char c in part)
+                    if (!(c < 128 && (Char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.'))) return null;
+                path.Append('/').Append(part);
+            }
+            return "Read(" + path + "/**)";
         }
 
         private static string NormalizeMeetingsRoot(string meetingsRoot)

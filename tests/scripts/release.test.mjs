@@ -7,7 +7,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRecordName, loadReleaseKey, sha256, verifyRelease } from '../../scripts/release-lib.mjs';
+import { buildRecordName, buildStateChange, loadReleaseKey, sha256, verifyRelease } from '../../scripts/release-lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const work = mkdtempSync(join(tmpdir(), 'murmur-release-test-'));
@@ -135,6 +135,18 @@ try {
   cpSync(ok, resigned, { recursive: true });
   writeFileSync(join(resigned, 'Murmur-update.json.sig'), sign('sha256', Buffer.from('other'), privateKey).toString('base64'));
   throws(() => verifyIn(resigned), /does not verify/, 'bad signature refused');
+
+  // ---- package.mjs / publish-release.mjs source-state guards (regressions) ----
+  const clean = { commit: 'a'.repeat(40), status: '' };
+  check(buildStateChange(clean, { ...clean }) === null, 'unchanged source state packages');
+  check(/HEAD moved/.test(buildStateChange(clean, { commit: 'b'.repeat(40), status: '' })), 'a commit during the build is refused');
+  check(/working tree changed/.test(buildStateChange(clean, { commit: clean.commit, status: ' M src/App/Program.cs\n' })), 'an edit during the build is refused');
+  check(/working tree changed/.test(buildStateChange(clean, { commit: clean.commit, status: null })), 'unreadable status after the build is refused');
+  const packageSource = readFileSync(join(root, 'scripts', 'package.mjs'), 'utf8');
+  check(packageSource.indexOf("'build.mjs'), 'build'") < packageSource.indexOf('buildStateChange(before, sourceState())'), 'package.mjs re-checks the source state after building');
+  const publishSource = readFileSync(join(root, 'scripts', 'publish-release.mjs'), 'utf8');
+  const fetchAt = publishSource.indexOf("['fetch', '--quiet', '--no-tags', 'origin']");
+  check(fetchAt > 0 && fetchAt < publishSource.indexOf("['branch', '-r', '--contains', head]"), 'publish-release fetches origin before the HEAD-is-pushed check');
 
   console.log(`PASS: release-key ACL/link/passphrase and publish-release consistency checks (${checks} checks).`);
 } catch (error) {

@@ -47,6 +47,7 @@ namespace Murmur.App.Update
         public const string NextName = "Murmur.next.exe";
         public const string PreviousName = "Murmur.previous.exe";
         public const int ExitTimeoutMs = 60000;
+        public const int ExtraExitTimeoutMs = 60000;   // one more wait before giving up
         private readonly RSAParameters? _key;
         private readonly Action<string> _log;
         private readonly Func<int, int, bool> _waitForExit;   // (pid, timeoutMs) -> exited
@@ -76,8 +77,16 @@ namespace Murmur.App.Update
             _log("Update: waiting for the previous Murmur to exit.");
             if (!_waitForExit(oldPid, ExitTimeoutMs))
             {
-                _log("Update failed: the previous Murmur did not exit. Nothing was changed.");
-                return false; // it is still running; leave it alone
+                _log("Update: the previous Murmur has not exited after 60 s; waiting up to 60 s more.");
+                if (!_waitForExit(oldPid, ExtraExitTimeoutMs))
+                {
+                    // Nothing was replaced. Start the installed copy in the background so Murmur doesn't
+                    // just disappear; if the old tray is somehow still alive, the new one sees its
+                    // single-instance mutex and exits quietly.
+                    _log("Update failed: the previous Murmur did not exit. Nothing was changed; restarting Murmur.");
+                    TryLaunch(installedExe);
+                    return false;
+                }
             }
             if (refused != null)
             {

@@ -45,7 +45,9 @@ namespace Murmur.App
             downloader.Download(EmbeddedModelCatalog.CreateDiarization(), EmbeddedModelCatalog.Create().Version, cancellation);
         }
 
-        internal static void Configure(MeetingOptions options, AppSettings settings, LocalTranscriber local)
+        // The labelling pass runs on the shared dictation worker (never a second loaded model); the tray
+        // blocks new takes while such a meeting is Finishing, and LocalTranscriber.Cancel() spares it.
+        internal static void Configure(MeetingOptions options, AppSettings settings, LocalTranscriber local, Action<string> log)
         {
             if (!settings.MeetingSpeakerLabels) return;
             string model = InstalledPath(ModelsRoot(settings, AppDataLocation.Root));
@@ -56,7 +58,7 @@ namespace Murmur.App
                 DiarizationRewrite.Apply(folder, manifest, echoDedup, false, delegate(string systemWav)
                 {
                     return Turns(local.Diarize(model, systemWav));
-                });
+                }, log);
             };
         }
 
@@ -81,7 +83,7 @@ namespace Murmur.App
             {
                 using (var client = new AsrClient(options))
                     return Turns(client.Diarize(model, systemWav, MemoryGate.DefaultMaxSystemPercent));
-            });
+            }, delegate(string line) { new AppLog(Path.Combine(dataDirectory, "murmur.log")).Info(line); });
         }
 
         private static IEnumerable<SpeakerTurn> Turns(DiarizeResult result)

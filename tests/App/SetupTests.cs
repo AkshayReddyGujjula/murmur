@@ -21,8 +21,10 @@ namespace Murmur.Tests.App
         }
 
         [STAThread]
-        public static int Main()
+        public static int Main(string[] args)
         {
+            // Stands in for another Murmur.exe process showing a top-level window (see CheckIpcPeers).
+            if (args.Length == 2 && args[0] == "--peer-window") return PeerWindow(args[1]);
             try
             {
                 CheckArguments();
@@ -33,6 +35,8 @@ namespace Murmur.Tests.App
                 CheckSettingsRoundTrip();
                 CheckChoices();
                 CheckMessages();
+                CheckSetupRoutes();
+                CheckIpcPeers();
                 CheckClaudeAuth();
                 CheckSpeechDetector();
                 CheckKeyTranslate();
@@ -275,6 +279,114 @@ namespace Murmur.Tests.App
                 SendTo(window, SettingsIpc.SettingsChanged, IntPtr.Zero, IntPtr.Zero);
                 Check(changed, "settings changed still reaches the tray");
             }
+        }
+
+        // Regression: install / sign-in need Claude allowed, and an account request never cancels a take.
+        private static void CheckSetupRoutes()
+        {
+            Check(SetupIpc.Route(0, true, true, false, false) == SetupRoute.Ignore, "unknown action ignored");
+            Check(SetupIpc.Route(SetupIpc.CheckClaude, false, false, true, true) == SetupRoute.Check, "status check always answered");
+            Check(SetupIpc.Route(SetupIpc.InstallClaude, false, false, false, false) == SetupRoute.NotAllowed, "no install in Local only");
+            Check(SetupIpc.Route(SetupIpc.SignIn, false, true, false, false) == SetupRoute.NotAllowed, "no sign-in in Local only");
+            Check(SetupIpc.Route(SetupIpc.FirstTimeSetup, false, true, false, false) == SetupRoute.NotAllowed, "no first-time setup in Local only");
+            Check(SetupIpc.Route(SetupIpc.InstallClaude, true, false, true, false) == SetupRoute.Install, "install allowed");
+            Check(SetupIpc.Route(SetupIpc.SignIn, true, false, false, false) == SetupRoute.NotInstalled, "sign-in without claude.exe");
+            Check(SetupIpc.Route(SetupIpc.SignIn, true, true, true, false) == SetupRoute.Busy, "sign-in during a take is Busy, not a cancelled take");
+            Check(SetupIpc.Route(SetupIpc.FirstTimeSetup, true, true, false, true) == SetupRoute.Busy, "account window already open is Busy");
+            Check(SetupIpc.Route(SetupIpc.SignIn, true, true, false, false) == SetupRoute.Account, "sign-in proceeds when idle");
+        }
+
+        // Regression: SetupRequest / SuspendShortcuts trusted any process named like Murmur, including
+        // the tray's own message window. Peers must be another process with the same image path.
+        private static void CheckIpcPeers()
+        {
+            string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            int selfPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            Check(!IpcPeer.IsSibling(selfPid, selfPid, self, self), "own process is not a peer");
+            Check(IpcPeer.IsSibling(selfPid + 1, selfPid, self.ToUpperInvariant(), self), "same image path (any case) is a peer");
+            Check(!IpcPeer.IsSibling(selfPid + 1, selfPid, Path.Combine(Path.GetTempPath(), "Murmur.exe"), self), "same name, other path is not a peer");
+            Check(!IpcPeer.IsSibling(selfPid + 1, selfPid, null, self), "unreadable image is not a peer");
+            Check(!IpcPeer.IsSiblingProcess(selfPid), "IsSiblingProcess rejects the tray itself");
+            Check(IpcPeer.ImagePath(selfPid) != null && String.Equals(IpcPeer.ImagePath(selfPid), self, StringComparison.OrdinalIgnoreCase), "image path query");
+
+            using (TrayMessageWindow tray = new TrayMessageWindow())
+                Check(!IpcPeer.IsSetupWindow(tray.Handle), "the tray's own message window is rejected");
+            Check(!IpcPeer.IsSetupWindow(IntPtr.Zero) && !IpcPeer.IsSetupWindow(new IntPtr(0x12345)), "missing windows rejected");
+
+            using (System.Diagnostics.Process good = StartPeer(SetupProgram.WindowTitle))
+            using (System.Diagnostics.Process wrong = StartPeer("Not Murmur Setup"))
+            {
+                try
+                {
+                    Check(IpcPeer.IsSiblingProcess(good.Id), "a second process of the same exe is a peer");
+                    Check(IpcPeer.IsSetupWindow(PeerHandle(good)), "the setup window of a same-image process is accepted");
+                    Check(!IpcPeer.IsSetupWindow(PeerHandle(wrong)), "a same-image window with another title is rejected");
+                }
+                finally
+                {
+                    foreach (System.Diagnostics.Process peer in new[] { good, wrong })
+                        try { if (!peer.HasExited) { peer.Kill(); peer.WaitForExit(5000); } } catch (Exception) { }
+                }
+            }
+        }
+
+        private static System.Diagnostics.Process StartPeer(string title)
+        {
+            string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            var info = new System.Diagnostics.ProcessStartInfo(self, "--peer-window \"" + title + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            return System.Diagnostics.Process.Start(info);
+        }
+
+        private static IntPtr PeerHandle(System.Diagnostics.Process peer)
+        {
+            System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < 15000)
+            {
+                IntPtr found = IntPtr.Zero;
+                EnumWindows(delegate(IntPtr window, IntPtr unused)
+                {
+                    uint pid;
+                    GetWindowThreadProcessId(window, out pid);
+                    if (pid == (uint)peer.Id && IsWindowVisible(window)) { found = window; return false; }
+                    return true;
+                }, IntPtr.Zero);
+                if (found != IntPtr.Zero) return found;
+                System.Threading.Thread.Sleep(50);
+            }
+            throw new Exception("peer window did not appear");
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+
+        private sealed class QuietForm : System.Windows.Forms.Form
+        {
+            protected override bool ShowWithoutActivation { get { return true; } }
+        }
+
+        // A minimized, never-activated top-level window that exits by itself after 30 s.
+        private static int PeerWindow(string title)
+        {
+            using (QuietForm form = new QuietForm())
+            {
+                form.Text = title;
+                form.ShowInTaskbar = false;
+                form.WindowState = System.Windows.Forms.FormWindowState.Minimized;
+                form.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                form.Location = new System.Drawing.Point(-32000, -32000);
+                var timer = new System.Windows.Forms.Timer { Interval = 30000 };
+                timer.Tick += delegate { form.Close(); };
+                timer.Start();
+                System.Windows.Forms.Application.Run(form);
+            }
+            return 0;
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]

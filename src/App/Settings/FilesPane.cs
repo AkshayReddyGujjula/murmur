@@ -360,7 +360,6 @@ namespace Murmur.App.Settings
                 options.SourcePath = path;
                 options.OutputDirectory = outputFolder;
                 options.Formats = formats;
-                options.ScratchDirectory = FileTranscriptionEngine.ResolveScratchDirectory();
                 options.Vocabulary = vocabulary;
                 options.PostProcessText = delegate(string text) { return pipeline.Apply(text); };
                 string capturedPath = path;

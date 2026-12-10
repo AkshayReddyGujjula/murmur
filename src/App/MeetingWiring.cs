@@ -91,4 +91,16 @@ namespace Murmur.App
             return new TextPipeline(CreateSafeRules(source));
         }
     }
+
+    // The post-meeting speaker-labelling pass shares the dictation worker (one model in RAM at a time)
+    // and holds it for minutes, so dictation waits until that meeting has finished saving.
+    internal static class MeetingDictationGate
+    {
+        internal const string FinishingMessage = "Finishing the meeting\u2026";
+
+        internal static bool BlocksDictation(bool meetingFinishing, bool meetingLabelsSpeakers, bool takeActive)
+        {
+            return meetingFinishing && meetingLabelsSpeakers && !takeActive;
+        }
+    }
 }

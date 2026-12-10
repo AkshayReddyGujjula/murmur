@@ -112,7 +112,7 @@ namespace Murmur.App.Files
         public string SourcePath;
         public string OutputDirectory;                 // null = next to the source file
         public FileOutputFormats Formats = FileOutputFormats.Default;
-        public string ScratchDirectory;                // null = FileTranscriptionEngine.ResolveScratchDirectory()
+        public string ScratchDirectory;                // null = FileTranscriptionEngine.ResolveScratchDirectory(output folder)
         public Func<string, string> PostProcessText;   // the faithful meeting pipeline, supplied by the caller
         public string[] Vocabulary;
     }
@@ -205,12 +205,14 @@ namespace Murmur.App.Files
                 }
 
                 string scratchDirectory = String.IsNullOrEmpty(options.ScratchDirectory)
-                    ? FileTranscriptionEngine.ResolveScratchDirectory()
+                    ? FileTranscriptionEngine.ResolveScratchDirectory(outputDirectory)
                     : options.ScratchDirectory;
+                FileTranscriptionEngine.SweepStaleScratch(scratchDirectory);
+                FileTranscriptionEngine.SweepStaleScratch(FileTranscriptionEngine.LegacyScratchDirectory());
                 string scratchWav = null;
                 try
                 {
-                    Directory.CreateDirectory(scratchDirectory);
+                    FileTranscriptionEngine.CreateScratchDirectory(scratchDirectory);
                     scratchWav = Path.Combine(scratchDirectory, "murmur-file-" + Guid.NewGuid().ToString("N") + ".wav");
 
                     DecodedAudioInfo probeInfo = MediaFoundationDecoder.Probe(source);
@@ -340,6 +342,7 @@ namespace Murmur.App.Files
                     {
                         try { if (File.Exists(scratchWav)) File.Delete(scratchWav); } catch (Exception) { }
                     }
+                    FileTranscriptionEngine.RemoveScratchDirectoryIfEmpty(scratchDirectory);
                 }
             }
             finally
@@ -683,11 +686,83 @@ namespace Murmur.App.Files
             return terms.ToArray();
         }
 
-        public static string ResolveScratchDirectory()
+        internal const string ScratchFolderName = ".murmur-tmp";
+        internal const string ScratchFilePrefix = "murmur-file-";
+        internal static readonly TimeSpan StaleScratchAge = TimeSpan.FromHours(1);
+
+        // The decoded scratch WAV lives in a hidden ".murmur-tmp" folder next to the transcript (the
+        // output drive, not %TEMP% on C:), removed when the run ends. MURMUR_FILES_SCRATCH overrides.
+        public static string ResolveScratchDirectory(string outputDirectory)
         {
             string configured = Environment.GetEnvironmentVariable("MURMUR_FILES_SCRATCH");
             if (!String.IsNullOrWhiteSpace(configured)) return configured.Trim();
+            return Path.Combine(outputDirectory, ScratchFolderName);
+        }
+
+        // Where older builds put scratch WAVs; still swept for leftovers after a crash or kill.
+        public static string LegacyScratchDirectory()
+        {
             return Path.Combine(Path.GetTempPath(), "murmur-files");
+        }
+
+        internal static void CreateScratchDirectory(string directory)
+        {
+            DirectoryInfo info = Directory.CreateDirectory(directory);
+            if (String.Equals(info.Name, ScratchFolderName, StringComparison.OrdinalIgnoreCase)
+                && (info.Attributes & FileAttributes.Hidden) == 0)
+            {
+                try { info.Attributes |= FileAttributes.Hidden; } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        // Deletes murmur-file-*.wav older than an hour (a crashed or killed run's leftovers; a live run
+        // rewrites its file continuously). Never follows a linked folder. Best effort; never throws.
+        public static int SweepStaleScratch(string directory)
+        {
+            int deleted = 0;
+            try
+            {
+                if (String.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return 0;
+                if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return 0;
+                DateTime cutoff = DateTime.UtcNow - StaleScratchAge;
+                foreach (string file in Directory.GetFiles(directory, ScratchFilePrefix + "*.wav"))
+                {
+                    try
+                    {
+                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                        if (File.GetLastWriteTimeUtc(file) >= cutoff) continue;
+                        File.Delete(file);
+                        deleted++;
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                RemoveScratchDirectoryIfEmpty(directory);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
+            return deleted;
+        }
+
+        // Removes Murmur's own scratch folder (".murmur-tmp" or the legacy "murmur-files") once empty.
+        internal static void RemoveScratchDirectoryIfEmpty(string directory)
+        {
+            try
+            {
+                if (String.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return;
+                string name = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!String.Equals(name, ScratchFolderName, StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(name, "murmur-files", StringComparison.OrdinalIgnoreCase)) return;
+                using (IEnumerator<string> entries = Directory.EnumerateFileSystemEntries(directory).GetEnumerator())
+                    if (entries.MoveNext()) return;
+                Directory.Delete(directory, false);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
         }
     }
 }

@@ -354,6 +354,7 @@ namespace Murmur.App
         private string _rescueReason;
         private string _resultNote;     // appended to "Copied"/"Pasted" for a rescued take
         private MeetingSession _meeting;
+        private bool _meetingLabelsSpeakers;            // this meeting runs a speaker-labelling pass while Finishing
         private System.Windows.Forms.Timer _meetingUiTimer;
         private string _meetingWarning;
         private DateTime _meetingWarningUntilUtc;
@@ -491,6 +492,7 @@ namespace Murmur.App
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             ScheduleIdleCheck();
             StartMeetingMaintenance();
+            ThreadPool.QueueUserWorkItem(delegate { Murmur.App.Files.FileTranscriptionEngine.SweepStaleScratch(Murmur.App.Files.FileTranscriptionEngine.LegacyScratchDirectory()); });
             ApplyMeetingDetection();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
@@ -805,9 +807,9 @@ namespace Murmur.App
             Process owner = null;
             try
             {
+                // Only another process running this same Murmur.exe (never the tray itself).
+                if (!IpcPeer.IsSiblingProcess(processId)) return;
                 owner = Process.GetProcessById(processId);
-                using (Process self = Process.GetCurrentProcess())
-                    if (!String.Equals(owner.ProcessName, self.ProcessName, StringComparison.OrdinalIgnoreCase)) { owner.Dispose(); return; }
             }
             catch (Exception)
             {
@@ -932,6 +934,11 @@ namespace Murmur.App
             if (IsMeetingRecording)
             {
                 if (_tray != null) _tray.Notify("Dictation paused during meeting", "Stop the meeting recording (" + _settings.MeetingShortcut.Label + ") before dictating.");
+                return;
+            }
+            if (MeetingDictationGate.BlocksDictation(IsMeetingFinishing, _meetingLabelsSpeakers, _takeId != 0))
+            {
+                _overlay.ShowMode(OverlayMode.Error, MeetingDictationGate.FinishingMessage);
                 return;
             }
             _lastActivityUtc = DateTime.UtcNow;
@@ -2015,7 +2022,7 @@ namespace Murmur.App
             options.VocabularyProvider = delegate { return vocab; };
             if (!ConfigureMeetingCapture(options)) return;
 
-            MeetingDiarization.Configure(options, _settings, local);
+            MeetingDiarization.Configure(options, _settings, local, delegate(string line) { _log.Info(line); });
             MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null, options.LabelSpeakers != null));
             session.Diagnostic += delegate(string line) { _log.Info(line); };
             session.LevelsUpdated += delegate(float you, float them) { if (!_overlayFailed) _overlay.PushMeetingLevels(you, them); };
@@ -2059,6 +2066,7 @@ namespace Murmur.App
             try
             {
                 _meeting = session;
+                _meetingLabelsSpeakers = options.LabelSpeakers != null;
                 _meetingWarning = null;
                 _lastMeetingCaption = "00:00";
                 _lastMeetingTooltip = "Murmur - Recording meeting (00:00)";

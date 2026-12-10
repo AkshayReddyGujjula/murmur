@@ -6,6 +6,15 @@ import { join } from 'node:path';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+// package.mjs records HEAD and `git status --porcelain` before and after the build: a commit, checkout
+// or edit during the build would make the recorded commit/clean state describe different sources.
+export function buildStateChange(before, after) {
+  if (before.commit !== after.commit)
+    return `HEAD moved during the build (${String(before.commit).slice(0, 12)} -> ${String(after.commit).slice(0, 12)}).`;
+  if (before.status !== after.status) return 'the working tree changed during the build.';
+  return null;
+}
+
 // The release private key: unencrypted PKCS#8 by default, or passphrase-encrypted when
 // release-key.mjs ran with MURMUR_RELEASE_KEY_PASSPHRASE (then the same variable must be set here).
 export function loadReleaseKey(path, passphrase = process.env.MURMUR_RELEASE_KEY_PASSPHRASE) {

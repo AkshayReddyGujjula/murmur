@@ -775,7 +775,16 @@ namespace Murmur.Tests.App
             Check(content.Contains("\nname: murmur-meetings\n"), "skill name in frontmatter");
             Check(content.Contains("\ndescription: "), "skill description in frontmatter");
             Check(ClaudeSkill.Description.Length > 80 && ClaudeSkill.Description.Length <= 1536, "skill description is present and within the listing cap");
-            Check(content.Contains("\nallowed-tools: Read Grep Glob\n"), "skill allowed-tools are bare read-only tools");
+            Check(content.Contains("\nallowed-tools: \"Read(//d/meetings/**)\"\n"), "skill pre-approves Read only under the meetings root");
+            Check(!content.Contains("Grep Glob") && !content.Contains("allowed-tools: Read\n"), "no unscoped tool grants");
+            Check(ClaudeSkill.ScopedReadRule(@"C:\Users\Alex\Documents\Murmur-Meetings_2.0") == "Read(//c/Users/Alex/Documents/Murmur-Meetings_2.0/**)",
+                "drive letter lowercased, separators converted, case of folders kept");
+            foreach (string unsafeRoot in new[] { @"D:\My Meetings", @"D:\", @"\\server\share\meetings", @"D:\a*b", @"D:\Finance (2024)",
+                @"D:\x\..\y", "D:\\caf\u00e9", @"D:\a#b", @"D:\a!b", @"D:\a[1]" })
+            {
+                Check(ClaudeSkill.ScopedReadRule(unsafeRoot) == null, "no rule for an unreliable path shape: " + unsafeRoot);
+                Check(!ClaudeSkill.BuildContent(unsafeRoot).Contains("allowed-tools"), "no allowed-tools for " + unsafeRoot);
+            }
             Check(content.Contains(ClaudeSkill.MarkerLine), "skill carries Murmur's marker line");
             Check(content.IndexOf("---\n" + ClaudeSkill.MarkerLine, StringComparison.Ordinal) > 0, "marker follows the closing frontmatter marker");
             Check(content.Contains("- Meetings root: D:\\meetings"), "meetings root written plainly");
@@ -1032,6 +1041,32 @@ namespace Murmur.Tests.App
                 List<TranscriptSegment> tornSegs = MeetingTranscriptStore.ReadSegments(torn);
                 Check(tornSegs.Count == 2 && tornSegs[0].Text == "first recovered" && tornSegs[1].Text == "second recovered",
                     "segments after a torn line are kept (" + tornSegs.Count + ")");
+
+                // 6) Regression: strict reads (speaker labelling) tolerate exactly one torn LAST line, and log it.
+                string tornTail = Path.Combine(dir, "torn-tail.jsonl");
+                MeetingTranscriptStore.AppendSegment(tornTail, new TranscriptSegment("Them", 0, 1000, "kept one"));
+                MeetingTranscriptStore.AppendSegment(tornTail, new TranscriptSegment("Them", 1000, 2000, "kept two"));
+                using (FileStream append = new FileStream(tornTail, FileMode.Append))
+                {
+                    byte[] cut = new byte[] { (byte)'{', (byte)'"', (byte)'t', (byte)'e', (byte)'x', (byte)'t', (byte)'"', (byte)':', (byte)'"', 0xE2, 0x82 };
+                    append.Write(cut, 0, cut.Length); // torn mid-row AND mid UTF-8 sequence
+                }
+                var tornLog = new List<string>();
+                List<TranscriptSegment> strictSegs = MeetingTranscriptStore.ReadSegments(tornTail, true, tornLog.Add);
+                Check(strictSegs.Count == 2 && strictSegs[1].Text == "kept two" && tornLog.Count == 1 && tornLog[0].Contains("row 3"),
+                    "strict read skips and logs one torn last line (" + strictSegs.Count + ", " + tornLog.Count + ")");
+                string tornMiddle = Path.Combine(dir, "torn-middle.jsonl");
+                File.WriteAllText(tornMiddle, "{\"track\":\"Th\n" + MeetingTranscriptStore.FormatLine(new TranscriptSegment("Them", 0, 1000, "after")) + "\n");
+                bool middleRejected = false;
+                try { MeetingTranscriptStore.ReadSegments(tornMiddle, true, null); }
+                catch (InvalidDataException) { middleRejected = true; }
+                Check(middleRejected, "strict read still rejects an invalid row that is not the last line");
+                string twoBad = Path.Combine(dir, "torn-two.jsonl");
+                File.WriteAllText(twoBad, MeetingTranscriptStore.FormatLine(new TranscriptSegment("Them", 0, 1000, "ok")) + "\nnot json\n{\"tra");
+                bool twoRejected = false;
+                try { MeetingTranscriptStore.ReadSegments(twoBad, true, null); }
+                catch (InvalidDataException) { twoRejected = true; }
+                Check(twoRejected, "strict read rejects two invalid trailing lines");
             }
             finally { DeleteDirSafe(dir); }
         }

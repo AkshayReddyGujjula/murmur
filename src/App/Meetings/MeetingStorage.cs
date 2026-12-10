@@ -685,21 +685,71 @@ namespace Murmur.App.Meetings
 
         internal static List<TranscriptSegment> ReadSegments(string jsonlPath, bool strict)
         {
+            return ReadSegments(jsonlPath, strict, null);
+        }
+
+        // Strict mode rejects any invalid row, except one torn LAST row (a crash or power cut mid-append),
+        // which is skipped and logged so a recovered meeting can still be labelled.
+        internal static List<TranscriptSegment> ReadSegments(string jsonlPath, bool strict, Action<string> log)
+        {
             List<TranscriptSegment> list = new List<TranscriptSegment>();
             if (string.IsNullOrEmpty(jsonlPath) || !File.Exists(jsonlPath)) return list;
+            if (strict) return ReadStrict(jsonlPath, log);
             using (FileStream fs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (StreamReader reader = new StreamReader(fs, strict ? new UTF8Encoding(false, true) : Utf8NoBom))
+            using (StreamReader reader = new StreamReader(fs, Utf8NoBom))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
                     TranscriptSegment seg = JsonUtil.TryParseTranscriptSegment(line);
                     if (seg != null) list.Add(seg);
-                    else if (strict && !String.IsNullOrWhiteSpace(line))
-                        throw new InvalidDataException("The meeting transcript contains an invalid JSONL row.");
                 }
             }
             return list;
+        }
+
+        private static List<TranscriptSegment> ReadStrict(string jsonlPath, Action<string> log)
+        {
+            byte[] bytes;
+            using (FileStream fs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (MemoryStream copy = new MemoryStream())
+            {
+                fs.CopyTo(copy);
+                bytes = copy.ToArray();
+            }
+            UTF8Encoding decoder = new UTF8Encoding(false, true);
+            List<TranscriptSegment> list = new List<TranscriptSegment>();
+            int start = 0, row = 0, invalidRow = 0;
+            bool invalidSeen = false;
+            while (start < bytes.Length)
+            {
+                int end = Array.IndexOf(bytes, (byte)'\n', start);
+                if (end < 0) end = bytes.Length;
+                int length = end - start;
+                if (length > 0 && bytes[start + length - 1] == (byte)'\r') length--;
+                row++;
+                if (invalidSeen && !IsBlank(bytes, start, length))
+                    throw new InvalidDataException("The meeting transcript contains an invalid JSONL row.");
+                if (!IsBlank(bytes, start, length))
+                {
+                    TranscriptSegment seg = null;
+                    try { seg = JsonUtil.TryParseTranscriptSegment(decoder.GetString(bytes, start, length)); }
+                    catch (DecoderFallbackException) { }
+                    if (seg != null) list.Add(seg);
+                    else { invalidSeen = true; invalidRow = row; }
+                }
+                start = end + 1;
+            }
+            if (invalidSeen && log != null)
+                log("Skipped a torn last line (row " + invalidRow.ToString(CultureInfo.InvariantCulture) + ") in a meeting transcript.");
+            return list;
+        }
+
+        private static bool IsBlank(byte[] bytes, int start, int length)
+        {
+            for (int i = start; i < start + length; i++)
+                if (bytes[i] != (byte)' ' && bytes[i] != (byte)'\t' && bytes[i] != (byte)'\r') return false;
+            return true;
         }
     }
 

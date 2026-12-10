@@ -18,7 +18,22 @@ namespace Murmur.App.Setup
         {
             return action >= CheckClaude && action <= FirstTimeSetup;
         }
+
+        // What the tray does with a verified wizard request. Install and sign-in need Claude to be
+        // allowed (never in Local-only mode); an account window never cancels a take in progress.
+        internal static SetupRoute Route(int action, bool claudeAllowed, bool claudeInstalled, bool takeActive, bool accountBusy)
+        {
+            if (!IsKnownAction(action)) return SetupRoute.Ignore;
+            if (action == CheckClaude) return SetupRoute.Check;
+            if (!claudeAllowed) return SetupRoute.NotAllowed;
+            if (action == InstallClaude) return SetupRoute.Install;
+            if (!claudeInstalled) return SetupRoute.NotInstalled;
+            if (takeActive || accountBusy) return SetupRoute.Busy;
+            return SetupRoute.Account;
+        }
     }
+
+    internal enum SetupRoute { Ignore, Check, Install, Account, NotInstalled, Busy, NotAllowed }
 
     // What the tray found when the wizard asked about Claude Code.
     internal enum ClaudeStatus { Unknown = 0, NotInstalled = 1, SignedOut = 2, SignedIn = 3, Busy = 4, Installing = 5 }

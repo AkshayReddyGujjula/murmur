@@ -462,6 +462,29 @@ namespace Murmur.Tests.App
             using (new FileStream(prepared.ExePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
             checks++;
 
+            // Regression: a scanner holding the new file during the rename is retried, not fatal.
+            {
+                string lockedRoot = Path.Combine(temp, "updates-av-lock");
+                UpdateClient client = new UpdateClient(publisher.Http, key);
+                var sleeps = new List<int>();
+                int moves = 0;
+                client.Sleep = sleeps.Add;
+                client.MoveFile = delegate(string from, string to)
+                {
+                    if (++moves <= 2) throw new IOException("simulated antivirus lock");
+                    File.Move(from, to);
+                };
+                ReleaseInfo release = ReleaseInfo.Parse(publisher.Http.Routes[UpdateClient.LatestReleaseUrl].Body);
+                using (PreparedUpdate locked = client.Prepare(release, SemanticVersion.Parse("0.2.0"), lockedRoot))
+                    Check(moves == 3 && sleeps.SequenceEqual(new[] { 250, 500 }) && File.ReadAllBytes(locked.ExePath).SequenceEqual(exe)
+                        && !File.Exists(locked.ExePath + ".partial"), "rename retried through a short lock");
+                UpdateClient stuck = new UpdateClient(publisher.Http, key);
+                stuck.Sleep = delegate { };
+                stuck.MoveFile = delegate { throw new IOException("simulated permanent lock"); };
+                Throws<IOException>(delegate { stuck.Prepare(release, SemanticVersion.Parse("0.2.0"), Path.Combine(temp, "updates-av-stuck")).Dispose(); },
+                    "a lock that outlasts the retries still fails");
+            }
+
             // A different file of the same name (larger than the signed size) is replaced, not trusted.
             File.WriteAllBytes(prepared.ExePath, new byte[exe.Length * 2]);
             using (PreparedUpdate replaced = Prepare(publisher, key, "0.2.0", root))
@@ -714,13 +737,24 @@ namespace Murmur.Tests.App
                 && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020)
                 && File.ReadAllText(Path.Combine(dir, "Murmur.previous.exe")) == "stale backup", "failed replace keeps Murmur.exe; stale backup not restored");
 
-            // The old tray never exited: nothing touched, nothing started.
+            // Regression: the old tray never exited: nothing replaced, but Murmur is restarted (in the
+            // background, so a still-running tray's mutex just makes it exit) instead of vanishing.
             dir = ApplyFolder("timeout", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
             launched.Clear();
-            int waited = 0;
-            applier = Applier(key, log, delegate(int p, int t) { waited = t; return false; }, launched.Add);
+            var waits = new List<int>();
+            applier = Applier(key, log, delegate(int p, int t) { waits.Add(t); return false; }, launched.Add);
             Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "exit timeout refused");
-            Check(waited == UpdateApplier.ExitTimeoutMs && launched.Count == 0 && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "exit timeout changes nothing");
+            Check(waits.SequenceEqual(new[] { UpdateApplier.ExitTimeoutMs, UpdateApplier.ExtraExitTimeoutMs })
+                && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "exit timeout waits once more, then changes nothing");
+            Check(launched.Count == 1 && launched[0] == Path.Combine(dir, "Murmur.exe"), "exit timeout relaunches the unchanged installed copy");
+
+            // A slow exit inside the extra wait still installs the update.
+            dir = ApplyFolder("slow-exit", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            launched.Clear();
+            int calls = 0;
+            applier = Applier(key, log, delegate(int p, int t) { return ++calls == 2; }, launched.Add);
+            Check(applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0"))
+                && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe030) && launched.Count == 1, "exit during the extra wait still updates");
 
             string install = Path.Combine(temp, "Murmur");
             Check(UpdateService.IsInstalledCopy(Path.Combine(install, "Murmur.exe"), install), "installed copy");
@@ -1027,26 +1061,35 @@ namespace Murmur.Tests.App
                 service.InstallRequested();
                 Check(ui.Offers == 2 && started == null && publisher.Http.Requested.All(u => !u.EndsWith("/e")), "IPC install only opens the dialog; Later downloads nothing");
 
+                // Regression: IPC install requests are rate-limited too (one dialog per 30 s).
+                now = now.AddSeconds(5);
+                service.InstallRequested();
+                Check(ui.Offers == 2 && log.Any(l => l.StartsWith("Update install request ignored", StringComparison.Ordinal)),
+                    "a second IPC install within 30 s opens no dialog");
+
                 // One dialog at a time: requests while it is open are dropped.
+                now = now.AddSeconds(31);
                 ui.DuringOffer = delegate { service.InstallRequested(); service.MenuClicked(); };
                 service.InstallRequested();
                 Check(ui.Offers == 3 && ui.Messages == 0, "no second dialog while one is open");
                 ui.DuringOffer = null;
 
                 // Skip forgets the update: a later IPC install can't use it.
+                now = now.AddSeconds(31);
                 ui.Choice = UpdateChoice.Skip;
                 service.InstallRequested();
                 Check(ui.Offers == 4 && service.MenuLabel == "Update Murmur…" && UpdateState.Load(options.StatePath).SkipVersion == "0.3.0", "Skip clears the available update");
-                now = now.AddSeconds(10);
+                now = now.AddSeconds(31);
                 service.InstallRequested();
-                Check(ui.Offers == 4 && checksMade() == 1, "after Skip, IPC install becomes a (rate-limited) check");
+                Pump(posted);
+                Check(ui.Offers == 5 && checksMade() == 2, "after Skip, IPC install becomes a check (and the same version is offered again only by that check)");
 
                 // Install: downloaded, verified, held until the update has started, then released.
-                now = now.AddSeconds(30);
+                now = now.AddSeconds(31);
                 ui.Choice = UpdateChoice.Install;
                 service.InstallRequested();
                 Pump(posted);   // check result -> dialog -> Install -> download
-                Check(checksMade() == 2 && ui.Offers == 5, "check after the cooldown, offered again");
+                Check(checksMade() == 3 && ui.Offers == 6, "check after the cooldown, offered again");
                 Pump(posted);   // download result -> start
                 Check(started == Path.Combine(install, "updates", "0.3.0", "Murmur-Setup.exe") && exits == 1, "Install starts the verified update and quits");
                 Check(lockedWhileStarting, "the update file is held (not writable) while it starts");

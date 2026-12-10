@@ -805,13 +805,13 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | Message | Sent with | Tray action |
 |---|---|---|
 | `Murmur.SettingsChanged` | PostMessage | reload settings.ini and text rules; re-apply `SettingsDiff.Compare(old, new)` |
-| `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID belongs to a process with the tray's image name |
+| `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID is another process (never the tray itself) whose full image path equals the tray's (`IpcPeer.IsSiblingProcess`) |
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateCheck` | PostMessage | manual update check (at most one per 30 s); the tray shows the result (see Updates) |
-| `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). Never installs by itself |
-| `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window belongs to a process with the tray's image name |
+| `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). At most once per 30 s (its own cooldown, separate from `UpdateCheck`'s). Never installs by itself |
+| `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -960,7 +960,12 @@ earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsD
 4 Busy (account window open), 5 Installing) to that window after `claude auth status` on a pool thread
 (the same `QueryClaudeAuth` that `CheckSignIn` uses; signed out also blocks Claude in `ClaudeHealth`).
 Install starts the existing installer without the tray's question (the click is the consent); sign-in
-and first-time setup use `RequestAccount`. The wizard re-checks when it is activated again (at most every
+and first-time setup use `RequestAccount` (`SetupIpc.Route`): install, sign-in and first-time setup are
+refused while settings say Local only (reply Unknown), and sign-in/first-time setup reply Busy instead of
+cancelling a take in progress or opening a second account window. Because of that, before asking for
+install, sign-in or first-time setup the wizard saves a Claude-capable Transcriber choice over a saved
+Local only (`SaveClaudeChoice`, then `SettingsChanged`, posted before the request so the tray reloads
+first); its other choices still wait for Finish. The wizard re-checks when it is activated again (at most every
 5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
 as if no tray runs (layout checks beside a real tray).
 
@@ -1296,6 +1301,13 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   serializes writers. A failed replacement rolls back the set, and startup recovers interrupted
   replacements using the pending marker. External readers may see files from different generations
   briefly during publication. Repeating a successful label action preserves the saved labels.
+  The post-meeting pass runs on the shared dictation worker (one model in RAM at a time, so the ASR and
+  diarization models are never loaded together). While a meeting that will label speakers is Finishing,
+  the dictation shortcut does not start a take and the overlay shows "Finishing the meeting…"; a take
+  already running can still be stopped. A take's Esc (`LocalTranscriber.Cancel`) never cancels a running
+  labelling pass; only shutdown does. Labelling reads `transcript.jsonl` strictly but tolerates exactly
+  one invalid LAST line (a crash mid-append, including a torn UTF-8 sequence): it is skipped and logged.
+  Any other invalid row fails the action.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
   in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
   last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset
@@ -1442,7 +1454,7 @@ Later / Skip this version and a Release notes link (`<releases page>/tag/<tag>`,
 tag; GitHub's `html_url` is not used). "You're up to date" and check failures are shown only for manual
 checks. The tray's dialog is the single consent gate: nothing is installed without clicking Install
 there. Settings' Install button (`Murmur.UpdateInstall`, which any same-user process can post) only opens
-that dialog; Settings asks nothing itself. Later is the dialog's focused, default (Enter) and cancel (Esc)
+that dialog, at most once per 30 s; Settings asks nothing itself. Later is the dialog's focused, default (Enter) and cancel (Esc)
 button, so a key pressed while typing elsewhere never installs; Install needs a click or Tab + Space.
 The same applies to "Install after it finishes" / "Not now". One update dialog is open at a time
 (requests meanwhile are dropped). Skip this version also forgets the offered update until the next check.
@@ -1475,7 +1487,8 @@ the key unless `--unsigned`. `UpdateClient.Prepare` fails closed on any problem:
    must lie in one section) must find the `Murmur.VERSION` resource equal to the version.
 6. Downloads also have a 5-minute deadline for the whole body, on top of the 30 s per-read timeout.
 It is saved as `%LOCALAPPDATA%\Murmur\updates\<version>\Murmur-Setup.exe` via `.partial` (links refused
-on `updates\`, `<version>\`, `.partial` and the final file), together with the signed
+on `updates\`, `<version>\`, `.partial` and the final file; the delete-and-rename of `.partial` to the final
+name is retried 5 times, 250 ms doubling, for antivirus locks), together with the signed
 `Murmur-update.json` and `.sig`. It is then opened with `FileShare.Read` and verified from that handle
 (length = signed size, SHA-256, embedded version; an earlier file of that name is read at most to the
 signed size, else replaced). The handle (`PreparedUpdate`) stays open until `Process.Start` has
@@ -1495,7 +1508,9 @@ verifies `Murmur-update.json` + `.sig` beside it against `ReleaseKey`, and requi
 size, SHA-256 and embedded `Murmur.VERSION` to match the manifest, the folder name to equal the version,
 the version to be stable and strictly newer than the `Murmur.VERSION` of the installed `Murmur.exe`,
 and the `<sha256>` argument to equal the manifest's (an extra check only). Then it waits up to 60 s for
-the old PID (on timeout it changes nothing; after a refusal it restarts the unchanged install). It
+the old PID, logs and waits up to 60 s more (an exit then still updates); if it never exits it changes
+nothing and starts the unchanged install with `--background` (a still-running tray's single-instance mutex
+makes that copy exit quietly), and after a refusal it restarts the unchanged install. It
 never re-reads the source: it hashes the current `Murmur.exe`, writes the verified in-memory bytes to
 `Murmur.next.exe` and `File.Replace`s it over `Murmur.exe` keeping `Murmur.previous.exe` (retrying
 briefly for scanners; if an attempt already renamed `Murmur.exe` to the backup and the backup has the
@@ -1515,10 +1530,11 @@ portable copies (anywhere else, e.g. beside data-location.txt or a data folder) 
 says "Updates are only available for installed copies".
 
 **Publishing.** `scripts/package.mjs` also writes `release/Murmur-build.json` (HEAD commit, whether the
-tree was dirty, version, exe SHA-256; not uploaded). `scripts/publish-release.mjs` prints a dry run;
+tree was dirty, version, exe SHA-256; not uploaded). It reads HEAD and `git status --porcelain` before
+and after the build and refuses to package when either changed (`buildStateChange`). `scripts/publish-release.mjs` prints a dry run;
 `--yes` runs `gh release create v<VERSION> <six files> --target <HEAD> --generate-notes` (`--prerelease`
 when VERSION has a suffix, else `--latest`). It refuses a dirty tree, an existing tag (local or origin), a
-HEAD that is not on origin, and (`release-lib.mjs` `verifyRelease`) files that don't match VERSION or
+HEAD that is not on origin (after `git fetch --no-tags origin`, so stale remote-tracking refs can't pass it), and (`release-lib.mjs` `verifyRelease`) files that don't match VERSION or
 each other: `Murmur.exe` in the zip must equal `Murmur-Setup.exe`; the build record must be a clean build
 of HEAD for this exe; the exe's `Murmur.VERSION` resource must equal the VERSION file exactly and its
 compiled `ReleaseKey` constants must equal `ReleaseKey.cs` (read with the CLR's reflection-only loader,
@@ -1548,8 +1564,13 @@ tests cannot disagree.
   in that process; the tray does the same on startup and whenever a settings reload carries the
   `Meetings` diff (`Program.SyncClaudeSkillFile`, failures logged, never transcript text).
 - **Content.** Frontmatter `name: murmur-meetings`, a `description` naming meetings/calls/what
-  was said or decided/action items/"the meeting on <date>", and bare `allowed-tools: Read Grep
-  Glob`. The body gives the absolute root, the `yyyy-MM-dd HHmm` folder naming, which files to
+  was said or decided/action items/"the meeting on <date>", and `allowed-tools` scoped to the
+  meetings root: `allowed-tools: "Read(//d/meetings/**)"` for `D:\meetings` (Claude Code's Windows
+  rule form: drive letter lowercased, `/` separators, `//` absolute). Grep and Glob cannot be
+  path-scoped (a `Grep(path)` rule is ignored), so they are not pre-approved and Claude asks. A root
+  whose rule could be misread (spaces, non-ASCII, gitignore specials such as `* ? [ ] ! # ( )`, a bare
+  drive, UNC) gets no `allowed-tools` line at all, so every read prompts instead of a wider grant
+  (`ClaudeSkill.ScopedReadRule`). The body gives the absolute root, the `yyyy-MM-dd HHmm` folder naming, which files to
   use (`meeting.md` to read, `transcript.jsonl` (`track`/`start_ms`/`end_ms`/`text`) to grep
   with timestamps, `manifest.json` for date/duration/`status`), date and topic search, You/Them
   quotes with `mm:ss` timestamps, and read-only limits (never modify anything, never open `.wav`,
@@ -1572,9 +1593,11 @@ What the current Claude Code docs say (checked 2026-12-10):
   directories too, except protected and network paths; someone who sets
   `permissions.blockReadsOutsideWorkingDirectories` can still refuse outside reads:
   <https://code.claude.com/docs/en/permissions>
-  So `Read Grep Glob` should let the skill read a meetings folder outside the session's project
-  without prompts in a default setup, but Murmur cannot promise that (deny/ask rules, managed
-  settings and the block-reads setting all override it). Read-only tools inside the working
+  A bare `Read Grep Glob` would therefore pre-approve reads anywhere on disk while the skill is
+  active, which is why Murmur writes only the path-scoped `Read(//<drive>/<path>/**)`. On Windows
+  "paths are normalized to POSIX form before matching. `C:\Users\alice` becomes `/c/Users/alice`",
+  and `Grep(docs/**)` rules don't constrain Grep (checked 2026-12-10). Deny/ask rules, managed
+  settings and the block-reads setting still override it. Read-only tools inside the working
   directories need no approval anyway.
 
 Test file: `tests/App/MeetingsTests.cs` (`CheckClaudeSkill`, group `Meetings`): content and
@@ -1598,8 +1621,11 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   Verified formats: wav, mp3, m4a/AAC, flac, mp4 audio (video ignored); mkv/webm/wma decode
   wherever Windows has the codecs.
 - **Job (`FileTranscriptionJob`).** Streams the decode into a scratch 16 kHz WAV
-  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory()` =
-  `MURMUR_FILES_SCRATCH` or `%TEMP%\murmur-files`, deleted when the run ends) while feeding
+  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory(output)` =
+  `MURMUR_FILES_SCRATCH` or a hidden `.murmur-tmp` folder in the output folder, so it is on the output
+  drive rather than `%TEMP%` on C:; the WAV and the emptied folder are deleted when the run ends). Each
+  run first sweeps `murmur-file-*.wav` older than 1 hour from its scratch folder and from the legacy
+  `%TEMP%\murmur-files`; tray startup sweeps the legacy folder too (crash/kill leftovers) while feeding
   `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
   speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
   Each chunk is read back from the WAV by sample offset and transcribed one at a time through
@@ -1630,6 +1656,14 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   0 ok/help, 1 usage, 2 input not found, 3 decode failed, 4 engine not ready (incl. the RAM
   pre-check), 5 transcription failed, 6 cancelled, 7 output write failed. `StartupArguments`
   gains `TranscribeSwitch`/`IsTranscribe` (bare `--transcribe` is a usage error, never the tray).
+  Murmur.exe is a GUI (`/target:winexe`) app: `CliConsole.Connect` keeps any stdout/stderr the
+  parent redirected (pipe, file, console handle) and reopens a missing one on the parent console
+  (`AttachConsole(ATTACH_PARENT_PROCESS)` + `CONOUT$`), re-enabling Ctrl+C (`SetConsoleCtrlHandler(NULL,
+  FALSE)`, since `start /b` ignores it) so `Console.CancelKeyPress` cancels the job. A console prompt does
+  not wait for a GUI app, so run it as `start "" /wait /b Murmur.exe --transcribe <file>` in cmd
+  (`%ERRORLEVEL%` is then the exit code) or `Murmur.exe --transcribe <file> | Out-Host` in PowerShell
+  (`$LASTEXITCODE`); run bare, the prompt returns at once and output interleaves with it. The usage text
+  says the same. Scripts that capture output (pipes) need no wrapper.
 - **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
   select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
   default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result

@@ -22,6 +22,7 @@ namespace Murmur.Tests.App
                 BareLineBreakDelivery();
                 IdleTimerStopsWhenIdle();
                 MeetingsIgnoreVoiceCommands();
+                FinishingMeetingBlocksDictation();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes.");
                 return 0;
             }
@@ -30,6 +31,18 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error);
                 return 1;
             }
+        }
+
+        private static void FinishingMeetingBlocksDictation()
+        {
+            if (!MeetingDictationGate.BlocksDictation(true, true, false))
+                throw new Exception("a new take must wait while a meeting is labelling speakers");
+            if (MeetingDictationGate.BlocksDictation(true, true, true))
+                throw new Exception("an active take can always be stopped");
+            if (MeetingDictationGate.BlocksDictation(true, false, false) || MeetingDictationGate.BlocksDictation(false, true, false))
+                throw new Exception("dictation stays available when no labelling pass is pending");
+            if (MeetingDictationGate.FinishingMessage != "Finishing the meeting\u2026")
+                throw new Exception("finishing overlay message");
         }
 
         private static void MeetingsIgnoreVoiceCommands()

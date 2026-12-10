@@ -47,7 +47,12 @@ namespace Murmur.App.Files
             "\r\n" +
             "Exit codes: 0 ok/help, 1 usage, 2 file not found, 3 decode failed (unsupported,\r\n" +
             "damaged or DRM-protected file), 4 local engine not ready (see Settings > Models),\r\n" +
-            "5 transcription failed, 6 cancelled, 7 output write failed.";
+            "5 transcription failed, 6 cancelled, 7 output write failed.\r\n" +
+            "\r\n" +
+            "Murmur.exe is a Windows app, so a console prompt does not wait for it. To see progress,\r\n" +
+            "use Ctrl+C and get the exit code, run it as:\r\n" +
+            "  cmd:         start \"\" /wait /b Murmur.exe --transcribe <file>   (then %ERRORLEVEL%)\r\n" +
+            "  PowerShell:  Murmur.exe --transcribe <file> | Out-Host            (then $LASTEXITCODE)";
 
         public static bool TryParse(string[] args, out FileTranscriptionCliOptions options)
         {
@@ -126,6 +131,7 @@ namespace Murmur.App.Files
         // Production entry: loads the user's settings and the local engine, pre-checks RAM, runs.
         public static int Run(string[] args)
         {
+            CliConsole.Connect();
             return Run(args, Console.Out, Console.Error);
         }
 
