@@ -1072,8 +1072,50 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
-  shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
+  shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
   (open `meeting.md`, open folder, delete to Recycle Bin).
+
+### Meeting detection prompt (`src/App/Meetings/Detection/`, namespace `Murmur.App.Meetings`)
+
+Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT=1` adds a live check). Asks
+"Record this meeting?" when a meeting app starts using the microphone. **It never records by itself.**
+
+- **Setting.** `MeetingDetection` (default **off**) = Settings > Meetings "Ask to record when a meeting starts".
+  `MeetingDetectionOffApps` = comma list of app keys the user turned off (default empty: every known app counts,
+  and apps added later start on). Keys: `zoom`, `teams`, `webex`, `slack`, `discord`, `browser`. Both are in
+  `SettingsChange.Meetings`; the tray starts/stops `MeetingDetector` on change and reads app choices live.
+- **Signals (event-driven, no polling).** One dedicated MTA thread (`MeetingDetector`) blocks in `WaitAny` on
+  the sources' handles. Primary: `AudioSessionWatcher` — `IAudioSessionManager2.RegisterSessionNotification` on
+  every active capture endpoint (enumerated once after registering), `IAudioSessionEvents` per session
+  (`OnStateChanged` Active/Inactive/Expired, `OnSessionDisconnected`), `IMMNotificationClient` to re-sync
+  endpoints. Session owner PID from `IAudioSessionControl2`; system-sounds and PID 0 sessions are skipped.
+  COM callbacks only enqueue + signal; COM work runs on the detector thread. Secondary: `ConsentStoreWatcher`
+  — `RegNotifyChangeKeyValue` (subtree, name + last-set, re-armed per change) on HKCU `...ConsentStore\microphone`,
+  `LastUsedTimeStop == 0` entries of known apps (read-only; entries already in use at start are a baseline,
+  not a trigger; unreliable on Windows 11 26200+, so never the only trigger). The microphone is never opened.
+- **Classification (`MeetingClassifier`).** Strict allowlist (`MeetingApps.Known`): `zoom.exe`; `ms-teams.exe`,
+  `teams.exe`; Webex exes; `slack.exe`; `discord.exe`; browsers `chrome.exe`, `msedge.exe`, `firefox.exe`. The
+  owner PID's ancestry (Toolhelp snapshot taken only on a candidate, cycle- and PID-reuse-guarded by creation
+  time) resolves helpers (e.g. `msedgewebview2.exe` under `ms-teams.exe`). Ignored: Murmur's own PID and all
+  descendants (ASR worker, `claude.exe` child), `claude.exe` anywhere, `svchost.exe`, `audiodg.exe`, exited
+  processes. Browsers count only when one of the browser's visible top-level window titles shows a call
+  (`Meet - …`, `… Meeting … | Microsoft Teams`, `Zoom Meeting`, `Webex Meeting`, Slack `Huddle`); landing pages
+  and chats do not. Titles are matched in memory only: never logged, stored or shown.
+- **State machine (`DetectionCoordinator`, no timer of its own).** Active → debounce 2 s → classify → prompt
+  if the app is on, Murmur is not recording a meeting or dictation, the app has no prompted session still
+  active, and the app's 2-minute cooldown (starts when its last prompted session ends) has passed. One prompt
+  per active spell of a session; a second session or a ConsentStore duplicate of the same app does not prompt.
+  Suppressed spells (busy/cooldown) are not prompted later. Browser without a call title: re-check every 3 s
+  while that session stays active, for at most 60 s. `NextDueMs()` is `Infinite` whenever nothing is pending,
+  so an idle detector has zero wakeups (measured: 0.0 ms CPU over 30 s).
+- **Prompt (`MeetingPromptWindow`).** Small black toast above the tray (bottom-right of the work area):
+  "Zoom is using your microphone. / Record this meeting?" `[Record] [Not now] [Never for Zoom]`. Never takes
+  focus (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `MA_NOACTIVATE`, `ShowWithoutActivation`),
+  auto-dismisses after 15 s (its one-shot timer exists only while visible). Record runs the normal
+  `StartMeeting` flow (local-model check and the one-time consent dialog still apply). Never adds the app to
+  `MeetingDetectionOffApps`. Starting a meeting closes an open prompt.
+- **Lifecycle.** `Start()` spawns the thread; `Dispose()` stops it (bounded join) and every source unregisters
+  its COM/registry callbacks and releases its objects on the detector thread (`LiveRegistrations` → 0).
 
 ## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 

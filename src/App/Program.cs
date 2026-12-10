@@ -335,6 +335,8 @@ namespace Murmur.App
         private DateTime _meetingWarningUntilUtc;
         private string _lastMeetingCaption;
         private string _lastMeetingTooltip;
+        private MeetingDetector _meetingDetector;      // only while "Ask to record when a meeting starts" is on
+        private MeetingPromptWindow _meetingPrompt;
 
         public TrayApp()
         {
@@ -463,6 +465,7 @@ namespace Murmur.App
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             ScheduleIdleCheck();
             StartMeetingMaintenance();
+            ApplyMeetingDetection();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
             if (!background && !setup) AnnounceLaunch();
@@ -683,7 +686,7 @@ namespace Murmur.App
             bool transcriberChanged = _settings.Transcriber != fresh.Transcriber;
             _settings = fresh;
             _log.Info("Settings changed in the settings window (" + change + ").");
-            if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) SyncClaudeSkillFile();
+            if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) { SyncClaudeSkillFile(); ApplyMeetingDetection(); }
             if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
             if ((change & Murmur.App.Settings.SettingsChange.Overlay) != 0) _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
             if ((change & Murmur.App.Settings.SettingsChange.KeepHistory) != 0 && !_settings.KeepHistory)
@@ -1863,6 +1866,7 @@ namespace Murmur.App
                 if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Meeting, "00:00");
                 if (_tray != null) _tray.SetState(true, _lastMeetingTooltip);
                 StartMeetingUiTimer();
+                CloseMeetingPrompt();
             }
             catch (Exception error)
             {
@@ -1872,6 +1876,75 @@ namespace Murmur.App
                 if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Error, "Could not start meeting recording");
                 if (_tray != null) _tray.Notify("Meeting recording failed", error.Message);
             }
+        }
+
+        // ---- Meeting detection: asks "Record this meeting?", never records by itself ----
+
+        private void ApplyMeetingDetection()
+        {
+            if (_disposed) return;
+            if (!_settings.MeetingDetection)
+            {
+                if (_meetingDetector != null) { _meetingDetector.Dispose(); _meetingDetector = null; }
+                CloseMeetingPrompt();
+                return;
+            }
+            if (_meetingDetector != null) return; // app choices are read live
+            MeetingDetectorOptions options = new MeetingDetectorOptions();
+            options.AppAllowed = delegate(string key) { AppSettings live = _settings; return live.MeetingDetection && MeetingApps.IsAppOn(live.MeetingDetectionOffApps, key); };
+            options.IsBusy = delegate { return Volatile.Read(ref _takeId) != 0 || Volatile.Read(ref _meeting) != null; };
+            _meetingDetector = new MeetingDetector(options);
+            _meetingDetector.Diagnostic += delegate(string line) { _log.Info(line); };
+            _meetingDetector.PromptRequested += delegate(MeetingMatch match) { Post(delegate { ShowMeetingPrompt(match); }); };
+            try { _meetingDetector.Start(); }
+            catch (Exception error)
+            {
+                _log.Error("Meeting detection could not start.", error);
+                _meetingDetector.Dispose();
+                _meetingDetector = null;
+            }
+        }
+
+        private void ShowMeetingPrompt(MeetingMatch match)
+        {
+            if (_disposed || _meetingDetector == null || !_settings.MeetingDetection) return;
+            if (_takeId != 0 || _meeting != null) return;
+            if (!MeetingApps.IsAppOn(_settings.MeetingDetectionOffApps, match.App.Key)) return;
+            CloseMeetingPrompt();
+            MeetingPromptWindow prompt = new MeetingPromptWindow(match);
+            prompt.Chosen += delegate(MeetingPromptChoice choice) { OnMeetingPromptChoice(prompt, match, choice); };
+            prompt.FormClosed += delegate { if (_meetingPrompt == prompt) _meetingPrompt = null; };
+            _meetingPrompt = prompt;
+            try { prompt.ShowNearTray(); }
+            catch (Exception error)
+            {
+                _log.Error("Meeting prompt could not be shown.", error);
+                CloseMeetingPrompt();
+            }
+        }
+
+        private void OnMeetingPromptChoice(MeetingPromptWindow prompt, MeetingMatch match, MeetingPromptChoice choice)
+        {
+            _log.Info("Meeting prompt for " + match.App.Key + ": " + choice + ".");
+            if (choice == MeetingPromptChoice.Record)
+            {
+                // The normal flow: local-model check and the one-time consent dialog still apply.
+                if (!IsMeetingActive) Post(StartMeeting);
+            }
+            else if (choice == MeetingPromptChoice.Never)
+            {
+                _settings.MeetingDetectionOffApps = MeetingApps.WithApp(_settings.MeetingDetectionOffApps, match.App.Key, false);
+                Save();
+                if (_tray != null) _tray.Notify("Meeting prompts", "Murmur won't ask about " + match.App.ShortName + " again. Change this in Settings > Meetings.");
+            }
+        }
+
+        private void CloseMeetingPrompt()
+        {
+            MeetingPromptWindow prompt = _meetingPrompt;
+            _meetingPrompt = null;
+            if (prompt == null) return;
+            try { prompt.Dismiss(); prompt.Dispose(); } catch (Exception) { }
         }
 
         private void StopMeeting()
@@ -2261,6 +2334,8 @@ namespace Murmur.App
             _hotkeys.Dispose();
             _mic.Dispose();
             _takeAudio.Discard();
+            if (_meetingDetector != null) { _meetingDetector.Dispose(); _meetingDetector = null; }
+            CloseMeetingPrompt();
             if (_meeting != null) { _meeting.Dispose(); _meeting = null; }
             if (_tray != null) _tray.Dispose(); // icon disappears immediately
             if (_local != null) _local.Dispose(); // stops the local worker; all its memory returns

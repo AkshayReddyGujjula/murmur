@@ -16,7 +16,8 @@ namespace Murmur.App.Settings
         private Label _folder, _shortcutError, _empty;
         private RecorderBox _shortcut;
         private NumericUpDown _retention;
-        private CheckBox _echoDedup;
+        private CheckBox _echoDedup, _detect;
+        private readonly List<CheckBox> _detectApps = new List<CheckBox>();
         private Button _claudeAllow, _claudeRemove;
         private Label _claudeStatus, _claudePath, _claudeAuto, _claudeHelp, _claudeError;
         private ListView _list;
@@ -67,6 +68,24 @@ namespace Murmur.App.Settings
                 Host.UpdateSettings(delegate(AppSettings s) { s.MeetingEchoDedup = on; });
             });
             Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows a visible recording indicator whenever a meeting is active.");
+
+            Section("Meeting detection");
+            _detect = Check("Ask to record when a meeting starts", delegate(bool on)
+            {
+                Host.UpdateSettings(delegate(AppSettings s) { s.MeetingDetection = on; });
+                UpdateDetectionUi();
+            });
+            for (int i = 0; i < MeetingApps.Known.Length; i++)
+            {
+                string key = MeetingApps.Known[i].Key;
+                CheckBox app = Check(MeetingApps.Known[i].DisplayName, delegate(bool on)
+                {
+                    Host.UpdateSettings(delegate(AppSettings s) { s.MeetingDetectionOffApps = MeetingApps.WithApp(s.MeetingDetectionOffApps, key, on); });
+                });
+                app.Margin = new Padding(Host.Px(22), 0, 0, 0);
+                _detectApps.Add(app);
+            }
+            Note("When one of these apps starts using your microphone, Murmur asks whether to record. It never records on its own. Browsers count only when a window shows a Meet, Teams, Zoom or Webex call.");
 
             Section("Claude Code access");
             _claudeAllow = MakeButton("Allow Claude to access meetings", delegate { AllowClaude(); });
@@ -125,8 +144,17 @@ namespace Murmur.App.Settings
             _shortcutError.Visible = false;
             SetNumber(_retention, s.MeetingAudioRetentionDays);
             _echoDedup.Checked = s.MeetingEchoDedup;
+            _detect.Checked = s.MeetingDetection;
+            for (int i = 0; i < _detectApps.Count; i++)
+                _detectApps[i].Checked = MeetingApps.IsAppOn(s.MeetingDetectionOffApps, MeetingApps.Known[i].Key);
+            UpdateDetectionUi();
             UpdateClaudeAccessUi();
             RefreshMeetings();
+        }
+
+        private void UpdateDetectionUi()
+        {
+            for (int i = 0; i < _detectApps.Count; i++) _detectApps[i].Enabled = _detect.Checked;
         }
 
         public override void OnExternalChange(bool settingsChanged)
