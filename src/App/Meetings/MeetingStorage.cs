@@ -437,6 +437,13 @@ namespace Murmur.App.Meetings
         public string Model = "";
         public int RetentionDays = 7;
         public bool AudioDeleted;
+        // Them-track source: "system" (all system audio) or "app" (one app's process tree).
+        public string CaptureMode = CaptureSystem;
+        public string CaptureApp = "";
+        public string CaptureAppName = "";
+        public long CaptureSwitchedMs = -1; // >= 0: app-only switched to system audio at this offset
+        public const string CaptureSystem = "system";
+        public const string CaptureAppOnly = "app";
 
         public void Save(string path)
         {
@@ -469,7 +476,12 @@ namespace Murmur.App.Meetings
             sb.AppendLine("],");
             sb.Append("  \"model\": ").Append(JsonUtil.Quote(Model ?? "")).AppendLine(",");
             sb.Append("  \"retention_days\": ").Append(RetentionDays.ToString(CultureInfo.InvariantCulture)).AppendLine(",");
-            sb.Append("  \"audio_deleted\": ").Append(AudioDeleted ? "true" : "false").AppendLine();
+            sb.Append("  \"audio_deleted\": ").Append(AudioDeleted ? "true" : "false").AppendLine(",");
+            sb.Append("  \"capture_source\": {\"mode\": ").Append(JsonUtil.Quote(CaptureMode ?? CaptureSystem))
+              .Append(", \"app\": ").Append(JsonUtil.Quote(CaptureApp ?? ""))
+              .Append(", \"name\": ").Append(JsonUtil.Quote(CaptureAppName ?? ""))
+              .Append(", \"switched_to_system_ms\": ").Append(CaptureSwitchedMs >= 0 ? CaptureSwitchedMs.ToString(CultureInfo.InvariantCulture) : "null")
+              .AppendLine("}");
             sb.AppendLine("}");
 
             JsonUtil.WriteAtomicUtf8(path, sb.ToString());
@@ -524,6 +536,15 @@ namespace Murmur.App.Meetings
                 m.Model = JsonUtil.GetString(root, "model", "");
                 m.RetentionDays = JsonUtil.GetInt(root, "retention_days", 7);
                 m.AudioDeleted = JsonUtil.GetBool(root, "audio_deleted", false);
+                object captureObj;
+                if (root.TryGetValue("capture_source", out captureObj) && captureObj is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> cap = (Dictionary<string, object>)captureObj;
+                    m.CaptureMode = JsonUtil.GetString(cap, "mode", CaptureSystem);
+                    m.CaptureApp = JsonUtil.GetString(cap, "app", "");
+                    m.CaptureAppName = JsonUtil.GetString(cap, "name", "");
+                    m.CaptureSwitchedMs = JsonUtil.GetLong(cap, "switched_to_system_ms", -1);
+                }
                 return m;
             }
             catch (Exception)

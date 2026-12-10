@@ -1928,6 +1928,7 @@ namespace Murmur.App
             options.PostProcessText = CreateMeetingPostProcessor();
             string[] vocab = VocabularyTerms();
             options.VocabularyProvider = delegate { return vocab; };
+            if (!ConfigureMeetingCapture(options)) return;
 
             MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null));
             session.Diagnostic += delegate(string line) { _log.Info(line); };

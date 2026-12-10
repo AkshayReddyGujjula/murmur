@@ -1128,6 +1128,36 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 - **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
   the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
   opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged.
+- **Record only one app** (test group `AppLoopback`, `tests/App/AppLoopbackTests.cs`). Settings
+  `MeetingCaptureAppOnly` (default false = all system audio) and `MeetingCaptureApp` (bare exe file name,
+  remembered even while off). When on, `TrayApp.ConfigureMeetingCapture` (`src/App/MeetingCaptureWiring.cs`)
+  runs `AppCapturePlanner.Plan` (Windows build from `RtlGetVersion`: < 19041 `BuildTooOld`, 19041..20347
+  experimental, >= 20348 supported; `AppNotRunning` when no process has that exe). `BuildTooOld` and
+  `AppNotRunning` ask "Record all system audio" / "Cancel"; otherwise `MeetingOptions.LoopbackBackendFactory`
+  = `AppCaptureController.CreateBackend`, which returns `ProcessLoopbackBackend` (`src/App/Audio/
+  ProcessLoopbackCapture.cs`): `ActivateAudioInterfaceAsync("VAD\Process_Loopback", IID_IAudioClient)` with a
+  `VT_BLOB` `PROPVARIANT` (24 bytes x64; blob size at 8, pointer at 16) over `AUDIOCLIENT_ACTIVATION_PARAMS`
+  (12 bytes; type 1, `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`), an agile (`IAgileObject`)
+  completion handler kept alive (parked forever on a 5 s timeout), activation and capture on the stream's
+  MTA thread; fixed 44.1 kHz/16-bit/stereo PCM with `LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM |
+  SRC_DEFAULT_QUALITY`, 1 s buffer, its own event handle, drained by the normal 15 ms loopback poll and fed
+  through the same aligner, resampler, WAV writer, chunker and echo dedup. Every open re-resolves the target
+  by exe (`ProcessTree.FindRootForExe`: topmost same-exe ancestor; prefers the tree owning an audio session,
+  then the largest tree), so a restarted app is re-attached and a bare PID is never trusted. The backend
+  waits on a `SYNCHRONIZE` process handle; on exit it fails the read so the track records a gap and retries
+  (4 s backoff) with "<App> is not running" and one tray notice. It never widens to system audio by itself:
+  only `SwitchToSystem()` after the user accepts a prompt does, and the live backend then invalidates so the
+  stream reopens on the default render endpoint. The prompt is offered once when activation fails 3 times in
+  a row, or when `SilentCaptureWatchdog` sees >= 20 s of all-zero packets while the target tree's render
+  session meter (`IAudioMeterInformation` peak >= 0.001) was audible on >= 2 probes (probes every 3 s, only
+  during a zero streak). New Teams (`ms-teams.exe`) is labelled experimental. Browsers capture all tabs.
+  `manifest.json` gains `"capture_source": {"mode": "system"|"app", "app": "<exe>", "name": "<display>",
+  "switched_to_system_ms": null|<ms>}` (missing = system). The Meetings pane section "Record audio from"
+  (`MeetingsPane.Capture.cs`) lists `AudioSessionApps.ListChoices`: apps with render sessions on every
+  active output endpoint mapped to their root exe (WebView2 children attributed to their host; Murmur's
+  own tree, `claude.exe`, `audiodg`/`svchost`/system sounds excluded), then Zoom, Teams, Teams classic,
+  Webex, Slack, Discord, Chrome, Edge, Firefox, then the saved exe. No icons. Below build 19041 the choice
+  is disabled with a note.
 - **Crash recovery & retention.** On startup, `MeetingRecovery` scans for `status="recording"` manifests,
   repairs WAV headers from file length (`CrashSafeWavWriter.RepairHeader`), transcribes any remaining tail
   in 1 s streaming reads, renders md/srt/vtt, and marks `status="interrupted"`. `MeetingRetention` deletes

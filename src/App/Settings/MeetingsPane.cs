@@ -11,7 +11,7 @@ using Murmur.App.Meetings;
 namespace Murmur.App.Settings
 {
     // Local meeting recording settings and past meetings browser.
-    internal sealed class MeetingsPane : SettingsPane
+    internal sealed partial class MeetingsPane : SettingsPane
     {
         private Label _folder, _shortcutError, _empty;
         private RecorderBox _shortcut;
@@ -67,6 +67,8 @@ namespace Murmur.App.Settings
                 Host.UpdateSettings(delegate(AppSettings s) { s.MeetingEchoDedup = on; });
             });
             Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows a visible recording indicator whenever a meeting is active.");
+
+            BuildCaptureSection();
 
             Section("Claude Code access");
             _claudeAllow = MakeButton("Allow Claude to access meetings", delegate { AllowClaude(); });
@@ -125,6 +127,7 @@ namespace Murmur.App.Settings
             _shortcutError.Visible = false;
             SetNumber(_retention, s.MeetingAudioRetentionDays);
             _echoDedup.Checked = s.MeetingEchoDedup;
+            ReloadCapture();
             UpdateClaudeAccessUi();
             RefreshMeetings();
         }
