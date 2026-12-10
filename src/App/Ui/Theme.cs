@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -12,7 +13,12 @@ namespace Murmur.App.Ui
     //   Window #0B0B0D, Sidebar #111114, Card #16161A inputs/cards, Raised #1F1F26 hover,
     //   Line #26262B, Text #F4F4F5, Muted #8B8B95, Link #84B8FF, Error #FF6A5E,
     //   Saved #4ADE80, Warning #FFB224. The accent is soft white: primary action fills are
-    //   Text with OnText (near-black) lettering.
+    //   Text with OnText (near-black) lettering. Checkable controls are owner-drawn in the
+    //   accent blue (CheckBlue #2B88D8, white tick) with a light unchecked outline
+    //   (CheckBorder #A1A1AA); disabled controls are owner-drawn too because WinForms paints
+    //   disabled text with a system grey that is near-black on this palette. DisabledText
+    //   (#A1A1AA) keeps >= 4.5:1 against Window/Sidebar/Card/Raised/Selection, and
+    //   DisabledBorder (#63636E) stays a visible but subdued edge on disabled buttons.
     internal static class Theme
     {
         internal static readonly Color Window = Color.FromArgb(11, 11, 13);     // window background
@@ -31,6 +37,13 @@ namespace Murmur.App.Ui
         internal static readonly Color Saved = Color.FromArgb(74, 222, 128);
         internal static readonly Color Warning = Color.FromArgb(255, 178, 36);
         internal static readonly Color Recording = Color.FromArgb(255, 69, 58);  // recording dot (overlay/logo)
+        internal static readonly Color CheckBlue = Color.FromArgb(43, 136, 216);       // checked box / selected radio fill (#2B88D8)
+        internal static readonly Color CheckBlueDisabled = Color.FromArgb(30, 86, 135); // disabled checked fill (dimmed blue)
+        internal static readonly Color CheckBorder = Color.FromArgb(161, 161, 170);     // unchecked box / radio outline (#A1A1AA)
+        internal static readonly Color CheckBorderDisabled = Color.FromArgb(119, 119, 127); // disabled unchecked outline
+        internal static readonly Color DisabledText = Color.FromArgb(161, 161, 170);    // disabled-control lettering (#A1A1AA)
+        internal static readonly Color DisabledBorder = Color.FromArgb(99, 99, 110);    // disabled button/track border (#63636E)
+        internal static readonly Color DisabledSurface = Color.FromArgb(17, 17, 20);    // disabled button fill (Sidebar)
 
         private static readonly HashSet<Control> Hooked = new HashSet<Control>();
         private static readonly HashSet<ComboBox> ComboWired = new HashSet<ComboBox>();
@@ -44,7 +57,20 @@ namespace Murmur.App.Ui
         private static readonly HashSet<Control> ScrollbarWatched = new HashSet<Control>();
         private static readonly List<ProgressPainter> ProgressPainters = new List<ProgressPainter>();
         private static readonly HashSet<Control> ProgressWatched = new HashSet<Control>();
+        private static readonly List<TrackPainter> TrackPainters = new List<TrackPainter>();
+        private static readonly HashSet<Control> TrackWatched = new HashSet<Control>();
+        private static readonly List<DisabledTextPainter> TextPainters = new List<DisabledTextPainter>();
+        private static readonly HashSet<Control> TextWatched = new HashSet<Control>();
+        private static readonly HashSet<Control> PaintWired = new HashSet<Control>();
+        private static readonly HashSet<Control> Hovered = new HashSet<Control>();
+        private static readonly HashSet<Control> Pressed = new HashSet<Control>();
         private static bool processDark;
+
+        // DWM window attributes (Windows 11 build 22000+ understands 34/35/36; older
+        // builds ignore them and the immersive dark caption above still applies).
+        internal const int DwmTextColorAttribute = 34;    // DWMWA_TEXT_COLOR
+        internal const int DwmCaptionColorAttribute = 35; // DWMWA_CAPTION_COLOR
+        internal const int DwmBorderColorAttribute = 36;  // DWMWA_BORDER_COLOR
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -69,7 +95,9 @@ namespace Murmur.App.Ui
         }
 
         // Dark immersive title bar (20, falling back to 19 on older Windows 10), plus the
-        // Windows 11 caption/border colours where the OS understands them (35/36).
+        // Windows 11 caption/text/border colours where the OS understands them (34/35/36):
+        // the caption takes the window colour and the caption text the theme Text colour,
+        // so the title never renders dim grey on a near-black bar.
         internal static void ApplyDarkTitleBar(IntPtr window)
         {
             if (window == IntPtr.Zero) return;
@@ -78,10 +106,12 @@ namespace Murmur.App.Ui
                 int on = 1;
                 if (DwmSetWindowAttribute(window, 20, ref on, 4) != 0)
                     DwmSetWindowAttribute(window, 19, ref on, 4);
+                int captionText = ColorRef(Text);
+                DwmSetWindowAttribute(window, DwmTextColorAttribute, ref captionText, 4);
                 int caption = ColorRef(Window);
-                DwmSetWindowAttribute(window, 35, ref caption, 4);
+                DwmSetWindowAttribute(window, DwmCaptionColorAttribute, ref caption, 4);
                 int border = ColorRef(Line);
-                DwmSetWindowAttribute(window, 36, ref border, 4);
+                DwmSetWindowAttribute(window, DwmBorderColorAttribute, ref border, 4);
             }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
@@ -90,6 +120,33 @@ namespace Murmur.App.Ui
         private static int ColorRef(Color color)
         {
             return color.R | (color.G << 8) | (color.B << 16);
+        }
+
+        // WCAG 2.x contrast ratio between two colours (1..21). Used by the Ui tests to
+        // pin the disabled/check palette; also handy when retokening.
+        internal static double ContrastRatio(Color first, Color second)
+        {
+            double luminance1 = RelativeLuminance(first);
+            double luminance2 = RelativeLuminance(second);
+            double lighter = Math.Max(luminance1, luminance2);
+            double darker = Math.Min(luminance1, luminance2);
+            return (lighter + 0.05) / (darker + 0.05);
+        }
+
+        private static double RelativeLuminance(Color color)
+        {
+            return 0.2126 * LinearChannel(color.R) + 0.7152 * LinearChannel(color.G) + 0.0722 * LinearChannel(color.B);
+        }
+
+        private static double LinearChannel(int value)
+        {
+            double channel = value / 255.0;
+            return channel <= 0.03928 ? channel / 12.92 : Math.Pow((channel + 0.055) / 1.055, 2.4);
+        }
+
+        internal static bool IsPaintWired(Control control)
+        {
+            return control != null && PaintWired.Contains(control);
         }
 
         // Process-wide dark mode for common controls, menus and MessageBox (Win10 1809+/1903+).
@@ -234,6 +291,9 @@ namespace Murmur.App.Ui
                 if (grid != null) GridWired.Remove(grid);
                 TabControl tabs = control as TabControl;
                 if (tabs != null) TabsWired.Remove(tabs);
+                PaintWired.Remove(control);
+                Hovered.Remove(control);
+                Pressed.Remove(control);
             };
             if (control.IsHandleCreated)
             {
@@ -251,6 +311,30 @@ namespace Murmur.App.Ui
             ScrollbarPainters.Add(painter);
             control.HandleCreated += delegate { painter.Attach(); };
             control.Disposed += delegate { painter.Detach(); ScrollbarPainters.Remove(painter); ScrollbarWatched.Remove(control); };
+            if (control.IsHandleCreated) painter.Attach();
+        }
+
+        private static void WatchTrack(TrackBar track)
+        {
+            if (track == null || !TrackWatched.Add(track)) return;
+            TrackPainter painter = new TrackPainter(track);
+            TrackPainters.Add(painter);
+            track.HandleCreated += delegate { painter.Attach(); };
+            track.Disposed += delegate { painter.Detach(); TrackPainters.Remove(painter); TrackWatched.Remove(track); };
+            if (track.IsHandleCreated) painter.Attach();
+        }
+
+        // TextBoxBase (TextBox, RichTextBox, the NumericUpDown edit child) does not raise
+        // Paint for WM_PRINTCLIENT, so PrintWindow screenshots (and any print-client
+        // rendering) would show the native disabled grey; a NativeWindow painter repaints
+        // disabled text on both WM_PAINT and WM_PRINTCLIENT like ProgressPainter does.
+        private static void WatchTextPainter(TextBoxBase control)
+        {
+            if (control == null || !TextWatched.Add(control)) return;
+            DisabledTextPainter painter = new DisabledTextPainter(control);
+            TextPainters.Add(painter);
+            control.HandleCreated += delegate { painter.Attach(); };
+            control.Disposed += delegate { painter.Detach(); TextPainters.Remove(painter); TextWatched.Remove(control); };
             if (control.IsHandleCreated) painter.Attach();
         }
 
@@ -286,6 +370,9 @@ namespace Murmur.App.Ui
                     button.FlatAppearance.MouseOverBackColor = Raised;
                     button.FlatAppearance.MouseDownBackColor = Selection;
                 }
+                // Owner-drawn: FlatStyle colours alone paint disabled buttons with the
+                // system grey (near-black on Card), so the painter owns fill/border/text.
+                WirePaint(button);
                 return;
             }
 
@@ -295,6 +382,7 @@ namespace Murmur.App.Ui
                 check.FlatStyle = FlatStyle.Flat;
                 check.ForeColor = Text;
                 if (check.Parent != null) check.BackColor = check.Parent.BackColor;
+                WirePaint(check);
                 return;
             }
 
@@ -304,6 +392,7 @@ namespace Murmur.App.Ui
                 radio.FlatStyle = FlatStyle.Flat;
                 radio.ForeColor = Text;
                 if (radio.Parent != null) radio.BackColor = radio.Parent.BackColor;
+                WirePaint(radio);
                 return;
             }
 
@@ -313,6 +402,7 @@ namespace Murmur.App.Ui
                 textBox.BackColor = Card;
                 textBox.ForeColor = Text;
                 WatchScrollbar(textBox);
+                WirePaint(textBox);
                 return;
             }
 
@@ -322,6 +412,19 @@ namespace Murmur.App.Ui
                 richText.BackColor = Card;
                 richText.ForeColor = Text;
                 WatchScrollbar(richText);
+                WirePaint(richText);
+                return;
+            }
+
+            // The NumericUpDown edit box is a TextBoxBase child (UpDownBase+UpDownEdit):
+            // it repaints after its parent, so it needs its own disabled painter or the
+            // system grey text covers the parent's.
+            TextBoxBase textBase = control as TextBoxBase;
+            if (textBase != null && !(control is NumericUpDown))
+            {
+                textBase.BackColor = Card;
+                textBase.ForeColor = Text;
+                WirePaint(textBase);
                 return;
             }
 
@@ -330,6 +433,15 @@ namespace Murmur.App.Ui
             {
                 number.BackColor = Card;
                 number.ForeColor = Text;
+                WirePaint(number);
+                return;
+            }
+
+            // The spinner face is a separate child window (UpDownButtons) that also
+            // repaints after the NumericUpDown, so it is painted in theme colours too.
+            if (control.GetType().Name == "UpDownButtons")
+            {
+                WirePaint(control);
                 return;
             }
 
@@ -352,6 +464,12 @@ namespace Murmur.App.Ui
                 {
                     combo.DrawMode = DrawMode.OwnerDrawFixed;
                     WireCombo(combo);
+                }
+                else
+                {
+                    // Editable combos cannot be owner-drawn item-wise; the painter only
+                    // repaints the edit text while disabled (system grey is illegible here).
+                    WirePaint(combo);
                 }
                 return;
             }
@@ -434,6 +552,17 @@ namespace Murmur.App.Ui
                 link.LinkColor = Link;
                 link.ActiveLinkColor = LinkActive;
                 link.VisitedLinkColor = Link;
+                link.DisabledLinkColor = DisabledText;
+                WirePaint(link);
+                return;
+            }
+
+            TrackBar track = control as TrackBar;
+            if (track != null)
+            {
+                if (track.BackColor == Color.Transparent) track.BackColor = Window;
+                track.ForeColor = Muted;
+                WatchTrack(track);
                 return;
             }
 
@@ -460,6 +589,704 @@ namespace Murmur.App.Ui
                 if (IsLight(control.BackColor)) control.BackColor = Window;
                 Panel panel = control as Panel;
                 if (panel != null && panel.AutoScroll) WatchScrollbar(panel);
+                Label label = control as Label;
+                if (label != null) WirePaint(label);
+            }
+        }
+
+        // Owner-draw installation for controls FlatStyle/system painting renders illegibly
+        // on the dark palette: buttons/checks/radios always (blue checks, disabled legibility),
+        // and text-like controls only while disabled (their enabled painting already honours
+        // ForeColor). Painters repaint over the native paint in the same WM_PAINT, including
+        // WM_PRINTCLIENT rendering used by PrintWindow screenshots.
+        private static void WirePaint(Control control)
+        {
+            if (control == null || !PaintWired.Add(control)) return;
+            control.Paint += ThemePaint;
+            control.EnabledChanged += delegate { if (!control.IsDisposed) control.Invalidate(); };
+            TextBoxBase textBase = control as TextBoxBase;
+            if (textBase != null) WatchTextPainter(textBase);
+            ButtonBase buttonBase = control as ButtonBase;
+            if (buttonBase != null)
+            {
+                buttonBase.MouseEnter += delegate { Hovered.Add(buttonBase); buttonBase.Invalidate(); };
+                buttonBase.MouseLeave += delegate { Hovered.Remove(buttonBase); Pressed.Remove(buttonBase); if (!buttonBase.IsDisposed) buttonBase.Invalidate(); };
+                buttonBase.MouseDown += delegate { Pressed.Add(buttonBase); };
+                buttonBase.MouseUp += delegate { Pressed.Remove(buttonBase); if (!buttonBase.IsDisposed) buttonBase.Invalidate(); };
+                buttonBase.GotFocus += delegate { if (!buttonBase.IsDisposed) buttonBase.Invalidate(); };
+                buttonBase.LostFocus += delegate { if (!buttonBase.IsDisposed) buttonBase.Invalidate(); };
+            }
+            CheckBox check = control as CheckBox;
+            if (check != null)
+            {
+                check.CheckedChanged += delegate { if (!check.IsDisposed) check.Invalidate(); };
+                check.CheckStateChanged += delegate { if (!check.IsDisposed) check.Invalidate(); };
+            }
+            RadioButton radio = control as RadioButton;
+            if (radio != null)
+            {
+                radio.CheckedChanged += delegate { if (!radio.IsDisposed) radio.Invalidate(); };
+            }
+        }
+
+        private static void ThemePaint(object sender, PaintEventArgs e)
+        {
+            Control control = sender as Control;
+            if (control == null || control.IsDisposed) return;
+            try
+            {
+                Graphics graphics = e.Graphics;
+                LinkLabel link = control as LinkLabel;
+                if (link != null) { PaintLabel(graphics, link); return; }
+                Button button = control as Button;
+                if (button != null) { PaintButtonBase(graphics, button); return; }
+                CheckBox check = control as CheckBox;
+                if (check != null)
+                {
+                    if (check.Appearance == Appearance.Button) PaintButtonBase(graphics, check);
+                    else PaintCheckable(graphics, check);
+                    return;
+                }
+                RadioButton radio = control as RadioButton;
+                if (radio != null)
+                {
+                    if (radio.Appearance == Appearance.Button) PaintButtonBase(graphics, radio);
+                    else PaintCheckable(graphics, radio);
+                    return;
+                }
+                NumericUpDown number = control as NumericUpDown;
+                if (number != null) { PaintNumericUpDown(graphics, number); return; }
+                TextBoxBase textBase = control as TextBoxBase;
+                if (textBase != null) { PaintTextBoxBase(graphics, textBase); return; }
+                ComboBox combo = control as ComboBox;
+                if (combo != null) { PaintComboDisabled(graphics, combo); return; }
+                if (control.GetType().Name == "UpDownButtons") { PaintUpDownButtons(graphics, control); return; }
+                Label label = control as Label;
+                if (label != null) PaintLabel(graphics, label);
+            }
+            catch (Exception) { }
+        }
+
+        private static float DpiScale(Control control)
+        {
+            try
+            {
+                int dpi = control.DeviceDpi;
+                if (dpi > 0) return dpi / 96f;
+            }
+            catch (Exception) { }
+            return 1f;
+        }
+
+        private static Color EffectiveBackColor(Control control)
+        {
+            for (Control current = control; current != null; current = current.Parent)
+            {
+                if (current.BackColor != Color.Transparent) return current.BackColor;
+            }
+            return Window;
+        }
+
+        private static bool IsEffectivelyEnabled(Control control)
+        {
+            for (Control current = control; current != null; current = current.Parent)
+            {
+                if (!current.Enabled) return false;
+            }
+            return true;
+        }
+
+        private static bool IsChecked(ButtonBase control)
+        {
+            CheckBox check = control as CheckBox;
+            if (check != null) return check.Checked;
+            RadioButton radio = control as RadioButton;
+            if (radio != null) return radio.Checked;
+            return false;
+        }
+
+        private static TextFormatFlags AlignmentFlags(ContentAlignment alignment, TextFormatFlags fallback)
+        {
+            TextFormatFlags flags = fallback;
+            if (alignment == ContentAlignment.TopLeft || alignment == ContentAlignment.MiddleLeft || alignment == ContentAlignment.BottomLeft)
+                flags |= TextFormatFlags.Left;
+            else if (alignment == ContentAlignment.TopCenter || alignment == ContentAlignment.MiddleCenter || alignment == ContentAlignment.BottomCenter)
+                flags |= TextFormatFlags.HorizontalCenter;
+            else if (alignment == ContentAlignment.TopRight || alignment == ContentAlignment.MiddleRight || alignment == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Right;
+            if (alignment == ContentAlignment.TopLeft || alignment == ContentAlignment.TopCenter || alignment == ContentAlignment.TopRight)
+                flags |= TextFormatFlags.Top;
+            else if (alignment == ContentAlignment.BottomLeft || alignment == ContentAlignment.BottomCenter || alignment == ContentAlignment.BottomRight)
+                flags |= TextFormatFlags.Bottom;
+            else
+                flags |= TextFormatFlags.VerticalCenter;
+            return flags;
+        }
+
+        private static void DrawTick(Graphics graphics, Rectangle box, Color color)
+        {
+            float side = box.Width;
+            using (Pen pen = new Pen(color, Math.Max(1.4f, side / 6f)))
+            {
+                pen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                pen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+                graphics.DrawLines(pen, new PointF[]
+                {
+                    new PointF(box.Left + side * 0.20f, box.Top + side * 0.52f),
+                    new PointF(box.Left + side * 0.42f, box.Top + side * 0.72f),
+                    new PointF(box.Right - side * 0.18f, box.Top + side * 0.28f)
+                });
+            }
+        }
+
+        private static void PaintButtonBase(Graphics graphics, ButtonBase control)
+        {
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            bool enabled = IsEffectivelyEnabled(control);
+            Button button = control as Button;
+            Color fill;
+            Color border;
+            Color textColor;
+            if (!enabled)
+            {
+                fill = button != null && IsLight(button.BackColor) ? Card : DisabledSurface;
+                border = DisabledBorder;
+                textColor = DisabledText;
+            }
+            else if (button != null)
+            {
+                fill = button.BackColor;
+                if (Pressed.Contains(button) && !button.FlatAppearance.MouseDownBackColor.IsEmpty)
+                    fill = button.FlatAppearance.MouseDownBackColor;
+                else if (Hovered.Contains(button) && !button.FlatAppearance.MouseOverBackColor.IsEmpty)
+                    fill = button.FlatAppearance.MouseOverBackColor;
+                border = button.FlatAppearance.BorderColor.IsEmpty ? Line : button.FlatAppearance.BorderColor;
+                textColor = control.ForeColor;
+            }
+            else
+            {
+                bool on = IsChecked(control);
+                fill = on ? CheckBlue : control.BackColor;
+                border = on ? CheckBlue : Line;
+                textColor = control.ForeColor;
+            }
+            using (SolidBrush brush = new SolidBrush(fill)) graphics.FillRectangle(brush, bounds);
+            using (Pen pen = new Pen(border)) graphics.DrawRectangle(pen, bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
+
+            Padding padding = control.Padding;
+            Rectangle area = new Rectangle(
+                bounds.X + padding.Left,
+                bounds.Y + padding.Top,
+                Math.Max(0, bounds.Width - padding.Horizontal),
+                Math.Max(0, bounds.Height - padding.Vertical));
+            string text = control.Text ?? String.Empty;
+            Image image = control.Image;
+            if (image != null && area.Width > 0 && area.Height > 0)
+            {
+                Size imageSize = image.Size;
+                Size textSize = text.Length == 0 ? Size.Empty : TextRenderer.MeasureText(text, control.Font);
+                if (control.TextImageRelation == TextImageRelation.Overlay)
+                {
+                    DrawAlignedImage(graphics, image, area, control.ImageAlign);
+                    if (text.Length > 0)
+                    {
+                        TextFormatFlags flags = AlignmentFlags(control.TextAlign, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                        TextRenderer.DrawText(graphics, text, control.Font, area, textColor, flags);
+                    }
+                }
+                else if (control.TextImageRelation == TextImageRelation.ImageAboveText || control.TextImageRelation == TextImageRelation.TextAboveImage)
+                {
+                    int gap = Math.Max(2, (int)Math.Round(4f * DpiScale(control)));
+                    int groupHeight = imageSize.Height + gap + textSize.Height;
+                    int startY = area.Y + Math.Max(0, (area.Height - groupHeight) / 2);
+                    int imageY = control.TextImageRelation == TextImageRelation.ImageAboveText ? startY : startY + textSize.Height + gap;
+                    int textY = control.TextImageRelation == TextImageRelation.ImageAboveText ? startY + imageSize.Height + gap : startY;
+                    graphics.DrawImage(image, area.X + Math.Max(0, (area.Width - imageSize.Width) / 2), imageY);
+                    if (text.Length > 0)
+                        TextRenderer.DrawText(graphics, text, control.Font,
+                            new Rectangle(area.X, textY, area.Width, textSize.Height), textColor,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    int gap = Math.Max(2, (int)Math.Round(4f * DpiScale(control)));
+                    int groupWidth = imageSize.Width + (text.Length > 0 ? gap + textSize.Width : 0);
+                    int startX = area.X + Math.Max(0, (area.Width - groupWidth) / 2);
+                    if (control.TextAlign == ContentAlignment.MiddleLeft || control.TextAlign == ContentAlignment.TopLeft || control.TextAlign == ContentAlignment.BottomLeft)
+                        startX = area.X;
+                    else if (control.TextAlign == ContentAlignment.MiddleRight || control.TextAlign == ContentAlignment.TopRight || control.TextAlign == ContentAlignment.BottomRight)
+                        startX = area.Right - groupWidth;
+                    int midY = area.Y + area.Height / 2;
+                    bool imageFirst = control.TextImageRelation != TextImageRelation.TextBeforeImage;
+                    int imageX = imageFirst ? startX : startX + textSize.Width + gap;
+                    int textX = imageFirst ? startX + imageSize.Width + gap : startX;
+                    graphics.DrawImage(image, imageX, midY - imageSize.Height / 2);
+                    if (text.Length > 0)
+                        TextRenderer.DrawText(graphics, text, control.Font,
+                            new Rectangle(textX, area.Y, Math.Max(0, area.Right - textX), area.Height), textColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
+            }
+            else if (text.Length > 0 && area.Width > 0 && area.Height > 0)
+            {
+                TextFormatFlags flags = AlignmentFlags(control.TextAlign, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(graphics, text, control.Font, area, textColor, flags);
+            }
+            if (enabled && control.Focused)
+            {
+                Rectangle focus = new Rectangle(bounds.X + 2, bounds.Y + 2, Math.Max(0, bounds.Width - 5), Math.Max(0, bounds.Height - 5));
+                ControlPaint.DrawFocusRectangle(graphics, focus, textColor, fill);
+            }
+        }
+
+        private static void DrawAlignedImage(Graphics graphics, Image image, Rectangle area, ContentAlignment alignment)
+        {
+            int x = area.X;
+            if (alignment == ContentAlignment.TopCenter || alignment == ContentAlignment.MiddleCenter || alignment == ContentAlignment.BottomCenter)
+                x = area.X + Math.Max(0, (area.Width - image.Width) / 2);
+            else if (alignment == ContentAlignment.TopRight || alignment == ContentAlignment.MiddleRight || alignment == ContentAlignment.BottomRight)
+                x = area.Right - image.Width;
+            int y = area.Y + Math.Max(0, (area.Height - image.Height) / 2);
+            if (alignment == ContentAlignment.TopLeft || alignment == ContentAlignment.TopCenter || alignment == ContentAlignment.TopRight)
+                y = area.Y;
+            else if (alignment == ContentAlignment.BottomLeft || alignment == ContentAlignment.BottomCenter || alignment == ContentAlignment.BottomRight)
+                y = area.Bottom - image.Height;
+            graphics.DrawImage(image, x, y);
+        }
+
+        private static void PaintCheckable(Graphics graphics, ButtonBase control)
+        {
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            bool enabled = IsEffectivelyEnabled(control);
+            Color back = control.BackColor == Color.Transparent ? EffectiveBackColor(control) : control.BackColor;
+            using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
+            float scale = DpiScale(control);
+            int side = (int)Math.Round(14f * scale);
+            int maxSide = Math.Max(8, bounds.Height - 2);
+            if (side > maxSide) side = maxSide;
+            if (side < 8) side = Math.Min(8, bounds.Height);
+            int inset = Math.Max(1, (int)Math.Round(2f * scale));
+            int gap = Math.Max(3, (int)Math.Round(5f * scale));
+            bool rightToLeft = control.RightToLeft == RightToLeft.Yes;
+            int glyphX = rightToLeft ? bounds.Right - inset - side : bounds.X + inset;
+            int glyphY = bounds.Y + Math.Max(0, (bounds.Height - side) / 2);
+            Rectangle glyph = new Rectangle(glyphX, glyphY, side, side);
+            CheckBox check = control as CheckBox;
+            RadioButton radio = control as RadioButton;
+            if (radio != null)
+            {
+                using (SolidBrush brush = new SolidBrush(back)) graphics.FillEllipse(brush, glyph);
+                Color ring = enabled ? CheckBorder : CheckBorderDisabled;
+                if (enabled && Hovered.Contains(control)) ring = Text;
+                using (Pen pen = new Pen(ring, Math.Max(1f, 1.3f * scale)))
+                    graphics.DrawEllipse(pen, glyph.X, glyph.Y, Math.Max(0, glyph.Width - 1), Math.Max(0, glyph.Height - 1));
+                if (radio.Checked)
+                {
+                    int dot = Math.Max(2, (int)Math.Round(side * 0.46f));
+                    Rectangle dotRect = new Rectangle(
+                        glyph.X + (side - dot) / 2,
+                        glyph.Y + (side - dot) / 2, dot, dot);
+                    using (SolidBrush brush = new SolidBrush(enabled ? CheckBlue : CheckBlueDisabled))
+                        graphics.FillEllipse(brush, dotRect);
+                }
+            }
+            else
+            {
+                bool indeterminate = check != null && check.CheckState == CheckState.Indeterminate;
+                bool on = indeterminate || (check != null && check.Checked);
+                if (on)
+                {
+                    using (GraphicsPath path = Logo.Rounded(glyph, Math.Max(1f, side * 0.18f)))
+                    using (SolidBrush brush = new SolidBrush(enabled ? CheckBlue : CheckBlueDisabled))
+                        graphics.FillPath(brush, path);
+                    if (indeterminate)
+                    {
+                        int barW = Math.Max(2, (int)Math.Round(side * 0.5f));
+                        int barH = Math.Max(2, (int)Math.Round(side * 0.16f));
+                        using (SolidBrush brush = new SolidBrush(enabled ? Color.White : DisabledText))
+                            graphics.FillRectangle(brush, glyph.X + (side - barW) / 2, glyph.Y + (side - barH) / 2, barW, barH);
+                    }
+                    else
+                    {
+                        DrawTick(graphics, glyph, enabled ? Color.White : DisabledText);
+                    }
+                }
+                else
+                {
+                    using (GraphicsPath path = Logo.Rounded(glyph, Math.Max(1f, side * 0.18f)))
+                    using (SolidBrush brush = new SolidBrush(back))
+                        graphics.FillPath(brush, path);
+                    Color edge = enabled ? CheckBorder : CheckBorderDisabled;
+                    if (enabled && Hovered.Contains(control)) edge = Text;
+                    using (GraphicsPath path = Logo.Rounded(new RectangleF(glyph.X + 0.5f, glyph.Y + 0.5f, Math.Max(0, glyph.Width - 1), Math.Max(0, glyph.Height - 1)), Math.Max(1f, side * 0.18f)))
+                    using (Pen pen = new Pen(edge, Math.Max(1f, 1.3f * scale)))
+                        graphics.DrawPath(pen, path);
+                }
+            }
+
+            Rectangle textRect;
+            if (rightToLeft)
+                textRect = new Rectangle(bounds.X, bounds.Y, Math.Max(0, glyphX - gap - bounds.X), bounds.Height);
+            else
+                textRect = new Rectangle(glyphX + side + gap, bounds.Y, Math.Max(0, bounds.Right - (glyphX + side + gap)), bounds.Height);
+            string text = control.Text ?? String.Empty;
+            if (text.Length > 0 && textRect.Width > 0)
+            {
+                Color textColor = enabled ? control.ForeColor : DisabledText;
+                bool multiline = control.Font != null && bounds.Height > control.Font.Height * 1.4;
+                TextFormatFlags flags = AlignmentFlags(control.TextAlign, TextFormatFlags.NoPadding);
+                if (multiline) flags |= TextFormatFlags.WordBreak;
+                else flags |= TextFormatFlags.EndEllipsis;
+                if (rightToLeft) flags |= TextFormatFlags.RightToLeft;
+                TextRenderer.DrawText(graphics, text, control.Font, textRect, textColor, flags);
+            }
+            if (enabled && control.Focused)
+            {
+                int pad = Math.Max(2, (int)Math.Round(2f * scale));
+                Rectangle focus = new Rectangle(glyph.X - pad, glyph.Y - pad, glyph.Width + pad * 2, glyph.Height + pad * 2);
+                ControlPaint.DrawFocusRectangle(graphics, focus, Text, back);
+            }
+        }
+
+        private static void PaintLabel(Graphics graphics, Label label)
+        {
+            if (IsEffectivelyEnabled(label)) return;
+            Rectangle bounds = label.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            Color back = EffectiveBackColor(label);
+            using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
+            if (label.Image != null)
+            {
+                using (System.Drawing.Imaging.ImageAttributes attributes = new System.Drawing.Imaging.ImageAttributes())
+                {
+                    System.Drawing.Imaging.ColorMatrix matrix = new System.Drawing.Imaging.ColorMatrix();
+                    matrix.Matrix33 = 0.55f;
+                    attributes.SetColorMatrix(matrix);
+                    Rectangle imageBounds = new Rectangle(bounds.X, bounds.Y, label.Image.Width, label.Image.Height);
+                    graphics.DrawImage(label.Image, imageBounds, 0, 0, label.Image.Width, label.Image.Height, GraphicsUnit.Pixel, attributes);
+                }
+            }
+            string text = label.Text ?? String.Empty;
+            if (text.Length > 0)
+            {
+                TextFormatFlags flags = AlignmentFlags(label.TextAlign, TextFormatFlags.NoPadding);
+                if (label.AutoSize) flags |= TextFormatFlags.EndEllipsis;
+                else flags |= TextFormatFlags.WordBreak;
+                TextRenderer.DrawText(graphics, text, label.Font, bounds, DisabledText, flags);
+            }
+        }
+
+        private static void PaintTextBoxBase(Graphics graphics, TextBoxBase control)
+        {
+            if (IsEffectivelyEnabled(control)) return;
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            Color back = control.BackColor == Color.Transparent ? EffectiveBackColor(control) : control.BackColor;
+            using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
+            string text = control.Text ?? String.Empty;
+            TextBox single = control as TextBox;
+            if (single != null && (single.PasswordChar != '\0' || single.UseSystemPasswordChar))
+            {
+                char mask = single.PasswordChar != '\0' ? single.PasswordChar : '●';
+                text = new string(mask, text.Length);
+            }
+            if (control.Multiline)
+            {
+                try
+                {
+                    int first = control.GetFirstCharIndexOfCurrentLine();
+                    if (first > 0 && first < text.Length) text = text.Substring(first);
+                }
+                catch (Exception) { }
+                TextRenderer.DrawText(graphics, text, control.Font, bounds, DisabledText,
+                    TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                TextRenderer.DrawText(graphics, text, control.Font, bounds, DisabledText,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            }
+        }
+
+        private static void PaintNumericUpDown(Graphics graphics, NumericUpDown control)
+        {
+            if (IsEffectivelyEnabled(control)) return;
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            Color back = control.BackColor == Color.Transparent ? EffectiveBackColor(control) : control.BackColor;
+            using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
+            int spinnerWidth = 0;
+            Rectangle spinner = Rectangle.Empty;
+            foreach (Control child in control.Controls)
+            {
+                if (child.Width > 0 && child.Width < bounds.Width && child.Right >= bounds.Right - 2 && child.Width > spinnerWidth)
+                {
+                    spinnerWidth = child.Width;
+                    spinner = child.Bounds;
+                }
+            }
+            if (spinnerWidth == 0)
+            {
+                spinnerWidth = Math.Min(bounds.Width, Math.Max(14, (int)Math.Round(17f * DpiScale(control))));
+                spinner = new Rectangle(bounds.Right - spinnerWidth, bounds.Y, spinnerWidth, bounds.Height);
+            }
+            HorizontalAlignment align = control.TextAlign;
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+            if (align == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
+            else if (align == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+            else flags |= TextFormatFlags.Left;
+            Rectangle textRect = new Rectangle(bounds.X + 2, bounds.Y, Math.Max(0, bounds.Right - spinnerWidth - 4), bounds.Height);
+            TextRenderer.DrawText(graphics, control.Text ?? String.Empty, control.Font, textRect, DisabledText, flags);
+            using (SolidBrush brush = new SolidBrush(Raised)) graphics.FillRectangle(brush, spinner);
+            using (Pen pen = new Pen(DisabledBorder)) graphics.DrawRectangle(pen, spinner.X, spinner.Y, Math.Max(0, spinner.Width - 1), Math.Max(0, spinner.Height - 1));
+            int cx = spinner.X + spinner.Width / 2;
+            int half = Math.Max(2, spinner.Width / 5);
+            DrawTriangle(graphics, new Point[]
+            {
+                new Point(cx - half, spinner.Y + spinner.Height / 3),
+                new Point(cx + half, spinner.Y + spinner.Height / 3),
+                new Point(cx, spinner.Y + spinner.Height / 3 - Math.Max(2, spinner.Height / 8))
+            });
+            DrawTriangle(graphics, new Point[]
+            {
+                new Point(cx - half, spinner.Y + spinner.Height * 2 / 3),
+                new Point(cx + half, spinner.Y + spinner.Height * 2 / 3),
+                new Point(cx, spinner.Y + spinner.Height * 2 / 3 + Math.Max(2, spinner.Height / 8))
+            });
+        }
+
+        private static void PaintUpDownButtons(Graphics graphics, Control control)
+        {
+            Rectangle bounds = control.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 2) return;
+            bool enabled = IsEffectivelyEnabled(control);
+            Color fill = enabled ? Raised : DisabledSurface;
+            using (SolidBrush brush = new SolidBrush(fill)) graphics.FillRectangle(brush, bounds);
+            using (Pen pen = new Pen(enabled ? Line : DisabledBorder))
+            {
+                graphics.DrawRectangle(pen, bounds.X, bounds.Y, Math.Max(0, bounds.Width - 1), Math.Max(0, bounds.Height - 1));
+                int midY = bounds.Y + bounds.Height / 2;
+                graphics.DrawLine(pen, bounds.X, midY, bounds.Right - 1, midY);
+            }
+            int cx = bounds.X + bounds.Width / 2;
+            int halfW = Math.Max(2, bounds.Width / 5);
+            int halfH = Math.Max(1, bounds.Height / 8);
+            int topCentre = bounds.Y + bounds.Height / 4;
+            int bottomCentre = bounds.Y + bounds.Height * 3 / 4;
+            Color arrow = enabled ? Muted : DisabledBorder;
+            using (SolidBrush brush = new SolidBrush(arrow))
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.Reset();
+                path.AddPolygon(new Point[]
+                {
+                    new Point(cx - halfW, topCentre + halfH),
+                    new Point(cx + halfW, topCentre + halfH),
+                    new Point(cx, topCentre - halfH)
+                });
+                path.CloseFigure();
+                graphics.FillPath(brush, path);
+                path.Reset();
+                path.AddPolygon(new Point[]
+                {
+                    new Point(cx - halfW, bottomCentre - halfH),
+                    new Point(cx + halfW, bottomCentre - halfH),
+                    new Point(cx, bottomCentre + halfH)
+                });
+                path.CloseFigure();
+                graphics.FillPath(brush, path);
+            }
+        }
+
+        private static void DrawTriangle(Graphics graphics, Point[] points)
+        {
+            using (SolidBrush brush = new SolidBrush(Muted))
+            using (System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                path.AddPolygon(points);
+                path.CloseFigure();
+                graphics.FillPath(brush, path);
+            }
+        }
+
+        private static void PaintComboDisabled(Graphics graphics, ComboBox combo)
+        {
+            if (IsEffectivelyEnabled(combo) || combo.DropDownStyle == ComboBoxStyle.DropDownList) return;
+            Rectangle bounds = combo.ClientRectangle;
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            int arrowWidth = Math.Min(bounds.Width, Math.Max(16, (int)Math.Round(17f * DpiScale(combo))));
+            Rectangle textRect = new Rectangle(bounds.X, bounds.Y, Math.Max(0, bounds.Width - arrowWidth), bounds.Height);
+            Color back = combo.BackColor == Color.Transparent ? EffectiveBackColor(combo) : combo.BackColor;
+            using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, textRect);
+            Rectangle inner = new Rectangle(textRect.X + 2, textRect.Y, Math.Max(0, textRect.Width - 4), textRect.Height);
+            TextRenderer.DrawText(graphics, combo.Text ?? String.Empty, combo.Font, inner, DisabledText,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        }
+
+        // Repaints disabled TextBoxBase text in DisabledText after the native paint, on
+        // WM_PAINT and on WM_PRINTCLIENT (which TextBoxBase does not turn into a Paint
+        // event) so PrintWindow captures match the screen.
+        private sealed class DisabledTextPainter : NativeWindow
+        {
+            private const int WmPaint = 0x000F;
+            private const int WmPrintClient = 0x0318;
+            private readonly TextBoxBase control;
+
+            internal DisabledTextPainter(TextBoxBase control) { this.control = control; }
+
+            internal void Attach()
+            {
+                if (control == null || control.IsDisposed || !control.IsHandleCreated) return;
+                try
+                {
+                    if (Handle == control.Handle) return;
+                    // The handle can be recreated (the NumericUpDown edit child does);
+                    // release the stale assignment first or AssignHandle throws.
+                    if (Handle != IntPtr.Zero) ReleaseHandle();
+                    AssignHandle(control.Handle);
+                }
+                catch (InvalidOperationException) { }
+            }
+
+            internal void Detach()
+            {
+                try { if (Handle != IntPtr.Zero) ReleaseHandle(); }
+                catch (InvalidOperationException) { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (control == null || control.IsDisposed) return;
+                try
+                {
+                    if (m.Msg == WmPaint)
+                    {
+                        using (Graphics graphics = Graphics.FromHwnd(control.Handle)) PaintTextBoxBase(graphics, control);
+                    }
+                    else if (m.Msg == WmPrintClient)
+                    {
+                        using (Graphics graphics = Graphics.FromHdc(m.WParam)) PaintTextBoxBase(graphics, control);
+                    }
+                }
+                catch (Exception) { }
+            }
+        }
+
+        // Repaints a stock TrackBar in theme colours (raised channel, Card thumb), dimmed
+        // while disabled; the native control keeps hit-testing and value behaviour.
+        private sealed class TrackPainter : NativeWindow
+        {
+            private const int WmPaint = 0x000F;
+            private const int WmPrintClient = 0x0318;
+            private readonly TrackBar track;
+
+            internal TrackPainter(TrackBar track) { this.track = track; }
+
+            internal void Attach()
+            {
+                if (track == null || track.IsDisposed || !track.IsHandleCreated) return;
+                try
+                {
+                    if (Handle == track.Handle) return;
+                    if (Handle != IntPtr.Zero) ReleaseHandle();
+                    AssignHandle(track.Handle);
+                }
+                catch (InvalidOperationException) { }
+            }
+
+            internal void Detach()
+            {
+                try { if (Handle != IntPtr.Zero) ReleaseHandle(); }
+                catch (InvalidOperationException) { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (track == null || track.IsDisposed) return;
+                try
+                {
+                    if (m.Msg == WmPaint)
+                    {
+                        using (Graphics graphics = Graphics.FromHwnd(track.Handle)) Overpaint(graphics);
+                    }
+                    else if (m.Msg == WmPrintClient)
+                    {
+                        using (Graphics graphics = Graphics.FromHdc(m.WParam)) Overpaint(graphics);
+                    }
+                }
+                catch (Exception) { }
+            }
+
+            private void Overpaint(Graphics graphics)
+            {
+                Rectangle bounds = track.ClientRectangle;
+                if (bounds.Width <= 1 || bounds.Height <= 1) return;
+                bool enabled = IsEffectivelyEnabled(track);
+                Color back = track.BackColor == Color.Transparent ? EffectiveBackColor(track) : track.BackColor;
+                using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
+                float scale = DpiScale(track);
+                int range = track.Maximum - track.Minimum;
+                double fraction = range <= 0 ? 0 : (double)(track.Value - track.Minimum) / range;
+                if (fraction < 0) fraction = 0;
+                if (fraction > 1) fraction = 1;
+                Color channelFill = enabled ? Raised : Card;
+                Color channelBorder = enabled ? Line : DisabledBorder;
+                Color thumbFill = enabled ? Card : DisabledSurface;
+                Color thumbBorder = enabled ? LineStrong : DisabledBorder;
+                if (track.Orientation == Orientation.Horizontal)
+                {
+                    int thumbW = Math.Max(8, Math.Min(bounds.Width, (int)Math.Round(11f * scale)));
+                    int thumbH = Math.Max(10, Math.Min(bounds.Height, (int)Math.Round(21f * scale)));
+                    int tickReserve = track.TickStyle == TickStyle.None ? 0 : Math.Max(6, (int)Math.Round(11f * scale));
+                    int channelH = Math.Max(3, (int)Math.Round(4f * scale));
+                    int centreY = Math.Max(channelH, (bounds.Height - tickReserve) / 2);
+                    Rectangle channel = new Rectangle(thumbW / 2, centreY - channelH / 2, Math.Max(1, bounds.Width - thumbW), channelH);
+                    using (SolidBrush brush = new SolidBrush(channelFill)) graphics.FillRectangle(brush, channel);
+                    using (Pen pen = new Pen(channelBorder)) graphics.DrawRectangle(pen, channel.X, channel.Y, Math.Max(0, channel.Width - 1), Math.Max(0, channel.Height - 1));
+                    if (track.TickStyle != TickStyle.None && track.TickFrequency > 0)
+                    {
+                        int tickH = Math.Max(3, (int)Math.Round(6f * scale));
+                        using (Pen pen = new Pen(enabled ? Muted : DisabledBorder))
+                        {
+                            int drawn = 0;
+                            for (long value = track.Minimum; value <= track.Maximum && drawn < 10000; value += track.TickFrequency)
+                            {
+                                double tickFraction = range <= 0 ? 0 : (double)(value - track.Minimum) / range;
+                                int x = channel.X + (int)Math.Round(tickFraction * (channel.Width - 1));
+                                graphics.DrawLine(pen, x, channel.Bottom + 1, x, channel.Bottom + tickH);
+                                drawn++;
+                            }
+                        }
+                    }
+                    int thumbX = channel.X + (int)Math.Round(fraction * (channel.Width - 1)) - thumbW / 2;
+                    Rectangle thumb = new Rectangle(thumbX, centreY - thumbH / 2, thumbW, thumbH);
+                    using (SolidBrush brush = new SolidBrush(thumbFill)) graphics.FillRectangle(brush, thumb);
+                    using (Pen pen = new Pen(thumbBorder)) graphics.DrawRectangle(pen, thumb.X, thumb.Y, Math.Max(0, thumb.Width - 1), Math.Max(0, thumb.Height - 1));
+                    using (Pen pen = new Pen(enabled ? Muted : DisabledBorder))
+                        graphics.DrawLine(pen, thumb.X + thumb.Width / 2, thumb.Y + 3, thumb.X + thumb.Width / 2, thumb.Bottom - 3);
+                }
+                else
+                {
+                    int thumbH = Math.Max(8, Math.Min(bounds.Height, (int)Math.Round(11f * scale)));
+                    int thumbW = Math.Max(10, Math.Min(bounds.Width, (int)Math.Round(21f * scale)));
+                    int tickReserve = track.TickStyle == TickStyle.None ? 0 : Math.Max(6, (int)Math.Round(11f * scale));
+                    int channelW = Math.Max(3, (int)Math.Round(4f * scale));
+                    int centreX = Math.Max(channelW, (bounds.Width - tickReserve) / 2);
+                    Rectangle channel = new Rectangle(centreX - channelW / 2, thumbH / 2, channelW, Math.Max(1, bounds.Height - thumbH - tickReserve));
+                    using (SolidBrush brush = new SolidBrush(channelFill)) graphics.FillRectangle(brush, channel);
+                    using (Pen pen = new Pen(channelBorder)) graphics.DrawRectangle(pen, channel.X, channel.Y, Math.Max(0, channel.Width - 1), Math.Max(0, channel.Height - 1));
+                    int thumbY = channel.Y + (int)Math.Round((1.0 - fraction) * (channel.Height - 1)) - thumbH / 2;
+                    Rectangle thumb = new Rectangle(centreX - thumbW / 2, thumbY, thumbW, thumbH);
+                    using (SolidBrush brush = new SolidBrush(thumbFill)) graphics.FillRectangle(brush, thumb);
+                    using (Pen pen = new Pen(thumbBorder)) graphics.DrawRectangle(pen, thumb.X, thumb.Y, Math.Max(0, thumb.Width - 1), Math.Max(0, thumb.Height - 1));
+                    using (Pen pen = new Pen(enabled ? Muted : DisabledBorder))
+                        graphics.DrawLine(pen, thumb.X + 3, thumb.Y + thumb.Height / 2, thumb.Right - 3, thumb.Y + thumb.Height / 2);
+                }
             }
         }
 
@@ -504,7 +1331,7 @@ namespace Murmur.App.Ui
                 if (align == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
                 else if (align == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
                 else flags |= TextFormatFlags.Left;
-                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, view.Font, bounds, view.Enabled ? Text : Muted, flags);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, view.Font, bounds, view.Enabled ? Text : DisabledText, flags);
                 if (e.ColumnIndex == 0 && e.Item.Selected && view.Focused)
                     ControlPaint.DrawFocusRectangle(e.Graphics,
                         new Rectangle(e.Bounds.X + 1, e.Bounds.Y + 1, Math.Max(0, e.Bounds.Width - 2), Math.Max(0, e.Bounds.Height - 2)));
@@ -525,24 +1352,27 @@ namespace Murmur.App.Ui
                 e.Handled = true;
                 using (SolidBrush brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.CellBounds);
                 bool on = e.Value is bool && (bool)e.Value;
+                bool disabled = !view.Enabled;
+                if (!disabled)
+                {
+                    try { disabled = view[e.ColumnIndex, e.RowIndex].ReadOnly; }
+                    catch (Exception) { }
+                }
                 int side = Math.Max(8, Math.Min(e.CellBounds.Width, e.CellBounds.Height) * 55 / 100);
                 Rectangle box = new Rectangle(e.CellBounds.Left + (e.CellBounds.Width - side) / 2,
                     e.CellBounds.Top + (e.CellBounds.Height - side) / 2, side, side);
-                using (SolidBrush brush = new SolidBrush(Card)) e.Graphics.FillRectangle(brush, box);
-                using (Pen pen = new Pen(Selection)) e.Graphics.DrawRectangle(pen, box);
                 if (on)
                 {
-                    using (Pen pen = new Pen(Text, Math.Max(1.4f, side / 6f)))
-                    {
-                        pen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
-                        pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-                        e.Graphics.DrawLines(pen, new Point[]
-                        {
-                            new Point(box.Left + side / 5, box.Top + side / 2),
-                            new Point(box.Left + side * 2 / 5, box.Bottom - side / 4),
-                            new Point(box.Right - side / 6, box.Top + side / 5)
-                        });
-                    }
+                    using (GraphicsPath path = Logo.Rounded(box, Math.Max(1f, side * 0.18f)))
+                    using (SolidBrush brush = new SolidBrush(disabled ? CheckBlueDisabled : CheckBlue))
+                        e.Graphics.FillPath(brush, path);
+                    DrawTick(e.Graphics, box, disabled ? DisabledText : Color.White);
+                }
+                else
+                {
+                    using (SolidBrush brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, box);
+                    using (Pen pen = new Pen(disabled ? CheckBorderDisabled : CheckBorder, 1.2f))
+                        e.Graphics.DrawRectangle(pen, box.X + 0.5f, box.Y + 0.5f, Math.Max(0, box.Width - 1), Math.Max(0, box.Height - 1));
                 }
                 if (view.Focused && view.CurrentCell != null
                     && view.CurrentCell.ColumnIndex == e.ColumnIndex && view.CurrentCell.RowIndex == e.RowIndex)
@@ -567,7 +1397,7 @@ namespace Murmur.App.Ui
                 Rectangle bounds = e.Bounds;
                 bounds.X += 4;
                 bounds.Width -= 4;
-                TextRenderer.DrawText(e.Graphics, text, box.Font, bounds, box.Enabled ? Text : Muted,
+                TextRenderer.DrawText(e.Graphics, text, box.Font, bounds, box.Enabled ? Text : DisabledText,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 if (edit && box.Focused)
                     ControlPaint.DrawFocusRectangle(e.Graphics, new Rectangle(e.Bounds.X + 1, e.Bounds.Y + 1, e.Bounds.Width - 2, e.Bounds.Height - 2));
@@ -588,7 +1418,7 @@ namespace Murmur.App.Ui
                 bounds.X += 4;
                 bounds.Width -= 4;
                 TextRenderer.DrawText(e.Graphics, Convert.ToString(box.Items[e.Index]), box.Font, bounds,
-                    box.Enabled ? Text : Muted,
+                    box.Enabled ? Text : DisabledText,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 if ((e.State & DrawItemState.Focus) != 0 && box.Focused)
                     ControlPaint.DrawFocusRectangle(e.Graphics,
@@ -1069,7 +1899,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                e.TextColor = e.Item.Enabled ? Text : Muted;
+                e.TextColor = e.Item.Enabled ? Text : DisabledText;
                 base.OnRenderItemText(e);
             }
 

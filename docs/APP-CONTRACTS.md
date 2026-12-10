@@ -620,8 +620,8 @@ by design; the pill's border, text and state colours are theme tokens.
 
 ```csharp
 public static class Logo {
-    public static void Draw(Graphics g, RectangleF bounds, bool recording); // black rounded square, 5 white
-                                                                            // waveform bars (symmetric, tallest centre)
+    public static void Draw(Graphics g, RectangleF bounds, bool recording); // Theme.Window rounded square (merges with the
+                                                                            // dark caption at 16-32px), 5 white waveform bars
     public static Icon CreateIcon(int size, bool recording);  // recording adds a small red dot
     public static void SaveIco(string path);                  // multi-size 16/24/32/48/64/256 PNG-in-ICO
 }
@@ -668,7 +668,10 @@ Every Murmur window is very dark; there is no light theme and no `SystemColors`
 fallback. Palette: Window `#0B0B0D`, Sidebar `#111114`, Card `#16161A` (inputs,
 secondary buttons), Raised `#1F1F26` (hover), Line `#26262B`, Text `#F4F4F5`,
 Muted `#8B8B95`, Link `#84B8FF`, Error `#FF6A5E`, Saved `#4ADE80`, Warning
-`#FFB224`, Recording `#FF453A`. Text pairings on Window/Card meet WCAG AA.
+`#FFB224`, Recording `#FF453A`. Checkable controls use CheckBlue `#2B88D8` (white tick,
+5.26:1 against Window) with a `#A1A1AA` unchecked outline; DisabledText `#A1A1AA` and
+DisabledBorder `#63636E` keep disabled controls legible (>= 4.5:1 / >= 3:1 — see Theme).
+Text pairings on Window/Card meet WCAG AA.
 The accent is soft white: primary fills are Text with near-black lettering.
 `SettingsForm`'s Ink/Muted/Surface/Line/Link/... members point here, and the
 setup wizard and every pane read them, so one retoken restyles all windows.
@@ -681,8 +684,10 @@ public static class Theme {
                                                   // including controls added later
     public static void StyleTree(Control root);   // flat dark buttons, dark inputs,
                                                   // owner-drawn combo/listbox/tab text,
-                                                  // dark grids/listviews, dark links
-    public static void ApplyDarkTitleBar(IntPtr window); // DWMWA 20 (fallback 19) + Win11 35/36
+                                                  // dark grids/listviews, dark links,
+                                                  // owner-drawn buttons/checks/radios (blue
+                                                  // checks) and disabled-state painters
+    public static void ApplyDarkTitleBar(IntPtr window); // DWMWA 20 (fallback 19) + Win11 34/35/36 (text/caption/border)
     public static void EnableProcessDarkMode();   // uxtheme preferred app mode (guarded)
     public static ToolStripProfessionalRenderer MenuRenderer { get; }
     public static bool ShowConfirm(IWin32Window owner, string text, string yes, string no); // themed MessageBox replacement
@@ -697,7 +702,17 @@ at 100% or 150% DPI. Stock buttons are restyled flat-dark (the wizard's already-
 primary/secondary pair keeps its colours); scrollable controls get
 `SetWindowTheme(hwnd, "DarkMode_Explorer", null)` once they have a handle, and stock
 `ProgressBar`s are repainted smooth in theme colours (Raised track, Text fill) because
-the native chunky fill and light track ignore control colours. Controls added after a
+the native chunky fill and light track ignore control colours. CheckBoxes, RadioButtons
+and Buttons are owner-drawn by Theme (blue checked fill with white tick, light unchecked
+outline, blue radio ring/dot; disabled states in DisabledText/DisabledBorder) because
+FlatStyle cannot paint a blue check and WinForms paints disabled text in a system grey
+that is illegible on this palette; the same disabled repainting covers Labels, LinkLabels
+(`DisabledLinkColor`), TextBoxes/RichTextBoxes, NumericUpDowns (including its edit and
+spinner child windows), editable ComboBoxes and TrackBars, and DataGridView checkbox
+cells use the same blue scheme. Sizes, AutoSize and DPI scaling are unchanged (glyphs
+scale with the control's DPI). The title bar sets the Windows 11 caption/text/border
+colours (34/35/36) to Text/Window/Line, and the logo tile fills with Theme.Window so the
+small icon frames merge with the caption. Controls added after a
 pane or dialog is built are styled as they arrive (`ControlAdded` hook), so Reload-time
 rows and dynamic sections need no extra call.
 Windows `MessageBox` renders light even with the process dark mode, so Settings and
