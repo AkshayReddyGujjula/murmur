@@ -518,6 +518,9 @@ namespace Murmur.App.Local
         {
             try { Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", null); }
             catch (System.Security.SecurityException) { }
+            // Fail closed: backend DLLs may only load while their verified FileShare.Read locks are held.
+            if (backendLock == null)
+                return RuntimeSecurity.VerificationFailedMessage + ": backend DLLs are no longer locked; restart the worker.";
             if (String.IsNullOrEmpty(loadedDirectory)
                 || !String.Equals(Path.GetFullPath(directory ?? ""), loadedDirectory, StringComparison.OrdinalIgnoreCase))
                 return RuntimeSecurity.VerificationFailedMessage + ": backend directory does not match verified runtime.";

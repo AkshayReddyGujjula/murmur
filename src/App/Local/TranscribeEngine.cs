@@ -76,12 +76,10 @@ namespace Murmur.App.Local
                     throw new AsrException(AsrError.BackendLocked, "This worker was started without that backend; restart it.");
                 return;
             }
+            // The verified backend locks stay held until an init succeeds, so a retry (e.g. the
+            // CPU fallback after a failed Vulkan init) still loads only verified, locked DLLs.
             string problem = TranscribeNative.PrepareBackendInit(directory);
-            if (problem != null)
-            {
-                TranscribeNative.ReleaseBackendLocks();
-                throw new AsrException(AsrError.RuntimeVerificationFailed, problem);
-            }
+            if (problem != null) throw new AsrException(AsrError.RuntimeVerificationFailed, problem);
             TranscribeNative.TranscribeBackendInitParams p = new TranscribeNative.TranscribeBackendInitParams();
             TranscribeNative.transcribe_backend_init_params_init(ref p);
             IntPtr dir = TranscribeNative.StringToUtf8Ptr(directory);
@@ -96,8 +94,9 @@ namespace Murmur.App.Local
             finally
             {
                 Marshal.FreeHGlobal(dir);
-                TranscribeNative.ReleaseBackendLocks();
             }
+            // Backends are loaded and mapped; only now drop the verification locks.
+            TranscribeNative.ReleaseBackendLocks();
             backendMask = mask;
         }
 
