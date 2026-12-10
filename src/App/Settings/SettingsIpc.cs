@@ -65,13 +65,14 @@ namespace Murmur.App.Settings
     // Owned by the tray, on its UI thread. Handlers run synchronously inside WndProc.
     internal sealed class TrayMessageWindow : NativeWindow, IDisposable
     {
-        private readonly uint _changed, _suspend, _resume, _delete, _clear, _updateCheck, _updateInstall;
+        private readonly uint _changed, _suspend, _resume, _delete, _clear, _updateCheck, _updateInstall, _setup;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
         public Action UpdateCheck, UpdateInstall;
+        public Action<int, IntPtr> SetupRequest;   // Murmur.SetupRequest: action code, wizard window
 
         public TrayMessageWindow()
         {
@@ -82,6 +83,7 @@ namespace Murmur.App.Settings
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
             _updateCheck = SettingsIpc.Id(SettingsIpc.UpdateCheck);
             _updateInstall = SettingsIpc.Id(SettingsIpc.UpdateInstall);
+            _setup = SettingsIpc.Id(Murmur.App.Setup.SetupIpc.SetupRequest);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -100,6 +102,7 @@ namespace Murmur.App.Settings
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
                 if (msg == _updateCheck) { if (UpdateCheck != null) UpdateCheck(); return; }
                 if (msg == _updateInstall) { if (UpdateInstall != null) UpdateInstall(); return; }
+                if (msg == _setup) { if (SetupRequest != null) SetupRequest(unchecked((int)m.WParam.ToInt64()), m.LParam); return; }
             }
             base.WndProc(ref m);
         }

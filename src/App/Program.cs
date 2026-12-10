@@ -36,6 +36,7 @@ namespace Murmur.App
             if (StartupArguments.IsPromptExport(args)) return ExportPrompt(args[1]);
             // The settings window is its own process: no tray mutex, self-install or Claude.
             if (StartupArguments.IsSettings(args)) return Murmur.App.Settings.SettingsProgram.Run();
+            if (StartupArguments.IsSetup(args)) return Murmur.App.Setup.SetupProgram.Run();
             if (StartupArguments.IsHardwareSummary(args)) return Murmur.App.Settings.SettingsProgram.HardwareSummary();
 
             try
@@ -265,7 +266,7 @@ namespace Murmur.App
         }
     }
 
-    internal sealed class TrayApp : IDisposable
+    internal sealed partial class TrayApp : IDisposable
     {
         private readonly string _dataDir, _settingsPath, _historyPath, _claudePath, _textRulesPath;
         private readonly AppLog _log;
@@ -340,6 +341,8 @@ namespace Murmur.App
             Directory.CreateDirectory(_dataDir);
             _settingsPath = Path.Combine(_dataDir, "settings.ini");
             _historyPath = Path.Combine(_dataDir, "history.dat");
+            _settingsFileExisted = File.Exists(_settingsPath);                      // first-run setup
+            _usedBefore = File.Exists(Path.Combine(_dataDir, "murmur.log"));
             _log = new AppLog(Path.Combine(_dataDir, "murmur.log"));
             _settings = AppSettings.Load(_settingsPath);
             SyncClaudeSkillFile();
@@ -447,20 +450,21 @@ namespace Murmur.App
             StartShortcuts(background);
             StartSettingsMessages();
             StartUpdates();
+            bool setup = OfferSetupOnStart(); // the wizard then guides the Claude install and sign-in
             if (!ClaudeAllowed) _log.Info("Transcriber: local only; Claude is not started.");
             else if (!File.Exists(_claudePath))
             {
                 if (background) _tray.Notify("Claude Code not found", "Expected " + _claudePath);
                 _log.Info("claude.exe not found at the default path.");
-                if (!background) Post(OfferClaudeInstall);
+                if (!background && !setup) Post(OfferClaudeInstall);
             }
-            else if (!background) CheckSignIn();
+            else if (!background && !setup) CheckSignIn();
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             ScheduleIdleCheck();
             StartMeetingMaintenance();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
-            if (!background) AnnounceLaunch();
+            if (!background && !setup) AnnounceLaunch();
         }
 
         private void AnnounceLaunch()
@@ -599,6 +603,7 @@ namespace Murmur.App
                 _messages.SettingsChanged = OnSettingsFileChanged;
                 _messages.SuspendShortcuts = SuspendShortcuts;
                 _messages.ResumeShortcuts = ResumeShortcuts;
+                _messages.SetupRequest = OnSetupRequest;
                 _messages.DeleteHistory = delegate(long ticks)
                 {
                     bool removed = EnsureHistory().Remove(ticks);
@@ -1965,6 +1970,7 @@ namespace Murmur.App
 
             menu.Add(Item("Settings…", OpenSettings));
             if (_updates != null) menu.Add(Item(_updates.MenuLabel, _updates.MenuClicked));
+            menu.Add(Item("Run setup…", OpenSetup));
             if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
             TrayItem account = Item("Account", null);
@@ -2052,42 +2058,13 @@ namespace Murmur.App
         // reveal a missing sign-in. `claude auth status` exits 1 with "loggedIn": false then.
         private void CheckSignIn()
         {
-            string claude = _claudePath;
-            ProfileSession created;
-            // Created here, before any engine warm-up, so two threads never initialize a fresh profile at once.
-            try { created = new ProfileSession(); }
-            catch (Exception error) { _log.Error("Sign-in check failed.", error); return; }
-            ThreadPool.QueueUserWorkItem(delegate
+            QueryClaudeAuth(delegate(Murmur.App.Setup.ClaudeStatus status)
             {
-                bool signedOut = false;
-                try
-                {
-                    using (ProfileSession session = created)
-                    {
-                        ProcessStartInfo info = new ProcessStartInfo(claude, "auth status");
-                        info.UseShellExecute = false;
-                        info.CreateNoWindow = true;
-                        info.RedirectStandardOutput = true;
-                        info.WorkingDirectory = session.Workspace;
-                        foreach (KeyValuePair<string, string> entry in session.Environment)
-                            if (entry.Value == null) info.EnvironmentVariables.Remove(entry.Key);
-                            else info.EnvironmentVariables[entry.Key] = entry.Value;
-                        using (Process status = Process.Start(info))
-                        {
-                            System.Threading.Tasks.Task<string> output = status.StandardOutput.ReadToEndAsync();
-                            if (!status.WaitForExit(20000)) { try { status.Kill(); } catch (Exception) { } return; }
-                            signedOut = status.ExitCode != 0 && output.Wait(2000) &&
-                                output.Result.Replace(" ", "").IndexOf("\"loggedIn\":false", StringComparison.Ordinal) >= 0;
-                        }
-                    }
-                }
-                catch (Exception error) { _log.Error("Sign-in check failed.", error); return; }
-                if (signedOut) Post(delegate {
-                    _log.Info("Claude sign-in needed.");
-                    _claudeHealth.Block(DictationEngine.SignInMessage);
-                    if (!GuideAccountStep(DictationEngine.SignInMessage) && _tray != null)
-                        _tray.Notify("Murmur", DictationEngine.SignInMessage);
-                });
+                if (status != Murmur.App.Setup.ClaudeStatus.SignedOut) return;
+                _log.Info("Claude sign-in needed.");
+                _claudeHealth.Block(DictationEngine.SignInMessage);
+                if (!GuideAccountStep(DictationEngine.SignInMessage) && _tray != null)
+                    _tray.Notify("Murmur", DictationEngine.SignInMessage);
             });
         }
 
@@ -2101,6 +2078,13 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Claude Code not installed", "Open the Murmur menu and choose Install Claude Code when you're ready.");
                 return;
             }
+            StartClaudeInstall();
+        }
+
+        // Also started by the setup wizard's Install button, which is the user's yes already.
+        private void StartClaudeInstall()
+        {
+            if (_disposed || _installProcess != null || File.Exists(_claudePath)) return;
             try
             {
                 ProcessStartInfo info = new ProcessStartInfo("powershell.exe",

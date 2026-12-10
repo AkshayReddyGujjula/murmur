@@ -298,6 +298,17 @@ namespace Murmur.App.Settings
                 if (Autostart.IsEnabled() == on) Host.ShowSaved();
                 else Host.ShowError("Windows didn't accept the startup change.");
             });
+            Add(MakeButton("Run setup again…", delegate
+            {
+                try
+                {
+                    ProcessStartInfo info = new ProcessStartInfo(Host.ExecutablePath, StartupArguments.SetupSwitch);
+                    info.UseShellExecute = false;
+                    info.WorkingDirectory = Host.DataDirectory;
+                    using (Process.Start(info)) { }
+                }
+                catch (Exception error) { Host.ShowError("Couldn't open setup: " + error.Message); }
+            }));
             Section("Voice indicator");
             _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
@@ -348,7 +359,7 @@ namespace Murmur.App.Settings
     internal sealed class ShortcutsPane : SettingsPane
     {
         private static readonly string[] Presets = { "Ctrl+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space", "Alt+Shift+Space", "RCtrl", "RAlt" };
-        private static readonly string[] ModeNotes = {
+        internal static readonly string[] ModeNotes = {
             "Tap to start and tap again to stop, or hold while you speak and let go to finish.",
             "Hold the shortcut while you speak. Letting go finishes.",
             "Press once to start and again to stop." };

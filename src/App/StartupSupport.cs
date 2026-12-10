@@ -31,6 +31,14 @@ namespace Murmur.App
             return args != null && args.Length == 1 && args[0] == SettingsSwitch;
         }
 
+        // The first-run setup wizard: its own short-lived process, like --settings.
+        internal const string SetupSwitch = "--setup";
+
+        public static bool IsSetup(string[] args)
+        {
+            return args != null && args.Length == 1 && args[0] == SetupSwitch;
+        }
+
         // Prints a hardware summary to stdout and exits. The settings window runs it as a child so
         // the drivers the probe loads (WMI, Vulkan, NVIDIA) never stay in a long-lived process.
         internal const string HardwareSummarySwitch = "--hardware-summary";

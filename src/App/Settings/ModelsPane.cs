@@ -29,7 +29,7 @@ namespace Murmur.App.Settings
         private bool _busy, _probeStarted;
         private CancellationTokenSource _cancel;
 
-        private sealed class ModelActivation
+        internal sealed class ModelActivation
         {
             internal string Id, Root, ConfiguredRuntime, RuntimeOverride;
         }
@@ -314,55 +314,61 @@ namespace Murmur.App.Settings
                 "Model verified and installed. Select Use this model to set it as your local model.", true,
                 delegate(CancellationToken token)
                 {
-                    ModelEntry entry = requested;
-                    string reason = null;
-                    if (entry == null)
-                    {
-                        LocalHardwareFacts facts = HardwareFactsMapping.ProbeChild(executable, workingDirectory);
-                        token.ThrowIfCancellationRequested();
-                        entry = Recommend(catalog, facts, WindowsHardware.Memory(), out reason);
-                        if (entry == null)
-                            throw new InvalidOperationException(reason + " You can choose a model from Download…");
-                    }
-
-                    ModelEntry chosen = entry;
-                    if (requested == null)
-                    {
-                        string label = DownloadLabel(chosen).Replace(Environment.NewLine, " · ");
-                        Post(delegate { _recommendation.Text = label + Environment.NewLine + reason; });
-                    }
-                    var downloader = new ModelDownloader(new ModelStore(root));
-                    token.ThrowIfCancellationRequested();
-                    string resolved = LocalRuntime.Resolve(configuredRuntime, root);
-                    string runtimeOverride = null;
-                    if (!HasVerifiedRuntime(resolved))
-                    {
-                        string destination = LocalRuntime.InstallFolder(modelsDirectory,
-                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
-                        string fullPath, error;
-                        if (!RuntimeSecurity.TryNormalizeLocalPath(destination, out fullPath, out error))
-                            throw new IOException("Can't install the speech runtime. " + error);
-
-                        ModelCatalog embedded = EmbeddedModelCatalog.Create();
-                        ModelEntry runtime = embedded.Entries.First(item => item.Id == EmbeddedModelCatalog.RuntimeId);
-                        bool sharesDrive = SamePath(Path.GetPathRoot(root), Path.GetPathRoot(fullPath));
-                        downloader.CheckSpace(chosen, sharesDrive ? runtime.SizeBytes + RuntimeArchive.MaxExtractedBytes : 0);
-                        Post(delegate { SetStatus("Preparing the speech runtime (" + FormatSize(runtime.SizeBytes) + ")…", false); });
-                        string installed = RuntimeInstaller.Install(fullPath, runtime, embedded.Version,
-                            RuntimeSecurity.PinnedReleaseTarballSha256, VerifyRuntime, ReportDownload, token);
-                        if (!SamePath(LocalRuntime.Resolve(configuredRuntime, root), installed)) runtimeOverride = fullPath;
-                    }
-                    else downloader.CheckSpace(chosen, 0);
-
-                    Post(delegate
-                    {
-                        _progress.Value = 0;
-                        SetStatus("Downloading or verifying " + chosen.DisplayName + "…", false);
-                    });
-                    downloader.Progress += ReportDownload;
-                    InstalledModel model = downloader.Download(chosen, catalog.Version, token);
-                    return new ModelActivation { Id = model.Id, Root = root, ConfiguredRuntime = configuredRuntime, RuntimeOverride = runtimeOverride };
+                    return InstallModel(catalog, requested, root, modelsDirectory, configuredRuntime, executable, workingDirectory,
+                        delegate(string text) { Post(delegate { _progress.Value = 0; SetStatus(text, false); }); },
+                        delegate(string recommendation) { Post(delegate { _recommendation.Text = recommendation; }); },
+                        ReportDownload, token);
                 }, "Download cancelled. Start it again to resume.");
+        }
+
+        // The recommended download (requested == null) or a chosen one, on the caller's background
+        // thread: hardware check, then a private verified runtime when none exists, then the model.
+        // Every file is verified before it is published. The setup wizard uses this too.
+        internal static ModelActivation InstallModel(ModelCatalog catalog, ModelEntry requested, string root,
+            string modelsDirectory, string configuredRuntime, string executable, string workingDirectory,
+            Action<string> status, Action<string> recommended, Action<ModelDownloadProgress> progress, CancellationToken token)
+        {
+            ModelEntry entry = requested;
+            string reason = null;
+            if (entry == null)
+            {
+                LocalHardwareFacts facts = HardwareFactsMapping.ProbeChild(executable, workingDirectory);
+                token.ThrowIfCancellationRequested();
+                entry = Recommend(catalog, facts, WindowsHardware.Memory(), out reason);
+                if (entry == null)
+                    throw new InvalidOperationException(reason + " You can choose a model from Download…");
+            }
+
+            ModelEntry chosen = entry;
+            if (requested == null && recommended != null)
+                recommended(DownloadLabel(chosen).Replace(Environment.NewLine, " · ") + Environment.NewLine + reason);
+            var downloader = new ModelDownloader(new ModelStore(root));
+            token.ThrowIfCancellationRequested();
+            string resolved = LocalRuntime.Resolve(configuredRuntime, root);
+            string runtimeOverride = null;
+            if (!HasVerifiedRuntime(resolved))
+            {
+                string destination = LocalRuntime.InstallFolder(modelsDirectory,
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                string fullPath, error;
+                if (!RuntimeSecurity.TryNormalizeLocalPath(destination, out fullPath, out error))
+                    throw new IOException("Can't install the speech runtime. " + error);
+
+                ModelCatalog embedded = EmbeddedModelCatalog.Create();
+                ModelEntry runtime = embedded.Entries.First(item => item.Id == EmbeddedModelCatalog.RuntimeId);
+                bool sharesDrive = SamePath(Path.GetPathRoot(root), Path.GetPathRoot(fullPath));
+                downloader.CheckSpace(chosen, sharesDrive ? runtime.SizeBytes + RuntimeArchive.MaxExtractedBytes : 0);
+                status("Preparing the speech runtime (" + FormatSize(runtime.SizeBytes) + ")…");
+                string installed = RuntimeInstaller.Install(fullPath, runtime, embedded.Version,
+                    RuntimeSecurity.PinnedReleaseTarballSha256, VerifyRuntime, progress, token);
+                if (!SamePath(LocalRuntime.Resolve(configuredRuntime, root), installed)) runtimeOverride = fullPath;
+            }
+            else downloader.CheckSpace(chosen, 0);
+
+            status("Downloading or verifying " + chosen.DisplayName + "…");
+            downloader.Progress += progress;
+            InstalledModel model = downloader.Download(chosen, catalog.Version, token);
+            return new ModelActivation { Id = model.Id, Root = root, ConfiguredRuntime = configuredRuntime, RuntimeOverride = runtimeOverride };
         }
 
         private void UseDownloadedModel()
@@ -384,7 +390,7 @@ namespace Murmur.App.Settings
 
         // A runtime other users can write is refused by the worker, so it does not count: the
         // recommended download then installs a private copy and selects it.
-        private static bool HasVerifiedRuntime(string directory)
+        internal static bool HasVerifiedRuntime(string directory)
         {
             return directory != null && RuntimeFailure(directory) == null;
         }
@@ -395,7 +401,7 @@ namespace Murmur.App.Settings
             if (failure != null) throw new InvalidDataException(failure);
         }
 
-        private static string RuntimeFailure(string directory)
+        internal static string RuntimeFailure(string directory)
         {
             VerifiedRuntimeLock verified;
             string failure = RuntimeSecurity.VerifyAndLock(directory, out verified);
@@ -403,13 +409,18 @@ namespace Murmur.App.Settings
             using (verified) return RuntimeSecurity.CheckDirectoryAcl(verified.Directory);
         }
 
-        private void ReportDownload(ModelDownloadProgress progress)
+        internal static string DescribeProgress(ModelDownloadProgress progress)
         {
             string speed = progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond) + "/s" : "";
-            string action = progress.Bytes >= progress.TotalBytes
+            return progress.Bytes >= progress.TotalBytes
                 ? (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Verifying or installing the speech runtime…" : "Verifying the model…")
                 : (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Speech runtime" : "Model")
                     + " · " + FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + speed;
+        }
+
+        private void ReportDownload(ModelDownloadProgress progress)
+        {
+            string action = DescribeProgress(progress);
             Post(delegate
             {
                 _progress.Value = Permille(progress.Bytes, progress.TotalBytes);
@@ -424,7 +435,7 @@ namespace Murmur.App.Settings
             _status.Visible = true;
         }
 
-        private static int Permille(long done, long total)
+        internal static int Permille(long done, long total)
         {
             return total <= 0 ? 0 : (int)Math.Min(1000, done * 1000 / total);
         }

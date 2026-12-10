@@ -83,6 +83,8 @@ namespace Murmur.App.Core
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
+        public bool SetupCompleted = false;     // first-run setup finished; existing files without the key: true
+        public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -112,6 +114,7 @@ namespace Murmur.App.Core
                 result.Engine = EngineMode.AlwaysReady;
                 result.IdleUnloadMinutes = 15;
                 result.ShortcutMode = ShortcutMode.Toggle;
+                result.SetupCompleted = true;   // a settings file from before first-run setup existed
                 ShortcutBinding dictation = null;
                 for (int i = 0; i < lines.Length; i++)
                 {
@@ -303,6 +306,16 @@ namespace Murmur.App.Core
                             bool parsedConsent;
                             if (TryParseBool(value, out parsedConsent)) result.MeetingConsentAcknowledged = parsedConsent;
                         }
+                        else if (string.Equals(key, "SetupCompleted", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedSetup;
+                            if (TryParseBool(value, out parsedSetup)) result.SetupCompleted = parsedSetup;
+                        }
+                        else if (string.Equals(key, "SetupPrompts", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedPrompts;
+                            if (int.TryParse(value, out parsedPrompts)) result.SetupPrompts = parsedPrompts;
+                        }
                     }
                     catch
                     {
@@ -314,6 +327,7 @@ namespace Murmur.App.Core
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
                 result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
                 result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
+                result.SetupPrompts = Clamp(result.SetupPrompts, 0, 9);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -321,7 +335,7 @@ namespace Murmur.App.Core
             catch (DirectoryNotFoundException) { return result; }
             catch
             {
-                return new AppSettings { Engine = EngineMode.AlwaysReady, IdleUnloadMinutes = 15, ShortcutMode = ShortcutMode.Toggle };
+                return new AppSettings { Engine = EngineMode.AlwaysReady, IdleUnloadMinutes = 15, ShortcutMode = ShortcutMode.Toggle, SetupCompleted = true };
             }
         }
 
@@ -331,6 +345,7 @@ namespace Murmur.App.Core
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
             LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
             MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
+            SetupPrompts = Clamp(SetupPrompts, 0, 9);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -368,6 +383,8 @@ namespace Murmur.App.Core
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
+            lines.Add("SetupCompleted=" + SetupCompleted.ToString());
+            lines.Add("SetupPrompts=" + SetupPrompts.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
