@@ -808,9 +808,27 @@ namespace Murmur.App.Ui
             return IsEffectivelyEnabled(control) ? LineStrong : DisabledBorder;
         }
 
+        // A control the caller made borderless (BorderStyle.None) owns its framing —
+        // e.g. the setup Try-it box sits in a 1px frame Panel and the sidebar nav list
+        // is deliberately frameless — so the themed border must not add its own.
+        private static bool HasNativeBorder(Control control)
+        {
+            ListView listView = control as ListView;
+            if (listView != null) return listView.BorderStyle != BorderStyle.None;
+            ListBox listBox = control as ListBox;
+            if (listBox != null) return listBox.BorderStyle != BorderStyle.None;
+            DataGridView grid = control as DataGridView;
+            if (grid != null) return grid.BorderStyle != BorderStyle.None;
+            TextBoxBase textBase = control as TextBoxBase;
+            if (textBase != null) return textBase.BorderStyle != BorderStyle.None;
+            NumericUpDown number = control as NumericUpDown;
+            if (number != null) return number.BorderStyle != BorderStyle.None;
+            return true;
+        }
+
         private static void DrawThemedBorder(Graphics graphics, Control control, Rectangle rect)
         {
-            if (rect.Width <= 1 || rect.Height <= 1) return;
+            if (rect.Width <= 1 || rect.Height <= 1 || !HasNativeBorder(control)) return;
             // Two concentric strokes: the native FixedSingle/combo frame is 2px (an
             // outer grey row plus an inner near-white row), so a single 1px stroke on
             // the outer edge leaves the inner white row visible inside it.

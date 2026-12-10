@@ -58,6 +58,10 @@ namespace Murmur.App.Settings
         {
             Label label = new Label { Text = text, AutoSize = true, ForeColor = SettingsForm.Muted, MaximumSize = new Size(Host.Px(560), 0) };
             label.Margin = new Padding(Host.Px(2), 0, 0, Host.Px(6));
+            // Guidance stays Muted (above disabled controls in the hierarchy); when the
+            // note itself is disabled it takes DisabledText, which the retokened
+            // palette keeps below Muted on every surface.
+            label.EnabledChanged += delegate { label.ForeColor = label.Enabled ? SettingsForm.Muted : Theme.DisabledText; };
             return label;
         }
 
