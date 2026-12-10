@@ -17,7 +17,7 @@ if (process.platform === 'darwin') {
 const compiler = join(process.env.WINDIR || 'C:\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
 if (!existsSync(compiler)) throw new Error('Windows .NET Framework x64 compiler is required. Nothing was installed.');
 const command = process.argv[2] || 'build';
-if (!['build', 'test', 'test-group'].includes(command)) throw new Error('Usage: node scripts/build.mjs [build|test|test-group <Engine|Core|Audio|Ui|Startup|Wiring>]');
+if (!['build', 'test', 'test-group'].includes(command)) throw new Error('Usage: node scripts/build.mjs [build|test|test-group <group>]');
 
 function run(exe, args, environment = process.env) {
   const result = spawnSync(exe, args, { cwd: root, stdio: 'inherit', windowsHide: true, shell: false, env: environment });
@@ -29,7 +29,7 @@ function sources(folder) {
   return readdirSync(join(root, folder), { withFileTypes: true }).flatMap(entry =>
     entry.isDirectory() ? sources(join(folder, entry.name)) : entry.name.endsWith('.cs') ? [join(folder, entry.name)] : []);
 }
-const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll'];
+const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll'];
 function compile(destination, files, extra = []) {
   mkdirSync(dirname(destination), { recursive: true });
   for (const file of files) if (!existsSync(join(root, file))) throw new Error(`Missing source: ${file}`);
@@ -40,12 +40,16 @@ const backend = ['src/Transport/OwnedTerminal.cs', 'src/Handoff/PromptHandoff.cs
 const appGroups = {
   Engine: () => [...sources('src/App/Engine'), ...backend],
   Core: () => sources('src/App/Core'),
+  Delivery: () => sources('src/App/Core'),
+  Input: () => sources('src/App/Core'),
+  Models: () => sources('src/App/Models'),
+  Hardware: () => sources('src/App/Hardware'),
   Audio: () => sources('src/App/Audio'),
   Ui: () => sources('src/App/Ui'),
   Startup: () => [...sources('src/App'), ...backend],
   Wiring: () => [...sources('src/App'), ...backend],
 };
-const temporary = join(root, '.test-output', 'tmp');
+const temporary = process.env.MURMUR_TEST_TEMP || join(root, '.test-output', 'tmp');
 const testEnvironment = { ...process.env, TEMP: temporary, TMP: temporary };
 function appGroup(name, required) {
   const test = `tests/App/${name}Tests.cs`;
@@ -57,11 +61,11 @@ function appGroup(name, required) {
   mkdirSync(temporary, { recursive: true });
   const destination = join(root, '.test-output', `app-${name.toLowerCase()}.exe`);
   compile(destination, [...files, test], [...winRefs, `/main:Murmur.Tests.App.${name}Tests`]);
-  run(destination, [], testEnvironment);
+  run(destination, name === 'Hardware' && !required ? ['--offline'] : [], testEnvironment);
 }
 if (command === 'test-group') {
   const name = process.argv[3];
-  if (!appGroups[name]) throw new Error('Unknown group. Choose Engine, Core, Audio, Ui, Startup or Wiring.');
+  if (!Object.prototype.hasOwnProperty.call(appGroups, name)) throw new Error(`Unknown group. Choose ${Object.keys(appGroups).join(', ')}.`);
   appGroup(name, true);
   console.log(`App group ${name} passed.`);
 } else if (command === 'test') {

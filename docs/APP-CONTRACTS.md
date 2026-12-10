@@ -130,16 +130,37 @@ public enum HotkeyChoice { CtrlSpace, CtrlShiftSpace, CtrlAltSpace, AltShiftSpac
 public enum EngineMode { AlwaysReady, UnloadWhenIdle, OnDemand }
 public enum OverlayPlacement { BottomCenter, TopCenter }
 public sealed class AppSettings {
-    public HotkeyChoice Hotkey = HotkeyChoice.CtrlSpace;
-    public EngineMode Engine = EngineMode.AlwaysReady;
-    public int IdleUnloadMinutes = 15;          // clamp 1..240
+    public ShortcutBinding DictationShortcut = Ctrl+Space;   // INI: DictationShortcut=RCtrl
+    public HotkeyChoice Hotkey { get; set; }    // legacy preset view of DictationShortcut (non-presets read CtrlSpace)
+    public ShortcutMode ShortcutMode = ShortcutMode.Hybrid;  // existing INI without the key: Toggle
+    public int HoldThresholdMs = 300;           // clamp 100..1000
+    public ShortcutBinding PasteLastShortcut = Ctrl+Alt+V;  // "None" turns it off
+    public ShortcutBinding MeetingShortcut = Ctrl+Alt+M;    // Phase 7 stub: logs only
+    public MouseTrigger MouseTrigger = MouseTrigger.None;   // None | XButton1 | XButton2
+    public void NormalizeShortcuts();           // invalid/duplicate bindings -> defaults (see Input)
+    public EngineMode Engine = EngineMode.UnloadWhenIdle;
+    public int IdleUnloadMinutes = 60;          // clamp 1..240
     public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
     public bool EscapeCancels = true;
-    public static AppSettings Load(string path);   // missing/corrupt/unknown keys -> defaults, never throws
+    public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
+    public bool SendEnterAfterPaste = false;    // tray: Options > Press Enter after pasting
+    public static AppSettings Load(string path);   // missing file uses new defaults; existing files use legacy fallbacks
     public void Save(string path);                 // key=value lines, atomic (temp + replace)
+}
+public sealed class TextRules {
+    public bool Verbatim = false;
+    public bool RemoveFillers = true;
+    public bool FixSelfCorrections = true;
+    public bool FuzzyVocabulary = true;
+    public static TextRules Load(string path, AppLog log = null); // missing or corrupt file uses defaults
+    public void Save(string path);                // bounded JSON, atomic replacement
+}
+public sealed class TextPipeline {
+    public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, and snippets
+    public string Apply(string transcript);       // pure, thread-safe
 }
 public sealed class HistoryEntry { public DateTime TimeUtc; public string Text; }
 public sealed class TranscriptHistory {
@@ -155,10 +176,17 @@ public sealed class AppLog {
     public void Info(string message); public void Error(string message, Exception error);
     // thread-safe, never throws, timestamp + level per line, single-line messages
 }
-public static class ClipboardWriter { public static bool TrySetText(string text, out string error); } // STA caller, retries
-public sealed class GlobalHotkeys : IDisposable {  // message-only NativeWindow
-    public event Action Pressed; public event Action CancelPressed;
+public static class ClipboardWriter {                  // STA caller, retries (10 x 60 ms)
+    public static readonly string[] PrivacyFormats;   // ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory, CanUploadToCloudClipboard
+    public static bool TrySetText(string text, out string error);                        // private
+    public static bool TrySetText(string text, bool privateClipboard, out string error);
+    public static DataObject BuildDataObject(string text, bool privateClipboard);       // pure: Unicode text (+ DWORD 0 privacy formats)
+}
+public sealed class GlobalHotkeys : IDisposable {  // message-only NativeWindow; fallback when the hook fails
+    public event Action Pressed; public event Action CancelPressed; public event Action PasteLastPressed;
     public bool Register(HotkeyChoice choice);     // RegisterHotKey + MOD_NOREPEAT; false if taken
+    public bool Register(ShortcutBinding binding);         // false for modifier-only bindings
+    public bool RegisterPasteLast(ShortcutBinding binding);
     public bool SetCancelActive(bool active);      // registers/unregisters plain Escape; false on failure
     public static void Describe(HotkeyChoice choice, out uint modifiers, out uint key); // pure, testable
     public static string Label(HotkeyChoice choice);   // "Ctrl+Space"
@@ -167,11 +195,167 @@ public static class Autostart {                    // HKCU\Software\Microsoft\Wi
     public static bool IsEnabled(); public static void Set(bool enabled, string exePath);
     public static string CommandFor(string exePath); // pure: quoted path plus --background
 }
-public static class AutoPaste { public static void SendCtrlV(); }  // SendInput, only when user enabled
+public enum PasteChord { CtrlV, CtrlShiftV, ShiftInsert }
+public enum PasteRoute { Inject, ClipboardOnlyElevated, RefusePassword }
+public static class AutoPaste {                    // SendInput, only when user enabled
+    public const int InjectedTag = 0x4D524D52;     // dwExtraInfo on every injected key ('MRMR')
+    public static PasteTargetInfo Inspect(IntPtr window);       // read-only Win32, never throws, unknowns stay null/-1
+    public static PasteDecision Decide(PasteTargetInfo info);   // pure: password > elevated > inject; chord; IsTerminal
+    public static PasteChord ChordFor(string process, string windowClass);   // pure
+    public static string FlattenForTerminal(string text);       // pure: each run of line breaks -> one space
+    public static bool TargetIsMoreTrusted(int target, int own);// pure: false when either level is unknown
+    public static bool IsPasswordEdit(string windowClass, long style);       // pure: ES_PASSWORD on edit classes only
+    public static ushort[] PlanModifierRelease(Func<int, bool> isKeyDown);   // pure: sided Shift/Ctrl/Alt/Win
+    public static KeyStroke[] BuildPasteStrokes(ushort[] release, PasteChord chord); // pure
+    public static bool TrySendPaste(AutoPasteTarget target, PasteChord chord, bool releaseHeldModifiers, out string error);
+    public static bool TrySendEnter(AutoPasteTarget target, out string error);
+    public static bool TrySendToTarget(AutoPasteTarget target, out string error);    // Ctrl+V, waits for keys
+    public static void SendCtrlV();
+}
 ```
+
+### Transcript delivery
+
+Test file: `tests/App/DeliveryTests.cs` (group `Delivery`, compiles `src/App/Core`). It renders the
+clipboard data object in-process and never writes the real clipboard or sends input.
+
+- **Clipboard privacy.** `ClipboardWriter` keeps the WinForms `Clipboard.SetDataObject(..., copy: true,
+  10, 60)` path. With `PrivateClipboard` it adds the three registered formats as `MemoryStream`s holding a
+  DWORD 0; WinForms renders them as GMEM_MOVEABLE HGLOBALs when the clipboard is flushed. Windows then
+  keeps the transcript out of Win+V history, cloud clipboard sync and clipboard monitors. Recent-menu
+  copies use the same setting.
+- **Destination checks before copying (auto paste on).** Murmur picks the target window
+  (`PasteInto`), inspects it, and refuses a focused classic password edit (`ES_PASSWORD` on Edit,
+  RichEdit or WinForms edit classes) before writing the clipboard: "Not pasted into a password field".
+  The take still goes to Recent. UI Automation `IsPassword` (browsers, WPF, UWP) is not queried: it needs
+  extra assemblies and cross-process UIA calls. The check is repeated just before injection. With auto
+  paste off the destination is unknown and the transcript is always copied.
+- **Elevated targets.** The target's token integrity (`PROCESS_QUERY_LIMITED_INFORMATION`, `TOKEN_QUERY`,
+  `TokenIntegrityLevel`) is compared with Murmur's. A higher target is clipboard-only: "Copied - this app
+  runs as administrator; press Ctrl+V". If either query fails, delivery proceeds as before.
+- **Terminals.** Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`, `WindowsTerminal.exe`,
+  `OpenConsole.exe`), Alacritty and WezTerm get Ctrl+Shift+V. Classic conhost (`ConsoleWindowClass`)
+  keeps Ctrl+V because its Ctrl+Shift+V option is off by default; mintty gets its default Shift+Insert.
+  VS Code is not detected. For all of these the clipboard text is flattened to one line. History keeps
+  the original.
+- **Held modifiers.** Delivery waits for Shift, Ctrl, Alt and Win (left and right, including AltGr) to be
+  released. If any are still held at 600 ms, it sends synthetic key-ups for the logically down keys, then
+  the chord, in one `SendInput` batch. Keys are never re-pressed. Alt and Win releases are preceded by
+  the unassigned key 0xE8 so the release opens no menu bar or Start menu. After 1 s the paste is
+  skipped. All target guards (window, clipboard sequence) still apply.
+- **Enter after paste** (`SendEnterAfterPaste`, off by default) is sent 150 ms after a successful
+  injection. It needs the same foreground window and no held modifier. Terminals are included because
+  the user opted in.
+- **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
+  clipboard-only state with the chord to press, or the password or clipboard-changed state.
+
+Existing INI files use Always ready and 15 minutes when those engine settings are absent or invalid.
+Murmur reloads `text-rules.json` by modification time and processes completed takes before clipboard
+delivery and history. The installed default is `%LOCALAPPDATA%\Murmur\text-rules.json`.
+Portable copies and installs with a configured data location use their resolved data root.
+
+Fuzzy vocabulary matches require at least five ASCII letters in the term, equal Soundex codes
+and Levenshtein distance at most 20% of the longer letter count. The embedded list of 2,500
+frequent English words protects whole candidates after joining their words. In longer phrases,
+a listed component must also keep its spelling. If two terms qualify for the same span, the
+best normalized distance must lead by at least 0.05. Each transcript gets up to three fuzzy
+rewrites. Explicit sounds-like entries and exact vocabulary casing work with short terms.
+
+Vocabulary uses the configured display form even at sentence start. Exact matches retain a
+possessive apostrophe and suffix, and regular plurals formed with a simple trailing `s` keep that
+suffix. URLs, email addresses, paths, flags, code identifiers, hashes, numbers, dates, times, and
+quoted or backticked text are preserved during casing, fuzzy matching, and explicit phrase rewrites.
+
+With `RemoveFillers` enabled, cleanup can collapse repeated words, two- or three-word phrases, and
+hyphenated stutters with a matching prefix. `FixSelfCorrections` also requires both cue commas and
+two short items of the same kind. It accepts weekdays, months, capitalized words, and short
+numbers. Standalone integers are eligible for that correction while structured numeric text and
+quoted or code spans remain protected.
 
 Murmur emits no feedback audio. Legacy `Sounds` settings are ignored. Tray balloons
 request NIIF_NOSOUND; startup/error dialogs do not use native alert sounds.
+
+### Input: shortcut engine (Phase 3)
+
+Files: `ShortcutBinding.cs`, `ShortcutMachine.cs`, `ShortcutHook.cs` in `src/App/Core`. Test file:
+`tests/App/InputTests.cs` (group `Input`). The tests feed synthetic events to the pure machine; they never
+install a hook, register a hotkey or send input.
+
+```csharp
+public enum ShortcutMode { Toggle, Hold, Hybrid }
+public enum MouseTrigger { None, XButton1, XButton2 }
+public enum ModifierSide { None, Either, Left, Right }
+public sealed class ShortcutBinding {            // immutable; modifiers per family + optional main key
+    public static bool TryParse(string text, out ShortcutBinding b); // "RCtrl", "Ctrl+Space", "Ctrl+Alt+V", "LWin+F9", "Ctrl+VKBA", "None"
+    public override string ToString();          // canonical settings form (Ctrl, Alt, Shift, Win order)
+    public string Label { get; }                 // "Right Ctrl", "Ctrl+Space"
+    public bool IsModifierOnly { get; } public bool IsEmpty { get; }
+    public bool IsValidFor(bool allowModifierOnly); // Esc, modifiers and mouse buttons are never main keys
+    public static bool Conflicts(ShortcutBinding a, ShortcutBinding b); // same key; per family equal, or Either vs any side
+    public bool TryDescribeHotKey(out uint modifiers, out uint key);    // RegisterHotKey form; sides become either side
+}
+public enum ShortcutAction { None, Start, Stop, Lock, Discard, Cancel, PasteLast, Meeting }
+public struct InputEvent { int Vk; int ScanCode; bool Down; long TimeMs; bool Injected; long ExtraInfo; }
+public struct InputResult { ShortcutAction Action; bool Swallow; bool Mask; }
+public sealed class ShortcutMachine {            // pure, single-threaded (the hook thread)
+    public void Configure(ShortcutConfig config); public void SetTakeActive(bool active);
+    public InputResult Feed(InputEvent e);
+    public void Reconcile(Func<int, bool> isDown, int exceptVk); // drop held keys whose key-up was missed
+}
+public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_LL) on its own thread
+    public ShortcutHook(Action<ShortcutAction> sink);  // sink runs on the hook thread and must only post
+    public bool Start(ShortcutConfig config, int timeoutMs); // false: SetWindowsHookEx failed
+    public void Configure(ShortcutConfig config); public void SetTakeActive(bool active);
+    public event Action<string> Diagnostic;     // from the hook thread's loop, never from the callback
+}
+```
+
+- **Modes.** Toggle: press starts, press again stops. Hold: press starts, release stops. Hybrid (new
+  installs): press starts; a release within `HoldThresholdMs` locks the take on and the next press stops
+  it; a longer hold stops on release. A press during any take stops it. Program reports the real take
+  state with `SetTakeActive` (tray start, delivery, failure, a refused start), and ignores Start/Stop that
+  no longer fit.
+- **Matching.** Key bindings fire on the main key's press when the modifier families match exactly
+  (Ctrl+Space does not fire with Shift held). The main key's press, repeats and release are swallowed.
+  Modifier-only bindings (Right Ctrl, Right Alt) fire when one of their modifiers goes down with exactly
+  that modifier set and no other key held. Auto-repeat is ignored.
+- **Chords.** While a modifier-only press that started the take is held, any other key (or a modifier
+  outside the binding) within 300 ms emits `Discard`: Program cancels the take through the normal quiet
+  cancel path (no error UI) and the key passes through, so Ctrl+C still copies. After 300 ms extra keys
+  are ignored and recording continues.
+- **Menu mask instead of swallowing modifiers.** Murmur never swallows a modifier, so no modifier can get
+  stuck down. When an action fires while any modifier is held, the hook thread injects VK 0xE8 down/up
+  (tagged MRMR) right after the callback returns, i.e. before the user's release, so a lone Alt or Win
+  release opens no menu bar or Start menu. Swallowing the release was rejected: the matching key-down
+  already reached the foreground app, which would then see the key stuck.
+- **Ignored input.** Events tagged `AutoPaste.InjectedTag` (Murmur's paste chord and mask key). AltGr's
+  synthetic Left Ctrl: scan code with bit 0x200 (0x21D), or a Left Ctrl down with the same timestamp as
+  the following Right Alt down. Other apps' injected input is processed normally.
+- **Esc** cancels (and is swallowed) only while a take is active and `EscapeCancels` is on.
+- **Extras.** `PasteLastShortcut` re-delivers the newest Recent entry (or the in-memory last transcript
+  when history is off) through the same password, elevation, terminal and auto-paste rules as a take;
+  with auto paste off it copies. `MeetingShortcut` logs "Meeting shortcut pressed (Phase 7)." Extras need
+  a main key. Load and `NormalizeShortcuts` reject invalid or conflicting bindings: dictation falls back
+  to Ctrl+Space; an extra falls back to its default, or turns off if the default also collides.
+- **Mouse.** `WH_MOUSE_LL` is installed only while `MouseTrigger` is set. The chosen side button acts as
+  the dictation trigger with the same mode rules, and its press and release are swallowed.
+- **Threading and watchdog.** The callback copies the event, feeds the machine and calls the sink (which
+  does `Control.BeginInvoke`). Config and take-state changes are posted to the hook thread. Windows
+  silently drops a low-level hook whose callback exceeds `LowLevelHooksTimeout`; once a second the thread
+  checks whether a modifier is physically down (`GetAsyncKeyState`) while no keyboard callback arrived for
+  1.5 s (a held key auto-repeats, so silence means the hook is gone) and reinstalls. It also reinstalls
+  every 5 minutes while no trigger is held. Each reinstall sets the new hook before removing the old one.
+  Before each key-down the machine forgets held keys that `GetAsyncKeyState` reports up (missed key-ups
+  after Win+L or a dead hook); swallowed keys are skipped because Windows never recorded them.
+- **Fallback.** If `SetWindowsHookEx` fails, `GlobalHotkeys` registers the dictation binding (Toggle only;
+  modifier-only bindings use Ctrl+Space) and paste-last when representable, Esc as before, and the tray
+  Shortcut menu shows "Hold-to-talk unavailable; using toggle".
+- **Tray.** Shortcut: Ctrl+Space, Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space, Right Ctrl, Right Alt;
+  Mode (Hybrid - tap to lock, hold to talk / Hold to talk / Press to start and stop); Mouse side button
+  (Off / X1 / X2); a line naming the paste-last shortcut.
+- **Known limits.** A non-elevated low-level hook receives no input while an elevated window is in the
+  foreground (UIPI), so shortcuts do nothing there; RegisterHotKey did. A modifier-only start begins the
+  take immediately, so a Ctrl+C with a Right Ctrl binding briefly starts and discards a take.
 
 ## Audio (`src/App/Audio/`, namespace `Murmur.App.Audio`)
 
@@ -239,3 +423,21 @@ public sealed class TrayIcon : IDisposable {
     // #2A2A2A separators, 13px Segoe UI). Headers render dimmed and non-clickable.
 }
 ```
+
+## Model store (`src/App/Models/`)
+
+`ModelStore` takes a caller-selected root. `ModelCatalog.Load` uses the embedded
+catalog or a complete replacement at `<root>\models.json`. The embedded entry
+is a placeholder pending Spike 1b. Model and runtime entries pin HTTPS URLs,
+file sizes and SHA-256 hashes.
+
+`ModelDownloader.Download` runs on the caller's thread and reports per-file
+progress. It retries interrupted downloads from the original URL and retains
+`.partial` files on cancellation or a stall. Files are published after SHA-256
+verification, and `<root>\<id>\.complete` appears after every file verifies.
+`ListInstalled` checks the marker and file sizes, with optional full re-hashing.
+
+Imports work offline. GGUF import reads little-endian v2 or v3 metadata and
+copies the file by default. An opted-in hardlink shares changes with the
+source when the filesystem supports it. Folder import copies the expected files
+from a known layout. Deletion takes a model ID and refuses reparse points.

@@ -26,6 +26,14 @@ namespace Murmur.Tests.App
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-core-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
+                TestTextReplacements();
+                TestTextVocabulary();
+                TestTextProtectedSpans();
+                TestTextSnippetsAndCleanup();
+                TestTextSelfCorrections();
+                TestTextRulesPersistence(baseDir);
+                TestTextEvaluation();
+                Console.WriteLine("PASS: text rules, transcript cleanup, fuzzy vocabulary and bounded JSON persistence.");
                 TestHistory(baseDir);
                 TestLog(baseDir);
                 TestDescribeLabel();
@@ -75,8 +83,8 @@ namespace Murmur.Tests.App
 
             AppSettings defaults = new AppSettings();
             Check(defaults.Hotkey == HotkeyChoice.CtrlSpace, "settings default hotkey");
-            Check(defaults.Engine == EngineMode.AlwaysReady, "settings default engine");
-            Check(defaults.IdleUnloadMinutes == 15, "settings default idle");
+            Check(defaults.Engine == EngineMode.UnloadWhenIdle, "settings default engine");
+            Check(defaults.IdleUnloadMinutes == 60, "settings default idle");
             Check(defaults.Placement == OverlayPlacement.BottomCenter, "settings default placement");
             Check(defaults.KeepHistory == true, "settings default keephistory");
             Check(defaults.HistoryLimit == 25, "settings default historylimit");
@@ -95,6 +103,7 @@ namespace Murmur.Tests.App
             AppSettings missing = AppSettings.Load(missingPath);
             Check(missing.Hotkey == HotkeyChoice.CtrlSpace, "settings missing defaults");
             Check(missing.HistoryLimit == 25, "settings missing limit defaults");
+            Check(missing.Engine == EngineMode.UnloadWhenIdle && missing.IdleUnloadMinutes == 60, "fresh install sleeps after 60 minutes");
 
             AppSettings nullLoad = AppSettings.Load(null);
             Check(nullLoad.Hotkey == HotkeyChoice.CtrlSpace, "settings null path defaults");
@@ -103,6 +112,7 @@ namespace Murmur.Tests.App
             File.WriteAllText(unknownPath, "UnknownKey=123\nHotkey=CtrlSpace\nSounds=true\nFutureKey=abc\n", new UTF8Encoding(false));
             AppSettings unknown = AppSettings.Load(unknownPath);
             Check(unknown.Hotkey == HotkeyChoice.CtrlSpace, "settings unknown keys ignored");
+            Check(unknown.Engine == EngineMode.AlwaysReady && unknown.IdleUnloadMinutes == 15, "existing INI keeps legacy defaults for missing keys");
             unknown.Save(unknownPath);
             Check(!File.ReadAllText(unknownPath).Contains("Sounds="), "legacy sound setting is ignored and removed on save");
 
@@ -116,6 +126,286 @@ namespace Murmur.Tests.App
             AppSettings clamped2 = AppSettings.Load(clampPath);
             Check(clamped2.IdleUnloadMinutes == 240, "settings clamp high idle");
             Check(clamped2.HistoryLimit == 1, "settings clamp low history");
+
+            File.WriteAllText(clampPath, "Engine=UnloadWhenIdle\n", new UTF8Encoding(false));
+            AppSettings legacy = AppSettings.Load(clampPath);
+            Check(legacy.Engine == EngineMode.UnloadWhenIdle && legacy.IdleUnloadMinutes == 15, "existing partial engine settings retain legacy duration");
+        }
+
+        private static void TestTextReplacements()
+        {
+            TextRules rules = new TextRules();
+            rules.Replacements.Add(new ReplacementRule { From = "new", To = "fresh" });
+            rules.Replacements.Add(new ReplacementRule { From = "new york", To = "NYC" });
+            rules.Replacements.Add(new ReplacementRule { From = "NYC", To = "$City" });
+            rules.Replacements.Add(new ReplacementRule { From = "York city", To = "overlap" });
+            rules.Replacements.Add(new ReplacementRule { From = "city", To = "metro" });
+            rules.Replacements.Add(new ReplacementRule { From = "next", To = "ignored", Enabled = false });
+            rules.Replacements.Add(new ReplacementRule { From = "ignore me", To = "" });
+            rules.Replacements.Add(new ReplacementRule { From = "literal", To = "  exact  spacing !  " });
+            TextPipeline pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("NEW YORK city, New, NYC, Newark, next, ignore me please.") ==
+                "NYC metro, fresh, $City, Newark, next, please.", "replacements are whole-word, longest first, left-to-right and do not re-match");
+            Check(pipeline.Apply("newish renew new's new_york ønew newé") ==
+                "newish renew new's new_york ønew newé", "replacements do not match parts of words, contractions or identifiers");
+            Check(pipeline.Apply("literal") == "  exact  spacing !  ", "replacement output keeps its exact spacing");
+            rules.Replacements[0].To = "changed";
+            Check(pipeline.Apply("new") == "fresh", "pipeline owns a snapshot of the rules");
+        }
+
+        private static void TestTextVocabulary()
+        {
+            TextRules rules = new TextRules();
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PyTorch" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetes" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Grafana Labs" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Grafana" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Whare" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Place" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Dork" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "JetBrains", SoundsLike = new string[] { "jet brains" }, Enabled = false });
+            TextPipeline pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("pytorch, pie torch, kubernetis, grafana lobs; jet brains") ==
+                "PyTorch, pie torch, Kubernetes, Grafana Labs; jet brains", "vocabulary casing, single and multi-word fuzzy matching, word count and disabled rule");
+            Check(pipeline.Apply("where plice dorke kubernationzzzz tubernetes kubernetisé kubernetis_cli grafana, lobs") ==
+                "where plice dorke kubernationzzzz tubernetes kubernetisé kubernetis_cli Grafana, lobs",
+                "fuzzy rejects common source and target words, short targets, excess distance, unequal Soundex, and partial or interrupted words");
+            rules.Vocabulary[0].SoundsLike = new string[] { "pie torch" };
+            rules.Replacements.Add(new ReplacementRule { From = "pytorch project", To = "PyTorch repo" });
+            rules.FuzzyVocabulary = false;
+            pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("PIE TORCH project, pytorch, kubernetis, pypytorch") ==
+                "PyTorch repo, PyTorch, kubernetis, pypytorch", "explicit aliases cross word counts, feed replacements and work without fuzzy matching");
+            rules.FuzzyVocabulary = true;
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetos" });
+            pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("kubernetis KUBERNETOS") == "kubernetis Kubernetos", "equal fuzzy scores preserve the input and exact casing wins");
+
+            rules = new TextRules();
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetiss" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetes" });
+            Check(new TextPipeline(rules).Apply("kubernetis") == "kubernetis", "normalized scores less than 0.05 apart are ambiguous");
+            rules.Vocabulary[0].Term = "Kubernetoss";
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetes" });
+            Check(new TextPipeline(rules).Apply("kubernetis") == "Kubernetes", "a clear winner survives duplicate entries");
+
+            rules = TechnicalVocabulary();
+            pipeline = new TextPipeline(rules);
+            string[] ordinary = {
+                "We placed the modern cabinet by the window, then walked toward the garden.",
+                "The economy changed as the market recovered and more people started to travel.",
+                "She heard a rumor about a packet in the purple basket by the door.",
+                "Each parent kept the room warm and brought a torch for the walk home.",
+                "We should post the sequel and collect the work in the morning."
+            };
+            foreach (string sentence in ordinary)
+                Check(pipeline.Apply(sentence) == sentence, "technical vocabulary preserves ordinary text: " + sentence);
+            Check(pipeline.Apply("kubernetis, postgress sequel, pie torch") == "Kubernetes, PostgreSQL, PyTorch",
+                "a close phonetic match and explicit sounds-like entries resolve technical terms");
+            Check(pipeline.Apply("Kubectl uses NPM and ios. KUBECTL calls api.") == "kubectl uses npm and iOS. kubectl calls API.",
+                "display casing wins at either sentence start and preserves internal case and acronyms");
+            Check(pipeline.Apply("Um, kubectl uses api.") == "kubectl uses API.", "display casing wins after filler removal");
+            Check(pipeline.Apply("pytorchs kubernetess mur murs murmurs apis kubectlS") ==
+                "pytorchs kubernetess mur murs Murmurs APIs kubectlS", "simple plurals retain s and unsupported plurals stay untouched");
+            Check(pipeline.Apply("kubernetes's PYTORCH’S PyTorch's kubectl's") == "Kubernetes's PyTorch’s PyTorch's kubectl's",
+                "possessives retain their apostrophe style and append lowercase s");
+            Check(pipeline.Apply("kubernetis, kubernetis, `code` kubernetis, kubernetis; pie torch") ==
+                "Kubernetes, Kubernetes, `code` Kubernetes, kubernetis; PyTorch", "fuzzy cap spans the whole transcript and excludes explicit aliases");
+
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Econamy" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Modarn Zarmur" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Anyth Ong" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kana", SoundsLike = new string[] { "kah nah" } });
+            pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("economy, modern zarrmur, anyth ing, kanah; kah nah") ==
+                "economy, modern zarrmur, anyth ing, kanah; Kana", "common words block fuzzy changes and short terms require an explicit alias");
+            Check(pipeline.Apply("grafanna labs") == "grafanna labs", "unconfigured phrases remain untouched");
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Grafana Project" });
+            Check(new TextPipeline(rules).Apply("grafanna project") == "Grafana Project",
+                "a non-common phrase can preserve a common component while correcting another word");
+        }
+
+        private static TextRules TechnicalVocabulary()
+        {
+            TextRules rules = new TextRules();
+            foreach (string term in new string[] { "Kubernetes", "Murmur", "Parakeet", "Vulkan", "OAuth", "kubectl", "npm", "iOS", "API" })
+                rules.Vocabulary.Add(new VocabularyRule { Term = term });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PostgreSQL", SoundsLike = new string[] { "postgress sequel" } });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PyTorch", SoundsLike = new string[] { "pie torch" } });
+            return rules;
+        }
+
+        private static void TestTextProtectedSpans()
+        {
+            TextRules rules = TechnicalVocabulary();
+            foreach (string term in new string[] { "Localhost", "Example", "Usr", "Src", "Config", "PM", "MAY", "ABC1234", "Project",
+                "MURMURCLIENT", "KUBERNETES_CLIENT", "KUBERNETESCONFIG", "PYTORCHMODEL", "KUBECTLCLIENT", "4096", "07:30", "2026-12-10" })
+                rules.Vocabulary.Add(new VocabularyRule { Term = term });
+            rules.Replacements.Add(new ReplacementRule { From = "kubernetes", To = "changed" });
+            for (int i = 0; i < 1950; i++)
+                rules.Vocabulary.Add(new VocabularyRule { Term = "Technical" + (char)('a' + i / (26 * 26)) +
+                    (char)('a' + i / 26 % 26) + (char)('a' + i % 26) });
+            TextPipeline pipeline = new TextPipeline(rules);
+            string[] corpus = {
+                @"C:\src\kubernetis\config.cs /usr/local/kubernetis ./pytorch ~/kubernetes ../../config src/project/kubernetis.cs C:\ ./ ~/",
+                @"\\server\pytorch 'C:\my project\pytorch' ""/usr/my project/kubernetis""",
+                "https://example.com/kubernetis http://localhost:3000/pytorch www.example.com/pytorch example.com/kubernetis",
+                "pytorch@example.com pytorch!tag@example.com postgress.sequel+config@example.org",
+                "--pytorch --kubernetis --config=kubernetis murmurClient kubernetes_client kubernetesConfig PyTorchModel _pytorch",
+                "abc1234 8c0ffee 0xabc1234 4096 07:30 2026-12-10 2026-12-10T07:30:00Z 3:45 pm 7 p.m. May 5 5 May",
+                "`kubernetis` ``pytorch  um um !`` \"pie torch  kubernetes\" 'pytorch' “kubernetis” ‘it's pytorch’",
+                "“Tuesday, sorry, Wednesday” `4096, no, 8192` \"Um, um, PyTorch.\""
+            };
+            foreach (string line in corpus)
+                Check(pipeline.Apply(line) == line, "protected text passes through unchanged: " + line);
+            Check(pipeline.Apply("`pytorch` kubernetis, pie torch, kubernetes \"um um\"") ==
+                "`pytorch` changed, PyTorch, changed \"um um\"", "explicit rules and fuzzy matching still apply outside protected spans");
+        }
+
+        private static void TestTextSnippetsAndCleanup()
+        {
+            TextRules rules = new TextRules();
+            const string expansion = "  Thanks,  \r\nAlex!\n";
+            rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = expansion });
+            rules.Snippets.Add(new SnippetRule { Trigger = "disabled snippet", Text = "expand", Enabled = false });
+            TextPipeline pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("  MY SIGNATURE .?!  ") == expansion, "snippet preserves verbatim multiline output");
+            Check(pipeline.Apply("please add my signature.") == "please add my signature.", "snippet only matches a whole transcript");
+            Check(pipeline.Apply("um, my signature.") == "my signature.", "snippet matching precedes cleanup");
+            Check(pipeline.Apply("disabled snippet.") == "disabled snippet.", "disabled snippets do not expand");
+            Check(pipeline.Apply("Um, uh, i i I think the the answer is is that that had had was was good  .") ==
+                "I think the answer is is that that had had was good.", "fillers, stutters, allowlisted doubles, spacing and capitalisation");
+            Check(pipeline.Apply("erm, er, ah, uhm, hmm, mm, all aboard; human summer hammer umami, no, Wednesday.") ==
+                "all aboard; human summer hammer umami, no, Wednesday.", "all specified fillers are removed only as individual words");
+            Check(pipeline.Apply("That that that I I, I think.") == "That that I, I think.", "allowlisted doubles are preserved and repeats do not cross punctuation");
+            Check(pipeline.Apply("we need to we need to, which is which is which is fine.") == "we need to, which is fine.",
+                "two- and three-word phrases collapse across runs");
+            Check(pipeline.Apply("we need to we  need to.") == "we need to.", "phrase repeats permit varying horizontal whitespace");
+            Check(pipeline.Apply("I- I- I know wh- what, and- and- and re- really.") == "I know what, and really.",
+                "hyphen stutters collapse only for matching prefixes");
+            Check(pipeline.Apply("we need to, we need to; wh- when wo- there, state-of-the-art.") ==
+                "we need to, we need to; when wo- there, state-of-the-art.", "repeat collapse respects punctuation and unrelated fragments");
+            Check(pipeline.Apply("Um, hmm.") == "", "filler-only speech leaves no stray punctuation");
+            Check(pipeline.Apply("Uh-oh, summer!") == "Uh-oh, summer!", "filler cleanup preserves hyphenated words");
+            rules.RemoveFillers = false;
+            pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("Um, I I  think  !") == "Um, I I think!", "cleanup toggle preserves speech while tidying whitespace");
+            rules.Verbatim = true;
+            pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("  Um, I I think .  ") == "  Um, I I think .  " &&
+                pipeline.Apply(" MY SIGNATURE! ") == " MY SIGNATURE! " && pipeline.Apply(null) == null, "verbatim bypasses every pass");
+        }
+
+        private static void TestTextSelfCorrections()
+        {
+            TextRules rules = new TextRules();
+            TextPipeline pipeline = new TextPipeline(rules);
+            Check(pipeline.Apply("ship it on Tuesday, sorry, Wednesday") == "ship it on Wednesday", "self-correction with weekday names");
+            Check(pipeline.Apply("set it to 4096, no, 8192") == "set it to 8192", "self-correction with integers");
+            Check(pipeline.Apply("set it to twenty-one, no wait, twenty-two") == "set it to twenty-two", "self-correction with number words");
+            Check(pipeline.Apply("set it to one hundred, no, two hundred") == "set it to two hundred", "self-correction replaces the whole spoken number");
+            Check(pipeline.Apply("set it to four thousand and ninety-six, no, 8192") == "set it to 8192", "self-correction accepts mixed number forms");
+            Check(pipeline.Apply("send it in March, I mean, April") == "send it in April", "self-correction with month names");
+            Check(pipeline.Apply("send it to Alice, actually, Bob") == "send it to Bob", "self-correction with capitalized words");
+            Check(pipeline.Apply("ship Tuesday, no, Wednesday, sorry, Thursday") == "ship Thursday", "chained corrections keep the final item");
+            string[] untouched = {
+                "No, I think that's right", "there is no way, actually", "I mean, it works",
+                "ship it on Tuesday sorry Wednesday", "ship it on Tuesday, sorry Wednesday",
+                "set it to Tuesday, no, 8192", "set it to 12:30, no, 13:30", "use 12/10/2026, no, 12/11/2026",
+                "choose Alice, actually, BobClient", "choose \"Alice\", actually, Bob", "use --fast, no, --slow",
+                "ship on Tuesday, sorry, Wednesday 10", "this is fine, I mean, it works"
+            };
+            foreach (string line in untouched)
+                Check(pipeline.Apply(line) == line, "unsafe self-correction stays untouched: " + line);
+            rules.FixSelfCorrections = false;
+            Check(new TextPipeline(rules).Apply("um, Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday",
+                "self-correction can be disabled independently of filler removal");
+            rules.FixSelfCorrections = true;
+            rules.RemoveFillers = false;
+            Check(new TextPipeline(rules).Apply("um, Tuesday, sorry, Wednesday") == "um, Tuesday, sorry, Wednesday",
+                "filler removal must be enabled for self-correction");
+        }
+
+        private static void TestTextEvaluation()
+        {
+            string evaluation = File.ReadAllText(Path.Combine("tools", "spikes", "eval", "take1.md"));
+            const string verbatimHeading = "## Verbatim reference";
+            const string checklistHeading = "## Term checklist";
+            string verbatim = evaluation.Substring(evaluation.IndexOf(verbatimHeading, StringComparison.Ordinal))
+                .Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[1];
+            string checklist = evaluation.Substring(evaluation.IndexOf(checklistHeading, StringComparison.Ordinal))
+                .Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[1];
+            TextRules rules = new TextRules();
+            foreach (string term in checklist.Split(new string[] { ", " }, StringSplitOptions.None))
+                rules.Vocabulary.Add(new VocabularyRule { Term = term });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "API" });
+            foreach (VocabularyRule rule in rules.Vocabulary)
+            {
+                switch (rule.Term)
+                {
+                    case "MicLevelMeter.cs": rule.SoundsLike = new string[] { "miclevelmeter dot cs" }; break;
+                    case "transcribe.cpp": rule.SoundsLike = new string[] { "transcribe dot cpp" }; break;
+                    case "GTX 1660 Ti": rule.SoundsLike = new string[] { "gtx sixteen sixty ti" }; break;
+                    case "Next.js": rule.SoundsLike = new string[] { "next js" }; break;
+                    case "localhost:3000": rule.SoundsLike = new string[] { "localhost three thousand" }; break;
+                    case "requirements.txt": rule.SoundsLike = new string[] { "requirements dot txt" }; break;
+                    case "4096": rule.SoundsLike = new string[] { "four thousand and ninety six" }; break;
+                    case "16,000": rule.SoundsLike = new string[] { "sixteen thousand" }; break;
+                    case "300 milliseconds": rule.SoundsLike = new string[] { "three hundred milliseconds" }; break;
+                    case "team@example.com": rule.SoundsLike = new string[] { "team at example dot com" }; break;
+                }
+            }
+            TextPipeline pipeline = new TextPipeline(rules);
+            string result = pipeline.Apply(verbatim);
+            Console.WriteLine("Eval take 1 (verbatim reference): " + result);
+            Check(result.Contains("tuesday sorry Wednesday"), "the punctuation-free eval reference retains the unpunctuated correction");
+
+            string punctuated = pipeline.Apply(verbatim.Replace("tuesday sorry wednesday", "tuesday, sorry, wednesday"));
+            Console.WriteLine("Eval take 1 (with cue commas): " + punctuated);
+            Check(punctuated.Contains("Wednesday") && punctuated.IndexOf("Tuesday", StringComparison.OrdinalIgnoreCase) < 0,
+                "eval correction keeps Wednesday when cue commas are present");
+        }
+
+        private static void TestTextRulesPersistence(string baseDir)
+        {
+            string path = Path.Combine(baseDir, "text-rules.json");
+            TextRules defaults = TextRules.Load(path);
+            Check(defaults.RemoveFillers && defaults.FixSelfCorrections && defaults.FuzzyVocabulary && !defaults.Verbatim &&
+                defaults.Replacements.Count == 0, "missing word rules use defaults");
+            File.WriteAllText(path, "{broken", new UTF8Encoding(false));
+            TextRules corrupt = TextRules.Load(path);
+            Check(corrupt.RemoveFillers && corrupt.FixSelfCorrections && corrupt.FuzzyVocabulary && !corrupt.Verbatim &&
+                corrupt.Snippets.Count == 0, "corrupt word rules use defaults");
+            File.WriteAllText(path, "{\"Vocabulary\":[{\"Term\":\"PyTorch\"}],\"Snippets\":null}", new UTF8Encoding(false));
+            TextRules partial = TextRules.Load(path);
+            Check(partial.RemoveFillers && partial.FixSelfCorrections && partial.FuzzyVocabulary && partial.Snippets.Count == 0 &&
+                new TextPipeline(partial).Apply("pytorch") == "PyTorch", "partial word rules retain default booleans and enabled entries");
+
+            TextRules rules = new TextRules { RemoveFillers = false, FixSelfCorrections = false, FuzzyVocabulary = false, Verbatim = true };
+            rules.Replacements.Add(new ReplacementRule { From = "murmur app", To = "Murmur", Enabled = false });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PyTorch", SoundsLike = new string[] { "pie torch" } });
+            rules.Snippets.Add(new SnippetRule { Trigger = "signature", Text = "Thanks,\n\"Alex\" 🐦" });
+            rules.Save(path);
+            TextRules loaded = TextRules.Load(path);
+            Check(!loaded.RemoveFillers && !loaded.FixSelfCorrections && !loaded.FuzzyVocabulary && loaded.Verbatim, "word rules roundtrip flags");
+            Check(loaded.Replacements[0].From == "murmur app" && loaded.Replacements[0].To == "Murmur" &&
+                !loaded.Replacements[0].Enabled && loaded.Vocabulary[0].SoundsLike[0] == "pie torch" &&
+                loaded.Snippets[0].Text == rules.Snippets[0].Text, "word rules roundtrip all three collections and preserve text");
+            Check(File.ReadAllText(path).Contains("\"_help\"") && Directory.GetFiles(baseDir, "text-rules.json.*.tmp").Length == 0,
+                "atomic save includes editing help and clears the staging file");
+
+            string overlongPhrase = new string('a', 201);
+            string overlongSnippet = new string('x', 4001);
+            StringBuilder oversized = new StringBuilder("{\"Replacements\":[");
+            oversized.Append("{\"From\":\"").Append(overlongPhrase).Append("\",\"To\":\"oversized\"},");
+            for (int i = 0; i < 2000; i++) oversized.Append("{\"From\":\"phrase\",\"To\":\"word\"},");
+            oversized.Append("{\"From\":\"outside cap\",\"To\":\"word\"}],\"Vocabulary\":[{\"Term\":\"")
+                .Append(overlongPhrase).Append("\"}],\"Snippets\":[{\"Trigger\":\"example\",\"Text\":\"")
+                .Append(overlongSnippet).Append("\"}]}");
+            File.WriteAllText(path, oversized.ToString(), new UTF8Encoding(false));
+            TextRules capped = TextRules.Load(path);
+            Check(capped.Replacements.Count == 1999 && capped.Vocabulary.Count == 0 && capped.Snippets.Count == 0,
+                "word rules cap entry count and ignore oversized fields");
         }
 
         private static void TestHistory(string baseDir)

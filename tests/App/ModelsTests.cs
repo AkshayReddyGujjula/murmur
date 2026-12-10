@@ -1,0 +1,474 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using Murmur.App.Models;
+
+namespace Murmur.Tests.App
+{
+    internal static class ModelsTests
+    {
+        private const int Cut = 32768;
+        private static readonly byte[] Payload = MakePayload();
+        private static readonly string PayloadHash = Hash(Payload);
+        private static int checks;
+
+        public static int Main()
+        {
+            string temp = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "murmur-models-" + Guid.NewGuid().ToString("N")));
+            Directory.CreateDirectory(temp);
+            try
+            {
+                CheckCatalog(temp);
+                CheckGgufAndStore(temp);
+                CheckDownload(temp);
+                CheckInterruptedRedirect(temp);
+                CheckIgnoredRange(temp);
+                CheckHashMismatch(temp);
+                CheckStall(temp);
+                CheckCancellation(temp);
+                Console.WriteLine("PASS: Model catalog, store, imports and resumable downloads (" + checks + " checks).");
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("FAIL: " + error);
+                return 1;
+            }
+            finally { Directory.Delete(temp, true); }
+        }
+
+        private static void CheckCatalog(string temp)
+        {
+            var store = new ModelStore(Path.Combine(temp, "catalog"));
+            ModelCatalog defaults = store.LoadCatalog();
+            Check(defaults.Version == 1 && defaults.Entries.Length == 1 && defaults.Entries[0].Placeholder, "default placeholder");
+            Throws<InvalidOperationException>(() => new ModelDownloader(store).Download(defaults.Entries[0], 1), "placeholder cannot download");
+            string json = @"{""version"":2,""entries"":[{""id"":""transcribe-runtime"",""kind"":""runtime"",
+                ""displayName"":""Runtime"",""family"":""transcribe"",""runtime"":""transcribe-cpp"",
+                ""languages"":[],""license"":""MIT"",""licenseUrl"":""https://example.org/LICENSE"",
+                ""sizeBytes"":100,""files"":[{""fileName"":""transcribe.dll"",""url"":""https://example.org/transcribe"",
+                ""sha256"":""" + PayloadHash + @""",""sizeBytes"":100}],""capabilities"":{""streaming"":true},
+                ""recommendedFlags"":[""--cpu""]}]}";
+            Directory.CreateDirectory(store.Root);
+            File.WriteAllText(Path.Combine(store.Root, "models.json"), json);
+            ModelCatalog custom = store.LoadCatalog();
+            Check(custom.Version == 2 && custom.Entries[0].Kind == "runtime", "runtime entry loaded from override");
+            Check(custom.Entries[0].Capabilities.Streaming && custom.Entries[0].RecommendedFlags[0] == "--cpu", "runtime metadata");
+            Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace("https://", "http://")), "insecure catalog URL");
+            Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace(PayloadHash, "xyz")), "invalid SHA-256");
+            foreach (string name in new[] { "../other.dll", "sub/other.dll", @"sub\\other.dll", "bad..dll", "NUL .dll", "x.partial", "x.dll:stream" })
+                Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace("transcribe.dll", name)), "unsafe catalog file name " + name);
+            Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace("100", "100000000000")), "oversized catalog file");
+            Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace(@"""sizeBytes"":100}]", @"""sizeBytes"":90}]")),
+                "entry size must match its files");
+            Throws<InvalidDataException>(() => new ModelDownloader(store).Download(Entry("http://localhost:1/"), 2),
+                "production downloader rejects loopback HTTP");
+            Throws<InvalidDataException>(() => new ModelDownloader(store, 500, true).Download(Entry("http://example.org/"), 2),
+                "test mode rejects non-loopback HTTP");
+        }
+
+        private static void CheckGgufAndStore(string temp)
+        {
+            byte[] gguf = MakeGguf();
+            using (var stream = new MemoryStream(gguf))
+            {
+                GgufHeader header = GgufHeader.Read(stream);
+                Check(header.Version == 3 && header.TensorCount == 0 && header.Architecture == "parakeet"
+                    && header.Name == "Synthetic Parakeet" && stream.CanRead, "GGUF metadata after a nested string array");
+            }
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(gguf.Take(gguf.Length - 1).ToArray())), "truncated GGUF");
+            byte[] invalid = (byte[])gguf.Clone();
+            invalid[0] = 0;
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(invalid)), "bad GGUF magic");
+            invalid[0] = gguf[0];
+            invalid[4] = 1;
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(invalid)), "unsupported GGUF version");
+            invalid[4] = gguf[4];
+            invalid[23] = 1;
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(invalid)), "GGUF metadata count cap");
+            invalid[23] = gguf[23];
+            invalid[31] = 1;
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(invalid)), "GGUF string length cap");
+
+            string source = Path.Combine(temp, "local.gguf");
+            File.WriteAllBytes(source, gguf);
+            var store = new ModelStore(Path.Combine(temp, "local-store"));
+            long copied = 0;
+            InstalledModel item = store.ImportGguf(source, false, (bytes, total) =>
+            {
+                Check(total == gguf.Length, "import reports total");
+                copied = bytes;
+            });
+            Check(item.Id == "custom-" + Hash(gguf).Substring(0, 12) && item.Family == "parakeet"
+                && item.DisplayName == "Synthetic Parakeet" && item.CatalogVersion == 0, "GGUF import metadata and ID");
+            Check(copied == gguf.Length && store.GetDiskUsage() == gguf.Length, "GGUF copy progress and disk usage");
+            Check(store.ListInstalled(true).Single().Id == item.Id, "verified GGUF is listed");
+            Check(store.ImportGguf(source).Id == item.Id, "repeat import is idempotent");
+            string result = Path.Combine(item.DirectoryPath, "local.gguf");
+            File.WriteAllBytes(result, new byte[gguf.Length]);
+            Check(store.ListInstalled().Count == 1 && store.ListInstalled(true).Count == 0, "optional hash distinguishes same-size corruption");
+            Check(File.ReadAllBytes(source).SequenceEqual(gguf), "default import made an independent copy");
+            File.WriteAllText(result, "short");
+            Check(store.ListInstalled().Count == 0, "marker size check rejects truncated payload");
+            Check(store.DeleteModel(item.Id) && !store.DeleteModel(item.Id) && File.Exists(source), "delete owned model only");
+
+            var linkStore = new ModelStore(Path.Combine(temp, "link-store"));
+            InstalledModel link = linkStore.ImportGguf(source, true);
+            File.WriteAllBytes(source, new byte[gguf.Length]);
+            Check(linkStore.ListInstalled(true).Count == 0, "same-volume hardlink shares source bytes");
+            Check(linkStore.DeleteModel(link.Id) && File.Exists(source), "deleting hardlink leaves source");
+
+            string folder = Path.Combine(temp, "pre-downloaded");
+            Directory.CreateDirectory(folder);
+            foreach (string name in new[] { "encoder.int8.onnx", "decoder.onnx", "joiner.onnx" })
+                File.WriteAllBytes(Path.Combine(folder, name), Payload);
+            Throws<FileNotFoundException>(() => store.ImportFolder(folder), "folder import requires its complete layout");
+            string tokens = Path.Combine(folder, "tokens.txt");
+            File.WriteAllText(tokens, "test token");
+            InstalledModel imported = store.ImportFolder(folder);
+            Check(imported.Id.StartsWith("custom-", StringComparison.Ordinal) && imported.Runtime == "sherpa-onnx"
+                && imported.Files.Count == 4 && store.ListInstalled(true).Count == 1, "known folder layout imported and listed");
+            Check(store.ImportFolder(folder).Id == imported.Id, "folder import ID is stable");
+            Check(!Directory.EnumerateDirectories(store.Root, ".import-*").Any(), "import staging is cleaned");
+            Throws<ArgumentException>(() => store.DeleteModel("..\\pre-downloaded"), "delete rejects traversal");
+            Throws<ArgumentException>(() => store.DeleteModel(folder), "delete rejects absolute paths outside root");
+            Throws<ArgumentException>(() => store.DeleteModel("."), "delete rejects root itself");
+            Check(File.Exists(tokens), "outside directory stayed intact");
+        }
+
+        private static void CheckDownload(string temp)
+        {
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                Respond(stream, 200, Payload.Length, "");
+                stream.Write(Payload, 0, Payload.Length);
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "download"));
+                var downloader = new ModelDownloader(store, 2000, true);
+                var progress = new List<ModelDownloadProgress>();
+                downloader.Progress += progress.Add;
+                ModelEntry entry = Entry(server.Url + "model");
+                InstalledModel item = downloader.Download(entry, 2);
+                Check(item.CatalogVersion == 2 && item.InstalledUtc.Kind == DateTimeKind.Utc
+                    && item.Files.Single().Sha256 == PayloadHash, "download marker metadata");
+                Check(File.Exists(Path.Combine(item.DirectoryPath, ".complete")) && store.ListInstalled(true).Count == 1,
+                    "download published only after verification");
+                Check(progress.Count > 0 && progress.Last().Bytes == Payload.Length
+                    && progress.Last().TotalBytes == Payload.Length && progress.Last().FileName == "model.gguf"
+                    && progress.Last().BytesPerSecond >= 0, "download progress reports verified file size");
+                Check(!File.Exists(Path.Combine(item.DirectoryPath, "model.gguf.partial")), "download promoted its partial");
+                downloader.Download(entry, 2);
+                Check(server.Requests.Count == 1, "verified final reused without network");
+            }
+        }
+
+        private static void CheckInterruptedRedirect(string temp)
+        {
+            int redirects = 0;
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                if (request.Path == "/origin")
+                {
+                    string location = Interlocked.Increment(ref redirects) <= 2 ? "/signed-old" : "/signed-new";
+                    Respond(stream, 302, 0, "Location: " + location + "\r\n");
+                }
+                else if (request.Path == "/signed-old" && request.Range == null)
+                {
+                    Respond(stream, 200, Payload.Length, "");
+                    stream.Write(Payload, 0, Cut);
+                }
+                else if (request.Path == "/signed-old") Respond(stream, 403, 0, "");
+                else ReplyWithRange(stream, request);
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "redirect"));
+                new ModelDownloader(store, 2000, true).Download(Entry(server.Url + "origin"), 1);
+                string range = "bytes=" + Cut.ToString(CultureInfo.InvariantCulture) + "-";
+                Request[] requests = server.Requests.ToArray();
+                Check(requests.Length == 6 && requests[2].Path == "/origin" && requests[2].Range == range
+                    && requests[3].Path == "/signed-old" && requests[3].Range == range
+                    && requests[4].Path == "/origin" && requests[4].Range == range
+                    && requests[5].Path == "/signed-new" && requests[5].Range == range, "resume refreshes expired redirect at original URL");
+                Check(store.ListInstalled(true).Count == 1, "resumed download verified");
+            }
+        }
+
+        private static void CheckIgnoredRange(string temp)
+        {
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                Respond(stream, 200, Payload.Length, "");
+                stream.Write(Payload, 0, Payload.Length);
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "ignored-range"));
+                string partial = PartialPath(store);
+                Directory.CreateDirectory(Path.GetDirectoryName(partial));
+                File.WriteAllBytes(partial, new byte[Cut]);
+                new ModelDownloader(store, 2000, true).Download(Entry(server.Url + "model"), 1);
+                Check(server.Requests.Single().Range != null && store.ListInstalled(true).Count == 1,
+                    "200 response to Range safely replaces stale partial");
+            }
+        }
+
+        private static void CheckHashMismatch(string temp)
+        {
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                Respond(stream, 200, Payload.Length, "");
+                stream.Write(Payload, 0, Payload.Length);
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "bad-hash"));
+                ModelEntry entry = Entry(server.Url + "model");
+                entry.Files = new[] { entry.Files[0], new ModelFile
+                {
+                    FileName = "second.gguf", Sha256 = new String('0', 64), SizeBytes = Payload.Length, Url = server.Url + "second"
+                } };
+                entry.SizeBytes *= 2;
+                InvalidDataException error = Throws<InvalidDataException>(() => new ModelDownloader(store, 2000, true).Download(entry, 1),
+                    "hash mismatch rejected");
+                string directory = Path.GetDirectoryName(PartialPath(store));
+                Check(error.Message.Contains("SHA-256 mismatch") && !File.Exists(Path.Combine(directory, "second.gguf.partial"))
+                    && !File.Exists(Path.Combine(directory, "second.gguf")), "mismatch removes partial and reports the cause");
+                Check(File.Exists(Path.Combine(directory, "model.gguf")) && !File.Exists(Path.Combine(directory, ".complete"))
+                    && store.ListInstalled().Count == 0, "multi-file install stays unpublished if a file fails");
+            }
+        }
+
+        private static void CheckStall(string temp)
+        {
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                int offset = request.Offset;
+                ReplyWithRangeHeaders(stream, offset);
+                if (offset == 0) stream.Write(Payload, 0, Cut);
+                stop.WaitOne();
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "stall"));
+                IOException error = Throws<IOException>(() => new ModelDownloader(store, 300, true).Download(Entry(server.Url + "model"), 1),
+                    "stalled transfer fails after retry budget");
+                Check(error.Message.IndexOf("stall", StringComparison.OrdinalIgnoreCase) >= 0 && server.Requests.Count == 4,
+                    "stall error and three retries");
+                Check(new FileInfo(PartialPath(store)).Length == Cut && store.ListInstalled().Count == 0
+                    && store.GetDiskUsage() == Cut, "stalled transfer retains partial bytes and disk usage");
+            }
+        }
+
+        private static void CheckCancellation(string temp)
+        {
+            using (var cancellation = new CancellationTokenSource())
+            using (var server = new LocalServer((request, stream, stop) =>
+            {
+                if (request.Range != null) { ReplyWithRange(stream, request); return; }
+                Respond(stream, 200, Payload.Length, "");
+                Thread.Sleep(150);
+                stream.Write(Payload, 0, Cut);
+                stop.WaitOne();
+            }))
+            {
+                var store = new ModelStore(Path.Combine(temp, "cancel"));
+                var downloader = new ModelDownloader(store, 2000, true);
+                downloader.Progress += progress => cancellation.Cancel();
+                ModelEntry entry = Entry(server.Url + "model");
+                Throws<OperationCanceledException>(() => downloader.Download(entry, 1, cancellation.Token), "cancelled transfer");
+                Check(new FileInfo(PartialPath(store)).Length == Cut && store.ListInstalled().Count == 0, "cancellation retains partial");
+                new ModelDownloader(store, 2000, true).Download(entry, 1);
+                Check(server.Requests.Count == 2 && server.Requests.Last().Offset == Cut && store.ListInstalled(true).Count == 1,
+                    "a new downloader resumes persisted bytes after cancellation");
+            }
+        }
+
+        private static string PartialPath(ModelStore store)
+        {
+            return Path.Combine(store.Root, "test-model", "model.gguf.partial");
+        }
+
+        private static ModelEntry Entry(string url)
+        {
+            return new ModelEntry
+            {
+                Id = "test-model", DisplayName = "Test model", Family = "parakeet", Runtime = "transcribe-cpp",
+                License = "MIT", LicenseUrl = "https://example.org/license", SizeBytes = Payload.Length,
+                Files = new[] { new ModelFile { FileName = "model.gguf", Sha256 = PayloadHash, SizeBytes = Payload.Length, Url = url } }
+            };
+        }
+
+        private static void Check(bool condition, string name)
+        {
+            if (!condition) throw new Exception(name);
+            checks++;
+        }
+
+        private static T Throws<T>(Action action, string name) where T : Exception
+        {
+            try { action(); }
+            catch (T error) { checks++; return error; }
+            throw new Exception("Expected " + typeof(T).Name + ": " + name);
+        }
+
+        private static byte[] MakePayload()
+        {
+            var bytes = new byte[192 * 1024];
+            new Random(42).NextBytes(bytes);
+            return bytes;
+        }
+
+        private static string Hash(byte[] bytes)
+        {
+            using (SHA256 sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static byte[] MakeGguf()
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write(0x46554747U);
+                writer.Write(3U);
+                writer.Write(0UL);
+                writer.Write(4UL);
+                GgufString(writer, "tokenizer.tokens");
+                writer.Write(9U);
+                writer.Write(9U);
+                writer.Write(1UL);
+                writer.Write(8U);
+                writer.Write(2UL);
+                GgufString(writer, "skip this");
+                GgufString(writer, "skip this too");
+                GgufString(writer, "test.integer");
+                writer.Write(11U);
+                writer.Write(123L);
+                GgufString(writer, "general.architecture");
+                writer.Write(8U);
+                GgufString(writer, "parakeet");
+                GgufString(writer, "general.name");
+                writer.Write(8U);
+                GgufString(writer, "Synthetic Parakeet");
+                return stream.ToArray();
+            }
+        }
+
+        private static void GgufString(BinaryWriter writer, string value)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            writer.Write((ulong)bytes.Length);
+            writer.Write(bytes);
+        }
+
+        private static void ReplyWithRange(Stream stream, Request request)
+        {
+            ReplyWithRangeHeaders(stream, request.Offset);
+            stream.Write(Payload, request.Offset, Payload.Length - request.Offset);
+        }
+
+        private static void ReplyWithRangeHeaders(Stream stream, int offset)
+        {
+            if (offset == 0) Respond(stream, 200, Payload.Length, "");
+            else Respond(stream, 206, Payload.Length - offset,
+                String.Format(CultureInfo.InvariantCulture, "Content-Range: bytes {0}-{1}/{2}\r\n", offset, Payload.Length - 1, Payload.Length));
+        }
+
+        private static void Respond(Stream stream, int status, int length, string headers)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(String.Format(CultureInfo.InvariantCulture,
+                "HTTP/1.1 {0} Test\r\nConnection: close\r\nContent-Length: {1}\r\n{2}\r\n", status, length, headers));
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        private sealed class Request
+        {
+            internal string Path;
+            internal string Range;
+            internal int Offset
+            {
+                get { return Range == null ? 0 : Int32.Parse(Range.Substring(6).TrimEnd('-'), CultureInfo.InvariantCulture); }
+            }
+        }
+
+        private sealed class LocalServer : IDisposable
+        {
+            private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            private readonly ManualResetEvent stop = new ManualResetEvent(false);
+            private readonly List<Thread> clients = new List<Thread>();
+            private readonly List<Request> requests = new List<Request>();
+            private readonly Thread accept;
+            private readonly Action<Request, Stream, WaitHandle> respond;
+
+            internal LocalServer(Action<Request, Stream, WaitHandle> respond)
+            {
+                this.respond = respond;
+                listener.Start();
+                Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture) + "/";
+                accept = new Thread(Accept) { IsBackground = true };
+                accept.Start();
+            }
+
+            internal string Url { get; private set; }
+            internal IList<Request> Requests
+            {
+                get { lock (requests) return requests.ToArray(); }
+            }
+
+            private void Accept()
+            {
+                while (!stop.WaitOne(0))
+                {
+                    TcpClient socket;
+                    try { socket = listener.AcceptTcpClient(); }
+                    catch (SocketException) { if (stop.WaitOne(0)) return; throw; }
+                    catch (ObjectDisposedException) { if (stop.WaitOne(0)) return; throw; }
+                    var client = new Thread(() => Handle(socket)) { IsBackground = true };
+                    clients.Add(client);
+                    client.Start();
+                }
+            }
+
+            private void Handle(TcpClient socket)
+            {
+                using (socket)
+                {
+                    socket.ReceiveTimeout = 3000;
+                    socket.SendTimeout = 3000;
+                    try
+                    {
+                        using (NetworkStream stream = socket.GetStream())
+                        using (var reader = new StreamReader(stream, Encoding.ASCII))
+                        {
+                            string line = reader.ReadLine();
+                            if (String.IsNullOrEmpty(line)) return;
+                            var request = new Request { Path = line.Split(' ')[1] };
+                            while (!String.IsNullOrEmpty(line = reader.ReadLine()))
+                            {
+                                if (line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                                    request.Range = line.Substring("Range:".Length).Trim();
+                            }
+                            lock (requests) requests.Add(request);
+                            respond(request, stream, stop);
+                        }
+                    }
+                    catch (IOException) { /* A timed out or cancelled client can close its socket. */ }
+                }
+            }
+
+            public void Dispose()
+            {
+                stop.Set();
+                listener.Stop();
+                accept.Join();
+                foreach (Thread client in clients) client.Join();
+                stop.Dispose();
+            }
+        }
+    }
+}

@@ -1,0 +1,193 @@
+# Murmur 0.2 plan: local engine, hold-to-talk, settings UI, meetings
+
+Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Phase 9 to be discussed later. Work happens on branch `murmur-0.2`.
+
+### User decisions (2026-12-10)
+- Default transcriber: **Auto** (Claude first, local fallback).
+- Claude lifetime default: **sleep after 60 min idle** (existing `UnloadWhenIdle` mode; `IdleUnloadMinutes` defaults to 60 for new installs).
+- Default shortcut mode for new installs: **Hybrid**.
+- Meetings: **local first**. Claude-for-meetings is the Phase 0 spike only; it gets built later, only after local meetings work perfectly.
+- Contract changes approved (on-demand native sherpa-onnx DLLs; local ASR).
+- English only. Pick the best English model for fast speech, disfluency clean-up and custom vocabulary; add a hardware-aware model recommender. Voice-learned vocabulary is to be discussed.
+- All downloads go to `D:\murmur-dev\` (C: is nearly full), and the app's model store must be configurable. Keep RAM below 93%.
+- Git: local checkpoint commits and branches are allowed; never push.
+- Eval: `take1.wav` is the user's **normal-pace** read. A fast take will be recorded later.
+
+### Baseline (measured 2026-12-10, desktop i5-10400F / 16 GB / GTX 1660 Ti, Win11 26300)
+| Process | Working set | Private bytes |
+|---|---|---|
+| Murmur.exe (0.1.0-beta.4, idle tray) | 55.0 MB | 33.8 MB |
+| Murmur-owned claude.exe child (warm, idle) | 162.5 MB | 183.7 MB |
+
+## Decisions already made
+
+- Stay in **C# 5 / .NET Framework 4.8 / csc** (no Rust rewrite). Windows first, macOS after.
+- Claude Code dictation stays and remains the default. A local offline engine is added alongside it.
+- Murmur stays ultra-light: no WebView, no resident UI toolkit, nothing heavy loaded while idle.
+
+## Research basis (summary)
+
+| Topic | Conclusion |
+|---|---|
+| Local engine | **sherpa-onnx** C API (Apache-2.0, prebuilt Windows DLLs, ~22 MB) + **NVIDIA Parakeet TDT 0.6B v2 int8** (~660 MB, about 14x faster than real time on a laptop CPU, English, punctuation). Silero VAD is built in. Whisper `small` is slower than real time on a CPU, so it is a poor default. |
+| Memory | The Claude child costs 200 MiB working set / 382 MiB private bytes, and Parakeet costs 0.8 to 1.2 GB while loaded. **The model or provider lifetime matters far more than the UI toolkit.** Run the local engine in a **separate worker process** and kill it when idle, so memory really returns (Hex still idles at 386 MiB after unloading its model). |
+| UI | The settings window is a **separate short-lived process** (`Murmur.exe --settings`, WinForms) that exits on close. The resident tray app gains no UI cost. |
+| Hold-to-talk | `RegisterHotKey` cannot report key-up, so hold-to-talk needs a `WH_KEYBOARD_LL` hook on a dedicated thread. Copy Hex's rules: a chord cancels a modifier-only hold; a hold older than 300 ms survives extra keys; swallow the modifier release (no Start menu or menu bar); ignore our own injected keys (`LLKHF_INJECTED`); drop AltGr's synthetic Ctrl. Copy Handy's Toggle / Hold / Hybrid (a short tap locks recording on) state machine. |
+| Delivery | There is no general way to paste into an unfocused window without changing focus (`SendInput` only reaches the foreground window). What works: remember the window and its focused control at shortcut press, briefly refocus, paste, then restore. Current gaps: transcripts reach Win+V history and the cloud clipboard; held modifiers are not released before Ctrl+V; UIPI silently blocks pastes into elevated apps; terminals need Ctrl+Shift+V; password fields must be refused. |
+| Meetings | Mic and default-output loopback are captured as **two tracks** (You / Them), stored as 16 kHz mono WAV with crash-safe headers, split by VAD into 6 to 14 s chunks, transcribed incrementally, written as JSONL and rendered to MD, SRT and VTT. Per-app loopback, echo de-duplication and diarization come later. |
+| Meetings via Claude | Possible, but needs a virtual audio device. See the Phase 8 design. |
+
+### Research round 2 findings (2026-12-10)
+- **Models (English):**
+  1. Cohere Transcribe 2.0 (2B, Apache-2.0, has a `clean` mode that removes disfluencies; no vocabulary biasing; 2.35 GB).
+  2. Parakeet Unified EN 0.6B (731 MB, fast, streaming, transcribe.cpp vocabulary biasing).
+  3. Cohere 2.0 Nano (335–528 MB; needs a repetition-loop guard).
+  - sherpa-onnx can't run models 1 to 3, so **transcribe.cpp v0.6.0** (MIT, Windows CPU + Vulkan prebuilt, C API) is now the runtime candidate. To be decided by a measured A/B on the user's own voice ([tools/spikes/eval/take1.md](../tools/spikes/eval/take1.md)).
+- **Spike 2 (per-app mic routing): YES.** `GetDefaultAudioEndpoint` honours the per-app preference, and a hardlink at a different path gets independent routing. See `docs/APP-ROUTING-SPIKE.md`.
+- **Vocabulary and clean-up design (apply in a Phase 1 follow-up and Phase 5):**
+  - Fuzzy matching must require edit distance AND phonetic match, term length ≥ 5 (or an explicit sounds-like entry), a 2–5K common-word stoplist, a best-vs-second margin, protected spans (URLs, emails, paths, flags, snake_case/camelCase, numbers, code), and a per-utterance cap. Handy's Soundex-only boost made 2,170 false replacements.
+  - Lowercase display forms (kubectl, npm, iOS) are never capitalised at sentence start; handle plurals and possessives.
+  - Clean-up tiers: T1 rules (fillers, repeats, cue-based self-corrections "X, no/sorry/I mean Y" with guards) → optional T2 deletion-only ONNX tagger (Sumi 7 ms / stillerman) → optional T3 0.6B LLM (projection guard). Plus C# inverse text normalisation for numbers, dates and money; code symbols only in a code mode.
+  - Voice learning: "add to vocabulary" plus spelling (letters/NATO), with the ASR's own output stored as the sounds-like form; a correction hotkey on selected text; auto-learn off by default (immediate only if the term has a capital, digit or dot, otherwise on the second identical fix).
+
+- **Hardware fit:**
+  - Default backend is **transcribe.cpp Vulkan** (a 17 MB runtime) with a CPU fallback. Skip CUDA: about 1.9 GB of extra DLLs, and slower on TU116, which has no tensor cores. Skip DirectML (no int8 support).
+  - Prefer GGUF Q8_0 over sherpa-onnx's per-tensor int8 Parakeet export (that export loses accuracy).
+  - Intel Arc Vulkan works but has had regressions, so validate output with a 5 s clip and fall back to CPU.
+  - NPU: Whisper-turbo through OpenVINO only, as an optional low-power path (first compile takes about 2.5 min).
+  - Recommender: probe hardware (DXGI VRAM, never WMI AdapterRAM; NVML; the Vulkan instance; CPU features; RAM; AC power), predict latency from measured anchors, score speed/accuracy/fit/stability, then calibrate with an on-device 5 s micro-benchmark.
+- **Spike 1 incident:** whole-clip decoding of a 5 min file grew to 4.5 GB and pushed RAM to 97%. The process was killed and the watchdog re-armed at a 91% threshold. **Production rule: always segment long audio.**
+
+## Phase 0: Spikes. Throwaway code under `tools/spikes/`, results recorded in `docs/`
+
+1. **Local ASR from .NET 4.8:** P/Invoke `sherpa-onnx-c-api.dll` with Parakeet v2 int8. Measure load time, RTF on 10 s, 60 s and 5 min clips, peak private bytes, and private bytes after the worker exits.
+   → verify: a 10 s clip transcribes in < 1.5 s warm; the numbers are recorded in `docs/LOCAL-ASR-SPIKE.md`.
+2. **Per-app capture routing:** a tiny probe exe calls `GetDefaultAudioEndpoint(eCapture, eConsole)` (the same call as Claude's bundled cpal 0.15.3), after `IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint` points that probe's PID at another capture device. Also test whether a **hardlinked copy** of the exe at another path gets its own routing.
+   → verify: the probe reports the overridden device, which proves or kills Phase 8.
+3. **Baseline:** measure today's Murmur idle and active private bytes and working set, with and without the warm Claude child.
+   → verify: the numbers are recorded and become the regression budget for every later phase.
+
+## Phase 1: Text pipeline and delivery hardening (small, immediate value, both engines)
+
+- `TextPipeline`: ordered, engine-agnostic post-processing:
+  - **Word replacements:** a phrase-to-output table with whole-word, case-aware matching and longest match first.
+  - **Vocabulary:** each entry is a term plus optional "sounds like" spellings. A deterministic fuzzy post-pass (Levenshtein + Soundex, ASCII only) applies them.
+  - **Snippets:** a spoken trigger, when it is the whole utterance, expands to saved text.
+  - Optional rule-based **filler removal** (um, uh, "you know").
+  - A **verbatim** toggle bypasses the whole pipeline.
+- **Delivery fixes:**
+  - Add the clipboard-history and cloud-sync exclusion formats.
+  - Release held modifiers before the chord.
+  - Pre-check integrity level for elevated targets and fall back to clipboard-only.
+  - Use the terminal chord (Ctrl+Shift+V) for WT, conhost and the VS Code terminal.
+  - Refuse password fields (`ES_PASSWORD`, UIA `IsPassword`).
+  - Tag injected events.
+- **Paste-last** hotkey (Ctrl+Alt+V) and an optional **press Enter after paste** (off by default).
+- Storage: `%LOCALAPPDATA%\Murmur\text-rules.json` (plain JSON, edited later by the settings UI).
+→ verify: new `TextPipelineTests` (replacement precedence, fuzzy vocabulary, snippet whole-utterance rule, verbatim); existing groups stay green; live check pasting into Notepad, Chrome, Windows Terminal and an elevated app.
+
+## Phase 2: Settings window (separate process)
+
+- `Murmur.exe --settings` is a WinForms window with a sidebar: **General** (shortcuts, paste options, overlay, startup), **Engine**, **Text** (replacements, vocabulary, snippets), **History**, then **Models** and **Meetings** as later phases land. It exits on close.
+- Single-instance handoff: the tray menu "Settings…" starts the process or focuses the existing one. On save, the settings process writes the file atomically and posts a registered window message, and the tray app reloads.
+- The tray menu shrinks to the essentials: recent items, auto paste, settings, quit.
+→ verify: open, edit and close the settings window, then confirm tray private bytes are unchanged and no settings process remains; settings round-trip tests.
+
+## Phase 3: Shortcut engine (hold-to-talk)
+
+- A `WH_KEYBOARD_LL` hook on a dedicated thread. The callback only posts and never does I/O. A watchdog re-installs the hook if Windows silently removes it.
+- Modes: **Toggle** (today), **Hold**, and **Hybrid** (the default for new installs: a tap locks recording on, a hold records while held).
+- Modifier-only shortcuts are allowed (for example, hold Right Ctrl). Esc cancels.
+- Separate bindable actions: dictate, paste-last, meeting start/stop, cancel. Optional mouse-button trigger (XButton1 or XButton2 via `WH_MOUSE_LL`).
+- If installing the hook fails, fall back to `RegisterHotKey` Toggle mode, and show that in the UI.
+→ verify: unit tests for the state machine (tap, hold, chord-cancel, 300 ms survival, injected-key ignore, AltGr); a live check that Alt+Tab, Ctrl+C and Win+V are unaffected.
+
+## Phase 4: Murmur-owned audio capture
+
+- Replace the waveIn meter with a WASAPI shared-mode capture of the default mic, converted to 16 kHz mono s16. The meter is fed from the same stream. The mic stays open only during takes.
+- Every take is buffered (a 7 min take is about 13 MB) and spills to an encrypted temp file for long takes. It is **deleted after delivery succeeds**, which fixes the "lost my 5-minute dictation" failure class.
+- Claude still captures the mic itself. Murmur's copy is the backup and the input for the local engine.
+→ verify: the meter behaves as before; the captured WAV matches the speech; no file remains after success; idle CPU and memory are unchanged.
+
+## Phase 5: Local engine and Claude fallback
+
+- `Murmur.exe --asr-worker` is a child process that loads sherpa-onnx with the selected model and speaks a tiny length-prefixed protocol over anonymous pipes (load, transcribe PCM, status). It is killed after N idle minutes (default 5); no memory remains after it exits.
+- Long takes are split by VAD into 15 to 20 s segments (whole-clip decoding of long audio hurts both accuracy and memory).
+- **Engine setting:** `Claude` / `Local` / `Auto` (the recommended default: Claude first, local when Claude is not installed, not signed in, offline or fails).
+- **Take rescue:** if a Claude take fails or times out, transcribe the Phase 4 buffer locally and still deliver, then tell the user which engine produced it.
+- Optional number formatting (Parakeet writes "twenty three"): a small deterministic pass, behind a setting.
+→ verify: `LocalEngineTests` against a fixture WAV (the worker protocol, VAD split, idle kill); live checks offline (Wi-Fi off), with Claude signed out, and with the Claude child killed mid-take.
+
+## Phase 6: Model manager
+
+- `models.json` catalogue: id, family, languages, licence, per-file URL, size and SHA-256, capabilities. It covers the engine runtime (sherpa-onnx DLLs, pinned version) and models: Parakeet v2 int8 (default), Parakeet v3 int8 (25 European languages), Moonshine (tiny and fast), Silero VAD.
+- Downloads: per-file over HTTPS with Range resume, one open file handle (avoids a Defender rescan per chunk), a 60 s stall timeout, SHA-256 verification, atomic rename. Stored in `%LOCALAPPDATA%\Murmur\models\<id>\`.
+- **Import pre-downloaded models:** point at a folder; Murmur validates the sherpa-onnx layout (`encoder`, `decoder`, `joiner`, `tokens`) and registers it. Whisper GGUF and ggml import via whisper.cpp is a later backend (Phase 9).
+- Models pane: installed models, disk use, set active, delete. The first-run choice is offered, never forced.
+→ verify: resume after a killed download; a corrupted file is rejected; a model import works offline.
+
+## Phase 7: Meetings (local engine)
+
+- A separate shortcut (default Ctrl+Alt+M) starts and stops. A distinct red meeting pill shows elapsed time and You and Them levels. A consent reminder appears on first use. Murmur never records silently.
+- Capture: mic (You) and WASAPI loopback of the default output (Them) on MTA threads, written to two 16 kHz mono WAVs with the header rewritten every 30 s. Gaps are zero-filled and logged.
+- VAD chunker (target 6 s, max 14 s, 2 s overlap) feeds the ASR worker. A queue spills to disk if ASR falls behind, so recording never waits on transcription.
+- Output folder `Documents\Murmur Meetings\<date-time>\`:
+  - `manifest.json`
+  - `mic.wav`, `system.wav`
+  - `transcript.jsonl` (the source of truth)
+  - `meeting.md`, `.srt`, `.vtt`
+- Crash recovery runs on next launch: repair the WAV headers, then finish transcription.
+- Retention: audio defaults to 7 days, transcripts are kept forever, and deleted items go to the Recycle Bin.
+- A meetings pane lists meetings with search, open, export and delete.
+- Warnings: a Bluetooth hands-free endpoint, an exclusive-mode output, or a silent loopback while audio is playing.
+→ verify: a 1-hour meeting test (CPU < 30% average, RAM < 1.5 GB, live lag < 10 s); kill the process mid-meeting and confirm it recovers; Markdown, SRT and VTT validate.
+
+## Phase 8: Meetings and file transcription via Claude (experimental, gated by the Phase 0 spike 2 result)
+
+How it works ("tape player into a virtual mic"):
+1. The user installs a virtual cable once (VB-CABLE: donationware, signed driver, admin and UAC). Murmur detects it; it does not bundle it.
+2. Murmur runs its Claude child from **its own hardlinked or copied `claude.exe` path**. Windows keys per-app routing by exe path, so this never reroutes the user's own Claude Code. Murmur sets that child's default capture device to `CABLE Output` with `SetPersistedDefaultAudioEndpoint` (an undocumented API with two known interface IDs, used by EarTrumpet and SoundSwitch; Murmur never calls `ClearAll`).
+3. Phase 7 records You and Them locally. The VAD chunker queues speech chunks with exact timestamps and track labels.
+4. For each chunk: start a Claude hold take, render the chunk into `CABLE Input` at 1x speed, release, wait for the final text, and record it against the chunk's timestamp and label.
+   - Result: no audio is lost between takes, timestamps are exact, You and Them labels are kept, and silence is skipped. The transcript lags during busy talk and catches up in pauses, with a finishing pass after stop.
+   - The same feeder gives **Claude-powered transcription of audio files**.
+
+Costs and risks:
+- A third-party driver install.
+- An undocumented Windows API.
+- A copy of the 300 MB `claude.exe` if hardlinks do not get separate routing.
+- Hours of audio, including other people's voices, sent to Anthropic. This raises consent and privacy law issues, and Anthropic's terms forbid automated or non-human access to the service.
+- The engine is tuned for coding vocabulary.
+
+Recommendation: build only after the spike passes, label it Experimental, and require explicit opt-in. Local stays the meetings default.
+
+Rejected: DLL injection or hooking of `claude.exe`, replacing `audio-capture.node`, and calling the `voice_stream` websocket directly with the user's token. Each is fragile, likely to trip antivirus, and breaks Anthropic's terms.
+
+## Phase 9: Later or optional (pick after Phase 7)
+
+Each item can be done independently, roughly in order of value.
+
+- **Paste into the original window:** refocus via `AttachThreadInput` and `SetForegroundWindow`, `SetFocus` the remembered control, paste, then restore the previous window. Plus a pointer mode (UIA `ElementFromPoint`).
+- **Echo and bleed de-duplication** for speaker users; **per-app process loopback** ("record only Zoom").
+- **Meeting detection prompt:** audio-session enumeration plus heuristics; prompt only, never auto-record.
+- **`Murmur.exe mcp`:** a read-only stdio MCP server over meeting transcripts and history; plus `Murmur.exe transcribe <file>`.
+- **Mute system audio while dictating**, and local stats (words per minute, time saved).
+- **whisper.cpp backend** for GGUF and ggml Whisper imports (99 languages); diarization of Them (sherpa-onnx pyannote); optional summaries (local Ollama, or Claude with consent).
+- **Delayed-render clipboard restore** (Handy's read-receipt technique) as an optional "restore my clipboard" mode.
+- **macOS port** of Phases 1 to 7 (sherpa-onnx has a Swift API; Core Audio process taps for meetings).
+
+## Contract changes needing approval
+
+- `CONTRACTS.md` says "no third-party packages". The local engine needs native sherpa-onnx DLLs (Apache-2.0). Proposal: they are downloaded on demand with a pinned version and SHA-256, never compiled in. C# stays dependency-free.
+- `PLAN.md` said "without local ASR". This plan intentionally reverses that.
+
+## Open questions for the user
+
+1. Default engine for new installs: `Auto` (Claude first, local fallback), or ask on first run?
+2. Keep "Always ready" as the default Claude lifetime, or switch the default to sleep after idle (saves about 380 MB idle, but the first take is slower)?
+3. Phase 8 (meetings via Claude): spike only, build it as Experimental, or drop it?
+4. Default shortcut mode for new installs: Hybrid (tap = toggle, hold = push-to-talk), or keep Toggle?
+
+## Review
+
+(to be filled in as phases complete)

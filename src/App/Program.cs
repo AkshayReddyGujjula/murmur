@@ -179,14 +179,20 @@ namespace Murmur.App
 
     internal sealed class TrayApp : IDisposable
     {
-        private readonly string _dataDir, _settingsPath, _historyPath, _claudePath;
+        private readonly string _dataDir, _settingsPath, _historyPath, _claudePath, _textRulesPath;
         private readonly AppLog _log;
         private readonly AppSettings _settings;
+        private TextRules _textRules = new TextRules();
+        private TextPipeline _textPipeline;
+        private DateTime? _textRulesWriteTimeUtc;
+        private bool _textRulesReadable;
         private readonly TranscriptHistory _history;
         private readonly Control _ui;
         private readonly OverlayWindow _overlay;
         private readonly MicLevelMeter _mic;
         private readonly GlobalHotkeys _hotkeys;
+        private ShortcutHook _input;      // null when the keyboard hook is unavailable
+        private bool _hookFallback;       // RegisterHotKey in Toggle mode instead of the hook
         private readonly System.Windows.Forms.Timer _idleTimer;
         private TrayIcon _tray;
         private DictationEngine _engine;
@@ -219,6 +225,10 @@ namespace Murmur.App
             _historyPath = Path.Combine(_dataDir, "history.dat");
             _log = new AppLog(Path.Combine(_dataDir, "murmur.log"));
             _settings = AppSettings.Load(_settingsPath);
+            _textRulesPath = AppDataLocation.TextRulesPath;
+            _textPipeline = new TextPipeline(_textRules);
+            try { ReloadTextRules(); }
+            catch (Exception error) { LogTextRulesError("Could not check word rules", error); }
             if (!_settings.KeepHistory) TranscriptHistory.DeleteFile(_historyPath);
             _history = new TranscriptHistory(_historyPath, _settings.HistoryLimit);
             _claudePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "claude.exe");
@@ -244,6 +254,7 @@ namespace Murmur.App
             _hotkeys = new GlobalHotkeys();
             _hotkeys.Pressed += OnHotkey;
             _hotkeys.CancelPressed += OnCancel;
+            _hotkeys.PasteLastPressed += PasteLast;
             _idleTimer = new System.Windows.Forms.Timer();
             _idleTimer.Interval = 60000;
             _idleTimer.Tick += delegate { CheckIdle(); };
@@ -272,12 +283,7 @@ namespace Murmur.App
                 _log.Info("Refreshed notification icon registration after startup.");
             };
             _trayRetry.Start();
-            _hotkeyReady = _hotkeys.Register(_settings.Hotkey);
-            if (!_hotkeyReady)
-            {
-                _log.Info("Shortcut unavailable: " + GlobalHotkeys.Label(_settings.Hotkey));
-                if (background) _tray.Notify("Shortcut unavailable", GlobalHotkeys.Label(_settings.Hotkey) + " is used by another app. Pick another shortcut from the Murmur menu.");
-            }
+            StartShortcuts(background);
             if (!File.Exists(_claudePath))
             {
                 if (background) _tray.Notify("Claude Code not found", "Expected " + _claudePath);
@@ -303,7 +309,96 @@ namespace Murmur.App
         private string LaunchHint()
         {
             if (!File.Exists(_claudePath)) return "Claude Code not found - open tray menu";
-            return _hotkeyReady ? GlobalHotkeys.Label(_settings.Hotkey) + " to dictate" : "Shortcut unavailable - use tray menu";
+            return _hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - use tray menu";
+        }
+
+        // The keyboard hook gives Toggle, Hold and Hybrid with any binding. If Windows refuses
+        // the hook, RegisterHotKey keeps today's Toggle behaviour for representable bindings.
+        private void StartShortcuts(bool background)
+        {
+            ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { Post(delegate { OnShortcut(action); }); });
+            hook.Diagnostic += delegate(string line) { _log.Info(line); };
+            if (hook.Start(ShortcutConfig.From(_settings), 2000))
+            {
+                _input = hook;
+                _hotkeyReady = true;
+                _log.Info("Keyboard hook installed (" + _settings.ShortcutMode + ", " + _settings.DictationShortcut + ").");
+                return;
+            }
+            hook.Dispose();
+            _hookFallback = true;
+            _log.Info("Keyboard hook unavailable; using RegisterHotKey in toggle mode.");
+            _hotkeyReady = _hotkeys.Register(FallbackBinding());
+            if (!_hotkeyReady)
+            {
+                _log.Info("Shortcut unavailable: " + ShortcutLabel());
+                if (background) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another shortcut from the Murmur menu.");
+            }
+            else if (background) _tray.Notify("Hold-to-talk unavailable", "Using " + ShortcutLabel() + " to start and stop.");
+            if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
+                _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
+        }
+
+        // RegisterHotKey cannot express modifier-only bindings; those fall back to Ctrl+Space.
+        private ShortcutBinding FallbackBinding()
+        {
+            uint modifiers, key;
+            return _settings.DictationShortcut.TryDescribeHotKey(out modifiers, out key) ? _settings.DictationShortcut : AppSettings.DefaultDictation;
+        }
+
+        private string ShortcutLabel()
+        {
+            return (_hookFallback ? FallbackBinding() : _settings.DictationShortcut).Label;
+        }
+
+        private string UsageHint()
+        {
+            string label = ShortcutLabel();
+            if (_hookFallback || _settings.ShortcutMode == ShortcutMode.Toggle) return "press " + label + ", speak, then press it again";
+            if (_settings.ShortcutMode == ShortcutMode.Hold) return "hold " + label + " while you speak";
+            return "hold " + label + " while you speak, or tap it to start and tap again to stop";
+        }
+
+        // Runs on the UI thread, posted from the hook thread. Start/Stop are ignored when
+        // they no longer fit the take state (e.g. the take already ended).
+        private void OnShortcut(ShortcutAction action)
+        {
+            if (_disposed) return;
+            switch (action)
+            {
+                case ShortcutAction.Start:
+                    if (_takeId == 0) OnHotkey();
+                    if (_takeId == 0 && _input != null) _input.SetTakeActive(false); // start was refused
+                    break;
+                case ShortcutAction.Stop:
+                    if (_takeId != 0) OnHotkey();
+                    break;
+                case ShortcutAction.Lock:
+                    if (_takeId != 0) _log.Info("Take " + _takeId + " locked on (hands-free).");
+                    break;
+                case ShortcutAction.Discard:
+                    if (_takeId != 0)
+                    {
+                        _log.Info("Take " + _takeId + " discarded: the shortcut key was part of a key combination.");
+                        OnCancel();
+                    }
+                    break;
+                case ShortcutAction.Cancel:
+                    OnCancel();
+                    break;
+                case ShortcutAction.PasteLast:
+                    PasteLast();
+                    break;
+                case ShortcutAction.Meeting:
+                    _log.Info("Meeting shortcut pressed (Phase 7).");
+                    break;
+            }
+        }
+
+        private void ApplyShortcutSettings()
+        {
+            _settings.NormalizeShortcuts();
+            if (_input != null) _input.Configure(ShortcutConfig.From(_settings));
         }
 
         private void ShowLaunchPill(string hint)
@@ -321,7 +416,7 @@ namespace Murmur.App
             _log.Info("Another launch asked for tray status.");
             string status = _engine == null ? "Murmur" : StatusText(_engine.State);
             _tray.Notify("Murmur is already running",
-                (_hotkeyReady ? GlobalHotkeys.Label(_settings.Hotkey) : "Shortcut unavailable") + " · " + status);
+                (_hotkeyReady ? ShortcutLabel() : "Shortcut unavailable") + " · " + status);
             ShowLaunchPill(LaunchHint());
         }
 
@@ -432,6 +527,8 @@ namespace Murmur.App
 
         private void SetCancelKey(bool active)
         {
+            // With the hook, Esc is handled by the shortcut machine only while a take is active.
+            if (_input != null) { _input.SetTakeActive(active); return; }
             if (!_hotkeys.SetCancelActive(active && _settings.EscapeCancels) && active && _settings.EscapeCancels)
             {
                 _log.Info("Esc cancel shortcut unavailable.");
@@ -452,8 +549,7 @@ namespace Murmur.App
             if (state == EngineState.Ready && _welcomePending && _tray != null)
             {
                 _welcomePending = false;
-                _tray.Notify("You're all set!", "Click into any text box, press " + GlobalHotkeys.Label(_settings.Hotkey) +
-                    ", speak, then press it again. Ctrl+V pastes your words.");
+                _tray.Notify("You're all set!", "Click into any text box, " + UsageHint() + ". Ctrl+V pastes your words.");
             }
             if (state == EngineState.Ready && _takeId == 0 && _settings.Engine == EngineMode.OnDemand && _unloadWhenReady)
             {
@@ -490,39 +586,83 @@ namespace Murmur.App
             if (id <= 0 || id != _takeId) return;
             IntPtr pasteWindow = _pasteWindow;
             _lastActivityUtc = DateTime.UtcNow;
+            try
+            {
+                ReloadTextRules();
+                text = _textPipeline.Apply(text);
+            }
+            catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
+            if (string.IsNullOrEmpty(text))
+            {
+                OnTakeFailed(id, "No text to copy");
+                return;
+            }
             EndTakeUi(false);
             // Keep the in-memory recovery text immediately. Persist encrypted
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
-            try
-            {
-                string error;
-                if (ClipboardWriter.TrySetText(text, out error))
-                {
-                    _log.Info("Copied transcript of take " + id + " (" + text.Length + " chars).");
-                    _lastResultNotice = null;
-                    if (_settings.AutoPaste)
-                    {
-                        AutoPasteTarget snapshot = AutoPaste.CaptureTarget();
-                        AutoPasteTarget target = AutoPaste.SelectTarget(_settings.PasteInto, pasteWindow, snapshot);
-                        BeginAutoPaste(target);
-                    }
-                    else _overlay.ShowResult(true, "Copied");
-                }
-                else
-                {
-                    _log.Info("Clipboard write failed: " + error);
-                    _lastResultNotice = "Couldn't copy - open Recent to try again";
-                    _overlay.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
-                    if (_tray != null) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
-                }
-            }
+            try { Deliver(text, pasteWindow, "take " + id); }
             finally
             {
                 // Clipboard failure still leaves the take available in Recent.
                 if (_settings.KeepHistory) _history.Add(text);
             }
             UnloadIfOnDemand();
+        }
+
+        // Paste-last: the newest Recent entry (or the in-memory last transcript when
+        // history is off) goes through the same copy and auto-paste rules as a take.
+        private void PasteLast()
+        {
+            if (_takeId != 0 || _overlayFailed) return;
+            CancelPendingPaste();
+            string text = null;
+            if (_settings.KeepHistory)
+            {
+                IList<HistoryEntry> items = _history.Items;
+                if (items.Count > 0) text = items[0].Text;
+            }
+            else text = _lastTranscript;
+            if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
+            Deliver(text, AutoPaste.CaptureTarget().WindowHandle, "last transcript");
+        }
+
+        private void Deliver(string text, IntPtr pasteWindow, string what)
+        {
+            string error;
+            // With auto paste the destination is known before copying, so a
+            // password field is refused before the clipboard is written and
+            // terminals receive single-line text. History keeps the original.
+            IntPtr window = IntPtr.Zero;
+            PasteDecision decision = null;
+            string clipboardText = text;
+            if (_settings.AutoPaste)
+            {
+                window = AutoPaste.SelectTarget(_settings.PasteInto, pasteWindow, AutoPaste.CaptureTarget()).WindowHandle;
+                decision = AutoPaste.Decide(AutoPaste.Inspect(window));
+                if (decision.IsTerminal) clipboardText = AutoPaste.FlattenForTerminal(text);
+            }
+            if (decision != null && decision.Route == PasteRoute.RefusePassword)
+            {
+                _log.Info("The " + what + " was not copied or pasted: the focused field is a password box.");
+                _lastResultNotice = "Not pasted into a password field - copy it from Recent";
+                _overlay.ShowResult(false, "Not pasted into a password field");
+            }
+            else if (ClipboardWriter.TrySetText(clipboardText, _settings.PrivateClipboard, out error))
+            {
+                _log.Info("Copied " + what + " (" + clipboardText.Length + " chars).");
+                _lastResultNotice = null;
+                if (decision != null)
+                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence), decision);
+                else _overlay.ShowResult(true, "Copied");
+            }
+            else
+            {
+                _log.Info("Clipboard write failed: " + error);
+                _lastResultNotice = "Couldn't copy - open Recent to try again";
+                _overlay.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
+                if (_tray != null) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
+            }
         }
 
         private void CancelPendingPaste()
@@ -532,6 +672,61 @@ namespace Murmur.App
             if (timer != null) { timer.Stop(); timer.Dispose(); }
         }
 
+        private void ReloadTextRules()
+        {
+            DateTime lastWrite = File.GetLastWriteTimeUtc(_textRulesPath);
+            if (_textRulesWriteTimeUtc == lastWrite) return;
+            TextRules rules;
+            _textRulesReadable = TextRules.TryLoad(_textRulesPath, _log, out rules);
+            _textPipeline = new TextPipeline(rules);
+            _textRules = rules;
+            _textRulesWriteTimeUtc = lastWrite;
+        }
+
+        private void ToggleFillerCleanup()
+        {
+            try
+            {
+                ReloadTextRules();
+                if (!_textRulesReadable)
+                {
+                    _tray.Notify("Could not update word rules", "Check text-rules.json using Edit word rules.");
+                    return;
+                }
+                TextRules rules = _textRules.Bounded();
+                rules.RemoveFillers = !rules.RemoveFillers;
+                TextPipeline pipeline = new TextPipeline(rules);
+                rules.Save(_textRulesPath);
+                _textRules = rules;
+                _textPipeline = pipeline;
+                _textRulesWriteTimeUtc = null;
+            }
+            catch (Exception error)
+            {
+                LogTextRulesError("Could not update word rules", error);
+                _tray.Notify("Could not update word rules", "Check that text-rules.json is writable.");
+            }
+        }
+
+        private void EditTextRules()
+        {
+            try
+            {
+                if (!File.Exists(_textRulesPath)) new TextRules().Save(_textRulesPath);
+                using (Process editor = Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + _textRulesPath + "\"")) { }
+            }
+            catch (Exception error)
+            {
+                LogTextRulesError("Could not open word rules", error);
+                _tray.Notify("Could not open word rules", "Murmur could not open text-rules.json in Notepad.");
+            }
+        }
+
+        private void LogTextRulesError(string message, Exception error)
+        {
+            _log.Error(message + " (" + error.GetType().Name + ").", null);
+        }
+
         private void CancelPendingPasteFromSettings()
         {
             bool pending = _pasteTimer != null;
@@ -539,9 +734,19 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision)
         {
             CancelPendingPaste();
+            string chord = AutoPaste.ChordLabel(decision.Chord);
+            if (decision.Route == PasteRoute.ClipboardOnlyElevated)
+            {
+                // Windows (UIPI) silently drops input sent to a higher-integrity app.
+                _log.Info("Auto-paste skipped: the target app runs at a higher integrity level.");
+                _lastResultNotice = "Copied - this app runs as administrator; press " + chord;
+                _overlay.ShowResult(true, _lastResultNotice);
+                if (_tray != null) _tray.Notify("Transcript copied", "Windows blocks automatic paste into apps running as administrator. Press " + chord + " to paste.");
+                return;
+            }
             System.Windows.Forms.Timer paste = new System.Windows.Forms.Timer();
             _pasteTimer = paste;
             paste.Interval = 25;
@@ -552,20 +757,27 @@ namespace Murmur.App
                 if (_takeId != 0 || !_settings.AutoPaste) { CancelPendingPaste(); return; }
                 string error;
                 PasteProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
-                    delegate(out string message) { return AutoPaste.TrySendToTarget(target, out message); }, out error);
+                    delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, false, out message); },
+                    delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, true, out message); }, out error);
                 if (progress == PasteProgress.WaitingForKeys) return;
                 CancelPendingPaste();
-                if (progress == PasteProgress.Sent) _overlay.ShowResult(true, "Pasted");
+                if (progress == PasteProgress.Sent)
+                {
+                    _overlay.ShowResult(true, "Pasted");
+                    if (_settings.SendEnterAfterPaste) BeginEnterAfterPaste(target);
+                }
                 else
                 {
                     _log.Info(error);
                     // Focus rejection can precede the clipboard guard. Check the
                     // sequence again before telling the user Ctrl+V is available.
                     bool stillCopied = AutoPaste.CaptureTarget().ClipboardSequence == target.ClipboardSequence;
-                    _lastResultNotice = stillCopied ? "Copied - press Ctrl+V to paste" : "Clipboard changed - copy the transcript from Recent";
+                    bool password = error == AutoPaste.PasswordError;
+                    _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
+                        : password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
                     _overlay.ShowResult(stillCopied, _lastResultNotice);
                     if (_tray != null) _tray.Notify(stillCopied ? "Transcript copied" : "Clipboard changed",
-                        stillCopied ? "Automatic paste was skipped. Press Ctrl+V to paste." : "The transcript is in Recent. Copy it again before pasting.");
+                        stillCopied ? "Automatic paste was skipped. Press " + chord + " to paste." : "The transcript is in Recent. Copy it again before pasting.");
                 }
             };
             paste.Tick += attempt;
@@ -573,6 +785,23 @@ namespace Murmur.App
             // stop shortcut's keys to be released, while retaining all target guards.
             attempt(null, EventArgs.Empty);
             if (_pasteTimer == paste) paste.Start();
+        }
+
+        // Some targets (terminals, browsers) paste asynchronously, so Enter
+        // follows after a short delay and only into the same window.
+        private void BeginEnterAfterPaste(AutoPasteTarget target)
+        {
+            System.Windows.Forms.Timer enter = new System.Windows.Forms.Timer();
+            _pasteTimer = enter;
+            enter.Interval = 150;
+            enter.Tick += delegate {
+                if (_disposed || _pasteTimer != enter) return;
+                CancelPendingPaste();
+                if (_takeId != 0 || !_settings.AutoPaste || !_settings.SendEnterAfterPaste) return;
+                string error;
+                if (!AutoPaste.TrySendEnter(target, out error)) _log.Info("Enter after paste skipped: " + error);
+            };
+            enter.Start();
         }
 
         private void OnTakeFailed(int id, string message)
@@ -634,7 +863,7 @@ namespace Murmur.App
         {
             List<TrayItem> menu = new List<TrayItem>();
             menu.Add(Header("Murmur  ·  " + StatusText(_engine.State)));
-            menu.Add(Header(_hotkeyReady ? GlobalHotkeys.Label(_settings.Hotkey) + " to dictate" : "Shortcut unavailable - choose another below"));
+            menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - choose another below"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
             menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
@@ -666,11 +895,27 @@ namespace Murmur.App
             menu.Add(Separator());
 
             TrayItem shortcut = Item("Shortcut", null);
-            foreach (HotkeyChoice choice in new HotkeyChoice[] { HotkeyChoice.CtrlSpace, HotkeyChoice.CtrlShiftSpace, HotkeyChoice.CtrlAltSpace, HotkeyChoice.AltShiftSpace })
+            if (_hookFallback) shortcut.Children.Add(Header("Hold-to-talk unavailable; using toggle"));
+            foreach (string preset in new string[] { "Ctrl+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space", "Alt+Shift+Space", "RCtrl", "RAlt" })
             {
-                HotkeyChoice pick = choice;
-                shortcut.Children.Add(Choice(GlobalHotkeys.Label(choice), _settings.Hotkey == choice, delegate { ChangeHotkey(pick); }));
+                ShortcutBinding pick = ShortcutBinding.Parse(preset);
+                shortcut.Children.Add(Choice(pick.Label, _settings.DictationShortcut.Equals(pick), delegate { ChangeHotkey(pick); }));
             }
+            if (!_hookFallback)
+            {
+                shortcut.Children.Add(Separator());
+                TrayItem mode = Item("Mode", null);
+                mode.Children.Add(Choice("Hybrid - tap to lock, hold to talk", _settings.ShortcutMode == ShortcutMode.Hybrid, delegate { ChangeMode(ShortcutMode.Hybrid); }));
+                mode.Children.Add(Choice("Hold to talk", _settings.ShortcutMode == ShortcutMode.Hold, delegate { ChangeMode(ShortcutMode.Hold); }));
+                mode.Children.Add(Choice("Press to start and stop", _settings.ShortcutMode == ShortcutMode.Toggle, delegate { ChangeMode(ShortcutMode.Toggle); }));
+                shortcut.Children.Add(mode);
+                TrayItem mouse = Item("Mouse side button", null);
+                mouse.Children.Add(Choice("Off", _settings.MouseTrigger == MouseTrigger.None, delegate { ChangeMouse(MouseTrigger.None); }));
+                mouse.Children.Add(Choice("Back button (X1)", _settings.MouseTrigger == MouseTrigger.XButton1, delegate { ChangeMouse(MouseTrigger.XButton1); }));
+                mouse.Children.Add(Choice("Forward button (X2)", _settings.MouseTrigger == MouseTrigger.XButton2, delegate { ChangeMouse(MouseTrigger.XButton2); }));
+                shortcut.Children.Add(mouse);
+            }
+            if (!_settings.PasteLastShortcut.IsEmpty) shortcut.Children.Add(Header(_settings.PasteLastShortcut.Label + " pastes the last transcript"));
             menu.Add(shortcut);
 
             TrayItem engine = Item("Claude engine", null);
@@ -685,8 +930,13 @@ namespace Murmur.App
             options.Children.Add(Choice("Overlay at bottom", _settings.Placement == OverlayPlacement.BottomCenter, delegate { ChangePlacement(OverlayPlacement.BottomCenter); }));
             options.Children.Add(Choice("Overlay at top", _settings.Placement == OverlayPlacement.TopCenter, delegate { ChangePlacement(OverlayPlacement.TopCenter); }));
             options.Children.Add(Separator());
+            try { ReloadTextRules(); }
+            catch (Exception error) { LogTextRulesError("Could not check word rules", error); }
+            options.Children.Add(Choice("Clean up fillers and stutters", _textRules.RemoveFillers, ToggleFillerCleanup));
+            options.Children.Add(Item("Edit word rules…", EditTextRules));
             options.Children.Add(Choice("Esc cancels recording", _settings.EscapeCancels, delegate {
                 _settings.EscapeCancels = !_settings.EscapeCancels; Save();
+                ApplyShortcutSettings();
                 SetCancelKey(_takeId != 0);
             }));
             TrayItem pasteInto = Item("Paste destination", null);
@@ -697,6 +947,12 @@ namespace Murmur.App
                 CancelPendingPasteFromSettings(); _settings.PasteInto = PasteDestination.OriginalWindow; Save();
             }));
             options.Children.Add(pasteInto);
+            options.Children.Add(Choice("Press Enter after pasting", _settings.SendEnterAfterPaste, delegate {
+                _settings.SendEnterAfterPaste = !_settings.SendEnterAfterPaste; Save();
+            }));
+            options.Children.Add(Choice("Keep transcripts out of clipboard history", _settings.PrivateClipboard, delegate {
+                _settings.PrivateClipboard = !_settings.PrivateClipboard; Save();
+            }));
             options.Children.Add(Choice("Keep recent history", _settings.KeepHistory, delegate {
                 _settings.KeepHistory = !_settings.KeepHistory;
                 if (!_settings.KeepHistory) { _history.Clear(); TranscriptHistory.DeleteFile(_historyPath); }
@@ -728,7 +984,7 @@ namespace Murmur.App
         {
             return Item(Preview(text) + "   " + age, delegate {
                 string error;
-                bool copied = ClipboardWriter.TrySetText(text, out error);
+                bool copied = ClipboardWriter.TrySetText(text, _settings.PrivateClipboard, out error);
                 if (!_overlayFailed) _overlay.ShowResult(copied, copied ? "Copied" : "Couldn't copy");
                 else if (_tray != null) _tray.Notify("Murmur", copied ? "Copied" : "Couldn't copy");
             });
@@ -736,13 +992,31 @@ namespace Murmur.App
 
         private bool SafeAutostart() { try { return Autostart.IsEnabled(); } catch (Exception) { return false; } }
 
-        private void ChangeHotkey(HotkeyChoice choice)
+        private void ChangeHotkey(ShortcutBinding binding)
         {
-            if (choice == _settings.Hotkey && _hotkeyReady) return;
+            if (binding.Equals(_settings.DictationShortcut) && _hotkeyReady) return;
+            if (_input != null)
+            {
+                _settings.DictationShortcut = binding;
+                ApplyShortcutSettings(); Save();
+                return;
+            }
             // Register keeps the previous shortcut active if the new one is taken.
-            if (_hotkeys.Register(choice)) { _hotkeyReady = true; _settings.Hotkey = choice; Save(); }
-            else _tray.Notify("Shortcut unavailable", GlobalHotkeys.Label(choice) + " is used by another app. " +
-                (_hotkeyReady ? "Keeping " + GlobalHotkeys.Label(_settings.Hotkey) + "." : "No shortcut is active; use Start dictation in the tray menu."));
+            if (_hotkeys.Register(binding)) { _hotkeyReady = true; _settings.DictationShortcut = binding; _settings.NormalizeShortcuts(); Save(); }
+            else _tray.Notify("Shortcut unavailable", binding.Label + (binding.IsModifierOnly ? " needs hold-to-talk, which is unavailable. " : " is used by another app. ") +
+                (_hotkeyReady ? "Keeping " + ShortcutLabel() + "." : "No shortcut is active; use Start dictation in the tray menu."));
+        }
+
+        private void ChangeMode(ShortcutMode mode)
+        {
+            _settings.ShortcutMode = mode;
+            ApplyShortcutSettings(); Save();
+        }
+
+        private void ChangeMouse(MouseTrigger trigger)
+        {
+            _settings.MouseTrigger = trigger;
+            ApplyShortcutSettings(); Save();
         }
 
         private void ChangeEngine(EngineMode mode)
@@ -1017,6 +1291,7 @@ namespace Murmur.App
             _idleTimer.Stop(); _idleTimer.Dispose();
             if (_signalWait != null) { _signalWait.Unregister(null); _signalWait = null; }
             _reveal = null; // Program owns the event and closes it after the tray is disposed.
+            if (_input != null) _input.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();
             if (_tray != null) _tray.Dispose(); // icon disappears immediately

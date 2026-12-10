@@ -8,10 +8,12 @@ namespace Murmur.App.Core
     {
         public event Action Pressed;
         public event Action CancelPressed;
+        public event Action PasteLastPressed;
 
         private const int HotId = 1;
         private const int HotIdAlt = 3;
         private const int CancelId = 2;
+        private const int PasteLastId = 4;
 
         private int activeHotId;
         private bool cancelActive;
@@ -25,13 +27,50 @@ namespace Murmur.App.Core
 
         public bool Register(HotkeyChoice choice)
         {
+            uint modifiers;
+            uint key;
+            Describe(choice, out modifiers, out key);
+            return Register(modifiers, key);
+        }
+
+        // Fallback when the keyboard hook is unavailable. False for bindings
+        // RegisterHotKey cannot express (modifier-only).
+        public bool Register(ShortcutBinding binding)
+        {
+            uint modifiers;
+            uint key;
+            if (binding == null || !binding.TryDescribeHotKey(out modifiers, out key))
+            {
+                return false;
+            }
+            return Register(modifiers, key);
+        }
+
+        public bool RegisterPasteLast(ShortcutBinding binding)
+        {
+            uint modifiers;
+            uint key;
+            if (disposed || binding == null || !binding.TryDescribeHotKey(out modifiers, out key))
+            {
+                return false;
+            }
+            EnsureHandle();
+            try
+            {
+                return RegisterHotKey(Handle, PasteLastId, modifiers | 0x4000, key);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool Register(uint modifiers, uint key)
+        {
             if (disposed)
             {
                 return false;
             }
-            uint modifiers;
-            uint key;
-            Describe(choice, out modifiers, out key);
             EnsureHandle();
             int newId;
             if (activeHotId == HotId)
@@ -182,6 +221,14 @@ namespace Murmur.App.Core
                         handler();
                     }
                 }
+                else if (id == PasteLastId)
+                {
+                    Action handler = PasteLastPressed;
+                    if (handler != null)
+                    {
+                        handler();
+                    }
+                }
             }
             base.WndProc(ref m);
         }
@@ -212,6 +259,13 @@ namespace Murmur.App.Core
                         try
                         {
                             UnregisterHotKey(Handle, CancelId);
+                        }
+                        catch
+                        {
+                        }
+                        try
+                        {
+                            UnregisterHotKey(Handle, PasteLastId);
                         }
                         catch
                         {

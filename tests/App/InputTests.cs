@@ -1,0 +1,364 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Murmur.App.Core;
+
+namespace Murmur.Tests.App
+{
+    // Pure shortcut tests: the state machine is fed synthetic events. No hook is
+    // installed, no hotkey is registered and no input is sent.
+    public static class InputTests
+    {
+        private const int Space = 0x20, Esc = 0x1B, KeyC = 0x43, KeyV = 0x56, KeyM = 0x4D;
+        private const int LCtrl = 0xA2, RCtrl = 0xA3, LAlt = 0xA4, RAlt = 0xA5, LShift = 0xA0;
+
+        private static void Check(bool ok, string name)
+        {
+            if (!ok) throw new Exception(name);
+        }
+
+        public static int Main()
+        {
+            try
+            {
+                TestBindings();
+                TestConflicts();
+                Console.WriteLine("PASS: shortcut parse/format round-trip, labels, validation and conflicts.");
+                TestToggle();
+                TestHold();
+                TestHybrid();
+                TestModifierOnlyChord();
+                TestRepeatInjectedAltGr();
+                TestEscape();
+                TestExtrasAndMouse();
+                TestTakeSync();
+                Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse.");
+                string baseDir = Path.Combine(Path.GetTempPath(), "murmur-input-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(baseDir);
+                TestSettings(baseDir);
+                Console.WriteLine("PASS: shortcut settings defaults, legacy files and conflict fallback.");
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("FAIL: " + error.Message);
+                return 1;
+            }
+        }
+
+        private static ShortcutMachine Machine(string dictation, ShortcutMode mode)
+        {
+            ShortcutConfig config = new ShortcutConfig();
+            config.Dictation = ShortcutBinding.Parse(dictation);
+            config.PasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
+            config.Meeting = ShortcutBinding.Parse("Ctrl+Alt+M");
+            config.Mode = mode;
+            ShortcutMachine machine = new ShortcutMachine();
+            machine.Configure(config);
+            return machine;
+        }
+
+        private static InputResult Down(ShortcutMachine m, int vk, long t) { return m.Feed(new InputEvent(vk, true, t)); }
+        private static InputResult Up(ShortcutMachine m, int vk, long t) { return m.Feed(new InputEvent(vk, false, t)); }
+
+        // Ctrl+Space pressed and released: returns the Space down/up results.
+        private static InputResult[] Chord(ShortcutMachine m, long t, long holdMs)
+        {
+            Down(m, LCtrl, t);
+            InputResult down = Down(m, Space, t + 10);
+            InputResult up = Up(m, Space, t + 10 + holdMs);
+            Up(m, LCtrl, t + 20 + holdMs);
+            return new InputResult[] { down, up };
+        }
+
+        private static void TestBindings()
+        {
+            string[] samples = { "RCtrl", "Ctrl+Space", "Ctrl+Alt+V", "Ctrl+Shift+Space", "Alt+Shift+Space", "LWin+F9", "RAlt", "Ctrl+Shift", "Ctrl+VKBA", "None" };
+            foreach (string sample in samples)
+                Check(ShortcutBinding.Parse(sample).ToString() == sample, "round-trip " + sample);
+            Check(ShortcutBinding.Parse(" ctrl + alt + v ").ToString() == "Ctrl+Alt+V", "parse is case and space tolerant");
+            Check(ShortcutBinding.Parse("Shift+Ctrl+Space").ToString() == "Ctrl+Shift+Space", "canonical modifier order");
+            Check(ShortcutBinding.Parse("RightCtrl").Equals(ShortcutBinding.Parse("RCtrl")), "long side names");
+            Check(ShortcutBinding.Parse("Control+Left").Key == 0x25, "Left alone is the arrow key");
+            Check(ShortcutBinding.Parse("RCtrl").Label == "Right Ctrl", "modifier-only label");
+            Check(ShortcutBinding.Parse("Ctrl+Space").Label == "Ctrl+Space", "chord label");
+            Check(ShortcutBinding.Parse("RCtrl").IsModifierOnly, "modifier-only flag");
+            ShortcutBinding ignored;
+            foreach (string bad in new string[] { "", "Ctrl+", "Ctrl+Ctrl+V", "Ctrl+A+B", "Esc", "Ctrl+Escape", "Banana", "Ctrl+RCtrl" })
+                Check(!ShortcutBinding.TryParse(bad, out ignored), "rejects " + bad);
+            Check(ShortcutBinding.Parse("RCtrl").IsValidFor(true) && !ShortcutBinding.Parse("RCtrl").IsValidFor(false), "extras need a main key");
+            Check(!ShortcutBinding.None.IsValidFor(true), "None is not a dictation binding");
+            uint mods, key;
+            Check(ShortcutBinding.Parse("Ctrl+Alt+V").TryDescribeHotKey(out mods, out key) && mods == 3 && key == KeyV, "RegisterHotKey form");
+            Check(!ShortcutBinding.Parse("RCtrl").TryDescribeHotKey(out mods, out key), "modifier-only cannot use RegisterHotKey");
+            foreach (HotkeyChoice choice in (HotkeyChoice[])Enum.GetValues(typeof(HotkeyChoice)))
+            {
+                HotkeyChoice back;
+                Check(ShortcutBinding.TryGetChoice(ShortcutBinding.FromChoice(choice), out back) && back == choice, "preset maps both ways " + choice);
+                uint m1, k1, m2, k2;
+                GlobalHotkeys.Describe(choice, out m1, out k1);
+                ShortcutBinding.FromChoice(choice).TryDescribeHotKey(out m2, out k2);
+                Check(m1 == m2 && k1 == k2, "preset registers the same keys " + choice);
+            }
+        }
+
+        private static void TestConflicts()
+        {
+            Check(ShortcutBinding.Conflicts(ShortcutBinding.Parse("Ctrl+Alt+V"), ShortcutBinding.Parse("Alt+Ctrl+V")), "same binding conflicts");
+            Check(ShortcutBinding.Conflicts(ShortcutBinding.Parse("Ctrl+Space"), ShortcutBinding.Parse("LCtrl+Space")), "side-agnostic overlaps a side");
+            Check(!ShortcutBinding.Conflicts(ShortcutBinding.Parse("LCtrl+Space"), ShortcutBinding.Parse("RCtrl+Space")), "different sides do not conflict");
+            Check(!ShortcutBinding.Conflicts(ShortcutBinding.Parse("Ctrl+Space"), ShortcutBinding.Parse("Ctrl+Shift+Space")), "extra modifier is distinct");
+            Check(!ShortcutBinding.Conflicts(ShortcutBinding.Parse("RCtrl"), ShortcutBinding.Parse("RAlt")), "different modifier-only bindings");
+            Check(!ShortcutBinding.Conflicts(ShortcutBinding.None, ShortcutBinding.None), "None never conflicts");
+        }
+
+        private static void TestToggle()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Toggle);
+            InputResult[] first = Chord(m, 1000, 50);
+            Check(first[0].Action == ShortcutAction.Start && first[0].Swallow, "toggle press starts and swallows Space");
+            Check(first[1].Action == ShortcutAction.None && first[1].Swallow, "toggle release does nothing, Space up swallowed");
+            Check(first[0].Mask, "action with Ctrl held asks for the menu mask");
+            InputResult[] second = Chord(m, 5000, 900);
+            Check(second[0].Action == ShortcutAction.Stop, "toggle second press stops");
+            Check(second[1].Action == ShortcutAction.None, "stop press release does nothing");
+            Check(!Down(m, 0x41, 7100).Swallow, "ordinary keys pass through");
+            Up(m, 0x41, 7110);
+            Check(!Down(m, Space, 7200).Swallow, "Space without Ctrl passes through");
+            Up(m, Space, 7210);
+            Down(m, LCtrl, 7300); Down(m, LShift, 7301);
+            Check(Down(m, Space, 7302).Action == ShortcutAction.None, "Ctrl+Shift+Space is not Ctrl+Space");
+        }
+
+        private static void TestHold()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Hold);
+            InputResult[] r = Chord(m, 1000, 100);
+            Check(r[0].Action == ShortcutAction.Start && r[1].Action == ShortcutAction.Stop, "hold: press starts, release stops");
+            m.SetTakeActive(false);
+            r = Chord(m, 3000, 2000);
+            Check(r[0].Action == ShortcutAction.Start && r[1].Action == ShortcutAction.Stop, "hold: long press also stops on release");
+        }
+
+        private static void TestHybrid()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Hybrid);
+            InputResult[] tap = Chord(m, 1000, 120);
+            Check(tap[0].Action == ShortcutAction.Start && tap[1].Action == ShortcutAction.Lock, "hybrid tap locks the take on");
+            Check(m.TakeActive, "locked take stays active");
+            InputResult[] stop = Chord(m, 8000, 100);
+            Check(stop[0].Action == ShortcutAction.Stop && stop[1].Action == ShortcutAction.None, "hybrid: next press stops a locked take");
+            m.SetTakeActive(false);
+            InputResult[] hold = Chord(m, 20000, 1500);
+            Check(hold[0].Action == ShortcutAction.Start && hold[1].Action == ShortcutAction.Stop, "hybrid long hold stops on release");
+            m.SetTakeActive(false);
+            ShortcutConfig custom = m.Config;
+            custom.HoldThresholdMs = 600;
+            m.Configure(custom);
+            InputResult[] mid = Chord(m, 30000, 450);
+            Check(mid[1].Action == ShortcutAction.Lock, "hybrid threshold is configurable");
+        }
+
+        private static void TestModifierOnlyChord()
+        {
+            ShortcutMachine m = Machine("RCtrl", ShortcutMode.Hybrid);
+            InputResult start = Down(m, RCtrl, 1000);
+            Check(start.Action == ShortcutAction.Start && !start.Swallow && start.Mask, "modifier-only starts on press, never swallows, masks");
+            InputResult c = Down(m, KeyC, 1100);
+            Check(c.Action == ShortcutAction.Discard && !c.Swallow, "young chord (Ctrl+C) discards and passes the key");
+            Check(!m.TakeActive, "discarded take is not active");
+            Up(m, KeyC, 1150);
+            Check(Up(m, RCtrl, 1200).Action == ShortcutAction.None, "release after discard does nothing");
+
+            InputResult again = Down(m, RCtrl, 5000);
+            Check(again.Action == ShortcutAction.Start, "next press starts again");
+            InputResult late = Down(m, KeyC, 5400);
+            Check(late.Action == ShortcutAction.None && !late.Swallow, "chord after 300 ms keeps recording");
+            Up(m, KeyC, 5450);
+            Check(Up(m, RCtrl, 6000).Action == ShortcutAction.Stop, "long modifier hold stops on release");
+            m.SetTakeActive(false);
+
+            Down(m, RCtrl, 9000);
+            Check(Down(m, LShift, 9050).Action == ShortcutAction.Discard, "another modifier also counts as a chord");
+            Up(m, LShift, 9060); Up(m, RCtrl, 9070);
+
+            Down(m, KeyC, 9900);
+            Check(Down(m, RCtrl, 9910).Action == ShortcutAction.None, "modifier pressed while another key is held does not start");
+            Up(m, RCtrl, 9920); Up(m, KeyC, 9930);
+
+            ShortcutMachine alt = Machine("RAlt", ShortcutMode.Hybrid);
+            InputResult a = Down(alt, RAlt, 100);
+            Check(a.Action == ShortcutAction.Start && a.Mask, "Right Alt start asks for the menu mask");
+            Check(Up(alt, RAlt, 200).Action == ShortcutAction.Lock, "Right Alt tap locks");
+            Check(Down(alt, RAlt, 3000).Action == ShortcutAction.Stop, "Right Alt press stops");
+        }
+
+        private static void TestRepeatInjectedAltGr()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Hybrid);
+            Down(m, LCtrl, 1000);
+            Check(Down(m, Space, 1010).Action == ShortcutAction.Start, "start");
+            for (int i = 1; i <= 20; i++)
+            {
+                InputResult repeat = Down(m, Space, 1010 + i * 33);
+                Check(repeat.Action == ShortcutAction.None && repeat.Swallow, "auto-repeat ignored but swallowed");
+            }
+            Check(Up(m, Space, 1800).Action == ShortcutAction.Stop, "held past threshold despite repeats");
+            Up(m, LCtrl, 1810);
+            m.SetTakeActive(false);
+
+            InputEvent injected = new InputEvent(Space, true, 2000);
+            injected.Injected = true;
+            injected.ExtraInfo = AutoPaste.InjectedTag;
+            Down(m, LCtrl, 1990);
+            InputResult ignored = m.Feed(injected);
+            Check(ignored.Action == ShortcutAction.None && !ignored.Swallow, "Murmur's own injected keys are ignored");
+            Up(m, LCtrl, 2010);
+
+            ShortcutMachine r = Machine("RCtrl", ShortcutMode.Hybrid);
+            InputEvent fakeCtrl = new InputEvent(LCtrl, true, 3000);
+            fakeCtrl.ScanCode = 0x21D;
+            Check(r.Feed(fakeCtrl).Action == ShortcutAction.None, "AltGr synthetic Left Ctrl dropped");
+            Down(r, RAlt, 3000);
+            Up(r, RAlt, 3050);
+            InputEvent fakeUp = new InputEvent(LCtrl, false, 3050);
+            fakeUp.ScanCode = 0x21D;
+            r.Feed(fakeUp);
+            Check(Down(r, RCtrl, 4000).Action == ShortcutAction.Start, "AltGr left no stuck Ctrl behind");
+
+            ShortcutMachine l = Machine("Ctrl+Alt+Space", ShortcutMode.Toggle);
+            Down(l, LCtrl, 5000); // AltGr without the scan-code marker: same timestamp as Right Alt
+            Down(l, RAlt, 5000);
+            Check(Down(l, Space, 5010).Action == ShortcutAction.None, "AltGr+Space is not Ctrl+Alt+Space");
+            Up(l, Space, 5020); Up(l, RAlt, 5030); Up(l, LCtrl, 5030);
+            Down(l, LCtrl, 6000); Down(l, LAlt, 6020);
+            Check(Down(l, Space, 6030).Action == ShortcutAction.Start, "real Ctrl+Alt+Space still works");
+
+            ShortcutMachine s = Machine("Ctrl+Space", ShortcutMode.Toggle);
+            Down(s, 0x5B, 100); // Win+L: the Win key-up goes to the secure desktop, never to the hook
+            Down(s, LCtrl, 300);
+            Check(Down(s, Space, 310).Action == ShortcutAction.None, "a stale Win blocks Ctrl+Space");
+            Up(s, Space, 320);
+            s.Reconcile(delegate(int vk) { return vk == LCtrl; }, -1);
+            Check(Down(s, Space, 400).Action == ShortcutAction.Start, "reconcile clears the stale modifier");
+        }
+
+        private static void TestEscape()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Toggle);
+            InputResult idle = Down(m, Esc, 100);
+            Check(idle.Action == ShortcutAction.None && !idle.Swallow, "Esc passes through when no take is active");
+            Up(m, Esc, 110);
+            Chord(m, 1000, 50);
+            InputResult cancel = Down(m, Esc, 2000);
+            Check(cancel.Action == ShortcutAction.Cancel && cancel.Swallow, "Esc cancels an active take");
+            Check(Up(m, Esc, 2010).Swallow, "Esc release swallowed with its press");
+            Check(!m.TakeActive, "cancelled take is inactive");
+            Check(Chord(m, 3000, 50)[0].Action == ShortcutAction.Start, "next press starts a new take");
+            ShortcutConfig off = m.Config;
+            off.EscapeCancels = false;
+            m.Configure(off);
+            Check(Down(m, Esc, 4000).Action == ShortcutAction.None, "Esc ignored when Esc cancel is off");
+        }
+
+        private static void TestExtrasAndMouse()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Hybrid);
+            Down(m, LCtrl, 100); Down(m, LAlt, 110);
+            InputResult paste = Down(m, KeyV, 120);
+            Check(paste.Action == ShortcutAction.PasteLast && paste.Swallow && paste.Mask, "Ctrl+Alt+V pastes last");
+            Check(Up(m, KeyV, 130).Swallow, "V release swallowed");
+            InputResult meeting = Down(m, KeyM, 140);
+            Check(meeting.Action == ShortcutAction.Meeting && meeting.Swallow, "Ctrl+Alt+M meeting stub");
+            Up(m, KeyM, 150); Up(m, LAlt, 160); Up(m, LCtrl, 170);
+            Check(!Down(m, KeyV, 200).Swallow, "plain V passes through");
+            Up(m, KeyV, 210);
+
+            InputResult side = Down(m, 0x05, 300);
+            Check(side.Action == ShortcutAction.None && !side.Swallow, "mouse trigger off by default");
+            Up(m, 0x05, 310);
+            ShortcutConfig config = m.Config;
+            config.Mouse = MouseTrigger.XButton1;
+            m.Configure(config);
+            InputResult press = Down(m, 0x05, 400);
+            Check(press.Action == ShortcutAction.Start && press.Swallow, "side button starts and is swallowed");
+            Check(Up(m, 0x05, 500).Action == ShortcutAction.Lock, "side button tap locks (hybrid)");
+            Check(Down(m, 0x05, 3000).Action == ShortcutAction.Stop, "side button press stops");
+            Up(m, 0x05, 3050);
+            Check(!Down(m, 0x06, 3100).Swallow, "other side button untouched");
+        }
+
+        private static void TestTakeSync()
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", ShortcutMode.Toggle);
+            m.SetTakeActive(true); // started from the tray menu
+            Check(Chord(m, 100, 50)[0].Action == ShortcutAction.Stop, "press stops a tray-started take");
+            m.SetTakeActive(false); // transcript delivered
+            Check(Chord(m, 1000, 50)[0].Action == ShortcutAction.Start, "press after completion starts");
+            ShortcutMachine h = Machine("Ctrl+Space", ShortcutMode.Hold);
+            Down(h, LCtrl, 100);
+            Check(Down(h, Space, 110).Action == ShortcutAction.Start, "hold start");
+            h.SetTakeActive(false); // Program refused the start (e.g. sign-in window open)
+            Check(Up(h, Space, 900).Action == ShortcutAction.None, "no stop for a refused take");
+        }
+
+        private static void TestSettings(string baseDir)
+        {
+            AppSettings fresh = AppSettings.Load(Path.Combine(baseDir, "missing.ini"));
+            Check(fresh.ShortcutMode == ShortcutMode.Hybrid, "new installs default to Hybrid");
+            Check(fresh.HoldThresholdMs == 300 && fresh.MouseTrigger == MouseTrigger.None, "new install hold threshold and mouse");
+            Check(fresh.DictationShortcut.ToString() == "Ctrl+Space", "default dictation shortcut");
+            Check(fresh.PasteLastShortcut.ToString() == "Ctrl+Alt+V" && fresh.MeetingShortcut.ToString() == "Ctrl+Alt+M", "default extras");
+
+            string legacy = Path.Combine(baseDir, "legacy.ini");
+            File.WriteAllText(legacy, "Hotkey=CtrlShiftSpace\nAutoPaste=True\n", new UTF8Encoding(false));
+            AppSettings old = AppSettings.Load(legacy);
+            Check(old.ShortcutMode == ShortcutMode.Toggle, "existing settings without ShortcutMode keep Toggle");
+            Check(old.DictationShortcut.ToString() == "Ctrl+Shift+Space" && old.Hotkey == HotkeyChoice.CtrlShiftSpace, "legacy Hotkey maps to the binding");
+
+            string path = Path.Combine(baseDir, "settings.ini");
+            AppSettings custom = new AppSettings();
+            custom.DictationShortcut = ShortcutBinding.Parse("RCtrl");
+            custom.ShortcutMode = ShortcutMode.Hold;
+            custom.HoldThresholdMs = 450;
+            custom.PasteLastShortcut = ShortcutBinding.Parse("Ctrl+Shift+F9");
+            custom.MeetingShortcut = ShortcutBinding.None;
+            custom.MouseTrigger = MouseTrigger.XButton2;
+            custom.Save(path);
+            string text = File.ReadAllText(path);
+            Check(text.Contains("DictationShortcut=RCtrl") && !text.Contains("Hotkey="), "modifier-only binding saved without a legacy Hotkey line");
+            AppSettings loaded = AppSettings.Load(path);
+            Check(loaded.DictationShortcut.ToString() == "RCtrl" && loaded.ShortcutMode == ShortcutMode.Hold, "binding and mode round-trip");
+            Check(loaded.HoldThresholdMs == 450 && loaded.MouseTrigger == MouseTrigger.XButton2, "threshold and mouse round-trip");
+            Check(loaded.PasteLastShortcut.ToString() == "Ctrl+Shift+F9" && loaded.MeetingShortcut.IsEmpty, "extras round-trip, None stays off");
+
+            custom.DictationShortcut = ShortcutBinding.Parse("Ctrl+Alt+Space");
+            custom.Save(path);
+            Check(File.ReadAllText(path).Contains("Hotkey=CtrlAltSpace"), "presets also write the legacy key for downgrades");
+
+            string both = Path.Combine(baseDir, "both.ini");
+            File.WriteAllText(both, "DictationShortcut=RAlt\nHotkey=CtrlAltSpace\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(both).DictationShortcut.ToString() == "RAlt", "DictationShortcut wins over Hotkey in any order");
+
+            string clash = Path.Combine(baseDir, "clash.ini");
+            File.WriteAllText(clash, "DictationShortcut=Ctrl+Alt+V\nPasteLastShortcut=Ctrl+Alt+V\nMeetingShortcut=Ctrl+Alt+V\nHoldThresholdMs=5\n", new UTF8Encoding(false));
+            AppSettings c = AppSettings.Load(clash);
+            Check(c.DictationShortcut.ToString() == "Ctrl+Alt+V", "dictation keeps a clashing binding");
+            Check(c.PasteLastShortcut.IsEmpty, "paste-last whose default also clashes is turned off");
+            Check(c.MeetingShortcut.ToString() == "Ctrl+Alt+M", "meeting falls back to its default");
+            Check(c.HoldThresholdMs == 100, "hold threshold clamped");
+
+            string dup = Path.Combine(baseDir, "dup.ini");
+            File.WriteAllText(dup, "PasteLastShortcut=Ctrl+Shift+P\nMeetingShortcut=Shift+Ctrl+P\nDictationShortcut=Esc\nMouseTrigger=Banana\nShortcutMode=Nope\n", new UTF8Encoding(false));
+            AppSettings d = AppSettings.Load(dup);
+            Check(d.MeetingShortcut.ToString() == "Ctrl+Alt+M", "duplicate extra binding falls back to default");
+            Check(d.DictationShortcut.ToString() == "Ctrl+Space", "invalid dictation binding ignored");
+            Check(d.MouseTrigger == MouseTrigger.None && d.ShortcutMode == ShortcutMode.Toggle, "invalid enums ignored");
+
+            string modOnly = Path.Combine(baseDir, "modonly.ini");
+            File.WriteAllText(modOnly, "PasteLastShortcut=RCtrl\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(modOnly).PasteLastShortcut.ToString() == "Ctrl+Alt+V", "modifier-only extra falls back to default");
+        }
+    }
+}

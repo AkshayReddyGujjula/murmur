@@ -34,30 +34,52 @@ namespace Murmur.App.Core
 
     public sealed class AppSettings
     {
-        public HotkeyChoice Hotkey = HotkeyChoice.CtrlSpace;
-        public EngineMode Engine = EngineMode.AlwaysReady;
-        public int IdleUnloadMinutes = 15;
+        public ShortcutBinding DictationShortcut = ShortcutBinding.Parse("Ctrl+Space");
+        public ShortcutMode ShortcutMode = ShortcutMode.Hybrid;   // existing files without the key: Toggle
+        public int HoldThresholdMs = 300;
+        public ShortcutBinding PasteLastShortcut = DefaultPasteLast;
+        public ShortcutBinding MeetingShortcut = DefaultMeeting;
+        public MouseTrigger MouseTrigger = MouseTrigger.None;
+        public EngineMode Engine = EngineMode.UnloadWhenIdle;
+        public int IdleUnloadMinutes = 60;
         public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
         public bool KeepHistory = true;
         public int HistoryLimit = 25;
         public bool AutoPaste = false;
         public PasteDestination PasteInto = PasteDestination.CurrentWindow;
         public bool EscapeCancels = true;
+        public bool PrivateClipboard = true;
+        public bool SendEnterAfterPaste = false;
+
+        public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
+        public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
+        public static readonly ShortcutBinding DefaultMeeting = ShortcutBinding.Parse("Ctrl+Alt+M");
+
+        // Legacy preset view of DictationShortcut (the 0.1 "Hotkey" setting). Bindings
+        // that are not one of the four presets read as CtrlSpace.
+        public HotkeyChoice Hotkey
+        {
+            get
+            {
+                HotkeyChoice choice;
+                ShortcutBinding.TryGetChoice(DictationShortcut, out choice);
+                return choice;
+            }
+            set { DictationShortcut = ShortcutBinding.FromChoice(value); }
+        }
 
         public static AppSettings Load(string path)
         {
             AppSettings result = new AppSettings();
+            if (string.IsNullOrEmpty(path)) return result;
             try
             {
-                if (string.IsNullOrEmpty(path))
-                {
-                    return result;
-                }
-                if (!File.Exists(path))
-                {
-                    return result;
-                }
                 string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                // INI files from earlier releases can omit either engine setting.
+                result.Engine = EngineMode.AlwaysReady;
+                result.IdleUnloadMinutes = 15;
+                result.ShortcutMode = ShortcutMode.Toggle;
+                ShortcutBinding dictation = null;
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i];
@@ -90,6 +112,36 @@ namespace Murmur.App.Core
                             {
                                 result.Hotkey = parsed;
                             }
+                        }
+                        else if (string.Equals(key, "DictationShortcut", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ShortcutBinding parsedBinding;
+                            if (ShortcutBinding.TryParse(value, out parsedBinding)) dictation = parsedBinding;
+                        }
+                        else if (string.Equals(key, "PasteLastShortcut", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ShortcutBinding parsedBinding;
+                            if (ShortcutBinding.TryParse(value, out parsedBinding)) result.PasteLastShortcut = parsedBinding;
+                        }
+                        else if (string.Equals(key, "MeetingShortcut", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ShortcutBinding parsedBinding;
+                            if (ShortcutBinding.TryParse(value, out parsedBinding)) result.MeetingShortcut = parsedBinding;
+                        }
+                        else if (string.Equals(key, "ShortcutMode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ShortcutMode parsedMode = (ShortcutMode)Enum.Parse(typeof(ShortcutMode), value, true);
+                            if (Enum.IsDefined(typeof(ShortcutMode), parsedMode)) result.ShortcutMode = parsedMode;
+                        }
+                        else if (string.Equals(key, "HoldThresholdMs", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedHold;
+                            if (int.TryParse(value, out parsedHold)) result.HoldThresholdMs = parsedHold;
+                        }
+                        else if (string.Equals(key, "MouseTrigger", StringComparison.OrdinalIgnoreCase))
+                        {
+                            MouseTrigger parsedMouse = (MouseTrigger)Enum.Parse(typeof(MouseTrigger), value, true);
+                            if (Enum.IsDefined(typeof(MouseTrigger), parsedMouse)) result.MouseTrigger = parsedMouse;
                         }
                         else if (string.Equals(key, "Engine", StringComparison.OrdinalIgnoreCase))
                         {
@@ -152,19 +204,33 @@ namespace Murmur.App.Core
                                 result.EscapeCancels = parsedEscape;
                             }
                         }
+                        else if (string.Equals(key, "PrivateClipboard", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedPrivate;
+                            if (TryParseBool(value, out parsedPrivate)) result.PrivateClipboard = parsedPrivate;
+                        }
+                        else if (string.Equals(key, "SendEnterAfterPaste", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedEnter;
+                            if (TryParseBool(value, out parsedEnter)) result.SendEnterAfterPaste = parsedEnter;
+                        }
                     }
                     catch
                     {
                     }
                 }
+                // DictationShortcut wins over the legacy Hotkey key wherever either appears.
+                if (dictation != null) result.DictationShortcut = dictation;
                 result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
+                result.NormalizeShortcuts();
                 return result;
             }
+            catch (FileNotFoundException) { return result; }
+            catch (DirectoryNotFoundException) { return result; }
             catch
             {
-                AppSettings defaults = new AppSettings();
-                return defaults;
+                return new AppSettings { Engine = EngineMode.AlwaysReady, IdleUnloadMinutes = 15, ShortcutMode = ShortcutMode.Toggle };
             }
         }
 
@@ -172,8 +238,17 @@ namespace Murmur.App.Core
         {
             IdleUnloadMinutes = Clamp(IdleUnloadMinutes, 1, 240);
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
+            NormalizeShortcuts();
             List<string> lines = new List<string>();
-            lines.Add("Hotkey=" + Hotkey.ToString());
+            HotkeyChoice preset;
+            // Older releases read only Hotkey; keep it for presets so a downgrade keeps the shortcut.
+            if (ShortcutBinding.TryGetChoice(DictationShortcut, out preset)) lines.Add("Hotkey=" + preset.ToString());
+            lines.Add("DictationShortcut=" + DictationShortcut.ToString());
+            lines.Add("ShortcutMode=" + ShortcutMode.ToString());
+            lines.Add("HoldThresholdMs=" + HoldThresholdMs.ToString());
+            lines.Add("PasteLastShortcut=" + PasteLastShortcut.ToString());
+            lines.Add("MeetingShortcut=" + MeetingShortcut.ToString());
+            lines.Add("MouseTrigger=" + MouseTrigger.ToString());
             lines.Add("Engine=" + Engine.ToString());
             lines.Add("IdleUnloadMinutes=" + IdleUnloadMinutes.ToString());
             lines.Add("Placement=" + Placement.ToString());
@@ -182,6 +257,8 @@ namespace Murmur.App.Core
             lines.Add("AutoPaste=" + AutoPaste.ToString());
             lines.Add("PasteInto=" + PasteInto.ToString());
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
+            lines.Add("PrivateClipboard=" + PrivateClipboard.ToString());
+            lines.Add("SendEnterAfterPaste=" + SendEnterAfterPaste.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -214,6 +291,30 @@ namespace Murmur.App.Core
                 }
                 throw;
             }
+        }
+
+        // Invalid or duplicate bindings fall back to their defaults; an extra action whose
+        // default also collides is turned off. Dictation always wins a collision.
+        public void NormalizeShortcuts()
+        {
+            HoldThresholdMs = Clamp(HoldThresholdMs, 100, 1000);
+            if (DictationShortcut == null || !DictationShortcut.IsValidFor(true)) DictationShortcut = DefaultDictation;
+            PasteLastShortcut = Resolve(PasteLastShortcut, DefaultPasteLast, DictationShortcut, null);
+            MeetingShortcut = Resolve(MeetingShortcut, DefaultMeeting, DictationShortcut, PasteLastShortcut);
+        }
+
+        private static ShortcutBinding Resolve(ShortcutBinding wanted, ShortcutBinding fallback, ShortcutBinding taken1, ShortcutBinding taken2)
+        {
+            if (wanted != null && wanted.IsEmpty) return wanted; // "None" turns the action off
+            if (Usable(wanted, taken1, taken2)) return wanted;
+            if (Usable(fallback, taken1, taken2)) return fallback;
+            return ShortcutBinding.None;
+        }
+
+        private static bool Usable(ShortcutBinding binding, ShortcutBinding taken1, ShortcutBinding taken2)
+        {
+            return binding != null && binding.IsValidFor(false)
+                && !ShortcutBinding.Conflicts(binding, taken1) && !ShortcutBinding.Conflicts(binding, taken2);
         }
 
         private static int Clamp(int value, int min, int max)

@@ -20,9 +20,28 @@ namespace Murmur.App
             get
             {
                 string folder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                string location = Path.Combine(folder, "data-location.txt");
-                return Resolve(folder, File.Exists(location) ? File.ReadAllText(location) : null);
+                return Resolve(folder, ReadConfiguredPath(folder));
             }
+        }
+
+        internal static string TextRulesPath
+        {
+            get
+            {
+                string folder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                string configuredPath = ReadConfiguredPath(folder);
+                string root = Resolve(folder, configuredPath);
+                if (String.IsNullOrWhiteSpace(configuredPath) &&
+                    String.Equals(folder, SelfInstall.InstallDirectory, StringComparison.OrdinalIgnoreCase))
+                    root = folder;
+                return Path.Combine(root, "text-rules.json");
+            }
+        }
+
+        private static string ReadConfiguredPath(string folder)
+        {
+            string location = Path.Combine(folder, "data-location.txt");
+            return File.Exists(location) ? File.ReadAllText(location) : null;
         }
     }
 }
