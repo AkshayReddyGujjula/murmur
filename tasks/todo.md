@@ -185,7 +185,7 @@ Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Pha
 - Warnings: a Bluetooth hands-free endpoint, an exclusive-mode output, or a silent loopback while audio is playing.
 → verify: a 1-hour meeting test (CPU < 30% average, RAM < 1.5 GB, live lag < 10 s); kill the process mid-meeting and confirm it recovers; Markdown, SRT and VTT validate.
 
-## Phase 8: Meetings and file transcription via Claude (experimental, gated by the Phase 0 spike 2 result)
+## Phase 8: Meetings and file transcription via Claude: DROPPED (user decision 2026-12-10, not to be built)
 
 How it works ("tape player into a virtual mic"):
 1. The user installs a virtual cable once (VB-CABLE: donationware, signed driver, admin and UAC). Murmur detects it; it does not bundle it.
@@ -257,7 +257,12 @@ Known, deliberately not changed: shortcut hook 1 s watchdog (contract; Raw Input
 
 Open for the user: default meetings folder is Documents (uploads if OneDrive syncs it); fast take still to record; Phase 8/9 discussion.
 
-### Manual checklist (needs the user; the new build replaces the installed beta, so ask first)
+### After install (2026-12-10)
+- Installed the 0.2 build over the beta with the user's approval; settings backed up to `D:\murmur-dev\tmp\backup\settings.ini.before-0.2`.
+- `MeetingsDirectory=D:\meetings`, `ModelsDirectory=D:\Murmur\models` (runtime installs to `D:\Murmur\models\runtime`).
+- Next: auto-update (signed releases, version 0.2.0, Claude may publish releases after asking each time) and a first-run setup wizard.
+
+### Manual checklist (needs the user)
 
 Setup
 - [ ] Settings → Meetings: set the meetings folder to D:\ before the first meeting.
