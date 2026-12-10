@@ -262,6 +262,16 @@ Open for the user: default meetings folder is Documents (uploads if OneDrive syn
 - `MeetingsDirectory=D:\meetings`, `ModelsDirectory=D:\Murmur\models` (runtime installs to `D:\Murmur\models\runtime`).
 - Next: auto-update (signed releases, version 0.2.0, Claude may publish releases after asking each time) and a first-run setup wizard.
 
+### Round 2 decisions (user, 2026-12-10)
+- Auto-update: signed releases (RSA key on D:), version 0.2.0, Claude may publish releases after asking each time (gh is signed in).
+- First-run setup wizard (in progress).
+- Whole app very dark theme, slightly larger text, modest UI polish.
+- Phase 9 APPROVED: paste into original window; record only one app in meetings; meeting detection prompt (never auto-record); offline audio/video file transcription; Claude Code MCP access to **meeting transcripts only** (not dictation history); usage stats; speaker labels for Them (extra model download, clearly shown in Settings); restore clipboard after paste.
+- New ideas APPROVED: live preview (offline mode); voice commands with customisable phrases in Settings (built-in: new line / new paragraph, scratch that, press Enter / send (never in terminals); a command counts only when said on its own, i.e. its own sentence/phrase); add vocabulary words (incl. "Teach a word": type the word, say it 2-3 times, the offline model's transcriptions become sounds-like matches; audio discarded); remove SmartScreen warning ONLY if free.
+- REJECTED: duck/mute other audio, meeting summaries, macOS port (later), other languages (later), per-app styles, event-driven shortcut watchdog, rewrite by voice. Phase 8 dropped.
+- Orchestration now: up to 3 Opus 5.5 (medium), 1 GPT 6.2 Sol, DeepSeek V4.1 Flash max for most; no Gemini for now.
+- User does the manual checklist at the very end; the offline model download comes later.
+
 ### Manual checklist (needs the user)
 
 Setup
