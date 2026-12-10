@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -19,12 +20,82 @@ namespace Murmur.App.Core
         }
     }
 
+    public enum LiveSendResult
+    {
+        Sent,
+        ModifierHeld,
+        FocusLost,
+        PasswordField,
+        UiaTimeout,
+        InputFailed
+    }
+
+    public enum TailPatchProgress
+    {
+        WaitingForKeys,
+        Sent,
+        Failed
+    }
+
+    public delegate LiveSendResult TailPatchSender(out string error);
+
+    // Bounded retry for final live-typing TailPatch when the stop-shortcut modifier key
+    // is still held at transcription completion. Uses stall-tolerant attempt time like
+    // AutoPasteDelivery so UI work cannot exhaust the wait unseen.
+    public sealed class TailPatchDelivery
+    {
+        public const long DeadlineMilliseconds = 1000;
+        public const long MaxStepMilliseconds = 100;
+        private bool finished;
+        private bool started;
+        private long lastElapsed;
+        private long waited;
+
+        public TailPatchProgress Attempt(long elapsedMilliseconds, TailPatchSender send, out LiveSendResult result, out string error)
+        {
+            error = null;
+            if (finished)
+            {
+                result = LiveSendResult.InputFailed;
+                return TailPatchProgress.Failed;
+            }
+            long step = started ? elapsedMilliseconds - lastElapsed : elapsedMilliseconds;
+            if (step < 0) step = 0;
+            if (started && step > MaxStepMilliseconds) step = MaxStepMilliseconds;
+            waited += step;
+            lastElapsed = elapsedMilliseconds;
+            started = true;
+            if (waited >= DeadlineMilliseconds)
+            {
+                finished = true;
+                result = LiveSendResult.ModifierHeld;
+                error = "Tail patch timed out waiting for shortcut keys.";
+                return TailPatchProgress.Failed;
+            }
+            result = send(out error);
+            if (result == LiveSendResult.Sent)
+            {
+                finished = true;
+                return TailPatchProgress.Sent;
+            }
+            if (result == LiveSendResult.ModifierHeld)
+                return TailPatchProgress.WaitingForKeys;
+            finished = true;
+            return TailPatchProgress.Failed;
+        }
+    }
+
     // Reuses AutoPaste's delivery guards: no terminals, no password fields, no elevated or
     // unknown-integrity targets, and the exact same foreground window + focused control as at start.
     // Search and omnibox boxes (e.g. browser search bars) are allowed; Enter and Tab are never sent.
     public static class LiveTypingGuard
     {
         public static bool CheckStart(IntPtr window, IntPtr focus, PasteDecision decision, out string reason)
+        {
+            return CheckStart(window, focus, null, decision, out reason);
+        }
+
+        public static bool CheckStart(IntPtr window, IntPtr focus, PasteTargetInfo info, PasteDecision decision, out string reason)
         {
             if (window == IntPtr.Zero)
             {
@@ -39,6 +110,11 @@ namespace Murmur.App.Core
             if (decision.Route == PasteRoute.RefusePassword)
             {
                 reason = "Live typing skipped: password field.";
+                return false;
+            }
+            if (info != null && info.PasswordCheckUnknown)
+            {
+                reason = "Live typing skipped: password check timed out.";
                 return false;
             }
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -73,32 +149,50 @@ namespace Murmur.App.Core
             out bool focusLost,
             out string reason)
         {
-            focusLost = false;
+            LiveSendResult res = CheckContinueResult(
+                expectedWindow, expectedFocus, currentWindow, currentFocus,
+                passwordField ? PasswordCheckResult.IsPassword : PasswordCheckResult.NotPassword,
+                modifierKeyHeld, out reason);
+            focusLost = res == LiveSendResult.FocusLost || res == LiveSendResult.PasswordField || res == LiveSendResult.UiaTimeout;
+            return res == LiveSendResult.Sent;
+        }
+
+        public static LiveSendResult CheckContinueResult(
+            IntPtr expectedWindow,
+            IntPtr expectedFocus,
+            IntPtr currentWindow,
+            IntPtr currentFocus,
+            PasswordCheckResult passwordResult,
+            bool modifierKeyHeld,
+            out string reason)
+        {
             if (expectedWindow == IntPtr.Zero || currentWindow != expectedWindow)
             {
-                focusLost = true;
                 reason = "Foreground window changed.";
-                return false;
+                return LiveSendResult.FocusLost;
             }
             if (currentFocus != expectedFocus)
             {
-                focusLost = true;
                 reason = "Focused control changed.";
-                return false;
+                return LiveSendResult.FocusLost;
             }
-            if (passwordField)
+            if (passwordResult == PasswordCheckResult.IsPassword)
             {
-                focusLost = true;
                 reason = "Focused field is a password box.";
-                return false;
+                return LiveSendResult.PasswordField;
+            }
+            if (passwordResult == PasswordCheckResult.Unknown)
+            {
+                reason = "Password check timed out.";
+                return LiveSendResult.UiaTimeout;
             }
             if (modifierKeyHeld)
             {
                 reason = "Modifier key held.";
-                return false;
+                return LiveSendResult.ModifierHeld;
             }
             reason = null;
-            return true;
+            return LiveSendResult.Sent;
         }
     }
 
@@ -110,7 +204,7 @@ namespace Murmur.App.Core
         private static readonly string[] CorrectionCues = { "sorry", "no wait", "wait no", "actually", "i mean" };
 
         private readonly List<string[]> phrases = new List<string[]>();
-        private readonly HashSet<string> prefixWords = new HashSet<string>(StringComparer.Ordinal);
+        private int maxPhraseWords;
 
         public LiveTypingCommandGuard(TextRules rules)
         {
@@ -143,7 +237,7 @@ namespace Murmur.App.Core
             List<string> words = Tokenize(raw);
             if (words.Count == 0) return;
             phrases.Add(words.ToArray());
-            if (words.Count > 1) prefixWords.Add(words[0]);
+            if (words.Count > maxPhraseWords) maxPhraseWords = words.Count;
         }
 
         public bool ContainsCommandOrCorrection(string text)
@@ -172,13 +266,61 @@ namespace Murmur.App.Core
             return false;
         }
 
-        // True when the trailing word could start a multi-word voice command (e.g. "scratch" before "that"),
-        // allowing the caller to hold back that trailing word until the next preview update.
+        // True when the trailing tokens match ANY proper prefix of a multi-word voice command,
+        // snippet trigger or self-correction cue (e.g. "scratch" or "my sign" before "my sign off").
         public bool EndsWithCommandPrefix(string text)
         {
-            if (prefixWords.Count == 0 || String.IsNullOrWhiteSpace(text)) return false;
+            return TrailingCommandPrefixWordCount(text) > 0;
+        }
+
+        public int TrailingCommandPrefixWordCount(string text)
+        {
+            if (phrases.Count == 0 || maxPhraseWords <= 1 || String.IsNullOrWhiteSpace(text)) return 0;
             List<string> words = Tokenize(text);
-            return words.Count > 0 && prefixWords.Contains(words[words.Count - 1]);
+            int maxLen = Math.Min(words.Count, maxPhraseWords - 1);
+            int best = 0;
+            for (int len = 1; len <= maxLen; len++)
+            {
+                if (IsProperPrefixSuffix(words, words.Count - len, len)) best = len;
+            }
+            return best;
+        }
+
+        // Returns how many trailing items of rawWords form a proper prefix of any multi-word phrase,
+        // so live typing holds them back until the next preview update resolves whether a trigger completes.
+        public int TrailingCommandPrefixWordCount(IList<string> rawWords)
+        {
+            if (phrases.Count == 0 || maxPhraseWords <= 1 || rawWords == null || rawWords.Count == 0) return 0;
+            int best = 0;
+            List<string> suffix = new List<string>();
+            for (int count = 1; count <= rawWords.Count; count++)
+            {
+                List<string> tokens = Tokenize(rawWords[rawWords.Count - count]);
+                if (tokens.Count > 0) suffix.InsertRange(0, tokens);
+                if (suffix.Count >= maxPhraseWords) break;
+                if (suffix.Count > 0 && IsProperPrefixSuffix(suffix, 0, suffix.Count)) best = count;
+            }
+            return best;
+        }
+
+        private bool IsProperPrefixSuffix(List<string> words, int start, int length)
+        {
+            for (int p = 0; p < phrases.Count; p++)
+            {
+                string[] target = phrases[p];
+                if (target.Length <= length) continue;
+                bool match = true;
+                for (int j = 0; j < length; j++)
+                {
+                    if (!String.Equals(words[start + j], target[j], StringComparison.Ordinal))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            return false;
         }
 
         private static List<string> Tokenize(string text)
@@ -216,7 +358,8 @@ namespace Murmur.App.Core
         ExactMatch,
         TailPatch,
         PasteRemainder,
-        DivergedClipboardOnly
+        DivergedClipboardOnly,
+        EmptyLeftInPlace
     }
 
     public sealed class ReconcilePlan
@@ -234,6 +377,7 @@ namespace Murmur.App.Core
     {
         public const int MaxTailFixChars = 24;
         public const int MaxDirectAppendChars = 64;
+        public const string EmptyLeftInPlaceMessage = "Typed text left in place - press Ctrl+Z to undo";
 
         public static int CommonPrefixLength(string a, string b)
         {
@@ -241,16 +385,44 @@ namespace Murmur.App.Core
             int len = Math.Min(a.Length, b.Length);
             int i = 0;
             while (i < len && a[i] == b[i]) i++;
+            // Never split a UTF-16 surrogate pair across the prefix boundary.
+            if (i > 0 && Char.IsHighSurrogate(a[i - 1])
+                && ((i < a.Length && Char.IsLowSurrogate(a[i])) || (i < b.Length && Char.IsLowSurrogate(b[i]))))
+            {
+                i--;
+            }
             return i;
         }
 
+        public static bool ContainsSurrogateOrCombiningMark(string text, int startIndex)
+        {
+            if (String.IsNullOrEmpty(text) || startIndex >= text.Length) return false;
+            int start = startIndex < 0 ? 0 : startIndex;
+            for (int i = start; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (Char.IsSurrogate(c) || c == '\u200D') return true;
+                UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+                if (cat == UnicodeCategory.NonSpacingMark
+                    || cat == UnicodeCategory.SpacingCombiningMark
+                    || cat == UnicodeCategory.EnclosingMark)
+                    return true;
+            }
+            return false;
+        }
+
         public static ReconcilePlan Plan(string typedText, string finalText, bool focusLost, bool targetStillValid, bool targetIsPassword)
+        {
+            return Plan(typedText, finalText, focusLost, targetStillValid, targetIsPassword, false);
+        }
+
+        public static ReconcilePlan Plan(string typedText, string finalText, bool focusLost, bool targetStillValid, bool targetIsPassword, bool inputDiverged)
         {
             ReconcilePlan plan = new ReconcilePlan();
             string typed = typedText ?? "";
             string final = finalText ?? "";
 
-            if (typed.Length == 0)
+            if (typed.Length == 0 && !inputDiverged)
             {
                 plan.Action = ReconcileAction.DeliverNormally;
                 return plan;
@@ -259,6 +431,21 @@ namespace Murmur.App.Core
             {
                 plan.Action = ReconcileAction.RefusePassword;
                 plan.OverlayMessage = "Not pasted into a password field";
+                return plan;
+            }
+            if (inputDiverged)
+            {
+                if (final.Length == 0)
+                {
+                    plan.Action = ReconcileAction.EmptyLeftInPlace;
+                    plan.OverlayMessage = EmptyLeftInPlaceMessage;
+                }
+                else
+                {
+                    plan.Action = ReconcileAction.DivergedClipboardOnly;
+                    plan.ClipboardText = final;
+                    plan.OverlayMessage = "Final text copied - Ctrl+Z to replace";
+                }
                 return plan;
             }
 
@@ -281,6 +468,11 @@ namespace Murmur.App.Core
                     plan.Action = ReconcileAction.FocusLostDeliverRemainder;
                     plan.PasteText = remainder;
                     plan.OverlayMessage = "Focus changed - delivering rest";
+                }
+                else if (final.Length == 0)
+                {
+                    plan.Action = ReconcileAction.EmptyLeftInPlace;
+                    plan.OverlayMessage = EmptyLeftInPlaceMessage;
                 }
                 else
                 {
@@ -319,12 +511,22 @@ namespace Murmur.App.Core
                 return plan;
             }
 
-            if (backspaces <= MaxTailFixChars && !hasForbiddenChars)
+            // Never backspace over UTF-16 surrogates, combining marks, or ZWJ clusters (UTF-16 counts
+            // can over-delete into preceding text), and cap replacement length to MaxDirectAppendChars.
+            bool unsafeBackspaces = ContainsSurrogateOrCombiningMark(typed, prefix);
+            if (backspaces <= MaxTailFixChars && !hasForbiddenChars && !unsafeBackspaces && remainder.Length <= MaxDirectAppendChars)
             {
                 plan.Action = ReconcileAction.TailPatch;
                 plan.Backspaces = backspaces;
                 plan.TypeText = remainder;
-                plan.OverlayMessage = "Typed";
+                plan.OverlayMessage = final.Length == 0 ? "No text" : "Typed";
+                return plan;
+            }
+
+            if (final.Length == 0)
+            {
+                plan.Action = ReconcileAction.EmptyLeftInPlace;
+                plan.OverlayMessage = EmptyLeftInPlaceMessage;
                 return plan;
             }
 
@@ -413,7 +615,8 @@ namespace Murmur.App.Core
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
-        // Strips CR, LF, Tab and ASCII control characters so Enter or Tab is never injected.
+        // Strips CR, LF, Tab, ASCII control characters, and unpaired UTF-16 surrogates so
+        // Enter, Tab, or half a surrogate pair is never injected.
         public static string SanitizeForTyping(string text)
         {
             if (String.IsNullOrEmpty(text)) return "";
@@ -426,11 +629,29 @@ namespace Murmur.App.Core
                     if (sb == null) { sb = new StringBuilder(text.Length); sb.Append(text, 0, i); }
                     continue;
                 }
+                if (Char.IsHighSurrogate(c))
+                {
+                    if (i + 1 < text.Length && Char.IsLowSurrogate(text[i + 1]))
+                    {
+                        if (sb != null) { sb.Append(c); sb.Append(text[i + 1]); }
+                        i++;
+                        continue;
+                    }
+                    if (sb == null) { sb = new StringBuilder(text.Length); sb.Append(text, 0, i); }
+                    continue;
+                }
+                if (Char.IsLowSurrogate(c))
+                {
+                    if (sb == null) { sb = new StringBuilder(text.Length); sb.Append(text, 0, i); }
+                    continue;
+                }
                 if (sb != null) sb.Append(c);
             }
             return sb == null ? text : sb.ToString();
         }
 
+        // Emits backspaces followed by sanitized Unicode events. Valid surrogate pairs are
+        // emitted together (high+low in the same SendInput batch), never half.
         public static UnicodeKeyEvent[] BuildEvents(int backspaces, string text)
         {
             int bs = backspaces > 0 ? backspaces : 0;
@@ -444,9 +665,22 @@ namespace Murmur.App.Core
             }
             for (int i = 0; i < clean.Length; i++)
             {
-                ushort ch = clean[i];
-                events[idx++] = new UnicodeKeyEvent(0, ch, true, false, AutoPaste.InjectedTag);
-                events[idx++] = new UnicodeKeyEvent(0, ch, true, true, AutoPaste.InjectedTag);
+                char c = clean[i];
+                if (Char.IsHighSurrogate(c) && i + 1 < clean.Length && Char.IsLowSurrogate(clean[i + 1]))
+                {
+                    ushort hi = c;
+                    ushort lo = clean[++i];
+                    events[idx++] = new UnicodeKeyEvent(0, hi, true, false, AutoPaste.InjectedTag);
+                    events[idx++] = new UnicodeKeyEvent(0, hi, true, true, AutoPaste.InjectedTag);
+                    events[idx++] = new UnicodeKeyEvent(0, lo, true, false, AutoPaste.InjectedTag);
+                    events[idx++] = new UnicodeKeyEvent(0, lo, true, true, AutoPaste.InjectedTag);
+                }
+                else
+                {
+                    ushort ch = c;
+                    events[idx++] = new UnicodeKeyEvent(0, ch, true, false, AutoPaste.InjectedTag);
+                    events[idx++] = new UnicodeKeyEvent(0, ch, true, true, AutoPaste.InjectedTag);
+                }
             }
             return events;
         }
@@ -469,40 +703,51 @@ namespace Murmur.App.Core
 
         public static LiveTypingTarget InspectTarget(IntPtr hwnd, IntPtr focus, out string reason)
         {
-            PasteDecision decision = AutoPaste.Decide(AutoPaste.Inspect(hwnd));
-            if (!LiveTypingGuard.CheckStart(hwnd, focus, decision, out reason)) return null;
+            PasteTargetInfo info = AutoPaste.Inspect(hwnd);
+            PasteDecision decision = AutoPaste.Decide(info);
+            if (!LiveTypingGuard.CheckStart(hwnd, focus, info, decision, out reason)) return null;
             return new LiveTypingTarget(hwnd, focus, decision);
         }
 
-        public static bool CheckTargetLive(LiveTypingTarget target, bool requireNoModifiers, out bool focusLost, out bool passwordField, out string reason)
+        public static LiveSendResult CheckTargetLive(LiveTypingTarget target, bool requireNoModifiers, bool allowPasswordCache, out string reason)
         {
-            focusLost = false;
-            passwordField = false;
             if (target == null)
             {
-                focusLost = true;
                 reason = "No live typing target.";
-                return false;
+                return LiveSendResult.FocusLost;
             }
             IntPtr currentWindow = GetForegroundWindow();
             IntPtr currentFocus = AutoPaste.FocusOf(currentWindow);
-            passwordField = currentWindow != IntPtr.Zero && AutoPaste.FocusIsPassword(currentWindow);
+            PasswordCheckResult passwordResult = currentWindow != IntPtr.Zero
+                ? AutoPaste.CheckFocusPassword(currentWindow, currentFocus, allowPasswordCache)
+                : PasswordCheckResult.NotPassword;
             bool modHeld = requireNoModifiers && IsModifierHeld();
-            return LiveTypingGuard.CheckContinue(target.WindowHandle, target.FocusHandle, currentWindow, currentFocus,
-                passwordField, modHeld, out focusLost, out reason);
+            return LiveTypingGuard.CheckContinueResult(target.WindowHandle, target.FocusHandle, currentWindow, currentFocus,
+                passwordResult, modHeld, out reason);
         }
 
-        public static bool TrySendGuarded(LiveTypingTarget target, int backspaces, string text, out bool focusLost, out string error)
+        public static LiveSendResult TrySendGuarded(LiveTypingTarget target, int backspaces, string text, bool allowPasswordCache, out bool partialInsert, out string error)
         {
-            bool passwordField;
-            if (!CheckTargetLive(target, true, out focusLost, out passwordField, out error))
-                return false;
-            return TrySendRaw(backspaces, text, out error);
+            partialInsert = false;
+            LiveSendResult check = CheckTargetLive(target, true, allowPasswordCache, out error);
+            if (check != LiveSendResult.Sent) return check;
+            uint sentInputs;
+            if (TrySendRaw(backspaces, text, out sentInputs, out error))
+                return LiveSendResult.Sent;
+            partialInsert = sentInputs > 0;
+            return LiveSendResult.InputFailed;
         }
 
         public static bool TrySendRaw(int backspaces, string text, out string error)
         {
+            uint ignored;
+            return TrySendRaw(backspaces, text, out ignored, out error);
+        }
+
+        public static bool TrySendRaw(int backspaces, string text, out uint sentInputs, out string error)
+        {
             error = null;
+            sentInputs = 0;
             UnicodeKeyEvent[] events = BuildEvents(backspaces, text);
             if (events.Length == 0) return true;
             try
@@ -518,10 +763,10 @@ namespace Murmur.App.Core
                     inputs[i].ki.time = 0;
                     inputs[i].ki.dwExtraInfo = new IntPtr(ev.ExtraInfo);
                 }
-                uint sent = SendInput((uint)inputs.Length, inputs, InputStructSize);
-                if (sent == inputs.Length) return true;
+                sentInputs = SendInput((uint)inputs.Length, inputs, InputStructSize);
+                if (sentInputs == inputs.Length) return true;
                 int lastError = Marshal.GetLastWin32Error();
-                error = "SendInput inserted " + sent + " of " + inputs.Length + " inputs (error " + lastError + ").";
+                error = "SendInput inserted " + sentInputs + " of " + inputs.Length + " inputs (error " + lastError + ").";
                 return false;
             }
             catch (Exception ex)

@@ -435,9 +435,7 @@ namespace Murmur.App.Local
             int limit = Math.Min(previousUncommitted.Count, committableCount);
             while (common < limit)
             {
-                string prevNorm = NormalizeWord(previousUncommitted[common].Text);
-                string curNorm = NormalizeWord(uncommitted[common].Text);
-                if (prevNorm.Length == 0 || curNorm.Length == 0 || !String.Equals(prevNorm, curNorm, StringComparison.Ordinal))
+                if (!TokensAgree(previousUncommitted[common].Text, uncommitted[common].Text))
                     break;
                 common++;
             }
@@ -527,7 +525,16 @@ namespace Murmur.App.Local
                     copy.StartMs = w.StartMs;
                     copy.EndMs = w.EndMs;
                     copy.Text = t;
-                    list.Add(copy);
+                    if (list.Count > 0 && IsStandaloneLeftAttachingPunctuation(t))
+                    {
+                        AsrWord prev = list[list.Count - 1];
+                        prev.Text = prev.Text + t;
+                        if (w.EndMs > prev.EndMs) prev.EndMs = w.EndMs;
+                    }
+                    else
+                    {
+                        list.Add(copy);
+                    }
                 }
                 if (list.Count > 0) return list;
             }
@@ -538,14 +545,42 @@ namespace Murmur.App.Local
                 long span = Math.Max(1, windowEndMs - windowStartMs);
                 for (int i = 0; i < parts.Length; i++)
                 {
-                    AsrWord synth = new AsrWord();
-                    synth.StartMs = windowStartMs + span * i / parts.Length;
-                    synth.EndMs = windowStartMs + span * (i + 1) / parts.Length;
-                    synth.Text = parts[i];
-                    list.Add(synth);
+                    long startMs = windowStartMs + span * i / parts.Length;
+                    long endMs = windowStartMs + span * (i + 1) / parts.Length;
+                    if (list.Count > 0 && IsStandaloneLeftAttachingPunctuation(parts[i]))
+                    {
+                        AsrWord prev = list[list.Count - 1];
+                        prev.Text = prev.Text + parts[i];
+                        if (endMs > prev.EndMs) prev.EndMs = endMs;
+                    }
+                    else
+                    {
+                        AsrWord synth = new AsrWord();
+                        synth.StartMs = startMs;
+                        synth.EndMs = endMs;
+                        synth.Text = parts[i];
+                        list.Add(synth);
+                    }
                 }
             }
             return list;
+        }
+
+        private static bool TokensAgree(string prevText, string curText)
+        {
+            string prevNorm = NormalizeWord(prevText);
+            string curNorm = NormalizeWord(curText);
+            if (prevNorm.Length == 0 && curNorm.Length == 0)
+                return !String.IsNullOrEmpty(prevText) && String.Equals(prevText, curText, StringComparison.Ordinal);
+            if (prevNorm.Length == 0 || curNorm.Length == 0)
+                return false;
+            return String.Equals(prevNorm, curNorm, StringComparison.Ordinal);
+        }
+
+        private static bool IsStandaloneLeftAttachingPunctuation(string text)
+        {
+            if (String.IsNullOrEmpty(text) || !AttachesLeft(text[0])) return false;
+            return NormalizeWord(text).Length == 0;
         }
 
         public static string NormalizeWord(string text)

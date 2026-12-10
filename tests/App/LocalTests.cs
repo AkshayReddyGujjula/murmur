@@ -1364,6 +1364,19 @@ namespace Murmur.Tests.App
             noTs.Update(null, "one two three", 0, 3000, 10000);
             LiveAgreementUpdate noTs2 = noTs.Update(null, "one two three four", 0, 4200, 10000);
             Check(noTs2.CommittedText.StartsWith("one two", StringComparison.Ordinal), "fallback text without timestamps still commits");
+
+            // Standalone punctuation tokens must not stall LocalAgreement-2.
+            LocalAgreementCommitter punct = new LocalAgreementCommitter();
+            punct.Update(new[] { Word(100, 400, "Hello"), Word(410, 450, ","), Word(500, 900, "world"), Word(910, 950, ".") }, null, 0, 2500, 10000);
+            LiveAgreementUpdate punctU2 = punct.Update(new[] { Word(100, 400, "Hello,"), Word(500, 900, "world"), Word(910, 950, "."), Word(1000, 2400, "next") }, null, 0, 2600, 10000);
+            Check(punctU2.CommittedChanged && punctU2.CommittedText == "Hello, world." && !punctU2.ForcedCommit,
+                "standalone left-attaching punctuation attaches and agrees without stalling: " + punctU2.CommittedText);
+
+            LocalAgreementCommitter dash = new LocalAgreementCommitter();
+            dash.Update(new[] { Word(100, 400, "alpha"), Word(450, 550, "—"), Word(600, 900, "beta") }, null, 0, 2500, 10000);
+            LiveAgreementUpdate dashU2 = dash.Update(new[] { Word(100, 400, "alpha"), Word(450, 550, "—"), Word(600, 900, "beta"), Word(1000, 2400, "gamma") }, null, 0, 2600, 10000);
+            Check(dashU2.CommittedChanged && dashU2.CommittedText == "alpha — beta" && !dashU2.ForcedCommit,
+                "standalone non-attaching punctuation token agrees via raw text without stalling: " + dashU2.CommittedText);
         }
 
         private static void TestLivePreviewSchedulerAndGuardrails()

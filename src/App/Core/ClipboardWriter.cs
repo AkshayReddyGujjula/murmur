@@ -75,10 +75,11 @@ namespace Murmur.App.Core
         // change between the snapshot and the transcript write.
         internal static bool TrySetTextForPaste(string text, bool privateClipboard, IntPtr owner,
             ClipboardSnapshot previous, uint previousSequence, out ClipboardSnapshot snapshot,
-            out bool capped, out Guid marker, out uint sequence, out string error)
+            out bool capped, out bool timedOut, out Guid marker, out uint sequence, out string error)
         {
             snapshot = null;
             capped = false;
+            timedOut = false;
             marker = Guid.Empty;
             sequence = 0;
             error = "Couldn't write the clipboard.";
@@ -109,7 +110,7 @@ namespace Murmur.App.Core
                         {
                             bool inherit = previous != null && GetClipboardOwner() == owner
                                 && previousSequence == GetClipboardSequenceNumber();
-                            if (!inherit) captured = ClipboardSnapshot.CaptureOpen(exclusionFormat, ZeroDword, out capped);
+                            if (!inherit) captured = ClipboardSnapshot.CaptureOpen(exclusionFormat, ZeroDword, out capped, out timedOut);
                             if (!ClipboardSnapshot.EmptyClipboard()) return false;
                             if (!transcript.PublishOpen())
                             {

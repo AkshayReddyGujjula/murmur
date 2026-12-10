@@ -217,6 +217,15 @@ namespace Murmur.App
             return autoPaste || explicitPaste;
         }
 
+        // Enter-after-paste runs when paste is active, never in terminals, and either
+        // the auto-paste Enter setting is on (with autoPaste) or the user spoke a press-Enter
+        // voice command (including explicit paste paths like PasteRemainder).
+        public static bool ShouldSendEnter(bool autoPaste, bool explicitPaste, bool sendEnterSetting, bool voiceEnter, bool isTerminal)
+        {
+            if (isTerminal || !ShouldPaste(autoPaste, explicitPaste)) return false;
+            return (autoPaste && sendEnterSetting) || voiceEnter;
+        }
+
         // Whitespace from fillers or an empty snippet stays "No text"; a take whose only output is
         // a new-line/new-paragraph command is a real (non-empty) break.
         public static bool HasDeliverableText(string text, bool hasLineBreakCommand)
@@ -309,6 +318,7 @@ namespace Murmur.App
         private bool _overlayFailed;
         private System.Windows.Forms.Timer _trayRetry;
         private System.Windows.Forms.Timer _pasteTimer;
+        private System.Windows.Forms.Timer _returnTimer;
         private readonly ClipboardRestore _clipboardRestore = new ClipboardRestore();
         private TakeTarget _takeTarget;   // the window a take started in (paste into the original window)
         // _takeId: engine id of the take in progress (0 = none), from the start press until it is
@@ -1131,16 +1141,18 @@ namespace Murmur.App
             string deliveryText = text;
             if (String.IsNullOrWhiteSpace(text) && DeliveryRules.ShouldPaste(_settings.AutoPaste, false))
             {
+                IntPtr foreground = AutoPaste.CaptureTarget().WindowHandle;
                 IntPtr target;
-                TargetRestore.Choose(_settings.PasteInto, origin, AutoPaste.CaptureTarget().WindowHandle, out target);
+                TargetRestore.Choose(_settings.PasteInto, origin, foreground, AutoPaste.FocusOf(foreground), out target);
                 if (AutoPaste.Decide(AutoPaste.Inspect(target)).IsTerminal)
                     deliveryText = AutoPaste.FlattenForTerminal(text);
             }
             if (!DeliveryRules.HasDeliverableText(deliveryText, hasLineBreakCommand))
             {
-                // Text rules removed everything (e.g. only "um", or an empty snippet): a quiet
-                // "No text" result, not a failed take (no rescue, no tray alert).
+                // Text rules removed everything (e.g. only "um", "scratch that", or an empty snippet):
+                // if live typing already typed words, reconcile against "" before showing "No text".
                 if (id != _takeId) return;
+                if (TryDeliverLiveTypedTake(id, "", origin, rescued, false, false)) return;
                 _log.Info("Take " + id + " has no text after text rules.");
                 _lastResultNotice = "No text";
                 EndTakeUi(false);
@@ -1219,7 +1231,8 @@ namespace Murmur.App
             string clipboardText = text;
             if (DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste))
             {
-                TargetChoice choice = TargetRestore.Choose(_settings.PasteInto, origin, AutoPaste.CaptureTarget().WindowHandle, out window);
+                IntPtr foreground = AutoPaste.CaptureTarget().WindowHandle;
+                TargetChoice choice = TargetRestore.Choose(_settings.PasteInto, origin, foreground, AutoPaste.FocusOf(foreground), out window);
                 string why;
                 if (choice == TargetChoice.Restore && !TargetRestore.Validate(TargetRestore.Native, origin, _settings.RestoreMinimizedTarget, out why))
                 {
@@ -1286,6 +1299,15 @@ namespace Murmur.App
             System.Windows.Forms.Timer timer = _pasteTimer;
             _pasteTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
+            CancelPendingReturn();
+            CancelPendingLivePatch();
+        }
+
+        private void CancelPendingReturn()
+        {
+            System.Windows.Forms.Timer back = _returnTimer;
+            _returnTimer = null;
+            if (back != null) { back.Stop(); back.Dispose(); }
         }
 
         private void ReloadTextRules(bool buildPipeline)
@@ -1366,15 +1388,18 @@ namespace Murmur.App
                 if (progress == PasteProgress.WaitingForKeys) return;
                 _clipboardRestore.FinishPaste(progress, _log);
                 CancelPendingPaste();
-                ScheduleReturn(previous, target.WindowHandle);
                 if (progress == PasteProgress.Sent)
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote);
                     // Never into terminals: Enter there runs the pasted text as a command.
-                    if ((_settings.SendEnterAfterPaste || voiceEnter) && !decision.IsTerminal) BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), voiceEnter);
+                    if (DeliveryRules.ShouldSendEnter(_settings.AutoPaste, explicitPaste, _settings.SendEnterAfterPaste, voiceEnter, decision.IsTerminal))
+                        BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), explicitPaste, voiceEnter, decision.IsTerminal, previous);
+                    else
+                        ScheduleReturn(previous, target.WindowHandle);
                 }
                 else
                 {
+                    ScheduleReturn(previous, target.WindowHandle);
                     _log.Info(error);
                     // Focus rejection can precede the clipboard guard. Check Murmur's
                     // marker before telling the user Ctrl+V is available.
@@ -1383,8 +1408,15 @@ namespace Murmur.App
                     _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
                         : password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
                     _overlay.ShowResult(stillCopied, _lastResultNotice);
-                    if (_tray != null) _tray.Notify(stillCopied ? "Transcript copied" : "Clipboard changed",
-                        stillCopied ? "Automatic paste was skipped. Press " + chord + " to paste." : "The transcript is in Recent. Copy it again before pasting.");
+                    if (_tray != null)
+                    {
+                        if (!stillCopied)
+                            _tray.Notify("Clipboard changed", "The transcript is in Recent. Copy it again before pasting.");
+                        else if (password)
+                            _tray.Notify("Not pasted", "Automatic paste was skipped because the focused field is a password box.");
+                        else
+                            _tray.Notify("Transcript copied", "Automatic paste was skipped. Press " + chord + " to paste.");
+                    }
                 }
             };
             paste.Tick += attempt;
@@ -1408,7 +1440,9 @@ namespace Murmur.App
             ScheduleReturn(previous, target.WindowHandle);
             _lastResultNotice = password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
             _overlay.ShowResult(true, _lastResultNotice);
-            if (_tray != null) _tray.Notify("Transcript copied", "Automatic paste was skipped. Press " + chord + " to paste.");
+            if (_tray != null) _tray.Notify(password ? "Not pasted" : "Transcript copied",
+                password ? "Automatic paste was skipped because the focused field is a password box."
+                    : "Automatic paste was skipped. Press " + chord + " to paste.");
             return false;
         }
 
@@ -1416,14 +1450,17 @@ namespace Murmur.App
         // paste (and any Enter) has been routed to the start window.
         private void ScheduleReturn(TakeTarget previous, IntPtr restored)
         {
-            if (previous == null) return;
+            CancelPendingReturn();
+            if (previous == null || !_settings.ReturnToPreviousWindow) return;
             System.Windows.Forms.Timer back = new System.Windows.Forms.Timer();
+            _returnTimer = back;
             back.Interval = TargetRestore.ReturnDelayMilliseconds;
             back.Tick += delegate {
+                if (_returnTimer == back) _returnTimer = null;
                 back.Stop();
                 back.Dispose();
-                // A new take or a pending paste owns the foreground now.
-                if (_disposed || _takeId != 0 || _pasteTimer != null) return;
+                // A new take or a pending paste owns the foreground now, or the user turned off return.
+                if (_disposed || _takeId != 0 || _pasteTimer != null || !_settings.ReturnToPreviousWindow) return;
                 string error;
                 if (!TargetRestore.TryReturn(TargetRestore.Native, previous, restored, out error)) _log.Info("Stayed in the original window: " + error);
             };
@@ -1432,7 +1469,7 @@ namespace Murmur.App
 
         // Some targets (browsers) paste asynchronously, so Enter follows after a short
         // delay and only into the same window and focused control (pastedFocus).
-        private void BeginEnterAfterPaste(AutoPasteTarget target, IntPtr pastedFocus, bool voiceEnter)
+        private void BeginEnterAfterPaste(AutoPasteTarget target, IntPtr pastedFocus, bool explicitPaste, bool voiceEnter, bool isTerminal, TakeTarget previous)
         {
             System.Windows.Forms.Timer enter = new System.Windows.Forms.Timer();
             _pasteTimer = enter;
@@ -1440,9 +1477,13 @@ namespace Murmur.App
             enter.Tick += delegate {
                 if (_disposed || _pasteTimer != enter) return;
                 CancelPendingPaste();
-                if (_takeId != 0 || !_settings.AutoPaste || !(_settings.SendEnterAfterPaste || voiceEnter)) return;
-                string error;
-                if (!AutoPaste.TrySendEnter(target, pastedFocus, out error)) _log.Info("Enter after paste skipped: " + error);
+                if (_takeId != 0) return;
+                if (DeliveryRules.ShouldSendEnter(_settings.AutoPaste, explicitPaste, _settings.SendEnterAfterPaste, voiceEnter, isTerminal))
+                {
+                    string error;
+                    if (!AutoPaste.TrySendEnter(target, pastedFocus, out error)) _log.Info("Enter after paste skipped: " + error);
+                }
+                ScheduleReturn(previous, target.WindowHandle);
             };
             enter.Start();
         }

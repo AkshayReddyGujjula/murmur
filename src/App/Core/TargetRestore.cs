@@ -83,6 +83,13 @@ namespace Murmur.App.Core
         // Pure. origin is null for Paste last, which always targets the current window.
         public static TargetChoice Choose(PasteDestination destination, TakeTarget origin, IntPtr foreground, out IntPtr window)
         {
+            return Choose(destination, origin, foreground, origin != null ? origin.Focus : IntPtr.Zero, out window);
+        }
+
+        // Pure. Treats a focused-control change inside the same window as a switch when
+        // origin.Focus was captured (nonzero).
+        public static TargetChoice Choose(PasteDestination destination, TakeTarget origin, IntPtr foreground, IntPtr currentFocus, out IntPtr window)
+        {
             window = foreground;
             if (origin == null || destination == PasteDestination.CurrentWindow) return TargetChoice.Paste;
             if (origin.Window == IntPtr.Zero)
@@ -91,7 +98,8 @@ namespace Murmur.App.Core
                 return TargetChoice.CopyOnly;
             }
             window = origin.Window;
-            if (foreground == origin.Window) return TargetChoice.Paste;
+            bool sameFocus = origin.Focus == IntPtr.Zero || currentFocus == origin.Focus;
+            if (foreground == origin.Window && sameFocus) return TargetChoice.Paste;
             return destination == PasteDestination.OriginalWindow ? TargetChoice.Restore : TargetChoice.CopyOnly;
         }
 

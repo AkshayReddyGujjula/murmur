@@ -144,7 +144,7 @@ public sealed class AppSettings {
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
-    public PasteDestination PasteInto = OriginalWindow;  // OriginalWindow | CurrentWindow | CopyOnly; saved values kept
+    public PasteDestination PasteInto = OriginalWindow;  // OriginalWindow | CurrentWindow | CopyOnly; one-time PasteTargetChosen migration moves pre-0.2 CurrentWindow files to OriginalWindow (explicit ReturnToPreviousWindow preserved)
     public bool ReturnToPreviousWindow = true;  // Settings > Paste > Return me to the window I was in
     public bool RestoreMinimizedTarget = false; // Settings > Paste > Also switch back to a minimized window
     public bool EscapeCancels = true;
@@ -251,6 +251,7 @@ public static class TargetRestore {                // src/App/Core/TargetRestore
     public static readonly IWindowApi Native;      // Win32; tests inject a fake desktop
     public static TakeTarget Capture(IWindowApi api, IntPtr window);   // never throws, unknowns stay 0
     public static TargetChoice Choose(PasteDestination d, TakeTarget origin, IntPtr foreground, out IntPtr window); // pure; origin null = Paste last
+    public static TargetChoice Choose(PasteDestination d, TakeTarget origin, IntPtr foreground, IntPtr currentFocus, out IntPtr window); // pure; same window + different focused control is a switch
     public static bool Validate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error);   // read-only
     public static bool TryActivate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error); // Validate + bounded activation
     public static bool TrySwitchBack(IWindowApi api, TakeTarget t, bool allowMinimized, PasteChord chord,
@@ -292,19 +293,27 @@ replace that session's clipboard. Neither test mode sends input.
   registered formats as GMEM_MOVEABLE HGLOBALs holding a DWORD 0. Windows then keeps the transcript
   out of Win+V history, cloud clipboard sync and clipboard monitors. Recent-menu copies use the same setting.
 - **Destination checks before copying (auto paste on).** Murmur picks the target window
-  (`PasteInto`), inspects it, and refuses a focused classic password edit (`ES_PASSWORD` on Edit,
-  RichEdit or WinForms edit classes) before writing the clipboard: "Not pasted into a password field".
-  The take still goes to Recent. UI Automation `IsPassword` (browsers, WPF, UWP) is not queried: it needs
-  extra assemblies and cross-process UIA calls. The check is repeated just before injection. With auto
-  paste off the destination is unknown and the transcript is always copied.
+  (`PasteInto`), inspects it, and refuses a focused password field before writing the clipboard:
+  "Not pasted into a password field". Detection checks classic `ES_PASSWORD` edits (Edit, RichEdit,
+  WinForms edit classes) and, when the target is the foreground window, COM UI Automation
+  (`CUIAutomation.GetFocusedElement` → `CurrentIsPassword` via direct `UIAutomationCore` interop on a
+  lazy background MTA worker bounded by a 150 ms timeout, covering browsers, Electron, WPF and UWP
+  without loading managed `System.Windows.Automation` assemblies). The take still goes to Recent.
+  The check is repeated just before injection (and before Enter-after-paste); when paste is skipped
+  because of a password field, tray notices never tell the user to press Ctrl+V. With auto paste off
+  the destination is unknown and the transcript is always copied.
 - **If I switch windows while Murmur is finishing** (`PasteInto`, Settings > Paste and setup). At take
   start Murmur remembers the foreground window, its process ID and process start time, and the focused
   control (`GetGUIThreadInfo`); the caret is not recorded. At delivery, if the foreground is still that
-  window, delivery is unchanged. Otherwise: *Paste where I started* (`OriginalWindow`, the default for
-  new installs and files without the key) switches back; *Paste where I am now* (`CurrentWindow`) pastes
-  into the current window as before; *Just copy* (`CopyOnly`) copies with "Copied - press Ctrl+V to paste".
-  Saved values are kept, so older files that wrote `CurrentWindow` keep pasting where the user is now.
-  Paste last always targets the current window.
+  window and the focused control is unchanged (or was unknown at start), delivery is unchanged. Moving
+  to another window OR to another focused control inside the same window counts as a switch: *Paste
+  where I started* (`OriginalWindow`, the default for new installs and files without the key) switches
+  back (restoring `origin.Focus`, or falling back to copy-only); *Paste where I am now* (`CurrentWindow`)
+  pastes into the current window/control; *Just copy* (`CopyOnly`) copies with "Copied - press Ctrl+V to
+  paste". A one-time `PasteTargetChosen=True` migration moves pre-0.2 files that had `PasteInto=CurrentWindow`
+  without `PasteTargetChosen` to `OriginalWindow`, while preserving any explicit `ReturnToPreviousWindow`
+  value in the file; once saved with `PasteTargetChosen=True`, explicit choices (including `CurrentWindow`)
+  are kept. Paste last always targets the current window.
 - **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
   process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
   answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless
@@ -320,20 +329,24 @@ replace that session's clipboard. Neither test mode sends input.
   never pastes into another window. Elevated and unknown-integrity start windows stay copy-only and are
   not switched to.
 - **Return me to the window I was in** (`ReturnToPreviousWindow`, on by default). After a switch back,
-  whether or not the paste was sent, Murmur waits 500 ms (the paste and any Enter are routed to the start
-  window by then) and activates the previous foreground window and its focused control, but only while
-  no take or paste is pending, the start window is still in front, and the previous window exists, is not
-  hung and is not minimized.
+  whether or not the paste was sent, Murmur waits 500 ms (when Enter-after-paste is armed, the return
+  timer is scheduled only after Enter has fired or been skipped) and activates the previous foreground
+  window and its focused control. The return timer is tracked and cancelled on `CancelPendingPaste`,
+  new take / `OnHotkey`, `PasteLast` and `Dispose`, and re-checks `ReturnToPreviousWindow` when it fires;
+  it runs only while no take or paste is pending, the start window is still in front, and the previous
+  window exists, is not hung and is not minimized.
 - **Elevated targets.** The target's token integrity (`PROCESS_QUERY_LIMITED_INFORMATION`, `TOKEN_QUERY`,
   `TokenIntegrityLevel`) is compared with Murmur's. A higher target is clipboard-only: "Copied - this app
   runs as administrator; press Ctrl+V". If the target window is known but either level cannot be read
   (often an elevated or protected process), delivery is also clipboard-only (`ClipboardOnlyUnknown`):
   "Copied - press Ctrl+V to paste", never "Pasted". With no window at all the paste guard decides.
 - **Terminals.** Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`, `WindowsTerminal.exe`,
-  `OpenConsole.exe`), Alacritty and WezTerm get Ctrl+Shift+V. Classic conhost (`ConsoleWindowClass`)
-  keeps Ctrl+V because its Ctrl+Shift+V option is off by default; mintty gets its default Shift+Insert.
-  VS Code is not detected. For all of these the clipboard text is flattened to one line (spaces and tabs
-  around each break collapse into the single space). History keeps the original.
+  `OpenConsole.exe`), Alacritty, WezTerm and Tabby (`Tabby.exe`) get Ctrl+Shift+V. Classic conhost
+  (`ConsoleWindowClass`, `conhost.exe`) keeps Ctrl+V because its Ctrl+Shift+V option is off by default;
+  mintty, PuTTY (`putty.exe`, class `PuTTY`), KiTTY (`kitty.exe`, `kitty_portable.exe`, class `KiTTY`)
+  and ConEmu (`ConEmu.exe`, `ConEmu64.exe`, class `VirtualConsoleClass`) get Shift+Insert. VS Code is
+  not detected. For all of these the clipboard text is flattened to one line (spaces and tabs around each
+  break collapse into the single space). History keeps the original.
 - **Held modifiers.** Delivery waits for Shift, Ctrl, Alt and Win (left and right, including AltGr) to be
   released. If any are still held at 600 ms, it sends synthetic key-ups for the logically down keys, then
   the chord, in one `SendInput` batch. Keys are never re-pressed. Alt and Win releases are preceded by
@@ -351,8 +364,9 @@ replace that session's clipboard. Neither test mode sends input.
   settings files. Before an eligible automatic or Paste last delivery, Murmur clones the previous data
   under the same clipboard lock it uses for the transcript write. The snapshot keeps flat HGLOBAL
   formats (including text, RTF, HTML, file drops, DIB/DIBV5 and registered binary formats) and bitmap
-  data. It skips unavailable delayed formats, owner-specific handles and other GDI objects. A snapshot
-  whose copies would exceed 64 MiB is discarded and logged.
+  data. It skips unavailable delayed formats, hung clipboard owners, heavy OLE container formats
+  (`Embed Source`, `Embedded Object`, `Object Descriptor`, `Link Source`, etc.), owner-specific handles
+  and other GDI objects, and aborts cleanly if snapshotting exceeds 250 ms or 64 MiB (logged).
 - **Restore timing.** After Windows accepts the paste chord, a tray timer allows 650 ms for the target
   to read the clipboard, with up to another 500 ms if a reader still holds the clipboard open. Windows
   can request delayed rendering on behalf of any clipboard reader, so its render message cannot confirm
@@ -362,9 +376,11 @@ replace that session's clipboard. Neither test mode sends input.
   successful pastes carry forward the original snapshot while the temporary write is still current.
   Copy-only routes and failed or skipped injections keep the transcript available for a manual paste.
 - **Enter after paste** (`SendEnterAfterPaste`, off by default, or a take that ended with the "press Enter"
-  voice command) is sent 150 ms after a successful injection. It needs the same foreground window, the same focused control as right after the paste
-  (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.
-  Terminals never get Enter: it would run the pasted text as a command.
+  voice command) is sent 150 ms after a successful injection when `DeliveryRules.ShouldSendEnter` allows it
+  (auto-paste Enter setting with `AutoPaste` on, or a voice `pressEnter` command including explicit paste
+  paths such as `PasteRemainder`). It needs the same foreground window, the same focused control as right
+  after the paste (an unknown focus gets no Enter), a focus that is not a password field, and no held
+  modifier. Terminals never get Enter: it would run the pasted text as a command.
 - **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
   snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue. A take
   that is only a new-line/new-paragraph command is not empty: the bare break is delivered through the
@@ -1196,8 +1212,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   > 2.5× for 2 updates or budget exhaustion disables for the rest of the take). Power state is injectable
   (`IPowerStateProvider`) for offline testing.
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with a 300 ms
-  live-edge stability margin and seam deduplication. Committed text is strictly append-only; tentative
-  text is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
+  live-edge stability margin and seam deduplication. Standalone left-attaching punctuation tokens attach
+  to the preceding word in `PrepareWords`, and remaining punctuation-only tokens compare raw text so
+  standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text
+  is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
   prefix is force-committed so the window slides.
 - **Caption pill (`OverlayLivePreview.cs`).** Grows smoothly (exponential width/height spring, bottom-
   or top-anchored inside a reusable layered surface) to show the last 1–2 lines alongside a compact
@@ -1207,28 +1225,40 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (zero idle cost).
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, paced (~12 ms
-  between words), never sending Enter or Tab. Reuses every `AutoPaste` guard: refuses terminals,
-  password fields, elevated targets, and unknown-integrity targets; search and omnibox boxes are allowed.
-  Types only into the start `TakeTarget` window and focused control; on any focus change, live typing
-  stops immediately and hands any untyped remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)`
-  path so `TargetRestore.Choose` decides whether to switch back and paste, paste where the user is now,
-  or copy only.
+  between words), typing complete UTF-16 surrogate pairs atomically (unpaired surrogates and control
+  characters stripped), never sending Enter or Tab. Reuses every `AutoPaste` guard including COM UIA
+  password detection (fresh at take start and final reconciliation, cached 250 ms during live bursts,
+  bounded to 150 ms so a hung UIA provider stops live typing and delivers via normal paste with existing
+  guards): refuses terminals, password fields, elevated targets, and unknown-integrity targets; search
+  and omnibox boxes are allowed. Types only into the start `TakeTarget` window and focused control;
+  distinguishes held modifiers (bounded 1 s retry) from `SendInput` failure or partial insert (stops
+  live typing immediately and marks the take diverged so partial words are never duplicated). On any
+  focus change, live typing stops immediately and hands any untyped remainder to `Deliver(..., origin,
+  ..., hasLineBreakCommand)` where `TargetRestore.Choose` checks both foreground window and focused
+  control.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
   `Anywhere` snippets, and self-corrections run only in the final `TextPipeline` pass. Live typing holds
-  back a trailing word that starts a multi-word command (e.g. `"scratch"`, `"new"`, `"press"`) by one
-  update and pauses live typing for the rest of the take as soon as a command phrase or self-correction
-  cue appears in committed or tentative text, letting the final pass reconcile cleanly.
-- **Reconciliation (`LiveTypingReconciler`).** Compares `typedText` vs post-pipeline `finalText`:
-  exact match leaves the clipboard untouched; single-line divergence with a tail ≤ 24 chars is fixed
-  atomically with `VK_BACK` + `KEYEVENTF_UNICODE` while focus stayed on `origin`; pure append > 64 chars
-  or containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands
-  the remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)` path (respecting
-  `TargetRestore`, `ClipboardRestore`, and `_voiceEnter` via `BeginEnterAfterPaste`); divergence > 24
-  chars or diverged focus loss falls back to clipboard-only with a clear overlay message. Pure live-typed
-  takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter` command is
-  skipped with a log line). Every live-typed take is recorded in `UsageStats` (`_stats.Record`) and full
-  `finalText` always saves to `TranscriptHistory` / `_lastTranscript` so Paste-last and clipboard restore
-  keep working.
+  back trailing tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before
+  `"that"`, or `"my sign"` before `"my sign off"`) until the next update resolves it, and pauses live
+  typing for the rest of the take as soon as a command phrase or self-correction cue appears, letting
+  the final pass reconcile cleanly.
+- **Reconciliation (`LiveTypingReconciler`).** Compares `typedText` vs post-pipeline `finalText`
+  (never splitting a UTF-16 surrogate pair in `CommonPrefixLength`): exact match leaves the clipboard
+  untouched; single-line divergence with a tail ≤ 24 chars, replacement ≤ 64 chars, and no surrogates,
+  combining marks or ZWJ in the deleted suffix uses `TailPatch` (`VK_BACK` + `KEYEVENTF_UNICODE`, retried
+  on a bounded 1 s timer via `TailPatchDelivery` while stop-shortcut modifiers are held before any
+  fallback, and fallbacks route pure appends through `Deliver` or leave the clipboard untouched with a
+  clear notice when `RestoreClipboardAfterPaste` is on); pure append > 64 chars or containing line
+  breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the remainder to
+  `Deliver(..., origin, ..., hasLineBreakCommand)`; divergence > 24 chars, remainder > 64 chars with
+  backspaces, unsafe surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss
+  falls back to `DivergedClipboardOnly` (through `_clipboardRestore.TryWrite`). When text rules reduce a
+  live-typed take to empty text, reconciliation runs against `""`: ≤ 24 safe chars with unchanged focus
+  erases with backspaces; otherwise `EmptyLeftInPlace` shows `"Typed text left in place - press Ctrl+Z to
+  undo"` without touching the clipboard (`Plan` never produces `DivergedClipboardOnly` with `""`). Pure
+  live-typed takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter`
+  command is skipped with a log line). Every non-empty live-typed take is recorded in `UsageStats` and
+  `TranscriptHistory` / `_lastTranscript`.
 - **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` plus only the untyped
   tentative words.
 

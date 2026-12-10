@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -13,15 +14,19 @@ namespace Murmur.App
     // Program.cs stays small and self-contained.
     internal sealed partial class TrayApp
     {
+        private const long LiveModifierWaitLimitMs = 1000;
+
         private System.Windows.Forms.Timer _livePreviewTimer;
         private System.Windows.Forms.Timer _liveTypeTimer;
+        private System.Windows.Forms.Timer _livePatchTimer;
         private LivePreviewScheduler _liveScheduler;
         private LocalAgreementCommitter _liveCommitter;
         private LiveTypingCommandGuard _liveCommandGuard;
         private LiveTypingTarget _liveTarget;
         private readonly Queue<string> _liveTypeQueue = new Queue<string>();
         private readonly StringBuilder _liveTypedBuilder = new StringBuilder();
-        private string _liveHeldPrefixWord;
+        private readonly List<string> _liveHeldPrefixWords = new List<string>();
+        private Stopwatch _liveModifierWaitWatch;
         private int _livePreviewTakeId;
         private LivePreviewMode _liveActiveMode;
         private ulong _liveNextRevision;
@@ -30,11 +35,15 @@ namespace Murmur.App
         private bool _liveTypingEligible;
         private bool _liveTypingFocusLost;
         private bool _liveTypingPausedForCommand;
+        private bool _liveTypingDiverged;
+        private bool _liveTypingPasswordDetected;
+        private bool _liveTypingUiaTimedOut;
         private bool _liveShownCaption;
 
         private void StartLocalLivePreview(int takeId)
         {
             StopLocalLivePreviewTimers();
+            CancelPendingLivePatch();
             ClearLiveTakeState();
 
             LivePreviewMode mode = _settings.LivePreview;
@@ -149,8 +158,10 @@ namespace Murmur.App
 
         private void OnLivePreviewResult(int takeId, long windowStartMs, long windowEndMs, AsrPreviewResult result)
         {
+            if (_disposed || takeId != _takeId || takeId != _livePreviewTakeId)
+                return;
             _liveInFlight = false;
-            if (_disposed || takeId != _takeId || takeId != _livePreviewTakeId || !_takeLocal || _stopping || _liveScheduler == null)
+            if (!_takeLocal || _stopping || _liveScheduler == null)
                 return;
             if (result == null || result.Revision <= _liveLastAppliedRevision)
                 return;
@@ -171,10 +182,20 @@ namespace Murmur.App
             ApplyLivePreviewUpdate(update);
         }
 
+        private bool IsLiveTypingActive()
+        {
+            return _liveTypingEligible
+                && !_liveTypingFocusLost
+                && !_liveTypingPausedForCommand
+                && !_liveTypingDiverged
+                && !_liveTypingPasswordDetected
+                && !_liveTypingUiaTimedOut;
+        }
+
         private void ApplyLivePreviewUpdate(LiveAgreementUpdate update)
         {
             bool typingMode = _liveActiveMode == LivePreviewMode.TypeLive || _liveActiveMode == LivePreviewMode.Both;
-            bool typingActive = typingMode && _liveTypingEligible && !_liveTypingFocusLost && !_liveTypingPausedForCommand;
+            bool typingActive = typingMode && IsLiveTypingActive();
 
             if (typingActive)
             {
@@ -183,8 +204,9 @@ namespace Murmur.App
                         || _liveCommandGuard.ContainsCommandOrCorrection(update.TentativeText)))
                 {
                     _liveTypingPausedForCommand = true;
-                    _liveHeldPrefixWord = null;
+                    _liveHeldPrefixWords.Clear();
                     _liveTypeQueue.Clear();
+                    _liveModifierWaitWatch = null;
                     StopLiveTypeTimer();
                     _log.Info("Live typing paused: voice command or self-correction detected; final pass will reconcile.");
                 }
@@ -204,7 +226,7 @@ namespace Murmur.App
             }
             else if (_liveActiveMode == LivePreviewMode.Both)
             {
-                if (_liveTypingEligible && !_liveTypingFocusLost && !_liveTypingPausedForCommand)
+                if (IsLiveTypingActive())
                 {
                     string untypedTentative = BuildUntypedPreview(update.TentativeText);
                     _overlay.SetLivePreview(OverlayLivePreviewKind.TypingLiveTentative, "", untypedTentative);
@@ -219,7 +241,7 @@ namespace Murmur.App
             }
             else if (_liveActiveMode == LivePreviewMode.TypeLive)
             {
-                if (_liveTypingEligible && !_liveTypingFocusLost && !_liveTypingPausedForCommand)
+                if (IsLiveTypingActive())
                 {
                     _overlay.SetLivePreview(OverlayLivePreviewKind.TypingLive, "", "");
                     _liveShownCaption = true;
@@ -230,7 +252,13 @@ namespace Murmur.App
         private string BuildUntypedPreview(string tentative)
         {
             StringBuilder sb = new StringBuilder();
-            if (!String.IsNullOrEmpty(_liveHeldPrefixWord)) sb.Append(_liveHeldPrefixWord);
+            for (int i = 0; i < _liveHeldPrefixWords.Count; i++)
+            {
+                string held = _liveHeldPrefixWords[i];
+                if (String.IsNullOrEmpty(held)) continue;
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(held);
+            }
             foreach (string queued in _liveTypeQueue)
             {
                 string trimmed = queued.Trim();
@@ -251,28 +279,32 @@ namespace Murmur.App
             string[] words = newlyCommitted.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
             if (words.Length == 0) return;
 
-            List<string> ready = new List<string>(words.Length + 1);
-            if (!String.IsNullOrEmpty(_liveHeldPrefixWord))
+            List<string> ready = new List<string>(_liveHeldPrefixWords.Count + words.Length);
+            if (_liveHeldPrefixWords.Count > 0)
             {
-                string combined = _liveHeldPrefixWord + " " + words[0];
-                if (_liveCommandGuard != null && _liveCommandGuard.ContainsCommandOrCorrection(combined))
-                {
-                    _liveTypingPausedForCommand = true;
-                    _liveHeldPrefixWord = null;
-                    _liveTypeQueue.Clear();
-                    StopLiveTypeTimer();
-                    return;
-                }
-                ready.Add(_liveHeldPrefixWord);
-                _liveHeldPrefixWord = null;
+                ready.AddRange(_liveHeldPrefixWords);
+                _liveHeldPrefixWords.Clear();
             }
             for (int i = 0; i < words.Length; i++) ready.Add(words[i]);
 
-            // Hold back the final word by one update if it starts a multi-word voice command (e.g. "scratch" before "that").
-            if (ready.Count > 0 && _liveCommandGuard != null && _liveCommandGuard.EndsWithCommandPrefix(ready[ready.Count - 1]))
+            if (_liveCommandGuard != null && _liveCommandGuard.ContainsCommandOrCorrection(String.Join(" ", ready.ToArray())))
             {
-                _liveHeldPrefixWord = ready[ready.Count - 1];
-                ready.RemoveAt(ready.Count - 1);
+                _liveTypingPausedForCommand = true;
+                _liveTypeQueue.Clear();
+                _liveModifierWaitWatch = null;
+                StopLiveTypeTimer();
+                _log.Info("Live typing paused: voice command or self-correction completed across held prefix.");
+                return;
+            }
+
+            // Hold back trailing tokens matching ANY proper prefix of a multi-word trigger
+            // (e.g. "scratch" before "that", or "my sign" before "my sign off").
+            int holdCount = _liveCommandGuard != null ? _liveCommandGuard.TrailingCommandPrefixWordCount(ready) : 0;
+            if (holdCount > 0 && holdCount <= ready.Count)
+            {
+                int start = ready.Count - holdCount;
+                for (int i = start; i < ready.Count; i++) _liveHeldPrefixWords.Add(ready[i]);
+                ready.RemoveRange(start, holdCount);
             }
 
             for (int i = 0; i < ready.Count; i++)
@@ -297,8 +329,7 @@ namespace Murmur.App
         private void OnLiveTypeTick(object sender, EventArgs e)
         {
             if (_disposed || _takeId == 0 || !_takeLocal || _stopping || _livePreviewTakeId != _takeId
-                || !_liveTypingEligible || _liveTypingFocusLost || _liveTypingPausedForCommand
-                || _liveTypeQueue.Count == 0)
+                || !IsLiveTypingActive() || _liveTypeQueue.Count == 0)
             {
                 StopLiveTypeTimer();
                 return;
@@ -306,24 +337,60 @@ namespace Murmur.App
 
             string word = _liveTypeQueue.Peek();
             string chunk = (_liveTypedBuilder.Length > 0 && !AttachesLeftForTyping(word[0])) ? (" " + word) : word;
-            bool focusLost;
+            bool partialInsert;
             string error;
-            if (!UnicodeTextInjector.TrySendGuarded(_liveTarget, 0, chunk, out focusLost, out error))
+            LiveSendResult result = UnicodeTextInjector.TrySendGuarded(_liveTarget, 0, chunk, true, out partialInsert, out error);
+            if (result == LiveSendResult.Sent)
             {
-                if (focusLost)
-                {
-                    _liveTypingFocusLost = true;
-                    _liveTypeQueue.Clear();
-                    _liveHeldPrefixWord = null;
-                    StopLiveTypeTimer();
-                    _log.Info("Live typing stopped: " + error);
-                }
-                // If only a modifier key was temporarily held, keep the word queued and retry on the next tick.
+                _liveModifierWaitWatch = null;
+                _liveTypeQueue.Dequeue();
+                _liveTypedBuilder.Append(chunk);
+                if (_liveTypeQueue.Count == 0) StopLiveTypeTimer();
                 return;
             }
-            _liveTypeQueue.Dequeue();
-            _liveTypedBuilder.Append(chunk);
-            if (_liveTypeQueue.Count == 0) StopLiveTypeTimer();
+            if (result == LiveSendResult.ModifierHeld)
+            {
+                // Bounded retry while a modifier key is temporarily held.
+                if (_liveModifierWaitWatch == null) _liveModifierWaitWatch = Stopwatch.StartNew();
+                if (_liveModifierWaitWatch.ElapsedMilliseconds >= LiveModifierWaitLimitMs)
+                {
+                    _liveTypingPausedForCommand = true;
+                    _liveTypeQueue.Clear();
+                    _liveHeldPrefixWords.Clear();
+                    _liveModifierWaitWatch = null;
+                    StopLiveTypeTimer();
+                    _log.Info("Live typing paused: modifier key held.");
+                }
+                return;
+            }
+
+            _liveTypeQueue.Clear();
+            _liveHeldPrefixWords.Clear();
+            _liveModifierWaitWatch = null;
+            StopLiveTypeTimer();
+            if (result == LiveSendResult.PasswordField)
+            {
+                _liveTypingPasswordDetected = true;
+                _liveTypingFocusLost = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else if (result == LiveSendResult.FocusLost)
+            {
+                _liveTypingFocusLost = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else if (result == LiveSendResult.UiaTimeout)
+            {
+                _liveTypingUiaTimedOut = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else
+            {
+                // SendInput failed or partially inserted: never retry and duplicate.
+                if (partialInsert || _liveTypedBuilder.Length > 0) _liveTypingDiverged = true;
+                else _liveTypingEligible = false;
+                _log.Info("Live typing stopped after input failure: " + error);
+            }
         }
 
         private static bool AttachesLeftForTyping(char c)
@@ -338,7 +405,8 @@ namespace Murmur.App
         {
             StopLocalLivePreviewTimers();
             _liveTypeQueue.Clear();
-            _liveHeldPrefixWord = null;
+            _liveHeldPrefixWords.Clear();
+            _liveModifierWaitWatch = null;
             if (_local != null) _local.CancelPreview();
             _liveInFlight = false;
             if (_liveShownCaption && _liveCommitter != null
@@ -351,6 +419,7 @@ namespace Murmur.App
         private void CancelLocalLivePreview()
         {
             StopLocalLivePreviewTimers();
+            CancelPendingLivePatch();
             if (_local != null) _local.CancelPreview();
             ClearLiveTakeState();
         }
@@ -362,33 +431,42 @@ namespace Murmur.App
         }
 
         // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
-        // remainder, or clipboard fallback). Returns false when nothing was typed live so Deliver() runs normally.
+        // remainder, empty-take erase/notice, or clipboard fallback). Returns false when nothing was
+        // typed live so Deliver() runs normally.
         private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool rescued, bool pressEnter, bool hasLineBreakCommand)
         {
-            if (id != _livePreviewTakeId || _liveTypedBuilder.Length == 0)
+            if (id != _livePreviewTakeId || (_liveTypedBuilder.Length == 0 && !_liveTypingDiverged))
                 return false;
 
             string typedText = _liveTypedBuilder.ToString();
+            string final = finalText ?? "";
             bool focusLost = _liveTypingFocusLost;
             bool targetValid = false;
-            bool targetPassword = false;
-            if (!focusLost && _liveTarget != null)
+            bool targetPassword = _liveTypingPasswordDetected;
+            bool inputDiverged = _liveTypingDiverged;
+            if (!targetPassword && !focusLost && _liveTarget != null)
             {
-                bool liveLost;
                 string reason;
-                targetValid = UnicodeTextInjector.CheckTargetLive(_liveTarget, false, out liveLost, out targetPassword, out reason);
-                if (liveLost) focusLost = true;
+                LiveSendResult liveCheck = UnicodeTextInjector.CheckTargetLive(_liveTarget, false, false, out reason);
+                if (liveCheck == LiveSendResult.Sent) targetValid = true;
+                else if (liveCheck == LiveSendResult.PasswordField) targetPassword = true;
+                else if (liveCheck == LiveSendResult.FocusLost) focusLost = true;
+                else if (liveCheck == LiveSendResult.UiaTimeout)
+                {
+                    _log.Info("Live typing reconciliation UIA check timed out: " + reason);
+                    targetValid = false;
+                }
             }
 
-            ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, finalText, focusLost, targetValid, targetPassword);
+            ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged);
             if (plan.Action == ReconcileAction.DeliverNormally)
                 return false;
 
             string note = rescued ? " · transcribed locally" : "";
             LiveTypingTarget target = _liveTarget;
             EndTakeUi(false);
-            if (rescued) NoteRescue();
-            if (!_settings.KeepHistory) _lastTranscript = finalText;
+            if (rescued && final.Length > 0) NoteRescue();
+            if (!_settings.KeepHistory && final.Length > 0) _lastTranscript = final;
 
             try
             {
@@ -398,37 +476,22 @@ namespace Murmur.App
                     _lastResultNotice = "Not pasted into a password field - copy it from Recent";
                     _overlay.ShowResult(false, "Not pasted into a password field");
                 }
+                else if (plan.Action == ReconcileAction.EmptyLeftInPlace)
+                {
+                    _log.Info("Live typing final text is empty; typed text left in place.");
+                    _lastResultNotice = plan.OverlayMessage;
+                    _overlay.ShowResult(false, plan.OverlayMessage);
+                }
                 else if (plan.Action == ReconcileAction.ExactMatch)
                 {
-                    _log.Info("Live typing exact match (" + finalText.Length + " chars).");
+                    _log.Info("Live typing exact match (" + final.Length + " chars).");
                     if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     _lastResultNotice = null;
                     _overlay.ShowResult(true, plan.OverlayMessage + note);
                 }
                 else if (plan.Action == ReconcileAction.TailPatch)
                 {
-                    bool patchFocusLost;
-                    string patchError;
-                    if (UnicodeTextInjector.TrySendGuarded(target, plan.Backspaces, plan.TypeText, out patchFocusLost, out patchError))
-                    {
-                        _log.Info("Live typing tail reconciled (" + plan.Backspaces + " bs, +" + plan.TypeText.Length + " chars).");
-                        if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
-                        _lastResultNotice = null;
-                        _overlay.ShowResult(true, plan.OverlayMessage + note);
-                    }
-                    else if (patchFocusLost && plan.Backspaces == 0)
-                    {
-                        _log.Info("Live typing focus changed during final append; handing remainder to Deliver.");
-                        _resultNote = note.Length > 0 ? note : null;
-                        _voiceEnter = pressEnter;
-                        try { Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand); }
-                        finally { _voiceEnter = false; }
-                    }
-                    else
-                    {
-                        _log.Info("Live typing tail patch fell back to clipboard: " + patchError);
-                        CopyFallbackWithoutRestore(finalText, patchFocusLost ? "Focus changed - final text copied" : "Final text copied - Ctrl+Z to replace");
-                    }
+                    BeginLiveTailPatch(id, target, plan, final, origin, note, pressEnter, hasLineBreakCommand);
                 }
                 else if (plan.Action == ReconcileAction.FocusLostDeliverRemainder)
                 {
@@ -452,12 +515,12 @@ namespace Murmur.App
                 {
                     // DivergedClipboardOnly
                     _log.Info("Live typing reconciliation clipboard fallback (" + plan.Action + ").");
-                    CopyFallbackWithoutRestore(plan.ClipboardText, plan.OverlayMessage + note);
+                    CopyFallbackAware(plan.ClipboardText, plan.OverlayMessage + note);
                 }
             }
             finally
             {
-                if (_settings.KeepHistory) EnsureHistory().Add(finalText);
+                if (_settings.KeepHistory && final.Length > 0) EnsureHistory().Add(final);
                 _takeAudio.Discard();
                 _rescueExpiresUtc = null;
             }
@@ -466,11 +529,109 @@ namespace Murmur.App
             return true;
         }
 
-        private void CopyFallbackWithoutRestore(string text, string overlayMessage)
+        private void BeginLiveTailPatch(int id, LiveTypingTarget target, ReconcilePlan plan, string finalText,
+            TakeTarget origin, string note, bool pressEnter, bool hasLineBreakCommand)
         {
+            CancelPendingLivePatch();
+            System.Windows.Forms.Timer patchTimer = new System.Windows.Forms.Timer();
+            _livePatchTimer = patchTimer;
+            patchTimer.Interval = 25;
+            Stopwatch elapsed = Stopwatch.StartNew();
+            TailPatchDelivery delivery = new TailPatchDelivery();
+
+            EventHandler attempt = delegate
+            {
+                if (_disposed || _livePatchTimer != patchTimer) return;
+                if (_takeId != 0) { CancelPendingLivePatch(); return; }
+                LiveSendResult sendResult;
+                string patchError;
+                bool partialInsert = false;
+                TailPatchProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
+                    delegate(out string message)
+                    {
+                        return UnicodeTextInjector.TrySendGuarded(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message);
+                    },
+                    out sendResult, out patchError);
+                if (progress == TailPatchProgress.WaitingForKeys) return;
+                CancelPendingLivePatch();
+                if (progress == TailPatchProgress.Sent)
+                {
+                    _log.Info("Live typing tail reconciled (" + plan.Backspaces + " bs, +" + plan.TypeText.Length + " chars).");
+                    if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
+                    if (String.IsNullOrEmpty(finalText))
+                    {
+                        _lastResultNotice = "No text";
+                        _overlay.ShowResult(false, "No text");
+                    }
+                    else
+                    {
+                        _lastResultNotice = null;
+                        _overlay.ShowResult(true, plan.OverlayMessage + note);
+                    }
+                }
+                else
+                {
+                    HandleTailPatchFailure(id, plan, finalText, origin, note, pressEnter, hasLineBreakCommand, sendResult, patchError);
+                }
+            };
+            patchTimer.Tick += attempt;
+            attempt(null, EventArgs.Empty);
+            if (_livePatchTimer == patchTimer) patchTimer.Start();
+        }
+
+        private void HandleTailPatchFailure(int id, ReconcilePlan plan, string finalText, TakeTarget origin,
+            string note, bool pressEnter, bool hasLineBreakCommand, LiveSendResult sendResult, string patchError)
+        {
+            if (sendResult == LiveSendResult.PasswordField)
+            {
+                _log.Info("Live typing tail patch refused: password field.");
+                _lastResultNotice = "Not pasted into a password field - copy it from Recent";
+                _overlay.ShowResult(false, "Not pasted into a password field");
+                return;
+            }
+            if (String.IsNullOrEmpty(finalText))
+            {
+                _log.Info("Live typing erase fell back to notice (" + sendResult + "): " + patchError);
+                _lastResultNotice = LiveTypingReconciler.EmptyLeftInPlaceMessage;
+                _overlay.ShowResult(false, _lastResultNotice);
+                return;
+            }
+            if (plan.Backspaces == 0)
+            {
+                _log.Info("Live typing final append fell back to Deliver (" + sendResult + "): " + patchError);
+                _resultNote = note.Length > 0 ? note : null;
+                _voiceEnter = pressEnter;
+                try { Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand); }
+                finally { _voiceEnter = false; }
+                return;
+            }
+
+            _log.Info("Live typing tail patch failed (" + sendResult + "): " + patchError);
+            if (_settings.RestoreClipboardAfterPaste)
+            {
+                // Preserve the user's clipboard instead of clobbering it without a restore path.
+                string notice = _settings.KeepHistory
+                    ? (sendResult == LiveSendResult.FocusLost ? "Focus changed - copy final text from Recent" : "Couldn't finish typing - copy final text from Recent")
+                    : (sendResult == LiveSendResult.FocusLost ? "Focus changed - use Paste last to replace" : "Couldn't finish typing - use Paste last to replace");
+                _lastResultNotice = notice;
+                _overlay.ShowResult(false, notice);
+            }
+            else
+            {
+                CopyFallbackAware(finalText, sendResult == LiveSendResult.FocusLost
+                    ? "Focus changed - final text copied"
+                    : "Final text copied - Ctrl+Z to replace");
+            }
+        }
+
+        private void CopyFallbackAware(string text, string overlayMessage)
+        {
+            if (String.IsNullOrEmpty(text)) return;
             string error;
             Guid marker;
-            if (ClipboardWriter.TrySetText(text, _settings.PrivateClipboard, out marker, out error))
+            uint sequence;
+            if (_clipboardRestore.TryWrite(text, _settings.PrivateClipboard, _settings.RestoreClipboardAfterPaste,
+                null, _ui.Handle, _log, out marker, out sequence, out error))
             {
                 _lastResultNotice = overlayMessage;
                 _overlay.ShowResult(true, overlayMessage);
@@ -501,6 +662,13 @@ namespace Murmur.App
             if (_liveTypeTimer != null) _liveTypeTimer.Stop();
         }
 
+        private void CancelPendingLivePatch()
+        {
+            System.Windows.Forms.Timer timer = _livePatchTimer;
+            _livePatchTimer = null;
+            if (timer != null) { timer.Stop(); timer.Dispose(); }
+        }
+
         private void ClearLiveTakeState()
         {
             _liveScheduler = null;
@@ -509,19 +677,24 @@ namespace Murmur.App
             _liveTarget = null;
             _liveTypeQueue.Clear();
             _liveTypedBuilder.Length = 0;
-            _liveHeldPrefixWord = null;
+            _liveHeldPrefixWords.Clear();
+            _liveModifierWaitWatch = null;
             _livePreviewTakeId = 0;
             _liveActiveMode = LivePreviewMode.Off;
             _liveInFlight = false;
             _liveTypingEligible = false;
             _liveTypingFocusLost = false;
             _liveTypingPausedForCommand = false;
+            _liveTypingDiverged = false;
+            _liveTypingPasswordDetected = false;
+            _liveTypingUiaTimedOut = false;
             _liveShownCaption = false;
         }
 
         private void DisposeLocalLivePreview()
         {
             StopLocalLivePreviewTimers();
+            CancelPendingLivePatch();
             if (_livePreviewTimer != null) { _livePreviewTimer.Dispose(); _livePreviewTimer = null; }
             if (_liveTypeTimer != null) { _liveTypeTimer.Dispose(); _liveTypeTimer = null; }
             ClearLiveTakeState();

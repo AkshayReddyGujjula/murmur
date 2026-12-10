@@ -51,7 +51,9 @@ namespace Murmur.Tests.App
                 TestLiveTypingGuardsAndFocusStop();
                 TestLiveTypingReconciliation();
                 TestLiveTypingCommandGuardAndUnicode();
-                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation and command guard.");
+                TestTailPatchDelivery();
+                TestUiaPasswordCheck();
+                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, tail-patch retry and UIA password checks.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
                     TestLiveClipboard(baseDir);
@@ -78,7 +80,13 @@ namespace Murmur.Tests.App
             Check(AutoPaste.ChordFor("wezterm-gui.exe", "org.wezfurlong.wezterm") == PasteChord.CtrlShiftV, "wezterm uses ctrl+shift+v");
             Check(AutoPaste.ChordFor("cmd.exe", "ConsoleWindowClass") == PasteChord.CtrlV, "classic console keeps its default ctrl+v");
             Check(AutoPaste.ChordFor("mintty.exe", "mintty") == PasteChord.ShiftInsert, "mintty uses its default shift+insert");
-            Check(AutoPaste.ChordFor("Code.exe", "Chrome_WidgetWin_1") == PasteChord.CtrlV, "vs code is not treated as a terminal");
+            Check(AutoPaste.ChordFor("putty.exe", "PuTTY") == PasteChord.ShiftInsert && AutoPaste.IsTerminal("putty.exe", "PuTTY"), "putty uses shift+insert");
+            Check(AutoPaste.ChordFor(null, "PuTTY") == PasteChord.ShiftInsert, "putty class alone is enough");
+            Check(AutoPaste.ChordFor("kitty.exe", "KiTTY") == PasteChord.ShiftInsert && AutoPaste.IsTerminal("kitty.exe", "KiTTY"), "kitty uses shift+insert");
+            Check(AutoPaste.ChordFor("ConEmu64.exe", "VirtualConsoleClass") == PasteChord.ShiftInsert && AutoPaste.IsTerminal("ConEmu64.exe", "VirtualConsoleClass"), "conemu uses shift+insert");
+            Check(AutoPaste.ChordFor(null, "VirtualConsoleClass") == PasteChord.ShiftInsert, "conemu class alone is enough");
+            Check(AutoPaste.ChordFor("Tabby.exe", "Chrome_WidgetWin_1") == PasteChord.CtrlShiftV && AutoPaste.IsTerminal("Tabby.exe", "Chrome_WidgetWin_1"), "tabby uses ctrl+shift+v");
+            Check(AutoPaste.ChordFor("Code.exe", "Chrome_WidgetWin_1") == PasteChord.CtrlV && !AutoPaste.IsTerminal("Code.exe", "Chrome_WidgetWin_1"), "vs code is not treated as a terminal");
             Check(AutoPaste.ChordFor(null, null) == PasteChord.CtrlV, "unknown target uses ctrl+v");
             Check(AutoPaste.IsTerminal("cmd.exe", "ConsoleWindowClass"), "classic console is a terminal");
             Check(AutoPaste.IsTerminal("mintty.exe", null), "mintty is a terminal");
@@ -338,6 +346,14 @@ namespace Murmur.Tests.App
             Check(!ClipboardWriter.TrySetText("", true, out error) && error != null, "empty text never touches the clipboard");
             Guid none;
             Check(!ClipboardWriter.TrySetText("", true, out none, out error) && none == Guid.Empty, "failed write has no marker");
+
+            // Delayed-render heavy OLE container formats are excluded from ClipboardSnapshot.
+            HashSet<uint> skippedOle = ClipboardSnapshot.BuildSkippedFormatSet();
+            Check(skippedOle.Contains(ClipboardSnapshot.RegisterClipboardFormat("Embed Source")), "Embed Source skipped");
+            Check(skippedOle.Contains(ClipboardSnapshot.RegisterClipboardFormat("Embedded Object")), "Embedded Object skipped");
+            Check(skippedOle.Contains(ClipboardSnapshot.RegisterClipboardFormat("Object Descriptor")), "Object Descriptor skipped");
+            Check(skippedOle.Contains(ClipboardSnapshot.RegisterClipboardFormat("Ole Private Data")), "Ole Private Data skipped");
+            Check(!skippedOle.Contains(ClipboardSnapshot.UnicodeText) && ClipboardSnapshot.CanClone(ClipboardSnapshot.UnicodeText), "UnicodeText still cloned");
         }
 
         private static void TestSettings(string baseDir)
@@ -696,18 +712,36 @@ namespace Murmur.Tests.App
 
             // Target unchanged: a normal paste, no window switching.
             IntPtr window;
-            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Editor, out window) == TargetChoice.Paste && window == Editor, "unchanged target pastes normally");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Editor, EditorBox, out window) == TargetChoice.Paste && window == Editor, "unchanged target pastes normally");
             string error;
             bool pasted = AutoPaste.TrySendToTarget(new AutoPasteTarget(window, 7), api.Foreground, delegate { return 7u; }, delegate { return false; },
                 delegate(out string e) { e = null; api.Log.Add("paste"); return true; }, out error);
             Check(pasted && api.Activations == 0, "unchanged target paste never activates a window");
 
+            // Same window, DIFFERENT focused control (e.g. Tab/click to another field): treated as a switch.
+            IntPtr otherBox = new IntPtr(0x109);
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Editor, otherBox, out window) == TargetChoice.Restore && window == Editor, "same window different control restores under OriginalWindow");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Editor, IntPtr.Zero, out window) == TargetChoice.Restore && window == Editor, "same window unknown current focus restores when origin focus known");
+            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Editor, otherBox, out window) == TargetChoice.CopyOnly, "same window different control copies under CopyOnly");
+            Check(TargetRestore.Choose(PasteDestination.CurrentWindow, origin, Editor, otherBox, out window) == TargetChoice.Paste && window == Editor, "same window different control pastes into current under CurrentWindow");
+            TakeTarget unknownFocusOrigin = new TakeTarget { Window = Editor, ProcessId = 10, ProcessStart = 1000, Focus = IntPtr.Zero };
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, unknownFocusOrigin, Editor, otherBox, out window) == TargetChoice.Paste && window == Editor, "same window with unknown start focus pastes normally");
+            // Same-window focus restore through TrySwitchBack restores origin.Focus, or fails cleanly to copy-only.
+            api.Windows[Editor].Focus = otherBox;
+            bool sameWinPwd;
+            Check(TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out sameWinPwd, out error) && api.FocusOf(Editor) == EditorBox, "same-window switch-back restores original control");
+            api.Windows[Editor].Focus = otherBox;
+            api.FocusFails = true;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out sameWinPwd, out error), "same-window focus restore failure falls back to copy-only");
+            api.FocusFails = false;
+            api.Windows[Editor].Focus = EditorBox;
+
             // Choices for the other settings, and Paste last.
-            Check(TargetRestore.Choose(PasteDestination.CurrentWindow, origin, Browser, out window) == TargetChoice.Paste && window == Browser, "paste where I am now");
-            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Browser, out window) == TargetChoice.CopyOnly, "just copy when switched");
-            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Editor, out window) == TargetChoice.Paste && window == Editor, "just copy still pastes when not switched");
-            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, null, Browser, out window) == TargetChoice.Paste && window == Browser, "paste last always targets the current window");
-            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, TargetRestore.Capture(api, IntPtr.Zero), Browser, out window) == TargetChoice.CopyOnly && window == IntPtr.Zero, "unknown start window copies only");
+            Check(TargetRestore.Choose(PasteDestination.CurrentWindow, origin, Browser, BrowserBox, out window) == TargetChoice.Paste && window == Browser, "paste where I am now");
+            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Browser, BrowserBox, out window) == TargetChoice.CopyOnly, "just copy when switched");
+            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Editor, EditorBox, out window) == TargetChoice.Paste && window == Editor, "just copy still pastes when not switched");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, null, Browser, BrowserBox, out window) == TargetChoice.Paste && window == Browser, "paste last always targets the current window");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, TargetRestore.Capture(api, IntPtr.Zero), Browser, BrowserBox, out window) == TargetChoice.CopyOnly && window == IntPtr.Zero, "unknown start window copies only");
 
             // Target changed: restore, paste, then return.
             api = Desktop();
@@ -798,6 +832,10 @@ namespace Murmur.Tests.App
             File.WriteAllText(path, "AutoPaste=True\nPasteInto=CurrentWindow\n", new UTF8Encoding(false));
             loaded = AppSettings.Load(path);
             Check(loaded.PasteInto == PasteDestination.OriginalWindow && loaded.ReturnToPreviousWindow && !loaded.RestoreMinimizedTarget, "older file moves once to paste where I started");
+            // Pre-0.2 migration preserves an explicit ReturnToPreviousWindow=False instead of forcing it to true.
+            File.WriteAllText(path, "AutoPaste=True\nPasteInto=CurrentWindow\nReturnToPreviousWindow=False\n", new UTF8Encoding(false));
+            loaded = AppSettings.Load(path);
+            Check(loaded.PasteInto == PasteDestination.OriginalWindow && !loaded.ReturnToPreviousWindow, "migration preserves explicit ReturnToPreviousWindow=False");
             // After a 0.2 save the user's explicit "paste where I am now" is kept.
             AppSettings chosen = new AppSettings();
             chosen.PasteInto = PasteDestination.CurrentWindow;
@@ -953,6 +991,23 @@ namespace Murmur.Tests.App
             Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusB, false, false, out focusLost, out reason) && focusLost, "focused control change stops live typing");
             Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusA, true, false, out focusLost, out reason) && focusLost, "password field mid-take stops live typing");
             Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusA, false, true, out focusLost, out reason) && !focusLost, "held modifier defers without permanent focus loss");
+
+            // CheckContinueResult distinguishes FocusLost, PasswordField, UiaTimeout, ModifierHeld and Sent.
+            Check(LiveTypingGuard.CheckContinueResult(winA, focusA, winA, focusA, PasswordCheckResult.NotPassword, false, out reason) == LiveSendResult.Sent, "continue ok returns Sent");
+            Check(LiveTypingGuard.CheckContinueResult(winA, focusA, winA, focusB, PasswordCheckResult.NotPassword, false, out reason) == LiveSendResult.FocusLost, "focus change returns FocusLost");
+            Check(LiveTypingGuard.CheckContinueResult(winA, focusA, winA, focusA, PasswordCheckResult.IsPassword, false, out reason) == LiveSendResult.PasswordField, "password returns PasswordField");
+            Check(LiveTypingGuard.CheckContinueResult(winA, focusA, winA, focusA, PasswordCheckResult.Unknown, false, out reason) == LiveSendResult.UiaTimeout, "uia timeout returns UiaTimeout");
+            Check(LiveTypingGuard.CheckContinueResult(winA, focusA, winA, focusA, PasswordCheckResult.NotPassword, true, out reason) == LiveSendResult.ModifierHeld, "modifier returns ModifierHeld");
+
+            // UIA timeout at take start skips live typing, while AutoPaste.Decide still allows normal paste with existing guards.
+            PasteTargetInfo uiaUnknownInfo = new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "chrome.exe", ClassName = "Chrome_WidgetWin_1",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = false, PasswordCheckUnknown = true
+            };
+            PasteDecision uiaUnknownDecision = AutoPaste.Decide(uiaUnknownInfo);
+            Check(uiaUnknownDecision.Route == PasteRoute.Inject, "normal paste still allowed when UIA times out");
+            Check(!LiveTypingGuard.CheckStart(winA, focusA, uiaUnknownInfo, uiaUnknownDecision, out reason), "live typing skipped when UIA times out at start");
         }
 
         private static void TestLiveTypingReconciliation()
@@ -1000,6 +1055,46 @@ namespace Murmur.Tests.App
             // Target became password field -> RefusePassword.
             ReconcilePlan pwd = LiveTypingReconciler.Plan("hello", "hello world", false, false, true);
             Check(pwd.Action == ReconcileAction.RefusePassword, "password field refused on reconciliation");
+
+            // Surrogate pairs and combining marks: never split a surrogate pair in CommonPrefixLength,
+            // and never backspace over surrogates, combining marks or ZWJ clusters.
+            string grin = "\uD83D\uDE00";
+            string beam = "\uD83D\uDE01";
+            Check(LiveTypingReconciler.CommonPrefixLength("hi " + grin, "hi " + beam) == 3, "CommonPrefixLength never splits a surrogate pair");
+            ReconcilePlan emojiDiff = LiveTypingReconciler.Plan("hi " + grin, "hi " + beam, false, true, false);
+            Check(emojiDiff.Action == ReconcileAction.DivergedClipboardOnly && emojiDiff.ClipboardText == "hi " + beam, "emoji suffix never backspaced");
+            ReconcilePlan combiningDiff = LiveTypingReconciler.Plan("cafe\u0301", "cafe", false, true, false);
+            Check(combiningDiff.Action == ReconcileAction.DivergedClipboardOnly && combiningDiff.ClipboardText == "cafe", "combining mark suffix never backspaced");
+            ReconcilePlan zwjDiff = LiveTypingReconciler.Plan("a\u200Db", "a", false, true, false);
+            Check(zwjDiff.Action == ReconcileAction.DivergedClipboardOnly && zwjDiff.ClipboardText == "a", "ZWJ suffix never backspaced");
+            ReconcilePlan safeAfterEmoji = LiveTypingReconciler.Plan("hi " + grin + " ab", "hi " + grin + " cd", false, true, false);
+            Check(safeAfterEmoji.Action == ReconcileAction.TailPatch && safeAfterEmoji.Backspaces == 2 && safeAfterEmoji.TypeText == "cd", "emoji in unchanged prefix still allows safe ASCII tail patch");
+
+            // TailPatch remainder length cap when backspaces > 0 (<= MaxDirectAppendChars).
+            string rem64 = new string('x', LiveTypingReconciler.MaxDirectAppendChars);
+            string rem65 = new string('x', LiveTypingReconciler.MaxDirectAppendChars + 1);
+            ReconcilePlan capOk = LiveTypingReconciler.Plan("hello abc", "hello " + rem64, false, true, false);
+            Check(capOk.Action == ReconcileAction.TailPatch && capOk.Backspaces == 3 && capOk.TypeText == rem64, "backspaces>0 with 64-char remainder allowed");
+            ReconcilePlan capOver = LiveTypingReconciler.Plan("hello abc", "hello " + rem65, false, true, false);
+            Check(capOver.Action == ReconcileAction.DivergedClipboardOnly && capOver.ClipboardText == "hello " + rem65, "backspaces>0 with >64-char remainder falls back safely");
+
+            // Empty finalText after live typing (e.g. "scratch that" or filler cleanup).
+            ReconcilePlan emptyShort = LiveTypingReconciler.Plan("hello world", "", false, true, false);
+            Check(emptyShort.Action == ReconcileAction.TailPatch && emptyShort.Backspaces == 11 && emptyShort.TypeText == "" && emptyShort.ClipboardText == "", "short safe empty final erases with backspaces");
+            ReconcilePlan emptyLong = LiveTypingReconciler.Plan(new string('a', 25), "", false, true, false);
+            Check(emptyLong.Action == ReconcileAction.EmptyLeftInPlace && emptyLong.ClipboardText == "" && emptyLong.OverlayMessage == LiveTypingReconciler.EmptyLeftInPlaceMessage, "long empty final leaves text in place without copying empty");
+            ReconcilePlan emptyEmoji = LiveTypingReconciler.Plan("hi " + grin, "", false, true, false);
+            Check(emptyEmoji.Action == ReconcileAction.EmptyLeftInPlace && emptyEmoji.ClipboardText == "", "empty final with surrogate never backspaces or copies empty");
+            ReconcilePlan emptyFocusLost = LiveTypingReconciler.Plan("hello", "", true, false, false);
+            Check(emptyFocusLost.Action == ReconcileAction.EmptyLeftInPlace && emptyFocusLost.ClipboardText == "", "empty final after focus loss never produces empty ClipboardText");
+
+            // Input-diverged (partial SendInput failure mid-take) always falls back safely, never TailPatch/PasteRemainder.
+            ReconcilePlan diverged = LiveTypingReconciler.Plan("hello", "hello world", false, true, false, true);
+            Check(diverged.Action == ReconcileAction.DivergedClipboardOnly && diverged.ClipboardText == "hello world", "inputDiverged forces clipboard fallback");
+            ReconcilePlan divergedFirstWord = LiveTypingReconciler.Plan("", "hello", false, true, false, true);
+            Check(divergedFirstWord.Action == ReconcileAction.DivergedClipboardOnly && divergedFirstWord.ClipboardText == "hello", "inputDiverged on first word still falls back safely");
+            ReconcilePlan divergedEmpty = LiveTypingReconciler.Plan("hello", "", false, true, false, true);
+            Check(divergedEmpty.Action == ReconcileAction.EmptyLeftInPlace && divergedEmpty.ClipboardText == "", "inputDiverged with empty final never copies empty");
         }
 
         private static void TestLiveTypingCommandGuardAndUnicode()
@@ -1015,6 +1110,11 @@ namespace Murmur.Tests.App
             Check(guard.ContainsCommandOrCorrection("thanks my sign off"), "anywhere snippet pauses live typing");
             Check(guard.EndsWithCommandPrefix("please scratch"), "multi-word command prefix held back");
             Check(guard.EndsWithCommandPrefix("insert a new"), "new-line prefix held back");
+            Check(guard.EndsWithCommandPrefix("thanks my"), "3-word snippet 1-word prefix held back");
+            Check(guard.EndsWithCommandPrefix("thanks my sign") && guard.TrailingCommandPrefixWordCount("thanks my sign") == 2, "3-word snippet 2-word prefix held back");
+            Check(guard.TrailingCommandPrefixWordCount(new[] { "thanks", "my", "sign" }) == 2, "raw-word multi-token prefix count is 2");
+            Check(guard.TrailingCommandPrefixWordCount("thanks my sign off") == 0 && guard.ContainsCommandOrCorrection("thanks my sign off"), "completed 3-word trigger is a full match, not a proper prefix");
+            Check(!guard.EndsWithCommandPrefix("thanks my sign board"), "non-matching continuation releases held prefix");
             Check(!guard.EndsWithCommandPrefix("hello world"), "normal ending not held back");
 
             // Verbatim disables command/correction pauses.
@@ -1022,14 +1122,129 @@ namespace Murmur.Tests.App
             LiveTypingCommandGuard verbatimGuard = new LiveTypingCommandGuard(rules);
             Check(!verbatimGuard.ContainsCommandOrCorrection("scratch that new line"), "verbatim disables command pause");
 
-            // Unicode injection: strips Enter/Tab/control chars and tags every event with MRMR.
+            // Unicode injection: strips Enter/Tab/control chars and unpaired surrogates, keeps valid pairs atomic, tags MRMR.
             Check(UnicodeTextInjector.SanitizeForTyping("hi\r\nthere\t!\x01") == "hithere!", "Enter/Tab/control stripped");
+            Check(UnicodeTextInjector.SanitizeForTyping("ok \uD83D\uDE00!") == "ok \uD83D\uDE00!", "valid surrogate pair preserved");
+            Check(UnicodeTextInjector.SanitizeForTyping("a\uD83Db\uDE00c") == "abc", "unpaired high and low surrogates stripped");
+            UnicodeKeyEvent[] emojiEvents = UnicodeTextInjector.BuildEvents(0, "a\uD83D\uDE00b");
+            Check(emojiEvents.Length == 8, "a (2) + surrogate pair (4) + b (2) = 8 events");
+            Check(emojiEvents[2].Unicode && emojiEvents[2].ScanCode == 0xD83D && !emojiEvents[2].KeyUp, "high surrogate down");
+            Check(emojiEvents[3].Unicode && emojiEvents[3].ScanCode == 0xD83D && emojiEvents[3].KeyUp, "high surrogate up");
+            Check(emojiEvents[4].Unicode && emojiEvents[4].ScanCode == 0xDE00 && !emojiEvents[4].KeyUp, "low surrogate down");
+            Check(emojiEvents[5].Unicode && emojiEvents[5].ScanCode == 0xDE00 && emojiEvents[5].KeyUp, "low surrogate up");
+            Check(UnicodeTextInjector.BuildEvents(0, "\uD83D").Length == 0, "lone surrogate emits zero events");
             UnicodeKeyEvent[] events = UnicodeTextInjector.BuildEvents(2, "ab\r\n\t");
             Check(events.Length == 8, "2 backspaces (4) + 2 unicode chars (4) = 8 events");
             Check(!events[0].Unicode && events[0].VirtualKey == 0x08 && !events[0].KeyUp && events[0].ExtraInfo == AutoPaste.InjectedTag, "backspace down tagged MRMR");
             Check(!events[1].Unicode && events[1].VirtualKey == 0x08 && events[1].KeyUp && events[1].ExtraInfo == AutoPaste.InjectedTag, "backspace up tagged MRMR");
             Check(events[4].Unicode && events[4].ScanCode == 'a' && !events[4].KeyUp && events[4].ExtraInfo == AutoPaste.InjectedTag, "unicode down tagged MRMR");
             Check(events[5].Unicode && events[5].ScanCode == 'a' && events[5].KeyUp && events[5].ExtraInfo == AutoPaste.InjectedTag, "unicode up tagged MRMR");
+        }
+
+        private static void TestTailPatchDelivery()
+        {
+            bool held = true;
+            int calls = 0;
+            TailPatchSender send = delegate(out string msg)
+            {
+                calls++;
+                msg = held ? "Modifier key held." : null;
+                return held ? LiveSendResult.ModifierHeld : LiveSendResult.Sent;
+            };
+            LiveSendResult res;
+            string error;
+
+            // Retries while modifier is held, then succeeds once released.
+            TailPatchDelivery d = new TailPatchDelivery();
+            Check(d.Attempt(0, send, out res, out error) == TailPatchProgress.WaitingForKeys && res == LiveSendResult.ModifierHeld, "tail patch waits for held modifier");
+            Check(d.Attempt(25, send, out res, out error) == TailPatchProgress.WaitingForKeys, "tail patch still waits at 25 ms");
+            held = false;
+            Check(d.Attempt(50, send, out res, out error) == TailPatchProgress.Sent && res == LiveSendResult.Sent && calls == 3, "tail patch sends once modifier released");
+            Check(d.Attempt(75, send, out res, out error) == TailPatchProgress.Failed && calls == 3, "tail patch never sends twice");
+
+            // Stall-tolerant wait: a 1500 ms UI stall counts as one capped 100 ms step.
+            d = new TailPatchDelivery();
+            held = true;
+            Check(d.Attempt(0, send, out res, out error) == TailPatchProgress.WaitingForKeys, "initial wait");
+            held = false;
+            Check(d.Attempt(1500, send, out res, out error) == TailPatchProgress.Sent, "tail patch survives UI stall");
+
+            // Steady 25 ms ticks bound the wait to ~1 s.
+            d = new TailPatchDelivery();
+            held = true;
+            TailPatchProgress last = TailPatchProgress.WaitingForKeys;
+            long t = 0;
+            for (; t <= 2000 && last == TailPatchProgress.WaitingForKeys; t += 25)
+                last = d.Attempt(t, send, out res, out error);
+            Check(last == TailPatchProgress.Failed && t <= TailPatchDelivery.DeadlineMilliseconds + 50, "tail patch times out after ~1 s");
+
+            // Non-modifier failures stop immediately without retrying.
+            foreach (LiveSendResult fatal in new[] { LiveSendResult.FocusLost, LiveSendResult.PasswordField, LiveSendResult.UiaTimeout, LiveSendResult.InputFailed })
+            {
+                d = new TailPatchDelivery();
+                LiveSendResult current = fatal;
+                int count = 0;
+                TailPatchSender fail = delegate(out string msg) { count++; msg = "fail"; return current; };
+                Check(d.Attempt(0, fail, out res, out error) == TailPatchProgress.Failed && res == fatal && count == 1, "fatal tail patch error stops at once: " + fatal);
+            }
+        }
+
+        private static void TestUiaPasswordCheck()
+        {
+            long fakeNow = 1000;
+            int probes = 0;
+            PasswordCheckResult next = PasswordCheckResult.NotPassword;
+            UiaPasswordCheck.ResetCacheForTests();
+            UiaPasswordCheck.ClockOverride = delegate { return fakeNow; };
+            UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { probes++; return next; };
+            try
+            {
+                IntPtr w1 = new IntPtr(0x3001), w2 = new IntPtr(0x3002), f1 = new IntPtr(0x4001), f2 = new IntPtr(0x4002);
+
+                // Fresh check populates cache; repeated burst check within 250 ms hits cache.
+                Check(UiaPasswordCheck.CheckForeground(w1, f1, false) == PasswordCheckResult.NotPassword && probes == 1, "first check runs probe");
+                fakeNow += 100;
+                Check(UiaPasswordCheck.CheckForeground(w1, f1, true) == PasswordCheckResult.NotPassword && probes == 1, "burst check within 250 ms uses cache");
+
+                // Focus or window change invalidates cache immediately.
+                Check(UiaPasswordCheck.CheckForeground(w1, f2, true) == PasswordCheckResult.NotPassword && probes == 2, "focus change misses cache");
+                Check(UiaPasswordCheck.CheckForeground(w2, f2, true) == PasswordCheckResult.NotPassword && probes == 3, "window change misses cache");
+
+                // Cache expires at 250 ms.
+                fakeNow += UiaPasswordCheck.LiveBurstCacheMilliseconds;
+                Check(UiaPasswordCheck.CheckForeground(w2, f2, true) == PasswordCheckResult.NotPassword && probes == 4, "cache expires after 250 ms");
+
+                // Fresh check (allowCache=false) always runs probe.
+                Check(UiaPasswordCheck.CheckForeground(w2, f2, false) == PasswordCheckResult.NotPassword && probes == 5, "allowCache=false bypasses cache");
+
+                // Password field is detected and never cached as NotPassword.
+                next = PasswordCheckResult.IsPassword;
+                Check(UiaPasswordCheck.CheckForeground(w2, f2, false) == PasswordCheckResult.IsPassword && probes == 6, "password detected via UIA");
+                Check(UiaPasswordCheck.CheckForeground(w2, f2, true) == PasswordCheckResult.IsPassword && probes == 7, "password is not cached as safe");
+
+                // Hung provider times out cleanly within ~150 ms and returns Unknown without freezing caller.
+                ManualResetEvent releaseHung = new ManualResetEvent(false);
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f)
+                {
+                    releaseHung.WaitOne(2000);
+                    return PasswordCheckResult.NotPassword;
+                };
+                Stopwatch sw = Stopwatch.StartNew();
+                PasswordCheckResult hungResult = UiaPasswordCheck.CheckForeground(w1, f1, false, 80);
+                sw.Stop();
+                releaseHung.Set();
+                Check(hungResult == PasswordCheckResult.Unknown, "hung UIA provider returns Unknown");
+                Check(sw.ElapsedMilliseconds >= 50 && sw.ElapsedMilliseconds < 1000, "hung UIA call bounded by timeout (" + sw.ElapsedMilliseconds + " ms)");
+                // Let the worker finish releasing before resetting override.
+                Thread.Sleep(30);
+                releaseHung.Dispose();
+            }
+            finally
+            {
+                UiaPasswordCheck.ProbeOverride = null;
+                UiaPasswordCheck.ClockOverride = null;
+                UiaPasswordCheck.ResetCacheForTests();
+            }
         }
     }
 }

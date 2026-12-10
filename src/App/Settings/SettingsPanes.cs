@@ -482,7 +482,7 @@ namespace Murmur.App.Settings
         {
             Section("After a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoPaste = on; }); Enable(); });
-            Note("Pastes the transcript into the target app when possible. Password fields are never pasted into.");
+            Note("Pastes the transcript into the target app when possible. Detected password fields are never pasted into.");
             _into = Combo("If I switch windows while Murmur is finishing", PasteDestinations.Labels,
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = PasteDestinations.At(index); }); Enable(); });
             Row("If I switch windows", _into);
@@ -490,7 +490,7 @@ namespace Murmur.App.Settings
             _return = Check("Return me to the window I was in", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.ReturnToPreviousWindow = on; }); });
             _minimized = Check("Also switch back to a minimized window", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreMinimizedTarget = on; }); });
             _enter = Check("Press Enter after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.SendEnterAfterPaste = on; }); });
-            Note("Sends the message straight away in chat apps and terminals.");
+            Note("Sends the message straight away in chat apps. Never sent in terminals.");
             _restore = Check("Restore my clipboard after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreClipboardAfterPaste = on; }); });
             Note("Puts back what you copied before an automatic paste or Paste last.");
             Section("Privacy");
