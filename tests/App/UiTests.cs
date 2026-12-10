@@ -497,8 +497,8 @@ namespace Murmur.Tests.App
                 Check(ops.DibPixels != null && ops.DibPixels.Length == 132 * 36 * 4,
                     "hidden render writes the packed frame to the DIB");
                 int centre = ((36 - 1 - 18) * 132 + 66) * 4;
-                Check(ops.DibPixels[centre] == 0 && ops.DibPixels[centre + 1] == 0
-                    && ops.DibPixels[centre + 2] == 0 && ops.DibPixels[centre + 3] == 255,
+                Check(ops.DibPixels[centre] == 13 && ops.DibPixels[centre + 1] == 11
+                    && ops.DibPixels[centre + 2] == 11 && ops.DibPixels[centre + 3] == 255,
                     "rendered pill reaches the bottom-up DIB");
                 int corner = (36 - 1) * 132 * 4;
                 Check(ops.DibPixels[corner + 3] == 0, "rendered corner stays transparent");

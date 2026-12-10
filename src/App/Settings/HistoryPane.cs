@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Windows.Forms;
 using Murmur.App.Core;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -66,7 +67,7 @@ namespace Murmur.App.Settings
             Add(_list);
             _empty = NoteLabel("");
             Add(_empty);
-            _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = Host.Px(90), BackColor = Color.FromArgb(248, 248, 248), AccessibleName = "Selected transcript" };
+            _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = Host.Px(90), BackColor = Theme.Card, AccessibleName = "Selected transcript" };
             _preview.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             Add(_preview);
             Note("Spot a misheard word? Select it in the transcript above, then choose Add to vocabulary (or right-click).");
@@ -78,12 +79,20 @@ namespace Murmur.App.Settings
                 Done(HistoryOps.Clear(Host));
             });
             _addWord = MakeButton("Add to vocabulary…", delegate { AddToVocabulary(); });
-            ContextMenu menu = new ContextMenu();
-            menu.MenuItems.Add("Add to vocabulary…", delegate { AddToVocabulary(); });
-            menu.MenuItems.Add("Copy transcript", delegate { CopySelected(); });
-            menu.Popup += delegate { foreach (MenuItem item in menu.MenuItems) item.Enabled = Selected() != null; };
-            _list.ContextMenu = menu;
-            _preview.ContextMenu = menu;
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Renderer = Theme.MenuRenderer;
+            menu.Font = Host.Font;
+            menu.BackColor = Theme.Card;
+            menu.ForeColor = Theme.Text;
+            ToolStripMenuItem addToVocabulary = new ToolStripMenuItem("Add to vocabulary…");
+            addToVocabulary.Click += delegate { AddToVocabulary(); };
+            ToolStripMenuItem copyTranscript = new ToolStripMenuItem("Copy transcript");
+            copyTranscript.Click += delegate { CopySelected(); };
+            menu.Items.Add(addToVocabulary);
+            menu.Items.Add(copyTranscript);
+            menu.Opening += delegate { addToVocabulary.Enabled = copyTranscript.Enabled = Selected() != null; };
+            _list.ContextMenuStrip = menu;
+            _preview.ContextMenuStrip = menu;
             FlowLayoutPanel actions = Flow();
             actions.Controls.Add(_addWord);
             actions.Controls.Add(_copy);

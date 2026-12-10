@@ -60,7 +60,7 @@ namespace Murmur.App.Ui
             ShowInTaskbar = false;
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.Black;
+            BackColor = Theme.Window;
             Text = "Murmur";
             Size = new Size(1, 1);
 

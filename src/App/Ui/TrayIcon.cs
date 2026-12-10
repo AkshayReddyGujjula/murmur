@@ -34,7 +34,8 @@ namespace Murmur.App.Ui
         {
             visibleRequested = visible;
             this.buildMenu = buildMenu;
-            menuFont = new Font("Segoe UI", 9.75f, FontStyle.Regular, GraphicsUnit.Point);
+            Theme.EnableProcessDarkMode();
+            menuFont = new Font("Segoe UI", 10.75f, FontStyle.Regular, GraphicsUnit.Point);
 
             int iconSize = IconSize();
             idleIcon = Logo.CreateIcon(iconSize, false);
@@ -43,8 +44,8 @@ namespace Murmur.App.Ui
             menu = new ContextMenuStrip();
             menu.Font = menuFont;
             menu.Renderer = new DarkRenderer();
-            menu.BackColor = Color.Black;
-            menu.ForeColor = Color.White;
+            menu.BackColor = Theme.Window;
+            menu.ForeColor = Theme.Text;
             menu.ShowCheckMargin = true;
             menu.ShowImageMargin = false;
             menu.ShowItemToolTips = false;
@@ -194,7 +195,7 @@ namespace Murmur.App.Ui
             {
                 item.Enabled = false;
                 item.Tag = HeaderTag;
-                item.ForeColor = Color.FromArgb(110, 110, 110);
+                item.ForeColor = Theme.Muted;
             }
             else
             {
@@ -213,8 +214,8 @@ namespace Murmur.App.Ui
             {
                 item.DropDown.Renderer = menu.Renderer;
                 item.DropDown.Font = menuFont;
-                item.DropDown.BackColor = Color.Black;
-                item.DropDown.ForeColor = Color.White;
+                item.DropDown.BackColor = Theme.Window;
+                item.DropDown.ForeColor = Theme.Text;
                 item.DropDown.ShowItemToolTips = false;
             }
             return item;
@@ -245,9 +246,9 @@ namespace Murmur.App.Ui
 
         private sealed class DarkColorTable : ProfessionalColorTable
         {
-            private static readonly Color Black = Color.Black;
-            private static readonly Color Hover = Color.FromArgb(26, 26, 26);
-            private static readonly Color Line = Color.FromArgb(42, 42, 42);
+            private static readonly Color Black = Theme.Window;
+            private static readonly Color Hover = Theme.Raised;
+            private static readonly Color Line = Theme.Line;
 
             public override Color ToolStripDropDownBackground { get { return Black; } }
             public override Color ImageMarginGradientBegin { get { return Black; } }
@@ -274,9 +275,9 @@ namespace Murmur.App.Ui
 
         private sealed class DarkRenderer : ToolStripProfessionalRenderer
         {
-            private static readonly Color Hover = Color.FromArgb(26, 26, 26);
-            private static readonly Color Line = Color.FromArgb(42, 42, 42);
-            private static readonly Color Dim = Color.FromArgb(110, 110, 110);
+            private static readonly Color Hover = Theme.Raised;
+            private static readonly Color Line = Theme.Line;
+            private static readonly Color Dim = Theme.Muted;
 
             public DarkRenderer() : base(new DarkColorTable())
             {
@@ -284,7 +285,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
             {
-                using (SolidBrush brush = new SolidBrush(Color.Black))
+                using (SolidBrush brush = new SolidBrush(Theme.Window))
                 {
                     e.Graphics.FillRectangle(brush, e.AffectedBounds);
                 }
@@ -292,7 +293,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
             {
-                using (SolidBrush brush = new SolidBrush(Color.Black))
+                using (SolidBrush brush = new SolidBrush(Theme.Window))
                 {
                     e.Graphics.FillRectangle(brush, e.AffectedBounds);
                 }
@@ -313,7 +314,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                e.TextColor = e.Item.Enabled && !IsHeader(e.Item) ? Color.White : Dim;
+                e.TextColor = e.Item.Enabled && !IsHeader(e.Item) ? Theme.Text : Dim;
                 base.OnRenderItemText(e);
             }
 
@@ -358,7 +359,7 @@ namespace Murmur.App.Ui
                 float top = bounds.Top + bounds.Height * 0.36f;
                 float bottom = bounds.Top + bounds.Height * 0.68f;
 
-                using (Pen pen = new Pen(Color.White, Math.Max(1.4f, e.Item.Height / 12f)))
+                using (Pen pen = new Pen(Theme.Text, Math.Max(1.4f, e.Item.Height / 12f)))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
@@ -375,7 +376,7 @@ namespace Murmur.App.Ui
 
             protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
             {
-                e.ArrowColor = e.Item.Enabled ? Color.White : Dim;
+                e.ArrowColor = e.Item.Enabled ? Theme.Text : Dim;
                 base.OnRenderArrow(e);
             }
 

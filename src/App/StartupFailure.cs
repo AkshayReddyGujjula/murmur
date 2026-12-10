@@ -1,5 +1,7 @@
 using System;
+using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -9,6 +11,59 @@ namespace Murmur.App
     // exception type, message, stage and stack: never transcript, prompt, auth or settings content.
     internal static class StartupFailure
     {
+        // Mirrors Murmur.App.Ui.Theme (this file also compiles in the Files test group,
+        // which has no Ui sources): very dark surfaces, soft-white text, thin line.
+        private static readonly Color DarkWindow = Color.FromArgb(11, 11, 13);
+        private static readonly Color DarkCard = Color.FromArgb(22, 22, 26);
+        private static readonly Color DarkText = Color.FromArgb(244, 244, 245);
+        private static readonly Color DarkLine = Color.FromArgb(38, 38, 43);
+        private static readonly Color DarkRaised = Color.FromArgb(31, 31, 38);
+        private static readonly Color DarkSelection = Color.FromArgb(44, 44, 53);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        private static void Darken(Form dialog)
+        {
+            dialog.BackColor = DarkWindow;
+            dialog.ForeColor = DarkText;
+            foreach (Control control in dialog.Controls)
+            {
+                Button button = control as Button;
+                if (button != null)
+                {
+                    button.UseVisualStyleBackColor = false;
+                    button.FlatStyle = FlatStyle.Flat;
+                    button.BackColor = DarkCard;
+                    button.ForeColor = DarkText;
+                    button.FlatAppearance.BorderColor = DarkLine;
+                    button.FlatAppearance.MouseOverBackColor = DarkRaised;
+                    button.FlatAppearance.MouseDownBackColor = DarkSelection;
+                }
+                TextBox textBox = control as TextBox;
+                if (textBox != null) { textBox.BackColor = DarkCard; textBox.ForeColor = DarkText; }
+                Label label = control as Label;
+                if (label != null) { label.ForeColor = DarkText; label.BackColor = DarkWindow; }
+            }
+            dialog.HandleCreated += delegate
+            {
+                try
+                {
+                    int on = 1;
+                    if (DwmSetWindowAttribute(dialog.Handle, 20, ref on, 4) != 0)
+                        DwmSetWindowAttribute(dialog.Handle, 19, ref on, 4);
+                }
+                catch (DllNotFoundException) { }
+                catch (EntryPointNotFoundException) { }
+            };
+        }
+
+        private static Font DialogFont()
+        {
+            using (Font system = SystemFonts.MessageBoxFont)
+                return new Font(system.FontFamily.Name, system.SizeInPoints + 1f, system.Style);
+        }
+
         internal const string ReportFileName = "startup-error.txt";
         internal const int SummaryLimit = 500;
         private const int StageLimit = 120;
@@ -101,13 +156,16 @@ namespace Murmur.App
                     dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
                     dialog.MaximizeBox = false; dialog.MinimizeBox = false;
                     dialog.StartPosition = FormStartPosition.CenterScreen;
-                    dialog.Font = System.Drawing.SystemFonts.MessageBoxFont;
+                    Font font = DialogFont();
+                    dialog.Font = font;
+                    dialog.Disposed += delegate { font.Dispose(); };
                     message.Text = text; message.Multiline = true; message.ReadOnly = true;
                     message.ScrollBars = ScrollBars.Vertical;
                     message.SetBounds(16, 16, 488, 170);
                     close.Text = "OK"; close.DialogResult = DialogResult.OK;
                     close.SetBounds(424, 198, 80, 28);
                     dialog.Controls.Add(message); dialog.Controls.Add(close);
+                    Darken(dialog);
                     dialog.AcceptButton = close; dialog.CancelButton = close;
                     dialog.ShowDialog();
                 }
@@ -133,7 +191,9 @@ namespace Murmur.App
                     dialog.MaximizeBox = false; dialog.MinimizeBox = false;
                     dialog.StartPosition = FormStartPosition.CenterScreen;
                     dialog.TopMost = true;
-                    dialog.Font = System.Drawing.SystemFonts.MessageBoxFont;
+                    Font font = DialogFont();
+                    dialog.Font = font;
+                    dialog.Disposed += delegate { font.Dispose(); };
                     message.Text = text;
                     message.SetBounds(16, 16, 488, 130);
                     accept.Text = yes; accept.DialogResult = DialogResult.Yes;
@@ -141,6 +201,7 @@ namespace Murmur.App
                     decline.Text = no; decline.DialogResult = DialogResult.No;
                     decline.SetBounds(404, 158, 100, 30);
                     dialog.Controls.Add(message); dialog.Controls.Add(accept); dialog.Controls.Add(decline);
+                    Darken(dialog);
                     dialog.AcceptButton = accept; dialog.CancelButton = decline;
                     return dialog.ShowDialog() == DialogResult.Yes;
                 }

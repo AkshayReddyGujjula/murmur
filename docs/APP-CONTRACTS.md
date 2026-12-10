@@ -537,9 +537,10 @@ The capture stream feeds both the on-screen waveform meter and an in-memory `Tak
 
 ## UI (`src/App/Ui/`, namespace `Murmur.App.Ui`)
 
-Test file: `tests/App/UiTests.cs`. Look: pure black (#000) surfaces, white foreground,
-subtle #1F1F1F/#2A2A2A lines, sleek and minimal, no other colours except a muted red
-(#FF453A) for errors and the small recording dot.
+Test file: `tests/App/UiTests.cs`. Look: the shared dark theme (see Theme below),
+soft-white foreground, no other colours except the semantic error/saved/warning
+colours and the small recording dot. The logo and overlay pill stay near-black
+by design; the pill's border, text and state colours are theme tokens.
 
 ```csharp
 public static class Logo {
@@ -576,10 +577,49 @@ public sealed class TrayIcon : IDisposable {
     public TrayIcon(Func<List<TrayItem>> buildMenu);  // menu rebuilt on every open
     public void SetState(bool recording, string tooltip);
     public void Notify(string title, string text);    // silent balloon (NIIF_NOSOUND)
-    // Left and right click both open the menu (dark renderer: black bg, #1A1A1A hover, white text,
-    // #2A2A2A separators, 13px Segoe UI). Headers render dimmed and non-clickable.
+    // Left and right click both open the menu (dark renderer from Theme: Window bg,
+    // Raised hover, Text/Muted lettering, Line separators, 10.75pt Segoe UI).
+    // Headers render dimmed and non-clickable.
 }
 ```
+
+### Theme (`src/App/Ui/Theme.cs`, namespace `Murmur.App.Ui`)
+
+Every Murmur window is very dark; there is no light theme and no `SystemColors`
+fallback. Palette: Window `#0B0B0D`, Sidebar `#111114`, Card `#16161A` (inputs,
+secondary buttons), Raised `#1F1F26` (hover), Line `#26262B`, Text `#F4F4F5`,
+Muted `#8B8B95`, Link `#84B8FF`, Error `#FF6A5E`, Saved `#4ADE80`, Warning
+`#FFB224`, Recording `#FF453A`. Text pairings on Window/Card meet WCAG AA.
+The accent is soft white: primary fills are Text with near-black lettering.
+`SettingsForm`'s Ink/Muted/Surface/Line/Link/... members point here, and the
+setup wizard and every pane read them, so one retoken restyles all windows.
+
+```csharp
+public static class Theme {
+    // colour tokens above; CreateFont = system message font +1 pt, DPI-scaled
+    public static Font CreateFont(float dpiScale, float relative, FontStyle style);
+    public static void StyleForm(Form form);      // dark title bar + styles the tree,
+                                                  // including controls added later
+    public static void StyleTree(Control root);   // flat dark buttons, dark inputs,
+                                                  // owner-drawn combo/listbox/tab text,
+                                                  // dark grids/listviews, dark links
+    public static void ApplyDarkTitleBar(IntPtr window); // DWMWA 20 (fallback 19) + Win11 35/36
+    public static void EnableProcessDarkMode();   // uxtheme preferred app mode (guarded)
+    public static ToolStripProfessionalRenderer MenuRenderer { get; }
+}
+```
+
+Body text is the system message font **one point larger** (9 pt -> 10 pt typical),
+scaled by the window DPI ratio; headings/sections scale proportionally (`HeadingScale`,
+`SectionScale` in SettingsForm). Layouts are AutoSize/scroll-based, so nothing clips
+at 100% or 150% DPI. Stock buttons are restyled flat-dark (the wizard's already-flat
+primary/secondary pair keeps its colours); scrollable controls get
+`SetWindowTheme(hwnd, "DarkMode_Explorer", null)` once they have a handle.
+Windows `MessageBox` cannot be recoloured directly: the settings/setup processes and
+the tray enable the guarded process dark mode, which darkens it on Windows 10 1903+
+and Windows 11; on older Windows it stays a standard system dialog.
+`StartupFailure`'s own dialogs mirror this palette with local literals because the
+Files test group compiles that file without the Ui sources.
 
 ## Model store (`src/App/Models/`)
 
