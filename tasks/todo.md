@@ -269,7 +269,8 @@ Open for the user: default meetings folder is Documents (uploads if OneDrive syn
 - Phase 9 APPROVED: paste into original window; record only one app in meetings; meeting detection prompt (never auto-record); offline audio/video file transcription; Claude Code MCP access to **meeting transcripts only** (not dictation history); usage stats; speaker labels for Them (extra model download, clearly shown in Settings); restore clipboard after paste.
 - New ideas APPROVED: live preview (offline mode); voice commands with customisable phrases in Settings (built-in: new line / new paragraph, scratch that, press Enter / send (never in terminals); a command counts only when said on its own, i.e. its own sentence/phrase); add vocabulary words (incl. "Teach a word": type the word, say it 2-3 times, the offline model's transcriptions become sounds-like matches; audio discarded); remove SmartScreen warning ONLY if free.
 - REJECTED: duck/mute other audio, meeting summaries, macOS port (later), other languages (later), per-app styles, event-driven shortcut watchdog, rewrite by voice. Phase 8 dropped.
-- Orchestration now: up to 3 Opus 5.5 (medium), 1 GPT 6.2 Sol, DeepSeek V4.1 Flash max for most; no Gemini for now.
+- Orchestration now: Muse Ember 1.1 Free + DeepSeek V4.1 Flash for easy/medium; Opus 5.5 medium (up to 3) and GPT 6.2 Sol for medium/hard; Gemini 4 Neon for the hardest, after 16:30.
+- Live preview UI (user choice after mockups `D:\murmur-dev\mockups\live-preview.html`): option **A caption pill** and option **C type live into the app**; a Settings choice: A, C, or both. Pill should feel more reactive/animated, in Murmur's style.
 - User does the manual checklist at the very end; the offline model download comes later.
 
 ### Manual checklist (needs the user)
