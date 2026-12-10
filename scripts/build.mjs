@@ -96,6 +96,8 @@ if (command === 'test-group') {
   compile(inert, [...probeSources(), 'tests/InertTests.cs'], ['/main:Murmur.Tests.InertTests']);
   run(inert, [], testEnvironment);
   for (const name of Object.keys(appGroups)) appGroup(name, false);
+  // Release tooling (release-key.mjs, publish-release.mjs checks) with throwaway keys in temp.
+  run(process.execPath, [join(root, 'tests', 'scripts', 'release.test.mjs')], testEnvironment);
   console.log('Offline component checks passed. No real provider or microphone was tested.');
 } else {
   const destination = join(root, 'build', 'Murmur.Probe.exe');

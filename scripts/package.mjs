@@ -1,21 +1,29 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, createPrivateKey, sign } from 'node:crypto';
+import { createHash, sign } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildRecordName, loadReleaseKey } from './release-lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const version = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.]+)?$/.test(version)) throw new Error('Invalid VERSION.');
 if (process.platform !== 'win32') throw new Error('Build the Windows package on Windows.');
 // Update manifests are signed with the release key (scripts/release-key.mjs). Without the key,
-// packaging fails unless --unsigned is given (such a package must never be published).
+// packaging fails unless --unsigned is given (such a package must never be published). An encrypted
+// key needs MURMUR_RELEASE_KEY_PASSPHRASE.
 const options = process.argv.slice(2);
 if (options.some(option => option !== '--unsigned')) throw new Error('Usage: node scripts/package.mjs [--unsigned]');
 const unsigned = options.includes('--unsigned');
 const keyPath = process.env.MURMUR_RELEASE_KEY || 'D:\\Murmur\\release-key\\murmur-release-private.pem';
 if (!unsigned && !existsSync(keyPath)) throw new Error(`Release key not found at ${keyPath}. Set MURMUR_RELEASE_KEY, or pass --unsigned for a local test package.`);
-const releaseKey = unsigned ? null : createPrivateKey(readFileSync(keyPath));
+const releaseKey = unsigned ? null : loadReleaseKey(keyPath);
+// Recorded before building so publish-release.mjs can require a clean build of exactly HEAD.
+const git = list => spawnSync('git', list, { cwd: root, encoding: 'utf8', windowsHide: true });
+const headResult = git(['rev-parse', 'HEAD']);
+const statusResult = git(['status', '--porcelain']);
+const buildCommit = headResult.status === 0 ? headResult.stdout.trim() : null;
+const buildDirty = statusResult.status !== 0 || statusResult.stdout.trim() !== '';
 const build = spawnSync(process.execPath, [join(root, 'scripts', 'build.mjs'), 'build'], { cwd: root, stdio: 'inherit', windowsHide: true });
 if (build.error) throw build.error;
 if (build.status !== 0) process.exit(build.status || 1);
@@ -99,6 +107,8 @@ writeFileSync(setup + '.sha256', `${digest(setup)}  Murmur-Setup.exe\n`);
 const manifest = Buffer.from(JSON.stringify({ product: 'Murmur', version, file: 'Murmur-Setup.exe', size: readFileSync(setup).length, sha256: digest(setup) }), 'utf8');
 const manifestPath = join(releaseDirectory, 'Murmur-update.json');
 writeFileSync(manifestPath, manifest);
+writeFileSync(join(releaseDirectory, buildRecordName), JSON.stringify({ commit: buildCommit, dirty: buildDirty, version, setupSha256: digest(setup) }, null, 2) + '\n');
+if (buildDirty) console.warn('The working tree has uncommitted changes: publish-release.mjs will refuse this package.');
 if (releaseKey) writeFileSync(manifestPath + '.sig', sign('sha256', manifest, releaseKey).toString('base64') + '\n');
 else {
   rmSync(manifestPath + '.sig', { force: true });
