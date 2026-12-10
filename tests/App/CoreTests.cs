@@ -605,6 +605,10 @@ namespace Murmur.Tests.App
             Check(p.Apply("Looks good to me. Send.", out enter) == "Looks good to me." && enter, "send at the end presses Enter");
             Check(p.Apply("Looks good to me, press enter", out enter) == "Looks good to me" && enter, "press enter at the end without punctuation");
             Check(p.Apply("Looks good. Press Enter. Um.", out enter) == "Looks good." && enter, "trailing fillers after press enter");
+            Check(p.Apply("Looks good. Press Enter..", out enter) == "Looks good." && enter, "stray trailing period after press enter consumed");
+            Check(p.Apply("Looks good. Send. ...", out enter) == "Looks good." && enter, "stray ellipsis after send consumed");
+            Check(p.Apply("Looks good. Press Enter!?", out enter) == "Looks good." && enter, "stray punctuation pair after press enter consumed");
+            Check(p.Apply("Looks good. Press Enter. !", out enter) == "Looks good." && enter, "stray trailing exclamation after press enter consumed");
             Check(p.Apply("Send. Then wait for a reply.", out enter) == "Send. Then wait for a reply." && !enter, "send in the middle is ordinary text");
             Check(p.Apply("Please send the file.", out enter) == "Please send the file." && !enter, "send inside a sentence is text");
             Check(p.Apply("Hi. New line. Thanks. Send.", out enter) == "Hi." + nl + "Thanks." && enter, "commands combine");

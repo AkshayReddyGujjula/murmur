@@ -77,7 +77,7 @@ namespace Murmur.App.Core
         public bool KeepHistory = true;
         public int HistoryLimit = 25;
         public bool AutoPaste = false;
-        public PasteDestination PasteInto = PasteDestination.OriginalWindow;   // files keep their saved value
+        public PasteDestination PasteInto = PasteDestination.OriginalWindow;   // one-time migration moves pre-0.2 CurrentWindow files (without PasteTargetChosen=True) to OriginalWindow; saved choices kept once marked
         public bool ReturnToPreviousWindow = true;    // after pasting into a restored start window
         public bool RestoreMinimizedTarget = false;   // un-minimize a minimized start window
         public bool EscapeCancels = true;
@@ -137,6 +137,7 @@ namespace Murmur.App.Core
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
                 ShortcutBinding dictation = null;
                 bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
+                bool returnToPreviousSet = false;
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i];
@@ -261,7 +262,11 @@ namespace Murmur.App.Core
                         else if (string.Equals(key, "ReturnToPreviousWindow", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedReturn;
-                            if (TryParseBool(value, out parsedReturn)) result.ReturnToPreviousWindow = parsedReturn;
+                            if (TryParseBool(value, out parsedReturn))
+                            {
+                                result.ReturnToPreviousWindow = parsedReturn;
+                                returnToPreviousSet = true;
+                            }
                         }
                         else if (string.Equals(key, "RestoreMinimizedTarget", StringComparison.OrdinalIgnoreCase))
                         {
@@ -397,11 +402,12 @@ namespace Murmur.App.Core
                 }
                 // One-time move to the 0.2 default: older Murmur always saved PasteInto=CurrentWindow, so a
                 // file without the 0.2 marker moves to "paste where I started". Once saved with the marker,
-                // the user's explicit choice (including CurrentWindow) is kept.
+                // the user's explicit choice (including CurrentWindow) is kept. An explicit
+                // ReturnToPreviousWindow key in the file is always preserved.
                 if (!pasteTargetChosen && result.PasteInto == PasteDestination.CurrentWindow)
                 {
                     result.PasteInto = PasteDestination.OriginalWindow;
-                    result.ReturnToPreviousWindow = true;
+                    if (!returnToPreviousSet) result.ReturnToPreviousWindow = true;
                 }
                 // DictationShortcut wins over the legacy Hotkey key wherever either appears.
                 if (dictation != null) result.DictationShortcut = dictation;

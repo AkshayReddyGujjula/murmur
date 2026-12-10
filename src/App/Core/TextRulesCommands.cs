@@ -193,13 +193,19 @@ namespace Murmur.App.Core
             return false;
         }
 
-        // Clause boundary: a line break, or . ! ? ; , followed by whitespace or the end.
+        // Clause boundary: a line break, or . ! ? ; , followed by whitespace, the end,
+        // or trailing sentence punctuation (. ! ?) reaching whitespace or the end.
         private static bool IsBoundary(string text, int i)
         {
             char c = text[i];
             if (c == '\r' || c == '\n') return true;
             if (c != '.' && c != '!' && c != '?' && c != ';' && c != ',') return false;
-            return i + 1 == text.Length || char.IsWhiteSpace(text[i + 1]);
+            int j = i + 1;
+            if (c == '.' || c == '!' || c == '?')
+            {
+                while (j < text.Length && (text[j] == '.' || text[j] == '!' || text[j] == '?')) j++;
+            }
+            return j == text.Length || char.IsWhiteSpace(text[j]);
         }
 
         // Splits text at commands. Returns null when there is no command (the caller then
@@ -241,7 +247,13 @@ namespace Murmur.App.Core
                             hasLineBreakCommand = true;
                             break;
                         case Action.Insert: pieces.Add(new Piece(entry.Text, true)); break;
-                        case Action.PressEnter: pressEnter = true; break;
+                        case Action.PressEnter:
+                            pressEnter = true;
+                            // OnlyNoiseAfter already verified everything after next is whitespace,
+                            // punctuation or fillers; consume it so stray punctuation never leaks.
+                            copied = length;
+                            clauseStart = length + 1;
+                            continue;
                         default: if (Scratch(pieces, current)) capitalizeFrom = current.Length; break;
                     }
                     copied = Math.Min(next, length);

@@ -17,6 +17,7 @@ namespace Murmur.Tests.App
                 RejectLateTranscript(8, 7, "superseded take");
                 RejectLateTranscript(0, 0, "invalid take");
                 CancelDelayedPaste();
+                StaleLivePreviewResultPreservesInFlight();
                 PasteRules();
                 BareLineBreakDelivery();
                 IdleTimerStopsWhenIdle();
@@ -63,6 +64,15 @@ namespace Murmur.Tests.App
             if (!DeliveryRules.ShouldPaste(true, true)) throw new Exception("paste-last pastes with auto paste on");
             if (DeliveryRules.ShouldPaste(false, false)) throw new Exception("a take must not paste with auto paste off");
             if (!DeliveryRules.ShouldPaste(true, false)) throw new Exception("a take pastes with auto paste on");
+
+            // Enter-after-paste rules: voice Enter works on explicit paste paths even with AutoPaste off,
+            // auto-Enter setting requires AutoPaste on, and terminals NEVER get Enter.
+            if (!DeliveryRules.ShouldSendEnter(false, true, false, true, false)) throw new Exception("voice press-enter must work on explicit PasteRemainder when AutoPaste is off");
+            if (DeliveryRules.ShouldSendEnter(false, true, true, false, false)) throw new Exception("auto SendEnterAfterPaste must not fire when AutoPaste is off");
+            if (!DeliveryRules.ShouldSendEnter(true, false, true, false, false)) throw new Exception("auto SendEnterAfterPaste fires when AutoPaste is on");
+            if (!DeliveryRules.ShouldSendEnter(true, false, false, true, false)) throw new Exception("voice press-enter fires when AutoPaste is on");
+            if (DeliveryRules.ShouldSendEnter(true, false, true, true, true)) throw new Exception("terminals must never receive Enter");
+            if (DeliveryRules.ShouldSendEnter(false, true, false, true, true)) throw new Exception("terminals must never receive Enter even with explicit paste + voice Enter");
         }
 
         private static void BareLineBreakDelivery()
@@ -87,13 +97,46 @@ namespace Murmur.Tests.App
             Timer pending = new Timer();
             pending.Interval = 60000;
             pending.Start();
-            if (!pending.Enabled) throw new Exception("delayed paste fixture did not start");
-            FieldInfo field = typeof(TrayApp).GetField("_pasteTimer", BindingFlags.Instance | BindingFlags.NonPublic);
-            field.SetValue(app, pending);
+            Timer pendingReturn = new Timer();
+            pendingReturn.Interval = 60000;
+            pendingReturn.Start();
+            Timer pendingPatch = new Timer();
+            pendingPatch.Interval = 60000;
+            pendingPatch.Start();
+            if (!pending.Enabled || !pendingReturn.Enabled || !pendingPatch.Enabled)
+                throw new Exception("delayed paste fixtures did not start");
+            FieldInfo pasteField = typeof(TrayApp).GetField("_pasteTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo returnField = typeof(TrayApp).GetField("_returnTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo patchField = typeof(TrayApp).GetField("_livePatchTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+            pasteField.SetValue(app, pending);
+            returnField.SetValue(app, pendingReturn);
+            patchField.SetValue(app, pendingPatch);
             typeof(TrayApp).GetMethod("CancelPendingPaste", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(app, null);
-            if (field.GetValue(app) != null || pending.Enabled) throw new Exception("delayed paste was not cancelled");
+            if (pasteField.GetValue(app) != null || pending.Enabled) throw new Exception("delayed paste was not cancelled");
+            if (returnField.GetValue(app) != null || pendingReturn.Enabled) throw new Exception("return timer was not cancelled");
+            if (patchField.GetValue(app) != null || pendingPatch.Enabled) throw new Exception("live tail-patch timer was not cancelled");
             // Repeated cancellation is safe and must not need a real window or clipboard.
             typeof(TrayApp).GetMethod("CancelPendingPaste", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(app, null);
+        }
+
+        private static void StaleLivePreviewResultPreservesInFlight()
+        {
+            TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            typeof(TrayApp).GetField("_takeId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, 2);
+            typeof(TrayApp).GetField("_livePreviewTakeId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, 2);
+            typeof(TrayApp).GetField("_takeLocal", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, true);
+            FieldInfo inFlightField = typeof(TrayApp).GetField("_liveInFlight", BindingFlags.Instance | BindingFlags.NonPublic);
+            inFlightField.SetValue(app, true);
+
+            MethodInfo callback = typeof(TrayApp).GetMethod("OnLivePreviewResult", BindingFlags.Instance | BindingFlags.NonPublic);
+            callback.Invoke(app, new object[] { 1, 0L, 1000L, null });
+            if (!(bool)inFlightField.GetValue(app))
+                throw new Exception("stale OnLivePreviewResult must not clear active take's _liveInFlight");
+
+            // Matching take ID clears _liveInFlight even when scheduler is null.
+            callback.Invoke(app, new object[] { 2, 0L, 1000L, null });
+            if ((bool)inFlightField.GetValue(app))
+                throw new Exception("active take's OnLivePreviewResult should clear _liveInFlight");
         }
 
         private static void IdleTimerStopsWhenIdle()

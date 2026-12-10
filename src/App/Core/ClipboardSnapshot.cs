@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Murmur.App.Core
@@ -8,12 +9,27 @@ namespace Murmur.App.Core
     internal sealed class ClipboardSnapshot : IDisposable
     {
         internal const int MaxBytes = 64 * 1024 * 1024;
+        internal const long MaxCaptureMilliseconds = 250;
         internal const uint UnicodeText = 13;
         private const uint Bitmap = 2;
         private const uint Dib = 8;
         private const uint DibV5 = 17;
         private const uint RegisteredFirst = 0xC000;
         private const uint GmemMoveable = 0x0002;
+
+        // Heavy OLE container / delayed-render formats that trigger slow cross-process rendering
+        // and cannot survive EmptyClipboard transfer safely.
+        internal static readonly string[] SkippedOleFormatNames = {
+            "Ole Private Data",
+            "DataObject",
+            "Embed Source",
+            "Embedded Object",
+            "Object Descriptor",
+            "Link Source",
+            "Link Source Descriptor",
+            "OwnerLink",
+            "Native"
+        };
 
         private sealed class Entry
         {
@@ -31,21 +47,39 @@ namespace Murmur.App.Core
 
         private readonly List<Entry> entries = new List<Entry>();
 
-        internal static ClipboardSnapshot CaptureOpen(uint exclusionFormat, byte[] zeroDword, out bool capped)
+        internal static ClipboardSnapshot CaptureOpen(uint exclusionFormat, byte[] zeroDword, out bool capped, out bool timedOut)
         {
             capped = false;
+            timedOut = false;
+            // Never trigger WM_RENDERFORMAT on a hung clipboard owner from the UI thread.
+            IntPtr currentOwner = ClipboardWriter.GetClipboardOwner();
+            if (currentOwner != IntPtr.Zero && IsHungAppWindow(currentOwner))
+            {
+                timedOut = true;
+                return null;
+            }
             ClipboardSnapshot snapshot = new ClipboardSnapshot();
             try
             {
-                uint olePrivate = RegisterClipboardFormat("Ole Private Data");
-                uint oleObject = RegisterClipboardFormat("DataObject");
+                HashSet<uint> skipped = BuildSkippedFormatSet();
+                Stopwatch elapsed = Stopwatch.StartNew();
                 ulong total = 0;
                 bool hadFormats = false, excluded = false;
                 for (uint format = EnumClipboardFormats(0); format != 0; format = EnumClipboardFormats(format))
                 {
                     hadFormats = true;
-                    if (!CanClone(format) || format == olePrivate || format == oleObject) continue;
+                    if (!CanClone(format) || skipped.Contains(format)) continue;
+                    if (elapsed.ElapsedMilliseconds >= MaxCaptureMilliseconds)
+                    {
+                        timedOut = true;
+                        return null;
+                    }
                     IntPtr source = GetClipboardData(format);
+                    if (elapsed.ElapsedMilliseconds >= MaxCaptureMilliseconds)
+                    {
+                        timedOut = true;
+                        return null;
+                    }
                     if (source == IntPtr.Zero) continue; // including unrenderable delayed data
                     ulong size = ByteSize(format, source);
                     if (size == 0) continue;
@@ -70,7 +104,18 @@ namespace Murmur.App.Core
             finally { if (snapshot != null) snapshot.Dispose(); }
         }
 
-        private static bool CanClone(uint format)
+        internal static HashSet<uint> BuildSkippedFormatSet()
+        {
+            HashSet<uint> skipped = new HashSet<uint>();
+            for (int i = 0; i < SkippedOleFormatNames.Length; i++)
+            {
+                uint id = RegisterClipboardFormat(SkippedOleFormatNames[i]);
+                if (id != 0) skipped.Add(id);
+            }
+            return skipped;
+        }
+
+        internal static bool CanClone(uint format)
         {
             // Standard flat data, registered HGLOBAL formats, and the GDI-object
             // range (despite its name, Windows defines its handles as HGLOBALs).
@@ -153,6 +198,9 @@ namespace Murmur.App.Core
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetClipboardData(uint format, IntPtr data);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsHungAppWindow(IntPtr window);
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);

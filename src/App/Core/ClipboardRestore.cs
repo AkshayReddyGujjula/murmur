@@ -26,10 +26,11 @@ namespace Murmur.App.Core
                 // A second successful paste can start while the first is settling. Carry
                 // the original snapshot through if the clipboard still holds that write.
                 ClipboardSnapshot previous = timer == null ? null : snapshot;
-                bool capped;
+                bool capped, timedOut;
                 written = ClipboardWriter.TrySetTextForPaste(text, privateClipboard, window, previous, sequence,
-                    out next, out capped, out writtenMarker, out writtenSequence, out error);
+                    out next, out capped, out timedOut, out writtenMarker, out writtenSequence, out error);
                 if (capped) Log(log, "Clipboard restore skipped: the previous clipboard exceeded 64 MB.");
+                else if (timedOut) Log(log, "Clipboard restore skipped: snapshotting the previous clipboard took too long.");
             }
             else
             {

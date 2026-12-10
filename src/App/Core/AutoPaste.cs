@@ -58,6 +58,7 @@ namespace Murmur.App.Core
         public int TargetIntegrity = -1;
         public int OwnIntegrity = -1;
         public bool PasswordField;
+        public bool PasswordCheckUnknown;
     }
 
     public sealed class PasteDecision
@@ -381,9 +382,9 @@ namespace Murmur.App.Core
             return strokes;
         }
 
-        // Windows Terminal, Alacritty and WezTerm bind Ctrl+Shift+V. Classic
-        // conhost pastes with Ctrl+V by default (its Ctrl+Shift+V option is
-        // off by default); mintty pastes with Shift+Insert by default.
+        // Windows Terminal, Alacritty, WezTerm and Tabby bind Ctrl+Shift+V. Classic
+        // conhost pastes with Ctrl+V by default (its Ctrl+Shift+V option is off by
+        // default); mintty, PuTTY, KiTTY and ConEmu paste reliably with Shift+Insert.
         public static bool IsTerminal(string processName, string className)
         {
             return TerminalChord(processName, className).HasValue;
@@ -401,12 +402,21 @@ namespace Murmur.App.Core
                 || string.Equals(processName, "windowsterminal.exe", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(processName, "openconsole.exe", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(processName, "alacritty.exe", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(processName, "wezterm-gui.exe", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(processName, "wezterm-gui.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "tabby.exe", StringComparison.OrdinalIgnoreCase))
                 return PasteChord.CtrlShiftV;
             if (className == "ConsoleWindowClass"
                 || string.Equals(processName, "conhost.exe", StringComparison.OrdinalIgnoreCase))
                 return PasteChord.CtrlV;
-            if (string.Equals(processName, "mintty.exe", StringComparison.OrdinalIgnoreCase))
+            if (className == "PuTTY"
+                || className == "KiTTY"
+                || className == "VirtualConsoleClass"
+                || string.Equals(processName, "mintty.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "putty.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "kitty.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "kitty_portable.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "conemu.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "conemu64.exe", StringComparison.OrdinalIgnoreCase))
                 return PasteChord.ShiftInsert;
             return null;
         }
@@ -525,6 +535,9 @@ namespace Murmur.App.Core
         private static extern IntPtr GetCurrentProcess();
 
         [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentProcessId();
+
+        [DllImport("kernel32.dll")]
         private static extern bool CloseHandle(IntPtr handle);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
@@ -543,6 +556,7 @@ namespace Murmur.App.Core
         private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
 
         private static int ownIntegrity = -2;
+        private static readonly uint CurrentProcessId = GetCurrentProcessId();
 
         public static PasteTargetInfo Inspect(IntPtr window)
         {
@@ -571,7 +585,20 @@ namespace Murmur.App.Core
                         finally { CloseHandle(process); }
                     }
                 }
-                if (thread != 0) info.PasswordField = FocusIsPasswordForThread(thread);
+                if (thread != 0)
+                {
+                    IntPtr focus;
+                    if (FocusIsPasswordForThread(thread, out focus))
+                    {
+                        info.PasswordField = true;
+                    }
+                    else if (window == GetForegroundWindow() && processId != 0 && processId != CurrentProcessId)
+                    {
+                        PasswordCheckResult uia = UiaPasswordCheck.CheckForeground(window, focus, false);
+                        if (uia == PasswordCheckResult.IsPassword) info.PasswordField = true;
+                        else if (uia == PasswordCheckResult.Unknown) info.PasswordCheckUnknown = true;
+                    }
+                }
             }
             catch
             {
@@ -615,8 +642,6 @@ namespace Murmur.App.Core
             }
         }
 
-        // Classic edit controls only. UI Automation IsPassword (browsers,
-        // WPF, UWP) is not queried: it needs extra assemblies and can be slow.
         // The focused control of the window's GUI thread, or zero if unknown.
         public static IntPtr FocusOf(IntPtr window)
         {
@@ -636,27 +661,44 @@ namespace Murmur.App.Core
             }
         }
 
+        // Checks classic ES_PASSWORD first, then COM UI Automation (browsers, Electron, WPF, UWP)
+        // when window is the current foreground window.
         public static bool FocusIsPassword(IntPtr window)
         {
-            if (window == IntPtr.Zero) return false;
+            return CheckFocusPassword(window, FocusOf(window), false) == PasswordCheckResult.IsPassword;
+        }
+
+        internal static PasswordCheckResult CheckFocusPassword(IntPtr window, IntPtr focus, bool allowCache)
+        {
+            if (window == IntPtr.Zero) return PasswordCheckResult.NotPassword;
             try
             {
                 uint processId;
                 uint thread = GetWindowThreadProcessId(window, out processId);
-                if (thread == 0) return false;
-                return FocusIsPasswordForThread(thread);
+                if (thread != 0)
+                {
+                    IntPtr threadFocus;
+                    if (FocusIsPasswordForThread(thread, out threadFocus))
+                        return PasswordCheckResult.IsPassword;
+                    if (focus == IntPtr.Zero) focus = threadFocus;
+                }
+                if (window == GetForegroundWindow() && processId != 0 && processId != CurrentProcessId)
+                    return UiaPasswordCheck.CheckForeground(window, focus, allowCache);
+                return PasswordCheckResult.NotPassword;
             }
             catch
             {
-                return false;
+                return PasswordCheckResult.NotPassword;
             }
         }
 
-        private static bool FocusIsPasswordForThread(uint thread)
+        private static bool FocusIsPasswordForThread(uint thread, out IntPtr hwndFocus)
         {
+            hwndFocus = IntPtr.Zero;
             GUITHREADINFO gui = new GUITHREADINFO();
             gui.cbSize = (uint)GuiThreadInfoSize;
             if (!GetGUIThreadInfo(thread, ref gui) || gui.hwndFocus == IntPtr.Zero) return false;
+            hwndFocus = gui.hwndFocus;
             long style = GetWindowLongPtr(gui.hwndFocus, GWL_STYLE).ToInt64();
             if ((style & 0x20) == 0) return false;
             StringBuilder cls = new StringBuilder(256);
