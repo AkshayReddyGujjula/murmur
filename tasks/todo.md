@@ -280,7 +280,9 @@ Open for the user: default meetings folder is Documents (uploads if OneDrive syn
 - Merged later: paste into original window (+ one-time move of existing users to "paste where I started", user decision), record only one app (process loopback, live-verified on 26300), meeting detection prompt (off by default; mic alone is enough for desktop apps; browsers one entry; no background-tab scan; fallback to system audio applies to that meeting only — all user decisions).
 - Updater security review (Gemini): 3 high (verify/execute TOCTOU, --apply-update trusting caller hash, rollback bricking), 4 medium (prerelease promotion, unauthenticated IPC install, release-key ACL order, publish stale builds), 2 low. Fixes in progress (Opus); regenerate the release key afterwards (never used or published).
 - Merged: speaker labels, voice/file follow-ups, very dark theme, live preview (integrated by its agent: Preview opcode 0x09/0x89, live typing uses TakeTarget + Deliver for handoffs), updater security fixes (all 9). Release key REGENERATED with the hardened script (folder + file locked to the user and SYSTEM); new public key embedded (ff06ed7). Back up D:\Murmur\release-key\.
-- Running: dark-theme sweep for dynamically created UI (Muse), final reviews A (delivery safety, Gemini), B (meetings/files/diarization, Opus), C (setup/settings/stats/updater recheck, Opus).
+- Merged: dark-theme sweep (26afb8a); final review A fixes (dbd7d44: 14 findings + 2 plausible, delivery/live typing/UIA password check); final reviews B+C fixes (e6070a9: 10 findings: PROPVARIANT size, dictation blocked while a speaker-labelled meeting finishes, CLI console output, skill Read scope, scratch WAVs beside the output, torn transcript line, IPC peer checks for setup/suspend, separate install cooldown, updater wait/retry, package/publish state checks). Full build + test pass; take1 WER 10.77 %.
+- Installed e6070a9 build on the user's PC (17:53). Next: ask the user before pushing the branch and publishing v0.2.0.
+- Known trade-off (review B #4): the Claude skill pre-approves Read only for simple meetings paths (no spaces etc.); D:\meetings qualifies. Grep/Glob now ask.
 - (older) In progress: live preview (Gemini), speaker labels (Sol), record-one-app, meeting detection, paste-into-original-window (Opus), dark theme (Muse), follow-ups (DeepSeek), updater security review (Gemini).
 
 ### Manual checklist (needs the user)
@@ -314,3 +316,16 @@ Meetings (no other people recorded without consent)
 
 Settings window
 - [ ] Opens fast, edits apply live to the tray, history pane, text rules pane.
+
+Round 2
+- [ ] Paste where I started: start a take in Notepad, switch to Chrome before it finishes → text lands in Notepad, focus returns to Chrome.
+- [ ] Clipboard restore: copy something, dictate, paste with Ctrl+V afterwards → your original clipboard is back.
+- [ ] Voice commands: "new line", "new paragraph", "scratch that", "send" (said alone); customise a phrase in Settings → Text.
+- [ ] Teach a word: record a name you say often, then dictate it.
+- [ ] Live preview (Local engine): caption pill, live typing into Notepad, and both together; Esc cancels cleanly.
+- [ ] Meetings: record one app (pick an app), detection prompt when a call app opens the mic, speaker labels after downloading the extra model (Settings → Meetings).
+- [ ] Files: Settings → Files, transcribe an audio/video file → .txt + .md next to it; `Murmur.exe --transcribe <file> | Out-Host` in PowerShell.
+- [ ] Settings → Meetings: "Allow Claude to access meetings" creates the skill; ask Claude Code about a meeting.
+- [ ] Stats pane shows takes/words; reset works.
+- [ ] Setup wizard (`Murmur.exe --setup`): folder picking and checks look right, dark theme throughout.
+- [ ] Update Murmur (tray + Settings → About): says up to date now; after v0.2.0 is published, an older build offers Install/Later/Skip.
