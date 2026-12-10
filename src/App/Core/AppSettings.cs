@@ -50,6 +50,7 @@ namespace Murmur.App.Core
         public bool EscapeCancels = true;
         public bool PrivateClipboard = true;
         public bool SendEnterAfterPaste = false;
+        public string ModelsDirectory = null;   // null = the default model store under the data folder
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -214,6 +215,10 @@ namespace Murmur.App.Core
                             bool parsedEnter;
                             if (TryParseBool(value, out parsedEnter)) result.SendEnterAfterPaste = parsedEnter;
                         }
+                        else if (string.Equals(key, "ModelsDirectory", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.ModelsDirectory = CleanDirectory(value);
+                        }
                     }
                     catch
                     {
@@ -259,6 +264,8 @@ namespace Murmur.App.Core
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
             lines.Add("PrivateClipboard=" + PrivateClipboard.ToString());
             lines.Add("SendEnterAfterPaste=" + SendEnterAfterPaste.ToString());
+            ModelsDirectory = CleanDirectory(ModelsDirectory);
+            lines.Add("ModelsDirectory=" + (ModelsDirectory ?? ""));
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -315,6 +322,20 @@ namespace Murmur.App.Core
         {
             return binding != null && binding.IsValidFor(false)
                 && !ShortcutBinding.Conflicts(binding, taken1) && !ShortcutBinding.Conflicts(binding, taken2);
+        }
+
+        // One absolute directory path, or null for the default. Relative or multi-line values are ignored.
+        private static string CleanDirectory(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            string trimmed = value.Trim();
+            if (trimmed.IndexOf('\n') >= 0 || trimmed.IndexOf('\r') >= 0) return null;
+            try
+            {
+                string root = Path.IsPathRooted(trimmed) ? Path.GetPathRoot(trimmed) : "";
+                return root.Length > 1 && (root.EndsWith("\\") || root.StartsWith("\\\\")) ? trimmed : null;
+            }
+            catch (ArgumentException) { return null; }
         }
 
         private static int Clamp(int value, int min, int max)

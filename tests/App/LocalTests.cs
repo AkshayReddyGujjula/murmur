@@ -1,0 +1,711 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+using Murmur.App.Local;
+
+namespace Murmur.Tests.App
+{
+    public static class LocalTests
+    {
+        private static string self;
+
+        public static int Main(string[] args)
+        {
+            // This exe doubles as the worker test host: real worker or a worker with a fake engine.
+            if (args.Length > 0 && args[0] == "--asr-worker") return AsrWorkerMain.Run(args);
+            if (args.Length > 1 && args[0] == "--fake-worker") return AsrWorkerMain.Run(args, new FakeEngine(args));
+
+            self = Process.GetCurrentProcess().MainModule.FileName;
+            try
+            {
+                TestFraming();
+                TestMalformedPayloads();
+                TestChunker();
+                TestJoin();
+                TestRepetitionGuard();
+                TestWer();
+                TestMemoryGate();
+                TestIdlePolicy();
+                TestVocabularyAndContract();
+                TestBenchStore();
+                TestClientHappyPath();
+                TestClientFallbackAndLocked();
+                TestClientHangRestart();
+                TestClientCrashRestart();
+                TestClientCancel();
+                TestClientMemoryGuard();
+                TestClientIdleAndStartFailures();
+                TestWorkerPipeEdges();
+                Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process and client policies.");
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("FAIL: " + error);
+                return 1;
+            }
+            if (Environment.GetEnvironmentVariable("MURMUR_LIVE_ASR") == "1")
+            {
+                try { Live(); }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine("FAIL (live): " + error);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+
+        private static void Check(bool condition, string message)
+        {
+            if (!condition) throw new Exception(message);
+        }
+
+        // ---- Protocol -------------------------------------------------------------------------
+
+        private static Frame RoundTrip(Frame frame)
+        {
+            MemoryStream stream = new MemoryStream();
+            FrameIo.Write(stream, frame);
+            stream.Position = 0;
+            Frame back = FrameIo.Read(stream);
+            Check(FrameIo.Read(stream) == null, "clean end of stream after a frame");
+            return back;
+        }
+
+        private static void TestFraming()
+        {
+            HelloRequest hello = new HelloRequest();
+            hello.ProtocolVersion = 1; hello.RuntimeDirectory = @"D:\runtime\ü"; hello.IdleExitSeconds = 360;
+            HelloRequest h2 = HelloRequest.Decode(RoundTrip(hello.Encode()));
+            Check(h2.RuntimeDirectory == hello.RuntimeDirectory && h2.IdleExitSeconds == 360, "hello round trip");
+
+            AsrLoadRequest load = new AsrLoadRequest();
+            load.ModelPath = @"D:\m\cohere.gguf"; load.Backend = AsrBackend.Vulkan; load.Threads = 6; load.Style = AsrStyle.Verbatim;
+            load.Timestamps = AsrTimestamps.Word; load.MemoryLimitMB = 3584; load.MaxSystemRamPercent = 88; load.AllowCpuFallback = false;
+            Check(AsrLoadRequest.Decode(RoundTrip(load.Encode())).SameAs(load), "load round trip");
+
+            float[] pcm = { 0f, 0.5f, -0.25f, 1f, -1f };
+            TranscribeRequest t = new TranscribeRequest();
+            t.Id = 42; t.Pcm = pcm; t.WireFormat = AsrPcmFormat.Float32; t.Vocabulary = new[] { "Murmur", "kubectl" };
+            TranscribeRequest t2 = TranscribeRequest.Decode(RoundTrip(t.Encode()));
+            Check(t2.Id == 42 && t2.Pcm.Length == 5 && t2.Pcm[2] == -0.25f && t2.Vocabulary[1] == "kubectl", "float transcribe round trip");
+            t.WireFormat = AsrPcmFormat.Int16;
+            TranscribeRequest t3 = TranscribeRequest.Decode(RoundTrip(t.Encode()));
+            Check(Math.Abs(t3.Pcm[1] - 0.5f) < 0.0001 && Math.Abs(t3.Pcm[3] - 1f) < 0.0001 && t3.Pcm[4] == -1f, "s16 transcribe round trip");
+
+            AsrTranscription r = AsrTranscription.Failure(9, AsrError.Ok, "");
+            r.Text = "héllo world"; r.Suspect = true; r.Chunks = 3; r.RunMs = 12.5; r.BackendUsed = "vulkan";
+            AsrWord w = new AsrWord(); w.StartMs = 100; w.EndMs = 300; w.Text = "héllo";
+            r.Words = new[] { w };
+            AsrTranscription r2 = AsrTranscription.Decode(RoundTrip(r.Encode()));
+            Check(r2.Id == 9 && r2.Text == r.Text && r2.Suspect && r2.Chunks == 3 && r2.Words[0].EndMs == 300 && r2.Words[0].Text == "héllo", "reply round trip");
+
+            AsrLoadResult lr = AsrLoadResult.Failure(AsrError.InsufficientMemory, "nope");
+            Check(AsrLoadResult.Decode(RoundTrip(lr.Encode())).Error == AsrError.InsufficientMemory, "load reply round trip");
+            AsrStatus s = new AsrStatus(); s.Message = s.ModelPath = s.BackendUsed = ""; s.State = AsrWorkerState.Busy; s.PrivateBytes = 123;
+            Check(AsrStatus.Decode(RoundTrip(s.Encode())).State == AsrWorkerState.Busy, "status round trip");
+            string message;
+            Check(ResultReply.Decode(RoundTrip(ResultReply.Encode(MessageType.ErrorReply, AsrError.Protocol, "bad")), out message) == AsrError.Protocol && message == "bad", "error reply");
+            Check(SimpleRequest.DecodeCancel(RoundTrip(SimpleRequest.Cancel(77))) == 77, "cancel round trip");
+        }
+
+        private static void ExpectProtocolError(Action action, string what)
+        {
+            try { action(); }
+            catch (ProtocolException) { return; }
+            throw new Exception("expected a protocol error: " + what);
+        }
+
+        private static void TestMalformedPayloads()
+        {
+            ExpectProtocolError(delegate { FrameIo.Read(new MemoryStream(new byte[] { 1, 0 })); }, "short header");
+            ExpectProtocolError(delegate { FrameIo.Read(new MemoryStream(new byte[] { 0, 0, 0, 0 })); }, "zero length");
+            ExpectProtocolError(delegate { FrameIo.Read(new MemoryStream(new byte[] { 0xFF, 0xFF, 0xFF, 0x7F, 1 })); }, "huge length");
+            ExpectProtocolError(delegate { FrameIo.Read(new MemoryStream(new byte[] { 5, 0, 0, 0, 1, 2 })); }, "truncated body");
+            Check(FrameIo.Read(new MemoryStream(new byte[0])) == null, "empty stream is a clean end");
+
+            Frame hello = new HelloRequest { ProtocolVersion = 1, RuntimeDirectory = "x" }.Encode();
+            byte[] extra = new byte[hello.Payload.Length + 1];
+            Buffer.BlockCopy(hello.Payload, 0, extra, 0, hello.Payload.Length);
+            ExpectProtocolError(delegate { HelloRequest.Decode(new Frame(MessageType.Hello, extra)); }, "trailing bytes");
+            ExpectProtocolError(delegate { HelloRequest.Decode(new Frame(MessageType.Hello, new byte[] { 1, 0, 0, 0, 9, 0, 0, 0 })); }, "string past end");
+            ExpectProtocolError(delegate { HelloRequest.Decode(new Frame(MessageType.Hello, new byte[] { 1, 0, 0, 0, 2, 0, 0, 0, 0xC3, 0x28, 0, 0, 0, 0 })); }, "bad UTF-8");
+
+            AsrLoadRequest load = new AsrLoadRequest { ModelPath = "m" };
+            byte[] bad = load.Encode().Payload;
+            bad[bad.Length - 1] = 2;   // AllowCpuFallback must be 0 or 1
+            ExpectProtocolError(delegate { AsrLoadRequest.Decode(new Frame(MessageType.Load, bad)); }, "bool out of range");
+            bad = load.Encode().Payload;
+            bad[5] = 7;                // backend enum
+            ExpectProtocolError(delegate { AsrLoadRequest.Decode(new Frame(MessageType.Load, bad)); }, "enum out of range");
+
+            TranscribeRequest t = new TranscribeRequest { Id = 1, Pcm = new float[] { 0.1f, 0.2f }, WireFormat = AsrPcmFormat.Float32 };
+            byte[] p = t.Encode().Payload;
+            p[13] = 3;                 // sample count 2 -> 3 with 8 audio bytes
+            ExpectProtocolError(delegate { TranscribeRequest.Decode(new Frame(MessageType.Transcribe, p)); }, "count mismatch");
+            p = t.Encode().Payload;
+            p[9] = 0x22;               // sample rate 16000 -> 8738
+            ExpectProtocolError(delegate { TranscribeRequest.Decode(new Frame(MessageType.Transcribe, p)); }, "sample rate");
+            t.Pcm = new[] { Single.NaN };
+            ExpectProtocolError(delegate { TranscribeRequest.Decode(t.Encode()); }, "NaN audio");
+        }
+
+        // ---- Chunker, join, guards ---------------------------------------------------------------
+
+        private static float[] Speech(double seconds, double[][] silences)
+        {
+            float[] pcm = new float[(int)(seconds * 16000)];
+            Random random = new Random(7);
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                double t = i / 16000.0;
+                bool quiet = false;
+                foreach (double[] s in silences) if (t >= s[0] && t < s[1]) quiet = true;
+                pcm[i] = quiet ? (float)((random.NextDouble() - 0.5) * 0.001) : (float)(0.4 * Math.Sin(2 * Math.PI * 220 * t) + (random.NextDouble() - 0.5) * 0.2);
+            }
+            return pcm;
+        }
+
+        private static void TestChunker()
+        {
+            double[][] silences = { new[] { 26.0, 26.4 }, new[] { 52.0, 52.5 }, new[] { 70.0, 70.3 } };
+            float[] pcm = Speech(81.0, silences);
+            List<AudioChunk> chunks = AudioChunker.Plan(pcm, 16000, 30.0, 0.25);
+            Check(chunks.Count == 3, "81 s splits into 3 chunks, got " + chunks.Count);
+            int expected = 0;
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                AudioChunk c = chunks[i];
+                Check(c.Length <= 30 * 16000 && c.Length <= AudioChunker.HardLimitSeconds * 16000, "chunk within limits");
+                Check(c.CoreStart == expected, "cores tile the input without gaps");
+                Check(c.Start <= c.CoreStart && c.Start + c.Length >= c.CoreEnd, "chunk covers its core");
+                if (i > 0) Check(c.Start == c.CoreStart - 4000, "0.25 s lead-in overlap");
+                if (i < chunks.Count - 1)
+                {
+                    double cut = c.CoreEnd / 16000.0;
+                    bool inSilence = false;
+                    foreach (double[] s in silences) if (cut >= s[0] && cut <= s[1]) inSilence = true;
+                    Check(inSilence, "cut at low energy, got " + cut.ToString("F2") + " s");
+                    Check(c.Start + c.Length == c.CoreEnd + 4000, "0.25 s tail overlap");
+                }
+                expected = c.CoreEnd;
+            }
+            Check(expected == pcm.Length, "cores end at the input end");
+
+            List<AudioChunk> noisy = AudioChunker.Plan(Speech(100.0, new double[0][]), 16000, 35.0, 0.25);
+            foreach (AudioChunk c in noisy) Check(c.Length <= 35 * 16000, "no-silence chunks stay <= 35 s");
+            Check(AudioChunker.Plan(new float[16000 * 5], 16000, 30.0, 0.25).Count == 1, "short audio is one chunk");
+            Check(AudioChunker.Plan(new float[0], 16000, 30.0, 0.25).Count == 0, "empty audio has no chunks");
+            try { AudioChunker.Plan(pcm, 16000, 36.0, 0.25); throw new Exception("36 s chunks must be refused"); }
+            catch (ArgumentOutOfRangeException) { }
+        }
+
+        private static void TestJoin()
+        {
+            Check(TextJoin.Join("the quick brown", "brown fox") == "the quick brown fox", "one-word overlap");
+            Check(TextJoin.Join("a b c", "b c d") == "a b c d", "two-word overlap");
+            Check(TextJoin.Join("It was set to 4096.", "4096 instead of") == "It was set to 4096. instead of", "punctuation-insensitive overlap");
+            Check(TextJoin.Join("one two", "Three four") == "one two Three four", "no overlap");
+            Check(TextJoin.Join("", "x") == "x" && TextJoin.Join("x", " ") == "x", "empty sides");
+            Check(TextJoin.Join("same", "same") == "same", "fully duplicated chunk");
+        }
+
+        private static void TestRepetitionGuard()
+        {
+            RepetitionResult loop = RepetitionGuard.Check("So I went to the store. I went to the store, I went to the store I went to the store I went to the store and then");
+            Check(loop.Suspect, "5-gram x4 is a loop");
+            Check(loop.Text == "So I went to the store.", "loop truncated after first copy: " + loop.Text);
+            Check(!RepetitionGuard.Check("the latency was like 300 milliseconds, which is, which is pretty good").Suspect, "natural repeat is fine");
+            Check(!RepetitionGuard.Check("a b c a b c a b c d").Suspect, "three repeats is not a loop");
+            Check(RepetitionGuard.Check("x y z x y z x y z x y z").Suspect, "3-gram x4 is a loop");
+            Check(RepetitionGuard.Check("").Text == "", "empty text");
+        }
+
+        private static void TestWer()
+        {
+            Check(WordErrorRate.Compute("Hello world", "hello, world!") == 0, "normalised equal");
+            Check(Math.Abs(WordErrorRate.Compute("a b c d", "a x c") - 0.5) < 1e-9, "1 sub + 1 del of 4");
+            Check(WordErrorRate.Compute("Next.js on localhost:3000 with 16,000", "next js on localhost 3000 with 16000") == 0, "separators");
+            Check(WordErrorRate.Compute("one two", "") == 1, "empty hypothesis");
+        }
+
+        private static void TestMemoryGate()
+        {
+            const ulong GB = 1024UL * 1024 * 1024;
+            Check(MemoryGate.Check(16 * GB, 6 * GB, 2 * (long)GB, 88).Allowed, "75% projected is fine");
+            MemoryGateResult tight = MemoryGate.Check(16 * GB, 2 * GB, (long)GB, 88);
+            Check(!tight.Allowed && tight.ProjectedPercent > 93, "93.75% projected is refused");
+            Check(!MemoryGate.Check(0, 0, 0, 90).Allowed, "unknown memory is refused");
+            Check(MemoryGate.Check(16 * GB, 2 * GB, 0, 0).ProjectedPercent < 90 == MemoryGate.Check(16 * GB, 2 * GB, 0, 0).Allowed, "default limit 90%");
+            Check(MemoryGate.DefaultPrivateLimitMB(2352361856L) == 3584 && MemoryGate.DefaultPrivateLimitMB(527797280L) == 1536, "private limits");
+            Check(MemoryGate.DefaultPrivateLimitMB(2352361856L, "cpu") == 3584 && MemoryGate.DefaultPrivateLimitMB(2352361856L, "vulkan") == 3584 + 2243 + 1024, "vulkan limit covers the WDDM mirror");
+            Check(MemoryGate.EstimateLoadBytes(2352361856L, AsrBackend.Cpu) > MemoryGate.EstimateLoadBytes(2352361856L, AsrBackend.Vulkan), "CPU costs more RAM");
+            ulong total, available;
+            Check(LocalMemory.TryGetSystem(out total, out available) && total > available && available > 0, "system memory readable");
+            Check(LocalMemory.PrivateBytes() > 0, "private bytes readable");
+        }
+
+        private static void TestIdlePolicy()
+        {
+            DateTime t0 = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+            AsrIdlePolicy policy = new AsrIdlePolicy(TimeSpan.FromMinutes(5), t0);
+            Check(!policy.Expired(t0.AddMinutes(4.9)), "not idle yet");
+            Check(policy.Expired(t0.AddMinutes(5)), "idle at 5 min");
+            policy.Touch(t0.AddMinutes(4));
+            Check(!policy.Expired(t0.AddMinutes(8.9)) && policy.Expired(t0.AddMinutes(9)), "touch restarts the clock");
+            policy.Touch(t0);
+            Check(policy.Expired(t0.AddMinutes(9)), "older touches are ignored");
+            Check(!new AsrIdlePolicy(TimeSpan.Zero, t0).Expired(t0.AddDays(1)), "zero disables");
+        }
+
+        private static void TestVocabularyAndContract()
+        {
+            List<string> usable = VocabularyFilter.Usable(new[] { "Murmur", " kubectl ", "localhost:3000", "team@example.com", "", "Murmur", "GTX 1660 Ti" });
+            Check(String.Join("|", usable.ToArray()) == "Murmur|kubectl|GTX 1660 Ti", "vocabulary filter: " + String.Join("|", usable.ToArray()));
+            Check(TranscribeNative.CheckContract("{\"version\": \"0.6.0\", \"header_hash\": \"bbf5386cbd965136\"}") == null, "pinned contract accepted");
+            Check(TranscribeNative.CheckContract("{\"version\": \"0.7.0\", \"header_hash\": \"bbf5386cbd965136\"}") != null, "other version refused");
+            Check(TranscribeNative.CheckContract("{\"version\": \"0.6.0\", \"header_hash\": \"0000\"}") != null, "other header refused");
+            Check(TranscribeNative.CheckContract("{}") != null, "empty contract refused");
+        }
+
+        private static void TestBenchStore()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-bench-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                BenchStore store = new BenchStore(root);
+                store.Put("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan, new BenchRecord { Status = "bad", Reason = "Garbled", LatencyMs = 3 });
+                store.Put("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu, new BenchRecord { Status = "ok", LatencyMs = 1500 });
+                BenchStore again = new BenchStore(root);
+                Check(again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan).Status == "bad", "bench vulkan record");
+                Check(again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu).LatencyMs == 1500, "bench cpu record");
+                Check(again.Get("other", "x", AsrBackend.Cpu) == null, "missing record");
+                File.WriteAllText(Path.Combine(root, BenchStore.FileName), "{not json");
+                Check(new BenchStore(root).Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu) == null, "corrupt bench.json is ignored");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        // ---- Client against fake workers (real process boundary) ---------------------------------
+
+        private static string fakeModel;
+
+        private static AsrClient Fake(string mode, string extra = null)
+        {
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.WorkerArguments = extra == null ? new[] { "--fake-worker", mode } : new[] { "--fake-worker", mode, extra };
+            options.RuntimeDirectory = "fake-runtime";
+            options.MinTranscribeTimeoutMs = 1500;
+            options.TranscribeTimeoutPerAudioSecond = 0.01;
+            options.ConnectTimeoutMs = 10000;
+            return new AsrClient(options);
+        }
+
+        private static AsrLoadRequest LoadFor(AsrBackend backend, string path = null)
+        {
+            if (fakeModel == null)
+            {
+                fakeModel = Path.Combine(Path.GetTempPath(), "murmur-fake-model.gguf");
+                File.WriteAllBytes(fakeModel, new byte[1024]);
+            }
+            AsrLoadRequest load = new AsrLoadRequest();
+            load.ModelPath = path ?? fakeModel;
+            load.Backend = backend;
+            return load;
+        }
+
+        private static void WaitExit(int pid, int ms, string what)
+        {
+            if (pid == 0) return;
+            try
+            {
+                using (Process p = Process.GetProcessById(pid)) Check(p.WaitForExit(ms), what + ": process " + pid + " still running");
+            }
+            catch (ArgumentException) { }
+        }
+
+        private static void TestClientHappyPath()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                AsrTranscription early = client.Transcribe(new float[16000], null);
+                Check(early.Error == AsrError.NotLoaded, "transcribe before load is a structured error");
+                AsrLoadResult load = client.Load(LoadFor(AsrBackend.Cpu));
+                Check(load.Ok && load.BackendUsed == "cpu", "fake load: " + load.Error + " " + load.Message);
+                int pid = client.WorkerProcessId;
+                AsrTranscription result = client.Transcribe(Speech(40.0, new[] { new[] { 20.0, 20.5 } }), new[] { "Murmur" });
+                Check(result.Ok && result.Chunks == 2 && !result.Restarted, "two-chunk transcription: " + result.Error + " " + result.Message);
+                Check(result.Text.StartsWith("chunk0", StringComparison.Ordinal) && result.Text.Contains("chunk1") && result.Text.Contains("vocab1"), "joined text: " + result.Text);
+                AsrStatus status = client.Status();
+                Check(status.Error == AsrError.Ok && status.State == AsrWorkerState.Loaded && status.ProcessId == pid && status.PrivateBytes > 0, "status");
+
+                RepetitionCheck(client);
+
+                client.Prewarm(LoadFor(AsrBackend.Cpu));
+                Check(client.Transcribe(new float[16000], null).Ok, "transcribe after prewarm");
+                Check(client.WorkerProcessId == pid, "prewarm with the same model reuses the worker");
+                Check(client.Unload() == AsrError.Ok, "unload");
+                AsrTranscription reload = client.Transcribe(new float[16000], null);
+                Check(reload.Ok, "transcribe after unload reloads the last model");
+                client.Stop();
+                WaitExit(pid, 5000, "stop");
+                Check(!client.IsRunning, "stopped");
+            }
+        }
+
+        private static void RepetitionCheck(AsrClient client)
+        {
+            float[] marker = new float[16000];
+            marker[0] = 0.75f;   // the fake engine loops on this marker
+            AsrTranscription looped = client.Transcribe(marker, null);
+            Check(looped.Ok && looped.Suspect && looped.Text == "we need to deploy now", "worker repetition guard: " + looped.Text);
+        }
+
+        private static void TestClientFallbackAndLocked()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                string broken = Path.Combine(Path.GetTempPath(), "murmur-fake-vulkan-broken.gguf");
+                File.WriteAllBytes(broken, new byte[16]);
+                AsrLoadResult fallback = client.Load(LoadFor(AsrBackend.Vulkan, broken));
+                Check(fallback.Ok && fallback.FellBackToCpu && fallback.BackendUsed == "cpu", "vulkan failure falls back to CPU");
+                AsrLoadRequest strict = LoadFor(AsrBackend.Vulkan, broken);
+                strict.AllowCpuFallback = false;
+                Check(client.Load(strict).Error == AsrError.BackendUnavailable, "no fallback when disallowed");
+                File.Delete(broken);
+
+                // A CPU-only worker cannot add Vulkan; the client restarts the worker transparently.
+                using (AsrClient cpuFirst = Fake("ok"))
+                {
+                    Check(cpuFirst.Load(LoadFor(AsrBackend.Cpu)).Ok, "cpu load");
+                    int pid = cpuFirst.WorkerProcessId;
+                    AsrLoadResult vulkan = cpuFirst.Load(LoadFor(AsrBackend.Vulkan));
+                    Check(vulkan.Ok && vulkan.BackendUsed == "vulkan" && cpuFirst.WorkerProcessId != pid, "backend lock restarts the worker");
+                    WaitExit(pid, 5000, "old worker after backend lock");
+                }
+                Check(client.Load(LoadFor(AsrBackend.Cpu, @"C:\does\not\exist.gguf")).Error == AsrError.ModelNotFound, "missing model");
+            }
+        }
+
+        private static void TestClientHangRestart()
+        {
+            using (AsrClient client = Fake("hang"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "hang load");
+                int first = client.WorkerProcessId;
+                Stopwatch clock = Stopwatch.StartNew();
+                AsrTranscription result = client.Transcribe(new float[16000 * 2], null);
+                Check(result.Error == AsrError.Timeout && result.Restarted, "hang -> timeout after one restart: " + result.Error);
+                Check(clock.ElapsedMilliseconds < 15000, "hang detection is bounded");
+                WaitExit(first, 5000, "hung worker killed");
+                Check(!client.IsRunning, "second hung worker killed");
+            }
+        }
+
+        private static void TestClientCrashRestart()
+        {
+            string marker = Path.Combine(Path.GetTempPath(), "murmur-fake-crash-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (AsrClient client = Fake("crash-once", marker))
+                {
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "crash load");
+                    int first = client.WorkerProcessId;
+                    AsrTranscription result = client.Transcribe(new float[16000], null);
+                    Check(result.Ok && result.Restarted && client.WorkerProcessId != first, "crash -> restart -> success: " + result.Error + " " + result.Message);
+                }
+            }
+            finally { if (File.Exists(marker)) File.Delete(marker); }
+        }
+
+        private static void TestClientCancel()
+        {
+            using (AsrClient client = Fake("slow"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "slow load");
+                client.Cancel();   // nothing in flight: no-op
+                Thread canceller = new Thread(delegate () { Thread.Sleep(400); client.Cancel(); });
+                canceller.Start();
+                Stopwatch clock = Stopwatch.StartNew();
+                AsrTranscription result = client.Transcribe(new float[16000], null);
+                canceller.Join();
+                Check(result.Error == AsrError.Cancelled && !result.Restarted && clock.ElapsedMilliseconds < 5000, "cancel: " + result.Error);
+                Check(client.IsRunning, "worker survives a cancel");
+            }
+        }
+
+        private static void TestClientMemoryGuard()
+        {
+            // The fake engine allocates 300 MB inside Run; the limit is 150 MB.
+            using (AsrClient client = Fake("hog-slow"))
+            {
+                AsrLoadRequest load = LoadFor(AsrBackend.Cpu);
+                load.MemoryLimitMB = 150;
+                Check(client.Load(load).Ok, "guarded load");
+                AsrTranscription soft = client.Transcribe(new float[16000], null);
+                Check(soft.Error == AsrError.MemoryLimit && !soft.Restarted, "abortable run -> MemoryLimit: " + soft.Error + " " + soft.Message);
+                Check(client.IsRunning, "worker survives a soft memory abort");
+            }
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.WorkerArguments = new[] { "--fake-worker", "hog-hang" };
+            options.RuntimeDirectory = "fake-runtime";
+            options.MinTranscribeTimeoutMs = 20000;
+            using (AsrClient hard = new AsrClient(options))
+            {
+                AsrLoadRequest load = LoadFor(AsrBackend.Cpu);
+                load.MemoryLimitMB = 150;
+                Check(hard.Load(load).Ok, "guarded hang load");
+                int pid = hard.WorkerProcessId;
+                Stopwatch clock = Stopwatch.StartNew();
+                AsrTranscription killed = hard.Transcribe(new float[16000], null);
+                Check(killed.Error == AsrError.MemoryLimit && !killed.Restarted, "stuck run -> worker self-kill -> MemoryLimit: " + killed.Error + " " + killed.Message);
+                Check(clock.ElapsedMilliseconds < 15000, "self-kill within the grace period");
+                WaitExit(pid, 3000, "self-killed worker");
+            }
+        }
+
+        private static void TestClientIdleAndStartFailures()
+        {
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.WorkerArguments = new[] { "--fake-worker", "ok" };
+            options.RuntimeDirectory = "fake-runtime";
+            options.IdleUnload = TimeSpan.FromSeconds(1);
+            options.IdleCheckMs = 200;
+            using (AsrClient client = new AsrClient(options))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "idle load");
+                int pid = client.WorkerProcessId;
+                Stopwatch clock = Stopwatch.StartNew();
+                while (client.IsRunning && clock.ElapsedMilliseconds < 6000) Thread.Sleep(100);
+                Check(!client.IsRunning, "idle policy stops the worker");
+                WaitExit(pid, 3000, "idle worker exit");
+                Check(client.Transcribe(new float[16000], null).Ok, "transcribe after idle stop restarts and reloads");
+            }
+
+            options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.WorkerArguments = new[] { "--fake-worker", "ok" };
+            options.RuntimeDirectory = "bad";
+            using (AsrClient client = new AsrClient(options))
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Error == AsrError.RuntimeMissing, "bad runtime reported from Hello");
+
+            options.WorkerPath = Path.Combine(Path.GetTempPath(), "no-such-worker.exe");
+            using (AsrClient client = new AsrClient(options))
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Error == AsrError.WorkerStartFailed, "missing worker exe");
+        }
+
+        // ---- Worker edges over a raw pipe ----------------------------------------------------------
+
+        private static Process StartRaw(out NamedPipeServerStream pipe)
+        {
+            string name = "murmur-asr-test-" + Guid.NewGuid().ToString("N");
+            pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None);
+            ProcessStartInfo start = new ProcessStartInfo(self, "--fake-worker ok " + name);
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            Process process = Process.Start(start);
+            pipe.WaitForConnection();
+            return process;
+        }
+
+        private static void TestWorkerPipeEdges()
+        {
+            NamedPipeServerStream pipe;
+            using (Process process = StartRaw(out pipe))
+            {
+                FrameIo.Write(pipe, new AsrLoadRequest { ModelPath = "x" }.Encode());
+                string message;
+                Frame reply = FrameIo.Read(pipe);
+                Check(reply.Type == MessageType.ErrorReply && ResultReply.Decode(reply, out message) == AsrError.NotInitialized, "request before hello");
+                FrameIo.Write(pipe, new HelloRequest { ProtocolVersion = 1, RuntimeDirectory = "fake-runtime" }.Encode());
+                Check(HelloReply.Decode(FrameIo.Read(pipe)).Error == AsrError.Ok, "hello");
+                FrameIo.Write(pipe, new Frame(0x55, new byte[] { 1, 2, 3 }));
+                reply = FrameIo.Read(pipe);
+                Check(reply.Type == MessageType.ErrorReply && ResultReply.Decode(reply, out message) == AsrError.Protocol, "unknown type is reported");
+                FrameIo.Write(pipe, new Frame(MessageType.Load, new byte[] { 9 }));
+                reply = FrameIo.Read(pipe);
+                Check(reply.Type == MessageType.ErrorReply, "malformed payload is reported and the worker keeps serving");
+                FrameIo.Write(pipe, SimpleRequest.Empty(MessageType.Shutdown));
+                Check(FrameIo.Read(pipe).Type == MessageType.ShutdownReply, "shutdown reply");
+                Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitOk, "clean shutdown exit");
+                pipe.Dispose();
+            }
+
+            using (Process process = StartRaw(out pipe))
+            {
+                pipe.Write(new byte[] { 0xFF, 0xFF, 0xFF, 0x7F }, 0, 4);   // corrupt length prefix
+                pipe.Flush();
+                Frame reply = FrameIo.Read(pipe);
+                Check(reply != null && reply.Type == MessageType.ErrorReply, "corrupt length reported");
+                Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitProtocol, "corrupt length -> exit");
+                pipe.Dispose();
+            }
+
+            using (Process process = StartRaw(out pipe))
+            {
+                FrameIo.Write(pipe, new HelloRequest { ProtocolVersion = 1, RuntimeDirectory = "fake-runtime" }.Encode());
+                FrameIo.Read(pipe);
+                pipe.Dispose();   // the parent "dies"
+                Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitParentGone, "worker exits when the parent goes away");
+            }
+
+            using (Process process = Process.Start(new ProcessStartInfo(self, "--fake-worker ok bad/name") { UseShellExecute = false, CreateNoWindow = true }))
+                Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitBadArguments, "invalid pipe name refused");
+        }
+
+        // ---- Live (opt-in) ------------------------------------------------------------------------------
+
+        private static void Live()
+        {
+            string runtime = Environment.GetEnvironmentVariable("MURMUR_ASR_RUNTIME")
+                ?? @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
+            string models = Environment.GetEnvironmentVariable("MURMUR_ASR_MODELS") ?? @"D:\murmur-dev\models";
+            string wav = Environment.GetEnvironmentVariable("MURMUR_ASR_WAV") ?? @"D:\murmur-dev\audio\user\take1.wav";
+            float[] take = WavReader.Read16kMono(wav, 0);
+            Console.WriteLine("LIVE: {0} ({1:F2} s)", wav, take.Length / 16000.0);
+
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.RuntimeDirectory = runtime;
+            string[][] runs = {
+                new[] { "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf", "cpu" },
+                new[] { "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf", "vulkan" },
+            };
+            using (AsrClient client = new AsrClient(options))
+            {
+                foreach (string[] run in runs)
+                {
+                    ulong total, available;
+                    LocalMemory.TryGetSystem(out total, out available);
+                    Console.WriteLine("LIVE: system RAM before load {0:F1}% used", 100.0 * (total - available) / total);
+                    AsrLoadRequest load = new AsrLoadRequest();
+                    load.ModelPath = Path.Combine(models, run[0], run[1]);
+                    load.Backend = run[2] == "vulkan" ? AsrBackend.Vulkan : AsrBackend.Cpu;
+                    load.Threads = 6;
+                    load.Style = AsrStyle.Clean;
+                    load.MaxSystemRamPercent = 88;
+                    AsrLoadResult loaded = client.Load(load);
+                    Console.WriteLine("LIVE: load {0} on {1}: {2} {3} backend={4} fallback={5} arch={6} loadMs={7:F0} worker={8}",
+                        run[1], run[2], loaded.Error, loaded.Message, loaded.BackendUsed, loaded.FellBackToCpu, loaded.Arch, loaded.LoadMs, client.WorkerProcessId);
+                    Check(loaded.Ok, "live load");
+                    AsrTranscription result = client.Transcribe(take, null);
+                    Check(result.Ok, "live transcribe: " + result.Error + " " + result.Message);
+                    AsrStatus status = client.Status();
+                    Console.WriteLine("LIVE: chunks={0} runMs={1:F0} totalMs={2:F0} audioMs={3:F0} RTF={4:F4} backend={5} suspect={6} truncated={7}",
+                        result.Chunks, result.RunMs, result.TotalMs, result.AudioMs, result.RunMs / result.AudioMs, result.BackendUsed, result.Suspect, result.Truncated);
+                    Console.WriteLine("LIVE: worker private={0:F0} MiB working set={1:F0} MiB peak private={2:F0} MiB",
+                        status.PrivateBytes / 1048576.0, status.WorkingSetBytes / 1048576.0, status.PeakPrivateBytes / 1048576.0);
+                    Console.WriteLine("LIVE TEXT: " + result.Text);
+                }
+                int pid = client.WorkerProcessId;
+                client.Stop();
+                WaitExit(pid, 10000, "live worker exit");
+                Console.WriteLine("LIVE: worker {0} exited after Shutdown; running={1}", pid, client.IsRunning);
+                ulong t2, a2;
+                LocalMemory.TryGetSystem(out t2, out a2);
+                Console.WriteLine("LIVE: system RAM after worker exit {0:F1}% used", 100.0 * (t2 - a2) / t2);
+            }
+
+            if (Environment.GetEnvironmentVariable("MURMUR_LIVE_VALIDATE") == "1")
+            {
+                string scratch = Path.Combine(Path.GetTempPath(), "murmur-bench-live");
+                Directory.CreateDirectory(scratch);
+                using (AsrClient client = new AsrClient(options))
+                {
+                    ValidationResult validation = BackendValidator.Validate(client,
+                        Path.Combine(models, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf"), wav, null, "live-test", scratch, 6);
+                    Console.WriteLine("LIVE VALIDATE: recommended={0} vulkan={1} {2:F0} ms wer={3:F2} {4}; cpu={5} {6:F0} ms",
+                        validation.Recommended, validation.Vulkan.Status, validation.Vulkan.LatencyMs, validation.Vulkan.Wer, validation.Vulkan.Reason,
+                        validation.Cpu == null ? "-" : validation.Cpu.Status, validation.Cpu == null ? 0 : validation.Cpu.LatencyMs);
+                    Console.WriteLine("LIVE VALIDATE bench.json: " + File.ReadAllText(Path.Combine(scratch, BenchStore.FileName)));
+                }
+            }
+        }
+    }
+
+    // A worker engine with scripted behaviour, run inside this exe at the real process boundary.
+    internal sealed class FakeEngine : IAsrEngine
+    {
+        private readonly string mode;
+        private readonly string marker;
+        private bool vulkanAllowed;
+        private bool initialized;
+
+        internal FakeEngine(string[] args)
+        {
+            mode = args[1];
+            marker = args.Length > 3 ? args[2] : null;
+        }
+
+        public bool Loaded { get; private set; }
+        public string Backend { get; private set; }
+
+        public string[] Initialize(string runtimeDirectory)
+        {
+            if (runtimeDirectory == "bad") throw new AsrException(AsrError.RuntimeMissing, "fake runtime missing");
+            return new[] { "fake", "0" };
+        }
+
+        public AsrLoadResult Load(AsrLoadRequest request)
+        {
+            if (!initialized) { initialized = true; vulkanAllowed = request.Backend == AsrBackend.Vulkan; }
+            else if (request.Backend == AsrBackend.Vulkan && !vulkanAllowed) throw new AsrException(AsrError.BackendLocked, "locked");
+            if (request.Backend == AsrBackend.Vulkan && request.ModelPath.Contains("vulkan-broken"))
+                throw new AsrException(AsrError.BackendUnavailable, "fake vulkan broken");
+            Loaded = true;
+            Backend = request.Backend == AsrBackend.Vulkan ? "vulkan" : "cpu";
+            AsrLoadResult result = AsrLoadResult.Failure(AsrError.Ok, "");
+            result.BackendUsed = Backend;
+            result.Arch = "fake";
+            return result;
+        }
+
+        private int calls;
+        private static byte[] hog;
+
+        public ChunkOutput Run(float[] pcm, int offset, int count, string[] vocabulary, Func<bool> abort)
+        {
+            if (count > 35 * 16000) throw new AsrException(AsrError.BadAudio, "fake: chunk over 35 s");
+            ChunkOutput output = new ChunkOutput();
+            if (mode == "hang") { Thread.Sleep(Timeout.Infinite); }
+            if (mode == "crash-once" && marker != null && !File.Exists(marker))
+            {
+                File.WriteAllText(marker, "crashed");
+                Environment.Exit(7);
+            }
+            if (mode.StartsWith("hog", StringComparison.Ordinal))
+            {
+                hog = new byte[300 * 1024 * 1024];
+                for (int i = 0; i < hog.Length; i += 4096) hog[i] = 1;
+                if (mode == "hog-hang") Thread.Sleep(Timeout.Infinite);
+            }
+            if (mode == "slow" || mode == "hog-slow")
+            {
+                for (int i = 0; i < 200; i++)
+                {
+                    if (abort()) { output.Aborted = true; output.Text = ""; return output; }
+                    Thread.Sleep(50);
+                }
+            }
+            if (pcm[offset] == 0.75f)
+            {
+                output.Text = "we need to deploy now we need to deploy now we need to deploy now we need to deploy now we need to deploy now";
+                return output;
+            }
+            StringBuilder text = new StringBuilder("chunk" + calls++);
+            if (vocabulary != null && vocabulary.Length > 0) text.Append(" vocab" + vocabulary.Length);
+            output.Text = text.ToString();
+            return output;
+        }
+
+        public void Unload() { Loaded = false; Backend = ""; }
+    }
+}

@@ -46,8 +46,10 @@ const appGroups = {
   Hardware: () => sources('src/App/Hardware'),
   Audio: () => sources('src/App/Audio'),
   Ui: () => sources('src/App/Ui'),
+  Local: () => sources('src/App/Local'),
   Startup: () => [...sources('src/App'), ...backend],
   Wiring: () => [...sources('src/App'), ...backend],
+  Settings: () => [...sources('src/App'), ...backend],
 };
 const temporary = process.env.MURMUR_TEST_TEMP || join(root, '.test-output', 'tmp');
 const testEnvironment = { ...process.env, TEMP: temporary, TMP: temporary };
@@ -95,7 +97,7 @@ if (command === 'test-group') {
   if (existsSync(join(root, 'src/App/Program.cs'))) {
     const app = join(root, 'build', 'Murmur.exe');
     const icon = join(root, 'assets', 'murmur.ico');
-    compile(app, [...sources('src/App'), ...backend], ['/target:winexe', ...winRefs, ...(existsSync(icon) ? [`/win32icon:${icon}`] : [])]);
+    compile(app, [...sources('src/App'), ...backend], ['/target:winexe', ...winRefs, ...(existsSync(icon) ? [`/win32icon:${icon}`] : []), ...(existsSync(join(root, 'VERSION')) ? [`/resource:${join(root, 'VERSION')},Murmur.VERSION`] : [])]);
     console.log(`Built ${app}. The build does not launch it.`);
   }
 }

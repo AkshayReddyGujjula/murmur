@@ -146,7 +146,8 @@ public sealed class AppSettings {
     public bool AutoPaste = false;
     public bool EscapeCancels = true;
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
-    public bool SendEnterAfterPaste = false;    // tray: Options > Press Enter after pasting
+    public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
+    public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Models)
     public static AppSettings Load(string path);   // missing file uses new defaults; existing files use legacy fallbacks
     public void Save(string path);                 // key=value lines, atomic (temp + replace)
 }
@@ -155,6 +156,7 @@ public sealed class TextRules {
     public bool RemoveFillers = true;
     public bool FixSelfCorrections = true;
     public bool FuzzyVocabulary = true;
+    public bool FormatTechnicalText = true;
     public static TextRules Load(string path, AppLog log = null); // missing or corrupt file uses defaults
     public void Save(string path);                // bounded JSON, atomic replacement
 }
@@ -169,6 +171,7 @@ public sealed class TranscriptHistory {
     public int Limit { get; set; }                // trims
     public void Add(string text);                 // ignores empty; persists
     public void Clear();                          // deletes file
+    public bool Remove(long ticks);               // entries at exactly this UTC time; persists
     // File is DPAPI (ProtectedData, CurrentUser, fixed entropy) encrypted. Corrupt -> empty, no throw.
 }
 public sealed class AppLog {
@@ -263,14 +266,26 @@ rewrites. Explicit sounds-like entries and exact vocabulary casing work with sho
 
 Vocabulary uses the configured display form even at sentence start. Exact matches retain a
 possessive apostrophe and suffix, and regular plurals formed with a simple trailing `s` keep that
-suffix. URLs, email addresses, paths, flags, code identifiers, hashes, numbers, dates, times, and
-quoted or backticked text are preserved during casing, fuzzy matching, and explicit phrase rewrites.
+suffix. URLs, email addresses, paths, filenames, flags, code identifiers, hashes, numbers, dates,
+and times are protected from casing, fuzzy matching, and partial rewrites. An explicit
+`SoundsLike` or `Replacement` entry can match a whole unquoted protected token, including its
+extension. Quoted and backticked text stays protected.
 
-With `RemoveFillers` enabled, cleanup can collapse repeated words, two- or three-word phrases, and
-hyphenated stutters with a matching prefix. `FixSelfCorrections` also requires both cue commas and
-two short items of the same kind. It accepts weekdays, months, capitalized words, and short
-numbers. Standalone integers are eligible for that correction while structured numeric text and
-quoted or code spans remain protected.
+With `RemoveFillers` enabled, cleanup can collapse repeated words and two- or three-word phrases
+across whitespace or a comma, and hyphenated stutters with a matching prefix. Allowlisted doubles
+such as `that, that` keep both words. `FixSelfCorrections` requires two items of the same kind
+(weekdays, months, single capitalized words, or numbers). It accepts cues between commas. A period
+or exclamation mark before `Sorry,`, `No,` or `I mean,`, or the compound cue `, no wait, actually`,
+requires a replacement of at most three words that ends the reply. Standalone integers are eligible
+for correction. Structured numeric text and quoted or code spans stay protected.
+
+`FormatTechnicalText` defaults to `true` in `text-rules.json`. It joins `localhost` and a standalone
+digit sequence with a colon. It joins a single lowercase email name containing letters, digits,
+dots, underscores, or hyphens to a dotted domain after `at`. The name must start a sentence or
+line, or follow `to`, `email`, `mail`, or `at`. The domain must end in `com`, `org`, `net`, `io`,
+`dev`, `ai`, `co`, `uk`, `edu`, or `gov`. This keeps `the team at example.com` as prose. Spoken
+`dot` forms a domain with the same suffixes when it follows a single lowercase domain label.
+`slash` and `underscore` stay as spoken. `Verbatim` bypasses all text rules.
 
 Murmur emits no feedback audio. Legacy `Sounds` settings are ignored. Tray balloons
 request NIIF_NOSOUND; startup/error dialogs do not use native alert sounds.
@@ -364,19 +379,45 @@ Test file: `tests/App/AudioTests.cs`.
 ```csharp
 public static class LevelMath {
     public static float Rms16(byte[] pcm, int byteCount);      // little-endian 16-bit mono, 0..1
+    public static float RmsFloat(float[] samples, int count);  // normalized float32 mono, 0..1
     public static float ToMeter(float rms);                    // dBFS -60..0 mapped to 0..1, clamped
 }
+public sealed class AudioFormat {
+    public static bool TryParse(byte[] blob, out AudioFormat format, out string error);
+    public static bool TryParse(IntPtr waveFormatPtr, out AudioFormat format, out string error);
+}
+public static class PcmConverter {
+    public static int DecodeAndDownmixToMono(AudioFormat format, byte[] raw, int byteCount, float[] monoOut, int maxFrames);
+}
+public sealed class PcmResampler {       // stateful streaming anti-aliasing Kaiser-sinc polyphase resampler -> 16 kHz s16
+    public PcmResampler(int inputRate, int outputRate = 16000);
+    public int Process(float[] input, int inputOffset, int inputCount, short[] output, int outputOffset);
+    public int Flush(short[] output, int outputOffset);
+}
+public sealed class TakeAudioSnapshot {
+    public readonly int TakeId, SampleRate, SampleCount; public readonly bool Truncated;
+    public short[] ToInt16(); public float[] ToFloat32(); public void Clear();
+}
+public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB segments, 15 min (28.8 MB) cap
+    public event Action<string> Diagnostic;
+    public void Begin(int takeId); public void Append(short[] samples, int offset, int count);
+    public void End(); public void MarkUnavailable(string reason);
+    public void KeepForRescue(int takeId); public bool ExpireRescue(); public void Discard();
+    public TakeAudioSnapshot Snapshot(); public short[] SnapshotInt16(); public float[] SnapshotFloat32();
+    public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot);
+}
 public sealed class MicLevelMeter : IDisposable {
-    public event Action<float> Level;     // 0..1 meter value ~30/s, raised on a background thread
-    public event Action<string> Error;    // device open failure etc.; never throws from Start
+    public MicLevelMeter(); public MicLevelMeter(TakeAudioBuffer takeBuffer);
+    public event Action<float> Level;     // 0..1 meter value ~25-30/s, raised on a background thread
+    public event Action<string> Error;    // device open failure / invalidation; never throws from Start
+    public event Action<string> Diagnostic;
     public bool IsRunning { get; }
-    public void Start();                  // waveIn (winmm) WAVE_MAPPER 16 kHz mono 16-bit, ~32 ms buffers,
-    public void Stop();                   // CALLBACK_EVENT + one worker thread; idempotent; frees buffers
-    public void Dispose();
+    public void Start();                  // WASAPI shared-mode event-driven capture (eCapture/eConsole, ~20 ms)
+    public void Stop();                   // on dedicated MTA thread; falls back to waveIn (winmm) if WASAPI init fails
+    public void Dispose();                // idempotent; non-blocking Start/Stop; suppresses callbacks & appends after Stop
 }
 ```
-Audio is only for the on-screen waveform. Nothing is stored or sent anywhere. The meter must
-not run when not recording.
+The capture stream feeds both the on-screen waveform meter and an in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, hard-capped at 15 min / 28.8 MB). Capture runs only during active takes; audio is never written to disk and buffers are overwritten with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel, retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`), and marks the buffer unavailable if WASAPI falls back to `waveIn`.
 
 ## UI (`src/App/Ui/`, namespace `Murmur.App.Ui`)
 
@@ -441,3 +482,185 @@ Imports work offline. GGUF import reads little-endian v2 or v3 metadata and
 copies the file by default. An opted-in hardlink shares changes with the
 source when the filesystem supports it. Folder import copies the expected files
 from a known layout. Deletion takes a model ID and refuses reparse points.
+
+## Settings window (`src/App/Settings/`, namespace `Murmur.App.Settings`)
+
+Test file: `tests/App/SettingsTests.cs` (group `Settings`). Like Program.cs, this folder
+composes other modules (Core, Models, Hardware, Ui); no other module references it.
+
+**Processes.** `Murmur.exe --settings` (exact, case-sensitive, alone) opens the window in its
+own process, which exits when the window closes, so the resident tray never loads the
+settings UI. Main branches to it before the tray's argument check: no tray mutex, no
+self-install, no desktop-integrity gate, no Claude. It is single-instance per session through
+`Local\Murmur.Settings.<user SID>`; a second launch finds the visible "Murmur Settings" window
+owned by a process with the same image name, restores and focuses it, and exits. Only this
+process opts into per-monitor v2 DPI (`SetProcessDpiAwarenessContext(-4)`, falling back to
+`SetProcessDpiAwareness(2)`); the tray keeps its system-aware setup. The form handles
+`WM_DPICHANGED` itself: fonts are the system message font scaled by window DPI / system DPI,
+pixel sizes go through `Px`, and built panes are rebuilt from disk. `Murmur.exe --hardware-summary`
+prints `ModelsPane.Describe(HardwareProbe.Run())` to stdout and exits; the Models pane runs it as a
+child so WMI and GPU driver libraries never stay loaded (in-process they added about 50 MB).
+
+**Saving.** Every control saves as it changes (no OK/Apply); a "✓ Saved" label shows briefly.
+`UpdateSettings` re-reads settings.ini, applies the one change, saves atomically
+(`AppSettings.Save`) and posts `Murmur.SettingsChanged`. Shortcut changes are validated first
+(`ShortcutValidation.Check`: dictation required, paste-last and meeting need a main key, no
+conflicts) because `NormalizeShortcuts` would silently repair them. The Text pane saves the
+whole `TextRules` (atomic) only when every non-blank row is within the TextPipeline limits
+(phrase ≤ 200, replacement and snippet text ≤ 4000, ≤ 16 sounds-like per term, ≤ 2000 entries
+per list); bad rows get a row error and nothing is written. Flags the pane does not show are
+carried over from the loaded file. If text-rules.json cannot be read, the pane never writes it.
+Autostart is written directly (`Autostart.Set` with this exe path, which is the tray's path).
+On activation the window compares settings.ini, text-rules.json and history.dat write times and
+reloads what changed, so tray-menu changes appear when the window is re-activated.
+
+**IPC.** Registered window messages sent to the tray's message-only window
+(`HWND_MESSAGE`, title `Murmur.TrayMessages.v1`, class `TrayMessageWindow`):
+
+| Message | Sent with | Tray action |
+|---|---|---|
+| `Murmur.SettingsChanged` | PostMessage | reload settings.ini and text rules; re-apply `SettingsDiff.Compare(old, new)` |
+| `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID belongs to a process with the tray's image name |
+| `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
+| `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
+| `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
+
+`SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
+Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
+old menu did; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
+`HistoryLimit` → `TranscriptHistory.Limit`; `Paste` (auto paste, destination) → cancel a pending
+paste; `Models` → nothing yet. Idle minutes, private clipboard and Enter-after-paste are read live.
+
+**History ownership.** The tray keeps history in memory and rewrites history.dat on every take,
+so a write from the settings process would be lost on the next take (TranscriptHistory's lock is
+in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
+the tray to delete or clear. Only when no tray window exists does it edit the file itself.
+
+**Panes.** General (autostart, overlay position, keep history + limit, clear history, logs
+folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
+100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
+error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Claude
+lifetime with idle minutes 1–240; disabled "Transcriber: Auto (Claude, local fallback)" group) ·
+Text (five clean-up toggles; Replacements, Vocabulary and Snippets grids; vocabulary CSV
+import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting, merged by term; a live
+Test tab; open the rules file) · Models (`ModelsDirectory` with folder picker, installed list
+with size and delete, .gguf import with progress and cancel, disabled download button,
+hardware summary) · History (search, list, preview, copy, delete, clear all) · About (version
+from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections.
+
+`ShortcutRecorder` (pure): modifier key-downs are tracked by side (extended flag for Ctrl/Alt,
+scan code 0x36 for right Shift). A bindable main key completes a chord with side-agnostic
+modifiers (`Ctrl+Space`). Releasing modifiers pressed alone records them with sides (`RCtrl`;
+both sides → `Ctrl`). Esc cancels. Backspace alone clears (to `None` where allowed). The
+recorder box takes keys through `WndProc` while recording (no dialog navigation), cancels on
+focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
+
+`AppSettings.ModelsDirectory`: an absolute folder (drive-rooted or UNC), or empty for
+`ModelPaths.DefaultRoot(AppDataLocation.Root)` = `<data>\models`. Relative or multi-line values
+load as the default.
+
+The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
+Settings…, Install Claude Code (when missing), Account (sign in, first-time setup, restart
+Claude engine), Quit.
+
+## Local engine (`src/App/Local/`, namespace `Murmur.App.Local`)
+
+Offline speech recognition on transcribe.cpp **0.6.0** (pinned: `contract.json` version
+`0.6.0`, header hash `bbf5386cbd965136`), always in a child process. References no other
+App module; the caller passes paths, a hardware key and settings in. Test group `Local`
+(`tests/App/LocalTests.cs`); the test exe is also the worker host (`--asr-worker` runs the
+real worker, `--fake-worker <mode>` runs the real worker loop with a scripted engine).
+`MURMUR_LIVE_ASR=1` adds a live run against `D:\murmur-dev` (override with
+`MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`; `MURMUR_LIVE_VALIDATE=1` also
+runs the Vulkan validation).
+
+### Process and transport
+- `Murmur.exe --asr-worker <pipe-name>` calls `AsrWorkerMain.Run(args)` (pipe name = last
+  argument, `[A-Za-z0-9._-]{1,100}`). Program/StartupSupport wiring is still to do.
+- The **client** (`AsrClient`) creates a named pipe `murmur-asr-<guid>` (one instance, ACL =
+  current user only), starts the worker, and waits for it to connect. Both ends use
+  overlapped handles (a synchronous handle serialises the reader thread and the writer).
+- Parent death: the kernel closes the pipe, the worker's reader thread sees EOF and calls
+  `TerminateProcess` on itself (exit 3) without waiting for native code.
+- Worker exit codes: 0 shutdown, 2 bad arguments or no connection in 10 s, 3 parent gone,
+  4 corrupt framing, 5 idle exit, 86 memory guard.
+
+### Framing
+`u32 LE length` (type byte + payload, 1..64 MiB) `| u8 type | payload`. Payload fields are
+little-endian; strings are `u32 byte length + UTF-8` (invalid UTF-8 is rejected); bools are
+0/1; enums are range-checked; trailing bytes are an error. A bad length prefix cannot be
+resynchronised: the worker sends `ErrorReply` and exits 4. A bad payload gets an `ErrorReply`
+and the worker keeps serving.
+
+| Type | Request | Reply |
+|---|---|---|
+| 0x01 Hello | `u32 protocol(=1), str runtimeDir (absolute), u32 idleExitSeconds` | 0x81 `i32 error, str msg, u32 protocol, str runtimeVersion, str commit, i32 pid` |
+| 0x02 Load | `str modelPath, u8 backend(0 cpu, 1 vulkan), i32 threads(0 auto), u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word), u32 memoryLimitMB(0 default), u8 maxSystemRamPercent(0 = 90), bool allowCpuFallback` | 0x82 `i32 error, str msg, str backendUsed, bool fellBackToCpu, str arch, f64 loadMs, bool vocab, bool style, u64 privateBytes` |
+| 0x03 Transcribe | `u64 id, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 10 min), bytes pcm, str[] vocabulary(<= 1024)` | 0x83 `u64 id, i32 error, str msg, str text, bool suspect, bool truncated, i32 chunks, f64 runMs, f64 audioMs, str backend, u64 peakPrivate, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
+| 0x04 Cancel | `u64 id` (handled on the reader thread; no reply; the Transcribe returns `Cancelled`) | none |
+| 0x05 Unload | empty | 0x85 `i32 error, str msg` |
+| 0x06 Status | empty (answered on the reader thread, even while busy) | 0x86 `i32 error, str msg, u8 state(0 empty, 1 loaded, 2 busy), str model, str backend, u64 private, u64 workingSet, u64 peakPrivate, i64 idleMs, i32 pid` |
+| 0x07 Shutdown | empty | 0x87 `i32 error, str msg`, then exit 0 |
+| — | any request before Hello, unknown type, bad payload | 0x8F `i32 error, str msg` |
+
+Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
+5 AbiMismatch, 6 VersionMismatch, 7 LoadFailed, 8 InsufficientMemory, 9 BackendUnavailable,
+10 BackendLocked, 11 RunFailed, 12 Cancelled, 13 MemoryLimit, 14 BadAudio; client only:
+16 Timeout, 17 WorkerCrashed, 18 WorkerStartFailed; 19 NotInitialized.
+
+### Worker rules
+- **Native loading:** `transcribe.dll` only from the absolute runtime directory
+  (`SetDefaultDllDirectories` + `AddDllDirectory` + `LoadLibraryEx` with an explicit path,
+  never PATH or CWD); the loaded module path is re-checked. Refused on a `contract.json`
+  mismatch, a `transcribe_version()` other than 0.6.0, or any bound struct whose size differs
+  from `transcribe_abi_struct_size`. The log callback delegate is pinned for the process.
+- **Backends:** `transcribe_init_backends_ex` runs once, at the first Load: CPU-only mask for a
+  CPU load (the Vulkan driver never loads), CPU+Vulkan for a Vulkan load. A later Load that
+  needs a backend outside the mask returns `BackendLocked`; the client restarts the worker.
+  `backendUsed` comes from `transcribe_device_get_info(model device).kind`. A Vulkan load
+  failure, or a backend error mid-run, reloads on CPU when `allowCpuFallback`.
+- **RAM gate before Load:** projected system RAM (used + estimate: CPU = file size + 384 MiB,
+  Vulkan = file size / 8 + 384 MiB) must be ≤ `maxSystemRamPercent` (default 90), else
+  `InsufficientMemory`. One model per worker.
+- **Chunking:** every native call is ≤ 30 s (hard cap 35 s; the engine refuses more). Cuts are
+  at the lowest-energy 100 ms window in the last 5 s before the limit (the same rule as
+  Cohere's internal chunker); each chunk is fed with 0.25 s of padding on both sides. Text is
+  joined dropping up to 3 leading words of the next chunk that repeat the previous tail;
+  word timestamps are kept by midpoint inside each chunk's own core range.
+- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Unload in order.
+- **Repetition guard:** a 3+-word n-gram repeated ≥ 4 times in a row marks the reply `suspect`
+  and cuts the chunk text after the first copy.
+- **Memory guard:** private bytes are sampled every 200 ms. Over the limit, the native abort
+  callback stops the run between decode steps, the model is unloaded and the reply is
+  `MemoryLimit`; if still over after 5 s (e.g. stuck in the encoder) the worker kills itself
+  (exit 86, which the client reports as `MemoryLimit`). Default limit: 3584 MiB for model
+  files > 1 GiB, else 1536 MiB; on Vulkan add the file size + 1024 MiB, because WDDM mirrors
+  VRAM allocations into private commit (Cohere 2B on Vulkan peaked at 3.6 GB private with
+  ~0.2 GB resident).
+- **Idle exit:** no request for `idleExitSeconds` (client sends idle-unload + 60 s) → exit 5.
+- Cohere models get `language = "en"`; style is set only when the model supports it;
+  vocabulary goes only to models that support it, minus terms with `: @ / \` (they break
+  Parakeet's boosting), at most 256.
+- Transcript text is never logged; native WARN/ERROR lines go to the worker's stderr, which
+  the client drains and discards.
+
+### Client (`AsrClient`, never throws to the caller)
+- `Load(request)`, `Prewarm(request)` (background start + load; call when a take starts),
+  `Transcribe(float[] pcm16k, string[] vocabulary)`, `Cancel()` (any thread), `Status()`,
+  `Unload()`, `Stop()` (Shutdown, then kill), `Dispose()`.
+- Timeouts: connect + Hello 15 s, Load 180 s, Transcribe `max(10 s, 3 × audio length)`.
+  No reply in time → the worker is killed. On Timeout, WorkerCrashed or Protocol the client
+  restarts the worker once, reloads the last model and retries; `Restarted` is set.
+  `MemoryLimit` and `Cancelled` are not retried.
+- Idle policy (`AsrIdlePolicy`): after `IdleUnload` (default 5 min) without a request the
+  worker is stopped, so all its memory returns to the OS; the next Transcribe restarts it and
+  reloads the last model.
+
+### Backend validation (`BackendValidator`, `BenchStore`)
+`Validate(client, modelPath, wavPath, expectedText, hardwareKey, modelsRoot, threads)` runs
+the first 5 s of a caller-provided WAV (16 kHz mono s16; no user audio in the repo) on Vulkan
+with fallback disabled, twice (the second, warm run is timed). Empty output, normalised WER
+> 0.5 against `expectedText` (or against the CPU transcript when none is given), a crash or a
+load on the wrong backend marks Vulkan `bad`, and the recommendation is CPU. Results go to
+`<modelsRoot>\bench.json`: `hardwareKey → model id (file name) → "cpu"|"vulkan" →
+{Status, LatencyMs, LoadMs, Wer, Reason, CheckedUtc}`; a corrupt file is ignored.

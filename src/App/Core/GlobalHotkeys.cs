@@ -108,6 +108,28 @@ namespace Murmur.App.Core
             return true;
         }
 
+        // Releases the dictation and paste-last shortcuts (the settings window is recording a
+        // shortcut). Register and RegisterPasteLast restore them.
+        public void Unregister()
+        {
+            if (disposed || Handle == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                if (activeHotId != 0)
+                {
+                    UnregisterHotKey(Handle, activeHotId);
+                }
+                UnregisterHotKey(Handle, PasteLastId);
+            }
+            catch
+            {
+            }
+            activeHotId = 0;
+        }
+
         public bool SetCancelActive(bool active)
         {
             if (disposed)

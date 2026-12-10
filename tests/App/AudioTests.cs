@@ -600,6 +600,807 @@ namespace Murmur.Tests.App
             meter.Dispose();
         }
 
+        private sealed class FakeWasapiPacket
+        {
+            public WasapiPacketStatus Status;
+            public byte[] Data;
+            public int Frames;
+            public bool Silent;
+            public int HResult;
+        }
+
+        private sealed class FakeWasapiCapture : IWasapiCapture
+        {
+            private readonly object gate = new object();
+            private readonly string label;
+            private readonly List<string> events;
+            private readonly Queue<FakeWasapiPacket> packets = new Queue<FakeWasapiPacket>();
+            private AutoResetEvent callback;
+
+            public readonly List<int> ThreadIds = new List<int>();
+            public readonly List<ApartmentState> Apartments = new List<ApartmentState>();
+            public readonly ManualResetEventSlim OpenEntered = new ManualResetEventSlim(false);
+            public readonly ManualResetEventSlim OpenRelease = new ManualResetEventSlim(true);
+            public readonly ManualResetEventSlim CloseEntered = new ManualResetEventSlim(false);
+            public readonly ManualResetEventSlim CloseRelease = new ManualResetEventSlim(true);
+
+            public AudioFormat Format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, true);
+            public int OpenResult;
+            public string OpenError;
+            public int StartResult;
+            public int OpenCalls;
+            public int StartCalls;
+            public int StopCalls;
+            public int CloseCalls;
+
+            public FakeWasapiCapture(string label, List<string> events)
+            {
+                this.label = label;
+                this.events = events;
+            }
+
+            public void EnqueuePacket(byte[] data, int frames, bool silent)
+            {
+                AutoResetEvent ev;
+                lock (gate)
+                {
+                    FakeWasapiPacket p = new FakeWasapiPacket();
+                    p.Status = WasapiPacketStatus.Data;
+                    p.Data = data;
+                    p.Frames = frames;
+                    p.Silent = silent;
+                    packets.Enqueue(p);
+                    ev = callback;
+                }
+                if (ev != null)
+                {
+                    try { ev.Set(); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+
+            public void EnqueueInvalidated()
+            {
+                AutoResetEvent ev;
+                lock (gate)
+                {
+                    FakeWasapiPacket p = new FakeWasapiPacket();
+                    p.Status = WasapiPacketStatus.DeviceInvalidated;
+                    p.HResult = WasapiNative.AudclntEDeviceInvalidated;
+                    packets.Enqueue(p);
+                    ev = callback;
+                }
+                if (ev != null)
+                {
+                    try { ev.Set(); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+
+            private void Record(string name)
+            {
+                lock (gate)
+                {
+                    ThreadIds.Add(Thread.CurrentThread.ManagedThreadId);
+                    Apartments.Add(Thread.CurrentThread.GetApartmentState());
+                }
+                if (events != null)
+                {
+                    lock (events)
+                    {
+                        events.Add(label + ":" + name);
+                    }
+                }
+            }
+
+            public int Open(AutoResetEvent callbackEvent, out AudioFormat format, out string error)
+            {
+                Record("Open");
+                lock (gate)
+                {
+                    OpenCalls++;
+                    callback = callbackEvent;
+                }
+                OpenEntered.Set();
+                OpenRelease.Wait(5000);
+                lock (gate)
+                {
+                    if (OpenResult == 0)
+                    {
+                        format = Format;
+                        error = null;
+                        return 0;
+                    }
+                    format = null;
+                    error = OpenError ?? "fake WASAPI open failure";
+                    return OpenResult;
+                }
+            }
+
+            public int Start()
+            {
+                Record("Start");
+                AutoResetEvent ev;
+                bool hasPackets;
+                int result;
+                lock (gate)
+                {
+                    StartCalls++;
+                    result = StartResult;
+                    ev = callback;
+                    hasPackets = packets.Count > 0;
+                }
+                if (result == 0 && hasPackets && ev != null)
+                {
+                    try { ev.Set(); }
+                    catch (ObjectDisposedException) { }
+                }
+                return result;
+            }
+
+            public WasapiPacketStatus ReadNextPacket(ref byte[] buffer, out int byteCount, out int frameCount, out bool silent, out int hresult)
+            {
+                Record("Read");
+                byteCount = 0;
+                frameCount = 0;
+                silent = false;
+                hresult = 0;
+                FakeWasapiPacket p = null;
+                lock (gate)
+                {
+                    if (packets.Count > 0)
+                    {
+                        p = packets.Dequeue();
+                    }
+                }
+                if (p == null)
+                {
+                    return WasapiPacketStatus.Empty;
+                }
+                if (p.Status != WasapiPacketStatus.Data)
+                {
+                    hresult = p.HResult;
+                    return p.Status;
+                }
+                frameCount = p.Frames;
+                silent = p.Silent;
+                if (p.Data != null && p.Data.Length > 0)
+                {
+                    if (buffer == null || buffer.Length < p.Data.Length)
+                    {
+                        buffer = new byte[p.Data.Length];
+                    }
+                    Buffer.BlockCopy(p.Data, 0, buffer, 0, p.Data.Length);
+                    byteCount = p.Data.Length;
+                }
+                return WasapiPacketStatus.Data;
+            }
+
+            public void Stop()
+            {
+                Record("Stop");
+                lock (gate)
+                {
+                    StopCalls++;
+                }
+            }
+
+            public void Close()
+            {
+                Record("Close");
+                lock (gate)
+                {
+                    CloseCalls++;
+                }
+                CloseEntered.Set();
+                CloseRelease.Wait(5000);
+            }
+        }
+
+        private static byte[] BuildWaveFormatEx(ushort tag, ushort channels, uint sampleRate, ushort bitsPerSample, ushort cbSize)
+        {
+            ushort blockAlign = (ushort)(channels * (bitsPerSample / 8));
+            uint avgBytes = sampleRate * blockAlign;
+            byte[] blob = new byte[18 + cbSize];
+            WriteUInt16(blob, 0, tag);
+            WriteUInt16(blob, 2, channels);
+            WriteUInt32(blob, 4, sampleRate);
+            WriteUInt32(blob, 8, avgBytes);
+            WriteUInt16(blob, 12, blockAlign);
+            WriteUInt16(blob, 14, bitsPerSample);
+            WriteUInt16(blob, 16, cbSize);
+            return blob;
+        }
+
+        private static byte[] BuildWaveFormatExtensible(ushort channels, uint sampleRate, ushort bitsPerSample, ushort validBits, Guid subFormat)
+        {
+            byte[] blob = BuildWaveFormatEx(AudioFormat.FormatTagExtensible, channels, sampleRate, bitsPerSample, 22);
+            WriteUInt16(blob, 18, validBits);
+            WriteUInt32(blob, 20, 3u);
+            byte[] guidBytes = subFormat.ToByteArray();
+            Buffer.BlockCopy(guidBytes, 0, blob, 24, 16);
+            return blob;
+        }
+
+        private static void WriteUInt16(byte[] dst, int offset, ushort value)
+        {
+            dst[offset] = (byte)(value & 0xFF);
+            dst[offset + 1] = (byte)((value >> 8) & 0xFF);
+        }
+
+        private static void WriteUInt32(byte[] dst, int offset, uint value)
+        {
+            dst[offset] = (byte)(value & 0xFF);
+            dst[offset + 1] = (byte)((value >> 8) & 0xFF);
+            dst[offset + 2] = (byte)((value >> 16) & 0xFF);
+            dst[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
+        private static void TestFormatParsingAndDecoding()
+        {
+            AudioFormat fmt;
+            string err;
+
+            // 1. Plain IEEE float32 stereo 48 kHz
+            byte[] f32Blob = BuildWaveFormatEx(AudioFormat.FormatTagIeeeFloat, 2, 48000, 32, 0);
+            Check(AudioFormat.TryParse(f32Blob, out fmt, out err), "parse float32: " + err);
+            Check(fmt.Encoding == AudioSampleEncoding.IeeeFloat && fmt.SampleRate == 48000 && fmt.Channels == 2 && fmt.BitsPerSample == 32 && !fmt.IsExtensible, "float32 fields match");
+
+            byte[] f32Raw = new byte[16]; // 2 stereo frames
+            Buffer.BlockCopy(BitConverter.GetBytes(0.6f), 0, f32Raw, 0, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(-0.2f), 0, f32Raw, 4, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, f32Raw, 8, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, f32Raw, 12, 4);
+            float[] mono = new float[4];
+            int decoded = PcmConverter.DecodeAndDownmixToMono(fmt, f32Raw, f32Raw.Length, mono, 4);
+            Check(decoded == 2, "float32 decoded 2 frames");
+            Check(Near(mono[0], 0.2f, 0.0001f), "stereo float32 downmix frame 0 = 0.2, got " + mono[0]);
+            Check(Near(mono[1], 0.5f, 0.0001f), "stereo float32 downmix frame 1 = 0.5, got " + mono[1]);
+
+            // 2. Plain PCM16 mono 44.1 kHz
+            byte[] pcm16Blob = BuildWaveFormatEx(AudioFormat.FormatTagPcm, 1, 44100, 16, 0);
+            Check(AudioFormat.TryParse(pcm16Blob, out fmt, out err), "parse pcm16: " + err);
+            Check(fmt.Encoding == AudioSampleEncoding.Pcm && fmt.SampleRate == 44100 && fmt.Channels == 1 && fmt.BitsPerSample == 16, "pcm16 fields match");
+            byte[] pcm16Raw = new byte[4];
+            short sPos = 16384; // +0.5
+            short sNeg = -16384; // -0.5
+            WriteUInt16(pcm16Raw, 0, unchecked((ushort)sPos));
+            WriteUInt16(pcm16Raw, 2, unchecked((ushort)sNeg));
+            decoded = PcmConverter.DecodeAndDownmixToMono(fmt, pcm16Raw, pcm16Raw.Length, mono, 4);
+            Check(decoded == 2 && Near(mono[0], 0.5f, 0.0001f) && Near(mono[1], -0.5f, 0.0001f), "pcm16 decoding matches");
+
+            // 3. Packed PCM24 mono 48 kHz
+            byte[] pcm24Blob = BuildWaveFormatEx(AudioFormat.FormatTagPcm, 1, 48000, 24, 0);
+            Check(AudioFormat.TryParse(pcm24Blob, out fmt, out err), "parse pcm24: " + err);
+            byte[] pcm24Raw = new byte[6];
+            // +0.5 in 24-bit signed = 0x400000 -> LE: 00 00 40
+            pcm24Raw[0] = 0x00; pcm24Raw[1] = 0x00; pcm24Raw[2] = 0x40;
+            // -0.5 in 24-bit signed = -0x400000 = 0xC00000 -> LE: 00 00 C0
+            pcm24Raw[3] = 0x00; pcm24Raw[4] = 0x00; pcm24Raw[5] = 0xC0;
+            decoded = PcmConverter.DecodeAndDownmixToMono(fmt, pcm24Raw, pcm24Raw.Length, mono, 4);
+            Check(decoded == 2 && Near(mono[0], 0.5f, 0.0001f) && Near(mono[1], -0.5f, 0.0001f), "packed pcm24 decoding matches");
+
+            // 4. WAVE_FORMAT_EXTENSIBLE PCM24-in-32 stereo with dirty low padding byte
+            byte[] pcm24In32Blob = BuildWaveFormatExtensible(2, 48000, 32, 24, AudioFormat.SubtypePcm);
+            Check(AudioFormat.TryParse(pcm24In32Blob, out fmt, out err), "parse extensible pcm24-in-32: " + err);
+            Check(fmt.IsExtensible && fmt.Encoding == AudioSampleEncoding.Pcm && fmt.BitsPerSample == 32 && fmt.ValidBitsPerSample == 24, "extensible pcm24-in-32 fields match");
+            byte[] raw24In32 = new byte[8];
+            // Left = 0x400000FF (valid top 24 bits = +0.5, dirty LSB = 0xFF)
+            // Right = 0x000000FF (valid top 24 bits = 0.0, dirty LSB = 0xFF)
+            // Average should be +0.25 exact (not polluted by 0xFF padding).
+            WriteUInt32(raw24In32, 0, 0x400000FFu);
+            WriteUInt32(raw24In32, 4, 0x000000FFu);
+            decoded = PcmConverter.DecodeAndDownmixToMono(fmt, raw24In32, raw24In32.Length, mono, 4);
+            Check(decoded == 1 && Near(mono[0], 0.25f, 0.000001f), "pcm24-in-32 masks padding LSBs and downmixes, got " + mono[0]);
+
+            // 5. WAVE_FORMAT_EXTENSIBLE float32 4-channel downmix
+            byte[] ext4ChBlob = BuildWaveFormatExtensible(4, 48000, 32, 32, AudioFormat.SubtypeIeeeFloat);
+            Check(AudioFormat.TryParse(ext4ChBlob, out fmt, out err), "parse extensible 4ch float32: " + err);
+            byte[] raw4Ch = new byte[16];
+            Buffer.BlockCopy(BitConverter.GetBytes(1.0f), 0, raw4Ch, 0, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, raw4Ch, 4, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(-0.5f), 0, raw4Ch, 8, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0.0f), 0, raw4Ch, 12, 4);
+            decoded = PcmConverter.DecodeAndDownmixToMono(fmt, raw4Ch, raw4Ch.Length, mono, 4);
+            Check(decoded == 1 && Near(mono[0], 0.25f, 0.0001f), "4-channel downmix average = 0.25, got " + mono[0]);
+
+            // 6. Invalid format blobs rejected cleanly
+            Check(!AudioFormat.TryParse((byte[])null, out fmt, out err), "null format rejected");
+            Check(!AudioFormat.TryParse(new byte[10], out fmt, out err), "short format rejected");
+            byte[] badExt = BuildWaveFormatExtensible(2, 48000, 32, 32, Guid.Empty);
+            Check(!AudioFormat.TryParse(badExt, out fmt, out err), "unknown extensible subtype rejected");
+            byte[] badTag = BuildWaveFormatEx(0x0055, 2, 48000, 16, 0);
+            Check(!AudioFormat.TryParse(badTag, out fmt, out err), "unsupported tag rejected");
+        }
+
+        private static short[] ResampleOneShot(PcmResampler resampler, float[] input, bool flush)
+        {
+            short[] output = new short[resampler.MaxOutputSamples(input.Length) + 64];
+            int n = resampler.Process(input, 0, input.Length, output, 0);
+            if (flush)
+            {
+                n += resampler.Flush(output, n);
+            }
+            short[] exact = new short[n];
+            Array.Copy(output, 0, exact, 0, n);
+            return exact;
+        }
+
+        private static short[] ResampleChunked(PcmResampler resampler, float[] input, int[] chunkPattern, bool flush)
+        {
+            List<short> all = new List<short>();
+            short[] tmp = new short[4096];
+            int pos = 0;
+            int step = 0;
+            while (pos < input.Length)
+            {
+                int size = chunkPattern[step % chunkPattern.Length];
+                if (pos + size > input.Length) size = input.Length - pos;
+                int maxOut = resampler.MaxOutputSamples(size);
+                if (tmp.Length < maxOut) tmp = new short[maxOut];
+                int n = resampler.Process(input, pos, size, tmp, 0);
+                for (int i = 0; i < n; i++) all.Add(tmp[i]);
+                pos += size;
+                step++;
+            }
+            if (flush)
+            {
+                int n = resampler.Flush(tmp, 0);
+                for (int i = 0; i < n; i++) all.Add(tmp[i]);
+            }
+            return all.ToArray();
+        }
+
+        private static double MeasureRmsSteadyState(short[] samples, int trimEdges)
+        {
+            int start = trimEdges;
+            int end = samples.Length - trimEdges;
+            double sum = 0.0;
+            for (int i = start; i < end; i++)
+            {
+                double v = (double)samples[i] / 32768.0;
+                sum += v * v;
+            }
+            return Math.Sqrt(sum / (double)(end - start));
+        }
+
+        private static void TestResamplerCorrectness()
+        {
+            // 1. 1 kHz sine at 48 kHz -> 16 kHz preserves 1 kHz amplitude within tight tolerance.
+            int len48 = 48000; // 1.0 s
+            float[] sine1k = new float[len48];
+            double amp = 0.5;
+            for (int i = 0; i < len48; i++)
+            {
+                sine1k[i] = (float)(amp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+            }
+            PcmResampler r48 = new PcmResampler(48000, 16000);
+            short[] out1k = ResampleOneShot(r48, sine1k, true);
+            Check(out1k.Length == 16000, "48k->16k 1s exact output length 16000, got " + out1k.Length);
+            double expectedRms = amp / Math.Sqrt(2.0);
+            double actualRms = MeasureRmsSteadyState(out1k, 200);
+            double relErr = Math.Abs(actualRms - expectedRms) / expectedRms;
+            Check(relErr < 0.01, "1 kHz sine 48k->16k amplitude preserved within 1% (relErr=" + relErr + ")");
+
+            // 2. 10 kHz tone at 48 kHz -> 16 kHz (above 8 kHz Nyquist) attenuated > 40 dB.
+            float[] sine10k = new float[len48];
+            for (int i = 0; i < len48; i++)
+            {
+                sine10k[i] = (float)(0.8 * Math.Sin(2.0 * Math.PI * 10000.0 * (double)i / 48000.0));
+            }
+            r48.Reset();
+            short[] out10k = ResampleOneShot(r48, sine10k, true);
+            double input10kRms = 0.8 / Math.Sqrt(2.0);
+            double output10kRms = MeasureRmsSteadyState(out10k, 200);
+            double attenDb = output10kRms <= 1e-9 ? 120.0 : -20.0 * Math.Log10(output10kRms / input10kRms);
+            Check(attenDb > 40.0, "10 kHz anti-aliasing attenuation > 40 dB, got " + attenDb + " dB");
+
+            // 3. 44.1 kHz -> 16 kHz length ratio and passband accuracy.
+            int len441 = 44100; // 1.0 s
+            float[] sine441 = new float[len441];
+            for (int i = 0; i < len441; i++)
+            {
+                sine441[i] = (float)(amp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 44100.0));
+            }
+            PcmResampler r441 = new PcmResampler(44100, 16000);
+            short[] out441 = ResampleOneShot(r441, sine441, true);
+            Check(out441.Length == 16000, "44.1k->16k 1s exact output length 16000, got " + out441.Length);
+            double rms441 = MeasureRmsSteadyState(out441, 200);
+            Check(Math.Abs(rms441 - expectedRms) / expectedRms < 0.01, "1 kHz sine 44.1k->16k preserved within 1%");
+
+            // 4. Streaming in odd-sized packets equals one-shot bit-for-bit (both 48k and 44.1k).
+            int[] oddPattern = new int[] { 1, 7, 13, 3, 257, 29, 101, 5, 19 };
+            r48.Reset();
+            short[] oneShot48 = ResampleOneShot(r48, sine1k, true);
+            r48.Reset();
+            short[] stream48 = ResampleChunked(r48, sine1k, oddPattern, true);
+            Check(oneShot48.Length == stream48.Length, "48k streaming length equals one-shot");
+            for (int i = 0; i < oneShot48.Length; i++)
+            {
+                if (oneShot48[i] != stream48[i])
+                {
+                    throw new Exception("48k streaming differed from one-shot at sample " + i);
+                }
+            }
+
+            r441.Reset();
+            short[] oneShot441 = ResampleOneShot(r441, sine441, true);
+            r441.Reset();
+            short[] stream441 = ResampleChunked(r441, sine441, oddPattern, true);
+            Check(oneShot441.Length == stream441.Length, "44.1k streaming length equals one-shot");
+            for (int i = 0; i < oneShot441.Length; i++)
+            {
+                if (oneShot441[i] != stream441[i])
+                {
+                    throw new Exception("44.1k streaming differed from one-shot at sample " + i);
+                }
+            }
+
+            // 5. 16 kHz passthrough and interpolated fallback (44101 Hz -> 16 kHz).
+            PcmResampler r16 = new PcmResampler(16000, 16000);
+            float[] passIn = new float[] { 0f, 0.5f, -0.5f, 1.0f, -1.0f };
+            short[] passOut = ResampleOneShot(r16, passIn, true);
+            Check(passOut.Length == 5 && passOut[0] == 0 && passOut[1] == 16384 && passOut[2] == -16384 && passOut[3] == short.MaxValue && passOut[4] == short.MinValue, "16k passthrough exact");
+
+            PcmResampler rOdd = new PcmResampler(44101, 16000);
+            float[] oddTone = new float[44101];
+            for (int i = 0; i < oddTone.Length; i++)
+            {
+                oddTone[i] = (float)(amp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 44101.0));
+            }
+            short[] outOdd = ResampleOneShot(rOdd, oddTone, true);
+            Check(Math.Abs(outOdd.Length - 16000) <= 2, "44101->16k length near 16000, got " + outOdd.Length);
+            double rmsOdd = MeasureRmsSteadyState(outOdd, 200);
+            Check(Math.Abs(rmsOdd - expectedRms) / expectedRms < 0.02, "44101->16k interpolated fallback preserves 1 kHz");
+        }
+
+        private static void TestTakeAudioBuffer()
+        {
+            // Verify default production constants (64 KB segments, 15 min = 28.8 MB cap).
+            Check(TakeAudioBuffer.SegmentSamples == 32768, "segment size is 32768 shorts (64 KB)");
+            Check(TakeAudioBuffer.MaxSamples == 14400000, "hard cap is 15 minutes at 16 kHz (14,400,000 samples / 28.8 MB)");
+
+            DateTime now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+            // Small cap & segment size so we exercise multi-segment chunking and truncation quickly.
+            TakeAudioBuffer buf = new TakeAudioBuffer(100, 32, TimeSpan.FromMinutes(10), delegate { return now; });
+            List<string> diags = new List<string>();
+            buf.Diagnostic += delegate(string line) { diags.Add(line); };
+
+            // Begin + multi-segment append + cap/truncation + single diagnostic
+            buf.Begin(1);
+            short[] chunk = new short[40];
+            for (int i = 0; i < chunk.Length; i++) chunk[i] = (short)(100 + i);
+            buf.Append(chunk, 0, 40);
+            Check(buf.SampleCount == 40 && !buf.IsTruncated, "first append 40 samples across 2 segments");
+            buf.Append(chunk, 0, 40);
+            Check(buf.SampleCount == 80 && !buf.IsTruncated, "second append 80 samples");
+            buf.Append(chunk, 0, 40); // exceeds cap of 100 -> writes 20, flags truncated once
+            Check(buf.SampleCount == 100 && buf.IsTruncated, "cap stops at 100 samples and flags truncated");
+            buf.Append(chunk, 0, 40); // beyond cap -> ignored, no duplicate diagnostic
+            Check(buf.SampleCount == 100 && diags.Count == 1, "truncation diagnostic fires once");
+
+            // Snapshot exports both s16 and float32 accurately
+            short[] s16 = buf.SnapshotInt16();
+            float[] f32 = buf.SnapshotFloat32();
+            Check(s16.Length == 100 && f32.Length == 100, "snapshot lengths match");
+            Check(s16[0] == 100 && s16[39] == 139 && s16[40] == 100 && s16[99] == 119, "snapshot s16 contents match across segments");
+            Check(Near(f32[0], 100f / 32768f, 0.00001f), "snapshot float32 matches s16");
+
+            // End stops further appends
+            buf.End();
+            short[][] segRefs = buf.PeekSegmentsForTest();
+            Check(segRefs.Length == 4, "100 samples with 32-sample segments allocated 4 segments");
+            bool hadNonZero = false;
+            for (int i = 0; i < segRefs[0].Length; i++) if (segRefs[0][i] != 0) { hadNonZero = true; break; }
+            Check(hadNonZero, "segment contains audio before Discard");
+
+            // Discard overwrites all segments with zeros
+            TakeAudioSnapshot keptSnap = buf.Snapshot();
+            buf.Discard();
+            Check(buf.SampleCount == 0 && !buf.IsTruncated && buf.TakeId == 0, "Discard resets state");
+            for (int s = 0; s < segRefs.Length; s++)
+            {
+                for (int i = 0; i < segRefs[s].Length; i++)
+                {
+                    if (segRefs[s][i] != 0) throw new Exception("Discard did not overwrite segment memory with zeros");
+                }
+            }
+            // Existing snapshot was copied so it remains intact until caller clears it
+            Check(keptSnap.ToInt16()[0] == 100, "existing snapshot survives buffer Discard");
+            keptSnap.Clear();
+
+            // Rescue retention lifecycle: failure keeps audio until next take or 10 minutes
+            buf.Begin(2);
+            buf.Append(chunk, 0, 30);
+            buf.End();
+            buf.Append(chunk, 0, 10); // ignored after End
+            Check(buf.SampleCount == 30, "Append ignored after End");
+            buf.KeepForRescue(1); // stale id ignored
+            TakeAudioSnapshot rescue;
+            Check(!buf.TryGetRescueAudio(out rescue), "stale KeepForRescue does not retain");
+            buf.KeepForRescue(2);
+            Check(buf.HasRescueAudio && buf.TryGetRescueAudio(out rescue) && rescue.TakeId == 2 && rescue.SampleCount == 30, "KeepForRescue retains failed take");
+
+            // 9m59s -> still available; 10m00s -> expired & zeroed
+            short[][] rescueSegs = buf.PeekSegmentsForTest();
+            now = now.AddMinutes(9).AddSeconds(59);
+            Check(buf.TryGetRescueAudio(out rescue), "rescue audio still available at 9m59s");
+            now = now.AddSeconds(1);
+            Check(!buf.TryGetRescueAudio(out rescue) && !buf.HasRescueAudio, "rescue audio expires at 10m00s");
+            for (int i = 0; i < rescueSegs[0].Length; i++)
+            {
+                if (rescueSegs[0][i] != 0) throw new Exception("expired rescue audio was not zeroed");
+            }
+
+            // Starting next take immediately overwrites prior rescue audio
+            buf.Begin(3);
+            buf.Append(chunk, 0, 20);
+            buf.KeepForRescue(3);
+            short[][] take3Segs = buf.PeekSegmentsForTest();
+            Check(buf.HasRescueAudio, "take 3 retained for rescue");
+            buf.Begin(4);
+            Check(!buf.HasRescueAudio && buf.TakeId == 4 && buf.SampleCount == 0, "next take immediately clears prior rescue audio");
+            for (int i = 0; i < take3Segs[0].Length; i++)
+            {
+                if (take3Segs[0][i] != 0) throw new Exception("Begin did not overwrite prior rescue audio");
+            }
+
+            // MarkUnavailable clears audio and rejects appends / rescue
+            buf.Append(chunk, 0, 15);
+            buf.MarkUnavailable("WASAPI init failed");
+            Check(!buf.IsAvailable && buf.SampleCount == 0, "MarkUnavailable clears partial audio");
+            buf.Append(chunk, 0, 15);
+            Check(buf.SampleCount == 0, "Append ignored while unavailable");
+            buf.KeepForRescue(4);
+            Check(!buf.TryGetRescueAudio(out rescue), "unavailable take cannot be rescued");
+        }
+
+        private static void TestWasapiCaptureAndSilentFlag()
+        {
+            FakeWasapiCapture fake = new FakeWasapiCapture("wasapi-ok", null);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+
+            // Build 4800 stereo float32 frames (100 ms at 48 kHz) of 1 kHz sine (0.5 amp)
+            int frames = 4800;
+            byte[] sinePacket = new byte[frames * 8];
+            for (int i = 0; i < frames; i++)
+            {
+                float s = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                byte[] b = BitConverter.GetBytes(s);
+                Buffer.BlockCopy(b, 0, sinePacket, i * 8, 4);
+                Buffer.BlockCopy(b, 0, sinePacket, i * 8 + 4, 4);
+            }
+            fake.EnqueuePacket(sinePacket, frames, false);
+
+            List<float> levels = new List<float>();
+            int tick = 1000;
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return fake; },
+                null,
+                takeBuf,
+                delegate { return tick; });
+            meter.Level += delegate(float v) { lock (levels) { levels.Add(v); } };
+
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return takeBuf.SampleCount >= 1500 && levels.Count >= 1; }, "WASAPI captures sine into TakeAudioBuffer and emits level");
+
+                // Now push a SILENT packet whose payload contains non-zero full-scale garbage bytes.
+                int beforeSilent = takeBuf.SampleCount;
+                byte[] garbage = new byte[480 * 8];
+                for (int i = 0; i < garbage.Length; i++) garbage[i] = 0x3F;
+                tick += 50;
+                fake.EnqueuePacket(garbage, 480, true);
+                WaitUntil(delegate { return takeBuf.SampleCount >= beforeSilent + 150 && levels.Count >= 2; }, "SILENT packet processed");
+
+                meter.Stop();
+                WaitUntil(delegate { return fake.CloseCalls == 1; }, "WASAPI device closed after Stop");
+
+                // Verify MTA single owner thread
+                Check(fake.ThreadIds.Count > 0, "WASAPI saw calls");
+                int owner = fake.ThreadIds[0];
+                Check(owner != Thread.CurrentThread.ManagedThreadId, "WASAPI runs on dedicated background thread");
+                for (int i = 0; i < fake.ThreadIds.Count; i++)
+                {
+                    Check(fake.ThreadIds[i] == owner, "all WASAPI calls share single owner thread");
+                    Check(fake.Apartments[i] == ApartmentState.MTA, "WASAPI thread is MTA");
+                }
+
+                // Verify sine level > 0.5 and silent packet level == 0
+                Check(levels[0] > 0.5f, "sine level emitted via WASAPI, got " + levels[0]);
+                Check(levels[1] == 0f, "AUDCLNT_BUFFERFLAGS_SILENT produces 0 meter level, got " + levels[1]);
+
+                // Verify tail samples from the silent packet settle to 0 (not garbage)
+                short[] captured = takeBuf.SnapshotInt16();
+                double sineRms = MeasureRmsSteadyState(captured, 200);
+                Check(sineRms > 0.25, "captured 16 kHz take audio has expected sine energy, got " + sineRms);
+                int silentTailStart = captured.Length - 60;
+                for (int i = silentTailStart; i < captured.Length; i++)
+                {
+                    if (Math.Abs((int)captured[i]) > 2)
+                    {
+                        throw new Exception("SILENT packet produced non-zero PCM sample " + captured[i] + " at " + i);
+                    }
+                }
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWasapiDeviceInvalidated()
+        {
+            FakeWasapiCapture fake = new FakeWasapiCapture("wasapi-inv", null);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(7);
+
+            // One valid packet followed by AUDCLNT_E_DEVICE_INVALIDATED
+            byte[] packet = new byte[480 * 8];
+            for (int i = 0; i < 480; i++)
+            {
+                byte[] b = BitConverter.GetBytes(0.25f);
+                Buffer.BlockCopy(b, 0, packet, i * 8, 4);
+                Buffer.BlockCopy(b, 0, packet, i * 8 + 4, 4);
+            }
+            fake.EnqueuePacket(packet, 480, false);
+            fake.EnqueueInvalidated();
+
+            List<string> errors = new List<string>();
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return fake; },
+                null,
+                takeBuf,
+                delegate { return Environment.TickCount; });
+            meter.Error += delegate(string msg) { lock (errors) { errors.Add(msg); } };
+
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return errors.Count == 1 && !meter.IsRunning && fake.CloseCalls == 1; }, "device invalidated stops gracefully and reports once");
+                Thread.Sleep(60);
+                Check(errors.Count == 1, "device invalidated reports exactly one error");
+                Check(takeBuf.SampleCount > 0, "audio captured before device invalidation is preserved");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWasapiFallbackToWaveIn()
+        {
+            FakeWasapiCapture badWasapi = new FakeWasapiCapture("wasapi-fail", null);
+            badWasapi.OpenResult = unchecked((int)0x88890004);
+            badWasapi.OpenError = "simulated WASAPI init failure";
+
+            FakeMic fallbackMic = new FakeMic("wavein-fallback", null);
+            fallbackMic.EmitOnAdd = true;
+
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(9);
+
+            int levels = 0;
+            int errors = 0;
+            List<string> diags = new List<string>();
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return badWasapi; },
+                delegate { return fallbackMic; },
+                takeBuf,
+                delegate { return Environment.TickCount; });
+            meter.Level += delegate { Interlocked.Increment(ref levels); };
+            meter.Error += delegate { Interlocked.Increment(ref errors); };
+            meter.Diagnostic += delegate(string d) { lock (diags) { diags.Add(d); } };
+
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return fallbackMic.StartCalls == 1 && levels > 0; }, "WASAPI failure falls back to waveIn meter");
+                Check(errors == 0, "successful waveIn fallback emits no user error");
+                Check(!takeBuf.IsAvailable, "take buffer is marked unavailable after WASAPI fallback");
+                Check(badWasapi.CloseCalls == 1, "failed WASAPI instance was cleaned up");
+                Check(diags.Count > 0, "fallback logged a diagnostic");
+
+                meter.Stop();
+                WaitUntil(delegate { return fallbackMic.CloseCalls == 1; }, "fallback waveIn closed after Stop");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+
+            // Also verify WASAPI Start() failure falls back to waveIn and marks take buffer unavailable.
+            FakeWasapiCapture badStart = new FakeWasapiCapture("wasapi-start-fail", null);
+            badStart.StartResult = unchecked((int)0x88890004);
+            FakeMic fallbackMic2 = new FakeMic("wavein-fallback-2", null);
+            fallbackMic2.EmitOnAdd = true;
+            TakeAudioBuffer takeBuf2 = new TakeAudioBuffer();
+            takeBuf2.Begin(10);
+            int levels2 = 0;
+            MicLevelMeter meter2 = new MicLevelMeter(
+                delegate { return badStart; },
+                delegate { return fallbackMic2; },
+                takeBuf2,
+                delegate { return Environment.TickCount; });
+            meter2.Level += delegate { Interlocked.Increment(ref levels2); };
+            try
+            {
+                meter2.Start();
+                WaitUntil(delegate { return fallbackMic2.StartCalls == 1 && levels2 > 0; }, "WASAPI Start failure falls back to waveIn");
+                Check(!takeBuf2.IsAvailable, "take buffer unavailable after WASAPI Start failure");
+                meter2.Stop();
+                WaitUntil(delegate { return fallbackMic2.CloseCalls == 1; }, "second fallback waveIn closed");
+            }
+            finally
+            {
+                meter2.Dispose();
+                takeBuf2.Discard();
+            }
+        }
+
+        private static void TestWasapiNonBlockingAndRestartOrdering()
+        {
+            List<string> events = new List<string>();
+            FakeWasapiCapture first = new FakeWasapiCapture("w1", events);
+            first.CloseRelease.Reset();
+            FakeWasapiCapture second = new FakeWasapiCapture("w2", events);
+            Queue<IWasapiCapture> queue = new Queue<IWasapiCapture>();
+            queue.Enqueue(first);
+            queue.Enqueue(second);
+
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return queue.Dequeue(); },
+                null,
+                takeBuf,
+                delegate { return Environment.TickCount; });
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return first.StartCalls == 1; }, "first WASAPI session starts");
+
+                DateTime stopping = DateTime.UtcNow;
+                meter.Stop();
+                Check((DateTime.UtcNow - stopping).TotalMilliseconds < 1000, "Stop returns non-blocking while WASAPI Close is blocked");
+                Check(first.CloseEntered.Wait(2000), "first WASAPI reached blocked Close");
+
+                meter.Start();
+                Thread.Sleep(80);
+                Check(second.OpenCalls == 0, "second WASAPI waits for first Close");
+
+                first.CloseRelease.Set();
+                WaitUntil(delegate { return second.StartCalls == 1; }, "second WASAPI starts after first Close");
+
+                int closeIdx = -1;
+                int openIdx = -1;
+                lock (events)
+                {
+                    for (int i = 0; i < events.Count; i++)
+                    {
+                        if (events[i] == "w1:Close") closeIdx = i;
+                        if (events[i] == "w2:Open") openIdx = i;
+                    }
+                }
+                Check(closeIdx >= 0 && openIdx > closeIdx, "first WASAPI closes before second opens");
+
+                meter.Stop();
+                WaitUntil(delegate { return second.CloseCalls == 1; }, "second WASAPI closes cleanly");
+            }
+            finally
+            {
+                first.CloseRelease.Set();
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
         public static int Main()
         {
             try
@@ -724,7 +1525,15 @@ namespace Murmur.Tests.App
                 RearmFaultReportsOnceAndCleansUp();
                 StartAfterWorkerExit();
 
-                Console.WriteLine("PASS: LevelMath silence, full-scale, -20dBFS sine, odd and empty input; teardown free-only-on-success rules; MicLevelMeter non-blocking worker lifecycle, cancellation, restart ordering, single native owner, driver faults and callback suppression.");
+                TestFormatParsingAndDecoding();
+                TestResamplerCorrectness();
+                TestTakeAudioBuffer();
+                TestWasapiCaptureAndSilentFlag();
+                TestWasapiDeviceInvalidated();
+                TestWasapiFallbackToWaveIn();
+                TestWasapiNonBlockingAndRestartOrdering();
+
+                Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle.");
                 return 0;
             }
             catch (Exception error)

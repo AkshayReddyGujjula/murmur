@@ -105,6 +105,22 @@ namespace Murmur.App.Core
             }
         }
 
+        // Removes every entry recorded at exactly this time (UTC ticks). The settings window asks
+        // the tray to do this, because only the tray process writes the history file.
+        public bool Remove(long ticks)
+        {
+            lock (sync)
+            {
+                int removed = entries.RemoveAll(delegate(HistoryEntry entry) { return entry.TimeUtc.Ticks == ticks; });
+                if (removed == 0)
+                {
+                    return false;
+                }
+                PersistLocked();
+                return true;
+            }
+        }
+
         public void Clear()
         {
             lock (sync)

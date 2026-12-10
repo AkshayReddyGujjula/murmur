@@ -45,6 +45,39 @@ namespace Murmur.App.Audio
             return (float)rms;
         }
 
+        public static float RmsFloat(float[] samples, int count)
+        {
+            if (samples == null || count <= 0)
+            {
+                return 0f;
+            }
+            if (count > samples.Length)
+            {
+                count = samples.Length;
+            }
+            double sum = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                float s = samples[i];
+                if (float.IsNaN(s) || float.IsInfinity(s))
+                {
+                    continue;
+                }
+                double v = (double)s;
+                sum += v * v;
+            }
+            double rms = Math.Sqrt(sum / (double)count);
+            if (rms > 1.0)
+            {
+                rms = 1.0;
+            }
+            if (rms < 0.0)
+            {
+                rms = 0.0;
+            }
+            return (float)rms;
+        }
+
         public static float ToMeter(float rms)
         {
             if (float.IsNaN(rms))

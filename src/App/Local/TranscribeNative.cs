@@ -1,0 +1,510 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Murmur.App.Local
+{
+    // P/Invoke binding for transcribe.cpp v0.6.0 (transcribe.h, header_hash bbf5386cbd965136).
+    // C99 bool fields are byte; bool returns use I1; strings are manual UTF-8 (see docs/TRANSCRIBE-CPP-SPIKE.md).
+    internal static class TranscribeNative
+    {
+        internal const string DllName = "transcribe.dll";
+        internal const string PinnedVersion = "0.6.0";
+        internal const string PinnedHeaderHash = "bbf5386cbd965136";
+
+        // Status codes (transcribe_status)
+        internal const int TRANSCRIBE_OK = 0;
+        internal const int TRANSCRIBE_ERR_INVALID_ARG = 1;
+        internal const int TRANSCRIBE_ERR_NOT_IMPLEMENTED = 2;
+        internal const int TRANSCRIBE_ERR_FILE_NOT_FOUND = 3;
+        internal const int TRANSCRIBE_ERR_GGUF = 4;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_ARCH = 5;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_VARIANT = 6;
+        internal const int TRANSCRIBE_ERR_OOM = 7;
+        internal const int TRANSCRIBE_ERR_BACKEND = 8;
+        internal const int TRANSCRIBE_ERR_SAMPLE_RATE = 9;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE = 10;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_TASK = 11;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS = 12;
+        internal const int TRANSCRIBE_ERR_ABORTED = 13;
+        internal const int TRANSCRIBE_ERR_BAD_STRUCT_SIZE = 14;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_PNC = 15;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_ITN = 16;
+        internal const int TRANSCRIBE_ERR_INPUT_TOO_LONG = 17;
+        internal const int TRANSCRIBE_ERR_OUTPUT_TRUNCATED = 18;
+        internal const int TRANSCRIBE_ERR_OUTPUT_REPETITION = 19;
+        internal const int TRANSCRIBE_ERR_UNSUPPORTED_ROLE = 20;
+        internal const int TRANSCRIBE_ERR_INPUT_TOO_SHORT = 21;
+
+        // ABI struct ids (transcribe_abi_struct)
+        internal const int TRANSCRIBE_ABI_MODEL_LOAD_PARAMS = 0;
+        internal const int TRANSCRIBE_ABI_SESSION_PARAMS = 1;
+        internal const int TRANSCRIBE_ABI_RUN_PARAMS = 2;
+        internal const int TRANSCRIBE_ABI_STREAM_PARAMS = 3;
+        internal const int TRANSCRIBE_ABI_CAPABILITIES = 4;
+        internal const int TRANSCRIBE_ABI_TIMINGS = 5;
+        internal const int TRANSCRIBE_ABI_SEGMENT = 6;
+        internal const int TRANSCRIBE_ABI_WORD = 7;
+        internal const int TRANSCRIBE_ABI_TOKEN = 8;
+        internal const int TRANSCRIBE_ABI_SESSION_LIMITS = 11;
+        internal const int TRANSCRIBE_ABI_DEVICE_INFO = 13;
+        internal const int TRANSCRIBE_ABI_BACKEND_INIT_PARAMS = 15;
+
+        // Backend requests (transcribe_backend_request)
+        internal const int TRANSCRIBE_BACKEND_AUTO = 0;
+        internal const int TRANSCRIBE_BACKEND_CPU = 1;
+        internal const int TRANSCRIBE_BACKEND_METAL = 2;
+        internal const int TRANSCRIBE_BACKEND_VULKAN = 3;
+        internal const int TRANSCRIBE_BACKEND_CPU_ACCEL = 4;
+        internal const int TRANSCRIBE_BACKEND_CUDA = 5;
+        internal const int TRANSCRIBE_BACKEND_ROCM = 6;
+
+        // Allowed backend masks
+        internal const uint TRANSCRIBE_BACKEND_MASK_CPU = 0x00000001u;
+        internal const uint TRANSCRIBE_BACKEND_MASK_VULKAN = 0x00000004u;
+        internal const uint TRANSCRIBE_BACKEND_MASK_ALL = 0xFFFFFFFFu;
+
+        // Task
+        internal const int TRANSCRIBE_TASK_TRANSCRIBE = 0;
+
+        // Timestamps
+        internal const int TRANSCRIBE_TIMESTAMPS_NONE = 0;
+        internal const int TRANSCRIBE_TIMESTAMPS_AUTO = 1;
+        internal const int TRANSCRIBE_TIMESTAMPS_SEGMENT = 2;
+        internal const int TRANSCRIBE_TIMESTAMPS_WORD = 3;
+        internal const int TRANSCRIBE_TIMESTAMPS_TOKEN = 4;
+
+        // Transcript style
+        internal const int TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT = 0;
+        internal const int TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM = 1;
+        internal const int TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN = 2;
+
+        // Features
+        internal const int TRANSCRIBE_FEATURE_LONG_FORM = 2;
+        internal const int TRANSCRIBE_FEATURE_CANCELLATION = 3;
+        internal const int TRANSCRIBE_FEATURE_PNC = 4;
+        internal const int TRANSCRIBE_FEATURE_ITN = 5;
+        internal const int TRANSCRIBE_FEATURE_VOCABULARY = 7;
+        internal const int TRANSCRIBE_FEATURE_CONTEXT_PROMPT = 8;
+        internal const int TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE = 11;
+
+        // Log levels
+        internal const int TRANSCRIBE_LOG_LEVEL_NONE = 0;
+        internal const int TRANSCRIBE_LOG_LEVEL_INFO = 1;
+        internal const int TRANSCRIBE_LOG_LEVEL_WARN = 2;
+        internal const int TRANSCRIBE_LOG_LEVEL_ERROR = 3;
+        internal const int TRANSCRIBE_LOG_LEVEL_DEBUG = 4;
+        internal const int TRANSCRIBE_LOG_LEVEL_CONT = 5;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal delegate bool TranscribeAbortCallback(IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_set_abort_callback(IntPtr session, TranscribeAbortCallback cb, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool transcribe_was_aborted(IntPtr session);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate void TranscribeLogCallback(int level, IntPtr msg, IntPtr userdata);
+
+        // NOTE: C99 bool is 1 byte (byte), NOT C# default 4-byte Win32 BOOL.
+        // Using byte guarantees exact ABI layout and keeps structs blittable.
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeBackendInitParams
+        {
+            public ulong StructSize;
+            public IntPtr ArtifactDir;
+            public uint AllowedBackends;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeDeviceInfo
+        {
+            public ulong StructSize;
+            public IntPtr Name;
+            public IntPtr Description;
+            public IntPtr Kind;
+            public IntPtr DeviceId;
+            public ulong MemoryTotal;
+            public ulong MemoryFree;
+            public int DeviceType;
+            public IntPtr DeviceUuid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeModelLoadParams
+        {
+            public ulong StructSize;
+            public int Backend;
+            public IntPtr Device;
+            public byte NoMmap;
+            public byte MetadataOnly;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeSessionParams
+        {
+            public ulong StructSize;
+            public int NThreads;
+            public int KvType;
+            public int NCtx;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeRunParams
+        {
+            public ulong StructSize;
+            public int Task;
+            public int Timestamps;
+            public int Pnc;
+            public int Itn;
+            public int Diarize;
+            public IntPtr Language;
+            public IntPtr TargetLanguage;
+            public byte KeepSpecialTags;
+            public IntPtr Family;
+            public int SpecKDrafts;
+            public IntPtr Vocabulary;
+            public int NVocabulary;
+            public IntPtr Prompt;
+            public IntPtr Prefix;
+            public int TranscriptStyle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeCapabilities
+        {
+            public ulong StructSize;
+            public int NativeSampleRate;
+            public int NLanguages;
+            public IntPtr Languages;
+            public int MaxTimestampKind;
+            public byte SupportsLanguageDetect;
+            public byte SupportsTranslate;
+            public byte SupportsStreaming;
+            public byte SupportsSpecDecode;
+            public long MaxAudioMs;
+            public int NTranslateTargetLanguages;
+            public IntPtr TranslateTargetLanguages;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeTimings
+        {
+            public ulong StructSize;
+            public float LoadMs;
+            public float MelMs;
+            public float EncodeMs;
+            public float DecodeMs;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeWord
+        {
+            public ulong StructSize;
+            public long T0Ms;
+            public long T1Ms;
+            public int SegIndex;
+            public int FirstToken;
+            public int NTokens;
+            public IntPtr Text;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeSessionLimits
+        {
+            public ulong StructSize;
+            public int EffectiveNCtx;
+            public long EffectiveMaxAudioMs;
+            public long MaxKvBytes;
+        }
+
+        // transcribe.dll exports
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_version();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_version_commit();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_status_string(int status);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern UIntPtr transcribe_abi_struct_size(int which);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern UIntPtr transcribe_abi_struct_align(int which);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_log_set(TranscribeLogCallback cb, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_backend_init_params_init(ref TranscribeBackendInitParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_init_backends_ex(ref TranscribeBackendInitParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_init_backends(IntPtr artifactDir);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_device_count();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_device_get(int index);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_device_info_init(ref TranscribeDeviceInfo p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_device_get_info(IntPtr device, ref TranscribeDeviceInfo outInfo);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool transcribe_backend_available(int kind);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_model_device(IntPtr model);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_model_load_params_init(ref TranscribeModelLoadParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_session_params_init(ref TranscribeSessionParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_run_params_init(ref TranscribeRunParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_capabilities_init(ref TranscribeCapabilities p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_timings_init(ref TranscribeTimings p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_word_init(ref TranscribeWord p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_session_limits_init(ref TranscribeSessionLimits p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_model_load_file(
+            IntPtr pathUtf8,
+            ref TranscribeModelLoadParams loadParams,
+            out IntPtr outModel);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_model_free(IntPtr model);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_model_get_capabilities(
+            IntPtr model,
+            ref TranscribeCapabilities outCaps);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool transcribe_model_supports(IntPtr model, int feature);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_model_arch_string(IntPtr model);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_model_variant_string(IntPtr model);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_model_backend(IntPtr model);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_session_init(
+            IntPtr model,
+            ref TranscribeSessionParams sessionParams,
+            out IntPtr outSession);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_session_free(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_session_get_limits(
+            IntPtr session,
+            ref TranscribeSessionLimits outLimits);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_run(
+            IntPtr session,
+            IntPtr pcmFloat32,
+            int nSamples,
+            ref TranscribeRunParams runParams);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool transcribe_was_truncated(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_get_timings(IntPtr session, ref TranscribeTimings outTimings);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_full_text(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_raw_text(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_returned_timestamp_kind(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_n_segments(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_n_words(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_n_tokens(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_get_word(IntPtr session, int index, ref TranscribeWord outWord);
+
+        // ---- Safe loading -------------------------------------------------------------------
+
+        private const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
+        private const uint LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
+        private const uint LOAD_LIBRARY_SEARCH_USER_DIRS = 0x00000400;
+        private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetDefaultDllDirectories(uint flags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr AddDllDirectory(string directory);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetModuleFileNameW(IntPtr module, StringBuilder fileName, uint size);
+
+        private static TranscribeLogCallback logPin;
+        private static IntPtr module;
+
+        // Reads contract.json next to the DLL; returns null when it matches the pinned build.
+        internal static string CheckContract(string contractJson)
+        {
+            Match version = Regex.Match(contractJson ?? "", "\"version\"\\s*:\\s*\"([^\"]*)\"");
+            Match hash = Regex.Match(contractJson ?? "", "\"header_hash\"\\s*:\\s*\"([^\"]*)\"");
+            if (!version.Success || !hash.Success) return "contract.json is missing version or header_hash.";
+            if (version.Groups[1].Value != PinnedVersion)
+                return "transcribe.cpp " + version.Groups[1].Value + " found; Murmur needs " + PinnedVersion + ".";
+            if (hash.Groups[1].Value != PinnedHeaderHash) return "transcribe.cpp header hash does not match this build of Murmur.";
+            return null;
+        }
+
+        // Loads transcribe.dll from an explicit absolute directory only (never PATH or the current
+        // directory), then checks version and every bound struct size. Call once per process.
+        internal static string Load(string runtimeDirectory, TranscribeLogCallback log, out AsrError error)
+        {
+            error = AsrError.Ok;
+            if (module != IntPtr.Zero) return null;
+            if (String.IsNullOrEmpty(runtimeDirectory) || !Path.IsPathRooted(runtimeDirectory) || runtimeDirectory.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                error = AsrError.RuntimeMissing;
+                return "The runtime directory must be an absolute local path.";
+            }
+            string directory = Path.GetFullPath(runtimeDirectory);
+            string dll = Path.Combine(directory, DllName);
+            string contract = Path.Combine(directory, "contract.json");
+            if (!File.Exists(dll) || !File.Exists(contract))
+            {
+                error = AsrError.RuntimeMissing;
+                return "transcribe.dll or contract.json is missing from the runtime directory.";
+            }
+            string problem = CheckContract(File.ReadAllText(contract));
+            if (problem != null) { error = AsrError.VersionMismatch; return problem; }
+
+            if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) || AddDllDirectory(directory) == IntPtr.Zero)
+            {
+                error = AsrError.RuntimeMissing;
+                return "Could not restrict the DLL search path (" + Marshal.GetLastWin32Error() + ").";
+            }
+            IntPtr handle = LoadLibraryExW(dll, IntPtr.Zero, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
+            if (handle == IntPtr.Zero)
+            {
+                error = AsrError.RuntimeMissing;
+                return "transcribe.dll failed to load (" + Marshal.GetLastWin32Error() + ").";
+            }
+            StringBuilder loaded = new StringBuilder(1024);
+            GetModuleFileNameW(handle, loaded, 1024);
+            if (!String.Equals(Path.GetFullPath(loaded.ToString()), dll, StringComparison.OrdinalIgnoreCase))
+            {
+                error = AsrError.RuntimeMissing;
+                return "A different transcribe.dll is already loaded.";
+            }
+            module = handle;
+
+            string runtimeVersion = PtrToUtf8String(transcribe_version());
+            if (runtimeVersion != PinnedVersion)
+            {
+                error = AsrError.VersionMismatch;
+                return "transcribe.dll reports version " + runtimeVersion + "; Murmur needs " + PinnedVersion + ".";
+            }
+            problem = VerifyAbiSizes();
+            if (problem != null) { error = AsrError.AbiMismatch; return problem; }
+            if (log != null)
+            {
+                logPin = log;   // pinned for the process lifetime: native threads may log at any time
+                transcribe_log_set(logPin, IntPtr.Zero);
+            }
+            return null;
+        }
+
+        internal static string VerifyAbiSizes()
+        {
+            string[] names = { "backend_init_params", "device_info", "model_load_params", "session_params", "run_params",
+                "capabilities", "timings", "word", "session_limits" };
+            int[] ids = { TRANSCRIBE_ABI_BACKEND_INIT_PARAMS, TRANSCRIBE_ABI_DEVICE_INFO, TRANSCRIBE_ABI_MODEL_LOAD_PARAMS,
+                TRANSCRIBE_ABI_SESSION_PARAMS, TRANSCRIBE_ABI_RUN_PARAMS, TRANSCRIBE_ABI_CAPABILITIES, TRANSCRIBE_ABI_TIMINGS,
+                TRANSCRIBE_ABI_WORD, TRANSCRIBE_ABI_SESSION_LIMITS };
+            Type[] types = { typeof(TranscribeBackendInitParams), typeof(TranscribeDeviceInfo), typeof(TranscribeModelLoadParams),
+                typeof(TranscribeSessionParams), typeof(TranscribeRunParams), typeof(TranscribeCapabilities), typeof(TranscribeTimings),
+                typeof(TranscribeWord), typeof(TranscribeSessionLimits) };
+            for (int i = 0; i < ids.Length; i++)
+            {
+                ulong native = transcribe_abi_struct_size(ids[i]).ToUInt64();
+                ulong managed = (ulong)Marshal.SizeOf(types[i]);
+                if (native != managed)
+                    return "ABI size mismatch for transcribe_" + names[i] + ": native " + native + ", managed " + managed + ".";
+            }
+            return null;
+        }
+
+        internal static IntPtr StringToUtf8Ptr(string s)
+        {
+            if (s == null) return IntPtr.Zero;
+            byte[] bytes = Encoding.UTF8.GetBytes(s);
+            IntPtr ptr = Marshal.AllocHGlobal(bytes.Length + 1);
+            Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            Marshal.WriteByte(ptr, bytes.Length, 0);
+            return ptr;
+        }
+
+        internal static string PtrToUtf8String(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero) return "";
+            int length = 0;
+            while (Marshal.ReadByte(ptr, length) != 0) length++;
+            byte[] bytes = new byte[length];
+            Marshal.Copy(ptr, bytes, 0, length);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        internal static string StatusString(int status)
+        {
+            return PtrToUtf8String(transcribe_status_string(status));
+        }
+    }
+}

@@ -27,6 +27,9 @@ namespace Murmur.App
             // prompt to the session handoff file, then empties the prompt so the composer is
             // clean for the next take. Must run before any single-instance or UI logic.
             if (StartupArguments.IsPromptExport(args)) return ExportPrompt(args[1]);
+            // The settings window is its own process: no tray mutex, self-install or Claude.
+            if (StartupArguments.IsSettings(args)) return Murmur.App.Settings.SettingsProgram.Run();
+            if (StartupArguments.IsHardwareSummary(args)) return Murmur.App.Settings.SettingsProgram.HardwareSummary();
 
             try
             {
@@ -181,14 +184,14 @@ namespace Murmur.App
     {
         private readonly string _dataDir, _settingsPath, _historyPath, _claudePath, _textRulesPath;
         private readonly AppLog _log;
-        private readonly AppSettings _settings;
+        private AppSettings _settings;    // replaced when the settings window saves
         private TextRules _textRules = new TextRules();
         private TextPipeline _textPipeline;
         private DateTime? _textRulesWriteTimeUtc;
-        private bool _textRulesReadable;
         private readonly TranscriptHistory _history;
         private readonly Control _ui;
         private readonly OverlayWindow _overlay;
+        private readonly TakeAudioBuffer _takeAudio;
         private readonly MicLevelMeter _mic;
         private readonly GlobalHotkeys _hotkeys;
         private ShortcutHook _input;      // null when the keyboard hook is unavailable
@@ -198,6 +201,10 @@ namespace Murmur.App
         private DictationEngine _engine;
         private InstanceSignal _reveal;
         private RegisteredWaitHandle _signalWait;
+        private Murmur.App.Settings.TrayMessageWindow _messages; // settings-window messages
+        private bool _shortcutsSuspended;                         // a shortcut is being recorded
+        private int _suspendGeneration;
+        private Process _suspendedBy;
         private bool _hotkeyReady;
         private bool _overlayFailed;
         private System.Windows.Forms.Timer _trayRetry;
@@ -240,7 +247,10 @@ namespace Murmur.App
             _overlay = new OverlayWindow();
             _overlay.Fault += OnOverlayFault;
             _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
-            _mic = new MicLevelMeter();
+            _takeAudio = new TakeAudioBuffer();
+            _takeAudio.Diagnostic += delegate(string message) { _log.Info(message); };
+            _mic = new MicLevelMeter(_takeAudio);
+            _mic.Diagnostic += delegate(string message) { _log.Info(message); };
             _mic.Level += delegate(float level) { _overlay.PushLevel(level); };
             _mic.Error += delegate(string message)
             {
@@ -284,6 +294,7 @@ namespace Murmur.App
             };
             _trayRetry.Start();
             StartShortcuts(background);
+            StartSettingsMessages();
             if (!File.Exists(_claudePath))
             {
                 if (background) _tray.Notify("Claude Code not found", "Expected " + _claudePath);
@@ -398,7 +409,141 @@ namespace Murmur.App
         private void ApplyShortcutSettings()
         {
             _settings.NormalizeShortcuts();
-            if (_input != null) _input.Configure(ShortcutConfig.From(_settings));
+            if (_input != null && !_shortcutsSuspended) _input.Configure(ShortcutConfig.From(_settings));
+        }
+
+        // ---- Settings window: Murmur.exe --settings runs as its own short-lived process. ----
+
+        private void StartSettingsMessages()
+        {
+            try
+            {
+                _messages = new Murmur.App.Settings.TrayMessageWindow();
+                _messages.SettingsChanged = OnSettingsFileChanged;
+                _messages.SuspendShortcuts = SuspendShortcuts;
+                _messages.ResumeShortcuts = ResumeShortcuts;
+                _messages.DeleteHistory = delegate(long ticks)
+                {
+                    bool removed = _history.Remove(ticks);
+                    if (removed) _log.Info("History entry deleted from settings.");
+                    return removed;
+                };
+                _messages.ClearHistory = delegate { _history.Clear(); _log.Info("History cleared from settings."); return true; };
+            }
+            catch (Exception error)
+            {
+                _messages = null;
+                _log.Error("Settings window messages unavailable.", error);
+            }
+        }
+
+        private void OpenSettings()
+        {
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, StartupArguments.SettingsSwitch);
+                info.UseShellExecute = false;
+                info.WorkingDirectory = _dataDir;
+                using (Process.Start(info)) { }
+            }
+            catch (Exception error)
+            {
+                _log.Error("Could not open settings.", error);
+                if (_tray != null) _tray.Notify("Murmur", "Could not open settings.");
+            }
+        }
+
+        // The settings window saved settings.ini or text-rules.json. Reload and re-apply only
+        // what changed; paste options and the idle minutes are read live where they are used.
+        private void OnSettingsFileChanged()
+        {
+            if (_disposed) return;
+            _textRulesWriteTimeUtc = null;
+            try { ReloadTextRules(); }
+            catch (Exception error) { LogTextRulesError("Could not check word rules", error); }
+            AppSettings fresh = AppSettings.Load(_settingsPath);
+            Murmur.App.Settings.SettingsChange change = Murmur.App.Settings.SettingsDiff.Compare(_settings, fresh);
+            if (change == Murmur.App.Settings.SettingsChange.None) return;
+            _settings = fresh;
+            _log.Info("Settings changed in the settings window (" + change + ").");
+            if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
+            if ((change & Murmur.App.Settings.SettingsChange.Overlay) != 0) _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
+            if ((change & Murmur.App.Settings.SettingsChange.KeepHistory) != 0 && !_settings.KeepHistory) { _history.Clear(); TranscriptHistory.DeleteFile(_historyPath); }
+            if ((change & Murmur.App.Settings.SettingsChange.HistoryLimit) != 0) _history.Limit = _settings.HistoryLimit;
+            if ((change & Murmur.App.Settings.SettingsChange.Engine) != 0) ApplyEngineMode();
+            if ((change & Murmur.App.Settings.SettingsChange.Shortcuts) != 0) ReapplyShortcuts();
+        }
+
+        private void ReapplyShortcuts()
+        {
+            if (_shortcutsSuspended) return; // ResumeShortcuts applies the newest settings
+            if (_input != null) ApplyShortcutSettings();
+            else
+            {
+                _settings.NormalizeShortcuts();
+                _hotkeys.Unregister();
+                _hotkeyReady = _hotkeys.Register(FallbackBinding());
+                if (_settings.DictationShortcut.IsModifierOnly && _tray != null)
+                    _tray.Notify("Hold-to-talk unavailable", _settings.DictationShortcut.Label + " needs hold-to-talk. Using " + FallbackBinding().Label + " instead.");
+                if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Choose another in Settings.");
+                if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
+                    _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
+            }
+            SetCancelKey(_takeId != 0);
+        }
+
+        // The settings window is recording a shortcut, so Murmur must not react to (or swallow)
+        // it. Resumes on request, when that process exits, or after a timeout, whichever is first.
+        private void SuspendShortcuts(int processId)
+        {
+            Process owner = null;
+            try
+            {
+                owner = Process.GetProcessById(processId);
+                using (Process self = Process.GetCurrentProcess())
+                    if (!String.Equals(owner.ProcessName, self.ProcessName, StringComparison.OrdinalIgnoreCase)) { owner.Dispose(); return; }
+            }
+            catch (Exception)
+            {
+                if (owner != null) owner.Dispose();
+                return;
+            }
+            if (_suspendedBy != null) _suspendedBy.Dispose();
+            _suspendedBy = owner;
+            int generation = ++_suspendGeneration;
+            owner.Exited += delegate { Post(delegate { if (generation == _suspendGeneration) ResumeShortcuts(); }); };
+            try { owner.EnableRaisingEvents = true; }
+            catch (Exception) { }
+            System.Windows.Forms.Timer timeout = new System.Windows.Forms.Timer();
+            timeout.Interval = Murmur.App.Settings.SettingsIpc.SuspendTimeoutMs;
+            timeout.Tick += delegate {
+                timeout.Stop(); timeout.Dispose();
+                if (generation == _suspendGeneration && !_disposed) ResumeShortcuts();
+            };
+            timeout.Start();
+            if (_shortcutsSuspended) return;
+            _shortcutsSuspended = true;
+            if (_input != null)
+            {
+                ShortcutConfig paused = ShortcutConfig.From(_settings);
+                paused.Dictation = ShortcutBinding.None;
+                paused.PasteLast = ShortcutBinding.None;
+                paused.Meeting = ShortcutBinding.None;
+                paused.Mouse = MouseTrigger.None;
+                _input.Configure(paused);
+            }
+            else _hotkeys.Unregister();
+            _log.Info("Shortcuts paused while Settings records a shortcut.");
+        }
+
+        private void ResumeShortcuts()
+        {
+            _suspendGeneration++;
+            if (_suspendedBy != null) { _suspendedBy.Dispose(); _suspendedBy = null; }
+            if (!_shortcutsSuspended || _disposed) return;
+            _shortcutsSuspended = false;
+            ReapplyShortcuts();
+            _log.Info("Shortcuts resumed.");
         }
 
         private void ShowLaunchPill(string hint)
@@ -484,6 +629,7 @@ namespace Murmur.App
                 if (_overlayFailed) return;
                 SetCancelKey(true);
                 _takeId = _engine.BeginTake();
+                _takeAudio.Begin(_takeId);
                 _log.Info("Take " + _takeId + " requested (engine " + _engine.State + ").");
                 return;
             }
@@ -497,6 +643,7 @@ namespace Murmur.App
             // Recording, or hold already started but "listening" not yet seen: finalize normally.
             _stopping = true;
             _mic.Stop();
+            _takeAudio.End();
             _overlay.ShowMode(OverlayMode.Working, "");
             if (_overlayFailed) return;
             _engine.EndTake(_takeId);
@@ -509,6 +656,7 @@ namespace Murmur.App
             int id = _takeId;
             _engine.CancelTake(id);
             EndTakeUi(true);
+            _takeAudio.Discard();
             _log.Info("Take " + id + " cancelled.");
             UnloadIfOnDemand();
         }
@@ -606,6 +754,7 @@ namespace Murmur.App
             {
                 // Clipboard failure still leaves the take available in Recent.
                 if (_settings.KeepHistory) _history.Add(text);
+                _takeAudio.Discard();
             }
             UnloadIfOnDemand();
         }
@@ -677,49 +826,10 @@ namespace Murmur.App
             DateTime lastWrite = File.GetLastWriteTimeUtc(_textRulesPath);
             if (_textRulesWriteTimeUtc == lastWrite) return;
             TextRules rules;
-            _textRulesReadable = TextRules.TryLoad(_textRulesPath, _log, out rules);
+            TextRules.TryLoad(_textRulesPath, _log, out rules);
             _textPipeline = new TextPipeline(rules);
             _textRules = rules;
             _textRulesWriteTimeUtc = lastWrite;
-        }
-
-        private void ToggleFillerCleanup()
-        {
-            try
-            {
-                ReloadTextRules();
-                if (!_textRulesReadable)
-                {
-                    _tray.Notify("Could not update word rules", "Check text-rules.json using Edit word rules.");
-                    return;
-                }
-                TextRules rules = _textRules.Bounded();
-                rules.RemoveFillers = !rules.RemoveFillers;
-                TextPipeline pipeline = new TextPipeline(rules);
-                rules.Save(_textRulesPath);
-                _textRules = rules;
-                _textPipeline = pipeline;
-                _textRulesWriteTimeUtc = null;
-            }
-            catch (Exception error)
-            {
-                LogTextRulesError("Could not update word rules", error);
-                _tray.Notify("Could not update word rules", "Check that text-rules.json is writable.");
-            }
-        }
-
-        private void EditTextRules()
-        {
-            try
-            {
-                if (!File.Exists(_textRulesPath)) new TextRules().Save(_textRulesPath);
-                using (Process editor = Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + _textRulesPath + "\"")) { }
-            }
-            catch (Exception error)
-            {
-                LogTextRulesError("Could not open word rules", error);
-                _tray.Notify("Could not open word rules", "Murmur could not open text-rules.json in Notepad.");
-            }
         }
 
         private void LogTextRulesError(string message, Exception error)
@@ -811,6 +921,8 @@ namespace Murmur.App
             if (id != _takeId) return;
             _lastResultNotice = message;
             EndTakeUi(false);
+            _takeAudio.KeepForRescue(id);
+            if (_takeAudio.HasRescueAudio) _log.Info("Retained take " + id + " audio for rescue (" + _takeAudio.SampleCount + " samples).");
             _overlay.ShowResult(false, message);
             if (_tray != null) _tray.Notify("Dictation failed", message);
             UnloadIfOnDemand();
@@ -821,6 +933,7 @@ namespace Murmur.App
             _log.Info("Take " + id + " discarded.");
             if (id != _takeId) return;
             EndTakeUi(true);
+            _takeAudio.Discard();
             UnloadIfOnDemand();
         }
 
@@ -836,12 +949,19 @@ namespace Murmur.App
 
         private void CheckIdle()
         {
+            if (_takeAudio.ExpireRescue()) _log.Info("Discarded expired rescue audio.");
             if (_takeId != 0 || _settings.Engine != EngineMode.UnloadWhenIdle || _engine.State != EngineState.Ready) return;
             if ((DateTime.UtcNow - _lastActivityUtc).TotalMinutes >= _settings.IdleUnloadMinutes)
             {
                 _log.Info("Unloading Claude after idle period.");
                 _engine.Unload();
             }
+        }
+
+        internal bool TryGetRescueAudio(out TakeAudioSnapshot snapshot)
+        {
+            if (_takeAudio == null) { snapshot = null; return false; }
+            return _takeAudio.TryGetRescueAudio(out snapshot);
         }
 
         private static string StatusText(EngineState state)
@@ -863,7 +983,8 @@ namespace Murmur.App
         {
             List<TrayItem> menu = new List<TrayItem>();
             menu.Add(Header("Murmur  ·  " + StatusText(_engine.State)));
-            menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - choose another below"));
+            menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - change it in Settings"));
+            if (_hookFallback) menu.Add(Header("Hold-to-talk unavailable; using toggle"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
             menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
@@ -894,87 +1015,15 @@ namespace Murmur.App
             menu.Add(recent);
             menu.Add(Separator());
 
-            TrayItem shortcut = Item("Shortcut", null);
-            if (_hookFallback) shortcut.Children.Add(Header("Hold-to-talk unavailable; using toggle"));
-            foreach (string preset in new string[] { "Ctrl+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space", "Alt+Shift+Space", "RCtrl", "RAlt" })
-            {
-                ShortcutBinding pick = ShortcutBinding.Parse(preset);
-                shortcut.Children.Add(Choice(pick.Label, _settings.DictationShortcut.Equals(pick), delegate { ChangeHotkey(pick); }));
-            }
-            if (!_hookFallback)
-            {
-                shortcut.Children.Add(Separator());
-                TrayItem mode = Item("Mode", null);
-                mode.Children.Add(Choice("Hybrid - tap to lock, hold to talk", _settings.ShortcutMode == ShortcutMode.Hybrid, delegate { ChangeMode(ShortcutMode.Hybrid); }));
-                mode.Children.Add(Choice("Hold to talk", _settings.ShortcutMode == ShortcutMode.Hold, delegate { ChangeMode(ShortcutMode.Hold); }));
-                mode.Children.Add(Choice("Press to start and stop", _settings.ShortcutMode == ShortcutMode.Toggle, delegate { ChangeMode(ShortcutMode.Toggle); }));
-                shortcut.Children.Add(mode);
-                TrayItem mouse = Item("Mouse side button", null);
-                mouse.Children.Add(Choice("Off", _settings.MouseTrigger == MouseTrigger.None, delegate { ChangeMouse(MouseTrigger.None); }));
-                mouse.Children.Add(Choice("Back button (X1)", _settings.MouseTrigger == MouseTrigger.XButton1, delegate { ChangeMouse(MouseTrigger.XButton1); }));
-                mouse.Children.Add(Choice("Forward button (X2)", _settings.MouseTrigger == MouseTrigger.XButton2, delegate { ChangeMouse(MouseTrigger.XButton2); }));
-                shortcut.Children.Add(mouse);
-            }
-            if (!_settings.PasteLastShortcut.IsEmpty) shortcut.Children.Add(Header(_settings.PasteLastShortcut.Label + " pastes the last transcript"));
-            menu.Add(shortcut);
-
-            TrayItem engine = Item("Claude engine", null);
-            engine.Children.Add(Choice("Always ready (instant start)", _settings.Engine == EngineMode.AlwaysReady, delegate { ChangeEngine(EngineMode.AlwaysReady); }));
-            engine.Children.Add(Choice("Sleep after " + _settings.IdleUnloadMinutes + " min idle", _settings.Engine == EngineMode.UnloadWhenIdle, delegate { ChangeEngine(EngineMode.UnloadWhenIdle); }));
-            engine.Children.Add(Choice("Start on demand (least memory)", _settings.Engine == EngineMode.OnDemand, delegate { ChangeEngine(EngineMode.OnDemand); }));
-            engine.Children.Add(Separator());
-            engine.Children.Add(Item("Restart engine", delegate { RestartEngine(); }));
-            menu.Add(engine);
-
-            TrayItem options = Item("Options", null);
-            options.Children.Add(Choice("Overlay at bottom", _settings.Placement == OverlayPlacement.BottomCenter, delegate { ChangePlacement(OverlayPlacement.BottomCenter); }));
-            options.Children.Add(Choice("Overlay at top", _settings.Placement == OverlayPlacement.TopCenter, delegate { ChangePlacement(OverlayPlacement.TopCenter); }));
-            options.Children.Add(Separator());
-            try { ReloadTextRules(); }
-            catch (Exception error) { LogTextRulesError("Could not check word rules", error); }
-            options.Children.Add(Choice("Clean up fillers and stutters", _textRules.RemoveFillers, ToggleFillerCleanup));
-            options.Children.Add(Item("Edit word rules…", EditTextRules));
-            options.Children.Add(Choice("Esc cancels recording", _settings.EscapeCancels, delegate {
-                _settings.EscapeCancels = !_settings.EscapeCancels; Save();
-                ApplyShortcutSettings();
-                SetCancelKey(_takeId != 0);
-            }));
-            TrayItem pasteInto = Item("Paste destination", null);
-            pasteInto.Children.Add(Choice("Window focused when transcription finishes", _settings.PasteInto == PasteDestination.CurrentWindow, delegate {
-                CancelPendingPasteFromSettings(); _settings.PasteInto = PasteDestination.CurrentWindow; Save();
-            }));
-            pasteInto.Children.Add(Choice("Window where dictation started", _settings.PasteInto == PasteDestination.OriginalWindow, delegate {
-                CancelPendingPasteFromSettings(); _settings.PasteInto = PasteDestination.OriginalWindow; Save();
-            }));
-            options.Children.Add(pasteInto);
-            options.Children.Add(Choice("Press Enter after pasting", _settings.SendEnterAfterPaste, delegate {
-                _settings.SendEnterAfterPaste = !_settings.SendEnterAfterPaste; Save();
-            }));
-            options.Children.Add(Choice("Keep transcripts out of clipboard history", _settings.PrivateClipboard, delegate {
-                _settings.PrivateClipboard = !_settings.PrivateClipboard; Save();
-            }));
-            options.Children.Add(Choice("Keep recent history", _settings.KeepHistory, delegate {
-                _settings.KeepHistory = !_settings.KeepHistory;
-                if (!_settings.KeepHistory) { _history.Clear(); TranscriptHistory.DeleteFile(_historyPath); }
-                Save();
-            }));
-            bool autostart = SafeAutostart();
-            options.Children.Add(Choice("Start with Windows", autostart, delegate {
-                try { Autostart.Set(!autostart, Assembly.GetExecutingAssembly().Location); }
-                catch (Exception error) { _log.Error("Autostart change failed.", error); }
-            }));
-            menu.Add(options);
-
+            menu.Add(Item("Settings…", OpenSettings));
             if (!File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
             TrayItem account = Item("Account", null);
             account.Children.Add(Item("Sign in to Claude...", delegate { RequestAccount(true); }));
             account.Children.Add(Item("Run Claude first-time setup...", delegate { RequestAccount(false); }));
+            account.Children.Add(Separator());
+            account.Children.Add(Item("Restart Claude engine", delegate { RestartEngine(); }));
             menu.Add(account);
-
-            menu.Add(Item("Open logs folder", delegate {
-                try { Process.Start("explorer.exe", "\"" + _dataDir + "\""); } catch (Exception error) { _log.Error("Open folder failed.", error); }
-            }));
             menu.Add(Separator());
             menu.Add(Item("Quit Murmur", delegate { Application.ExitThread(); }));
             return menu;
@@ -990,38 +1039,10 @@ namespace Murmur.App
             });
         }
 
-        private bool SafeAutostart() { try { return Autostart.IsEnabled(); } catch (Exception) { return false; } }
-
-        private void ChangeHotkey(ShortcutBinding binding)
+        // Applies _settings.Engine after the settings window changed it.
+        private void ApplyEngineMode()
         {
-            if (binding.Equals(_settings.DictationShortcut) && _hotkeyReady) return;
-            if (_input != null)
-            {
-                _settings.DictationShortcut = binding;
-                ApplyShortcutSettings(); Save();
-                return;
-            }
-            // Register keeps the previous shortcut active if the new one is taken.
-            if (_hotkeys.Register(binding)) { _hotkeyReady = true; _settings.DictationShortcut = binding; _settings.NormalizeShortcuts(); Save(); }
-            else _tray.Notify("Shortcut unavailable", binding.Label + (binding.IsModifierOnly ? " needs hold-to-talk, which is unavailable. " : " is used by another app. ") +
-                (_hotkeyReady ? "Keeping " + ShortcutLabel() + "." : "No shortcut is active; use Start dictation in the tray menu."));
-        }
-
-        private void ChangeMode(ShortcutMode mode)
-        {
-            _settings.ShortcutMode = mode;
-            ApplyShortcutSettings(); Save();
-        }
-
-        private void ChangeMouse(MouseTrigger trigger)
-        {
-            _settings.MouseTrigger = trigger;
-            ApplyShortcutSettings(); Save();
-        }
-
-        private void ChangeEngine(EngineMode mode)
-        {
-            _settings.Engine = mode; Save();
+            EngineMode mode = _settings.Engine;
             _lastActivityUtc = DateTime.UtcNow;
             _unloadWhenReady = false;
             if (mode == EngineMode.AlwaysReady) WarmEngine();
@@ -1033,17 +1054,13 @@ namespace Murmur.App
             }
         }
 
-        private void ChangePlacement(OverlayPlacement placement)
-        {
-            _settings.Placement = placement; Save();
-            _overlay.PlaceAtTop = placement == OverlayPlacement.TopCenter;
-        }
-
         private void RestartEngine()
         {
             if (AccountBusy()) return;
-            if (_takeId != 0) _engine.CancelTake(_takeId);
+            int cancelled = _takeId;
+            if (cancelled != 0) _engine.CancelTake(cancelled);
             EndTakeUi(true);
+            if (cancelled != 0) _takeAudio.Discard();
             _engine.Unload();
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             _log.Info("Engine restarted from menu.");
@@ -1171,8 +1188,10 @@ namespace Murmur.App
         {
             if (AccountBusy()) return;
             if (!File.Exists(_claudePath)) { _tray.Notify("Claude Code not found", _claudePath); return; }
-            if (_takeId != 0) _engine.CancelTake(_takeId);
+            int cancelled = _takeId;
+            if (cancelled != 0) _engine.CancelTake(cancelled);
             EndTakeUi(true);
+            if (cancelled != 0) _takeAudio.Discard();
             _accountPending = true;
             _accountLogin = login;
             _engine.Suspend(); // continues in OnSuspended
@@ -1292,8 +1311,11 @@ namespace Murmur.App
             if (_signalWait != null) { _signalWait.Unregister(null); _signalWait = null; }
             _reveal = null; // Program owns the event and closes it after the tray is disposed.
             if (_input != null) _input.Dispose();
+            if (_messages != null) _messages.Dispose();
+            if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();
+            _takeAudio.Discard();
             if (_tray != null) _tray.Dispose(); // icon disappears immediately
             if (_engine != null) _engine.Dispose(); // closes the owned Claude child (bounded wait)
             if (_accountProcess != null)

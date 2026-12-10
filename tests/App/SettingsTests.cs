@@ -1,0 +1,233 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Murmur.App;
+using Murmur.App.Core;
+using Murmur.App.Models;
+using Murmur.App.Settings;
+
+namespace Murmur.Tests.App
+{
+    internal static class SettingsTests
+    {
+        private static int checks;
+
+        private static void Check(bool condition, string name)
+        {
+            if (!condition) throw new Exception(name);
+            checks++;
+        }
+
+        [STAThread]
+        public static int Main()
+        {
+            try
+            {
+                CheckArguments();
+                CheckModelsDirectory();
+                CheckRecorder();
+                CheckValidation();
+                CheckVocabularyCsv();
+                CheckMessageNames();
+                CheckReloadDiff();
+                CheckHistoryRemove();
+                Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages and reload diff (" + checks + " checks).");
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("FAIL: " + error.Message);
+                return 1;
+            }
+        }
+
+        private static void CheckArguments()
+        {
+            Check(StartupArguments.IsSettings(new string[] { "--settings" }), "--settings opens the settings window");
+            Check(!StartupArguments.IsSettings(null), "null args are not settings");
+            Check(!StartupArguments.IsSettings(new string[0]), "no args is the tray");
+            Check(!StartupArguments.IsSettings(new string[] { "--Settings" }), "settings switch is case-sensitive");
+            Check(!StartupArguments.IsSettings(new string[] { "--settings", "x" }), "settings rejects extra args");
+            Check(!StartupArguments.IsSettings(new string[] { "--background" }), "background is not settings");
+            Check(!StartupArguments.IsBackground(new string[] { "--settings" }), "settings is not a quiet tray launch");
+            Check(!StartupArguments.IsPromptExport(new string[] { "--settings" }), "settings is not a prompt export");
+            // Main branches to the settings process before the tray's argument check.
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--settings" }), "settings never reaches tray startup");
+            Check(StartupArguments.SettingsSwitch == "--settings", "switch text");
+            Check(StartupArguments.IsHardwareSummary(new string[] { "--hardware-summary" }), "hardware summary child switch");
+            Check(!StartupArguments.IsHardwareSummary(new string[] { "--settings" }) && !StartupArguments.IsSettings(new string[] { "--hardware-summary" }), "the two switches are distinct");
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--hardware-summary" }), "hardware summary never reaches tray startup");
+        }
+
+        private static void CheckModelsDirectory()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-settings-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string path = Path.Combine(folder, "settings.ini");
+                AppSettings settings = new AppSettings();
+                Check(settings.ModelsDirectory == null, "models folder defaults to the data folder");
+                settings.ModelsDirectory = @"D:\murmur-dev\models";
+                settings.AutoPaste = true;
+                settings.Save(path);
+                AppSettings loaded = AppSettings.Load(path);
+                Check(loaded.ModelsDirectory == @"D:\murmur-dev\models", "models folder round-trips");
+                Check(loaded.AutoPaste, "other settings still round-trip");
+                loaded.ModelsDirectory = null;
+                loaded.Save(path);
+                Check(AppSettings.Load(path).ModelsDirectory == null, "empty models folder round-trips as default");
+                Check(File.ReadAllText(path).Contains("ModelsDirectory=\r\n") || File.ReadAllText(path).Contains("ModelsDirectory=\n"), "empty key is written");
+                File.WriteAllText(path, "ModelsDirectory=models\r\n");
+                Check(AppSettings.Load(path).ModelsDirectory == null, "relative models folder is ignored");
+                File.WriteAllText(path, "ModelsDirectory=\\\\server\\share\\models\r\n");
+                Check(AppSettings.Load(path).ModelsDirectory == @"\\server\share\models", "UNC models folder accepted");
+                File.WriteAllText(path, "AutoPaste=true\r\n");
+                Check(AppSettings.Load(path).ModelsDirectory == null, "older files without the key use the default");
+                Check(ModelPaths.DefaultRoot(@"C:\data") == @"C:\data\models", "default models root");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void CheckRecorder()
+        {
+            ShortcutRecorder recorder = new ShortcutRecorder();
+            Check(recorder.KeyDown(0x11, true, 0x1D) == RecorderOutcome.Pending, "right ctrl down waits");
+            Check(recorder.KeyUp(0x11, true, 0x1D) == RecorderOutcome.Recorded, "right ctrl release records");
+            Check(recorder.Result.ToString() == "RCtrl" && recorder.Result.Label == "Right Ctrl", "Right Ctrl only");
+            Check(recorder.Result.IsModifierOnly && recorder.Result.IsValidFor(true) && !recorder.Result.IsValidFor(false), "modifier-only dictation only");
+
+            recorder.Reset();
+            recorder.KeyDown(0x11, false, 0x1D);
+            Check(recorder.KeyDown(0x20, false, 0x39) == RecorderOutcome.Recorded, "ctrl+space records on space");
+            Check(recorder.Result.Equals(ShortcutBinding.Parse("Ctrl+Space")), "Ctrl+Space is side-agnostic");
+            Check(recorder.KeyUp(0x11, false, 0x1D) == RecorderOutcome.Pending, "release after a chord records nothing more");
+
+            recorder.Reset();
+            recorder.KeyDown(0x11, false, 0x1D);
+            Check(recorder.KeyDown(0x1B, false, 0x01) == RecorderOutcome.Cancelled && recorder.Result == null, "Esc cancels");
+            Check(recorder.KeyDown(0x08, false, 0x0E) == RecorderOutcome.Cleared, "Backspace alone clears");
+            recorder.KeyDown(0x11, false, 0x1D);
+            Check(recorder.KeyDown(0x08, false, 0x0E) == RecorderOutcome.Recorded && recorder.Result.ToString() == "Ctrl+Backspace", "Ctrl+Backspace is a chord");
+
+            recorder.Reset();
+            recorder.KeyDown(0x10, false, 0x36);
+            Check(recorder.KeyUp(0x10, false, 0x36) == RecorderOutcome.Recorded && recorder.Result.ToString() == "RShift", "right shift by scan code");
+            recorder.KeyDown(0x12, true, 0x38);
+            Check(recorder.KeyUp(0x12, true, 0x38) == RecorderOutcome.Recorded && recorder.Result.ToString() == "RAlt", "right alt by extended flag");
+            recorder.KeyDown(0x11, false, 0x1D);
+            recorder.KeyDown(0x11, true, 0x1D);
+            recorder.KeyUp(0x11, false, 0x1D);
+            Check(recorder.KeyUp(0x11, true, 0x1D) == RecorderOutcome.Recorded && recorder.Result.ToString() == "Ctrl", "both ctrl keys record either side");
+            recorder.KeyDown(0x12, false, 0x38);
+            recorder.KeyDown(0x10, false, 0x2A);
+            Check(recorder.KeyDown(0x20, false, 0x39) == RecorderOutcome.Recorded && recorder.Result.Equals(ShortcutBinding.Parse("Alt+Shift+Space")), "Alt+Shift+Space");
+            recorder.Reset();
+            recorder.KeyDown(0x5B, true, 0x5B);
+            Check(recorder.KeyDown(0x77, false, 0x42) == RecorderOutcome.Recorded && recorder.Result.ToString() == "Win+F8", "Win+F8");
+            Check(ShortcutRecorder.Sided(0x11, true, 0) == 0xA3 && ShortcutRecorder.Sided(0x12, false, 0) == 0xA4 && ShortcutRecorder.Sided(0x10, false, 0x2A) == 0xA0, "sided keys");
+        }
+
+        private static void CheckValidation()
+        {
+            ShortcutBinding ctrlSpace = ShortcutBinding.Parse("Ctrl+Space");
+            Check(ShortcutValidation.Check(ctrlSpace, ShortcutBinding.Parse("Ctrl+Alt+V"), ShortcutBinding.Parse("Ctrl+Alt+M")) == null, "defaults are valid");
+            Check(ShortcutValidation.Check(ShortcutBinding.None, ShortcutBinding.None, ShortcutBinding.None) != null, "dictation can't be None");
+            Check(ShortcutValidation.Check(ShortcutBinding.Parse("RCtrl"), ShortcutBinding.None, ShortcutBinding.None) == null, "modifier-only dictation, others off");
+            Check(ShortcutValidation.Check(ctrlSpace, ShortcutBinding.Parse("RAlt"), ShortcutBinding.None) != null, "paste-last needs a key");
+            Check(ShortcutValidation.Check(ctrlSpace, ctrlSpace, ShortcutBinding.None) != null, "paste-last conflicts with dictation");
+            Check(ShortcutValidation.Check(ctrlSpace, ShortcutBinding.Parse("Ctrl+Alt+V"), ShortcutBinding.Parse("LCtrl+Alt+V")) != null, "meeting conflicts with paste-last");
+        }
+
+        private static void CheckVocabularyCsv()
+        {
+            List<VocabularyRule> rules = new List<VocabularyRule>();
+            rules.Add(new VocabularyRule { Term = "PyTorch", SoundsLike = new string[] { "pie torch", "pi torch" } });
+            rules.Add(new VocabularyRule { Term = "Smith, \"Jr.\"", SoundsLike = new string[] { "smith junior" } });
+            rules.Add(new VocabularyRule { Term = "kubectl", SoundsLike = new string[0] });
+            rules.Add(new VocabularyRule { Term = "Zoë", SoundsLike = new string[] { "zoe" } });
+            string csv = VocabularyCsv.Export(rules);
+            Check(csv.StartsWith(VocabularyCsv.Header + "\r\n"), "header row");
+            Check(csv.Contains("PyTorch,pie torch|pi torch\r\n"), "pipe-separated sounds-like");
+            List<VocabularyRule> back = VocabularyCsv.Import(csv);
+            Check(back.Count == rules.Count, "round-trip count");
+            for (int i = 0; i < rules.Count; i++)
+            {
+                Check(back[i].Term == rules[i].Term, "round-trip term " + i);
+                Check(String.Join("|", back[i].SoundsLike) == String.Join("|", rules[i].SoundsLike), "round-trip aliases " + i);
+                Check(back[i].Enabled, "imported terms are on");
+            }
+            List<VocabularyRule> loose = VocabularyCsv.Import("\uFEFFNvidia,en vidia | n video\n\n\"multi\r\nline\",x\nOnlyTerm");
+            Check(loose.Count == 3 && loose[0].Term == "Nvidia" && loose[0].SoundsLike.Length == 2 && loose[0].SoundsLike[1] == "n video", "BOM, spaces and blank lines");
+            Check(loose[1].Term == "multi\r\nline" && loose[2].Term == "OnlyTerm" && loose[2].SoundsLike.Length == 0, "quoted newline and missing column");
+        }
+
+        private static void CheckMessageNames()
+        {
+            Check(SettingsIpc.SettingsChanged == "Murmur.SettingsChanged", "settings changed message name");
+            Check(SettingsIpc.SuspendShortcuts == "Murmur.SuspendShortcuts", "suspend message name");
+            Check(SettingsIpc.ResumeShortcuts == "Murmur.ResumeShortcuts", "resume message name");
+            Check(SettingsIpc.HistoryDelete == "Murmur.HistoryDelete" && SettingsIpc.HistoryClear == "Murmur.HistoryClear", "history message names");
+            Check(SettingsIpc.TrayWindowTitle == "Murmur.TrayMessages.v1", "tray window title");
+            HashSet<uint> ids = new HashSet<uint>();
+            foreach (string name in new string[] { SettingsIpc.SettingsChanged, SettingsIpc.SuspendShortcuts, SettingsIpc.ResumeShortcuts, SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear })
+            {
+                uint id = SettingsIpc.Id(name);
+                Check(id >= 0xC000 && id == SettingsIpc.Id(name), "registered message id for " + name);
+                ids.Add(id);
+            }
+            Check(ids.Count == 5, "message ids are distinct");
+            Check(SettingsIpc.SuspendTimeoutMs > 0 && SettingsIpc.SuspendTimeoutMs <= 120000, "suspend has a bounded timeout");
+        }
+
+        private static void CheckReloadDiff()
+        {
+            Check(SettingsDiff.Compare(new AppSettings(), new AppSettings()) == SettingsChange.None, "identical settings need nothing");
+            Diff(delegate(AppSettings s) { s.DictationShortcut = ShortcutBinding.Parse("RCtrl"); }, SettingsChange.Shortcuts, "dictation");
+            Diff(delegate(AppSettings s) { s.ShortcutMode = ShortcutMode.Toggle; }, SettingsChange.Shortcuts, "mode");
+            Diff(delegate(AppSettings s) { s.HoldThresholdMs = 500; }, SettingsChange.Shortcuts, "hold threshold");
+            Diff(delegate(AppSettings s) { s.PasteLastShortcut = ShortcutBinding.None; }, SettingsChange.Shortcuts, "paste-last");
+            Diff(delegate(AppSettings s) { s.MeetingShortcut = ShortcutBinding.Parse("Ctrl+Alt+N"); }, SettingsChange.Shortcuts, "meeting");
+            Diff(delegate(AppSettings s) { s.MouseTrigger = MouseTrigger.XButton2; }, SettingsChange.Shortcuts, "mouse");
+            Diff(delegate(AppSettings s) { s.EscapeCancels = false; }, SettingsChange.Shortcuts, "escape");
+            Diff(delegate(AppSettings s) { s.Engine = EngineMode.OnDemand; }, SettingsChange.Engine, "engine mode");
+            Diff(delegate(AppSettings s) { s.IdleUnloadMinutes = 5; }, SettingsChange.None, "idle minutes are read live");
+            Diff(delegate(AppSettings s) { s.Placement = OverlayPlacement.TopCenter; }, SettingsChange.Overlay, "overlay");
+            Diff(delegate(AppSettings s) { s.KeepHistory = false; }, SettingsChange.KeepHistory, "keep history");
+            Diff(delegate(AppSettings s) { s.HistoryLimit = 10; }, SettingsChange.HistoryLimit, "history limit");
+            Diff(delegate(AppSettings s) { s.AutoPaste = true; }, SettingsChange.Paste, "auto paste");
+            Diff(delegate(AppSettings s) { s.PasteInto = PasteDestination.OriginalWindow; }, SettingsChange.Paste, "paste destination");
+            Diff(delegate(AppSettings s) { s.PrivateClipboard = false; }, SettingsChange.None, "private clipboard is read live");
+            Diff(delegate(AppSettings s) { s.SendEnterAfterPaste = true; }, SettingsChange.None, "enter after paste is read live");
+            Diff(delegate(AppSettings s) { s.ModelsDirectory = @"D:\models"; }, SettingsChange.Models, "models folder");
+            Diff(delegate(AppSettings s) { s.Engine = EngineMode.AlwaysReady; s.Placement = OverlayPlacement.TopCenter; s.ShortcutMode = ShortcutMode.Hold; },
+                SettingsChange.Engine | SettingsChange.Overlay | SettingsChange.Shortcuts, "combined changes");
+        }
+
+        private static void Diff(Action<AppSettings> change, SettingsChange expected, string name)
+        {
+            AppSettings after = new AppSettings();
+            change(after);
+            Check(SettingsDiff.Compare(new AppSettings(), after) == expected, "reload diff: " + name);
+        }
+
+        private static void CheckHistoryRemove()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "murmur-history-" + Guid.NewGuid().ToString("N") + ".dat");
+            try
+            {
+                TranscriptHistory history = new TranscriptHistory(path, 10);
+                history.Add("first");
+                System.Threading.Thread.Sleep(2);
+                history.Add("second");
+                long first = history.Items[1].TimeUtc.Ticks;
+                Check(history.Remove(first), "remove by time");
+                Check(!history.Remove(first), "second remove finds nothing");
+                IList<HistoryEntry> reloaded = new TranscriptHistory(path, 10).Items;
+                Check(reloaded.Count == 1 && reloaded[0].Text == "second", "removal is persisted");
+            }
+            finally { TranscriptHistory.DeleteFile(path); }
+        }
+    }
+}

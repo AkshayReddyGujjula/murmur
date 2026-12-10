@@ -1,0 +1,610 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Windows.Forms;
+using Murmur.App.Core;
+using Murmur.App.Ui;
+
+namespace Murmur.App.Settings
+{
+    // A scrollable column of rows. Build creates controls once; Reload copies values in while
+    // Host.Loading suppresses change events, so only user edits save.
+    internal abstract class SettingsPane : Panel
+    {
+        protected readonly SettingsForm Host;
+        protected readonly TableLayoutPanel Stack;
+
+        protected SettingsPane(SettingsForm host)
+        {
+            Host = host;
+            AutoScroll = true;
+            BackColor = Color.White;
+            Padding = new Padding(0, 0, host.Px(8), host.Px(12));
+            Stack = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top };
+            Stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            Controls.Add(Stack);
+        }
+
+        public abstract void Build();
+        public abstract void Reload();
+        public virtual void OnExternalChange(bool settingsChanged) { if (settingsChanged) Reload(); }
+
+        protected T Add<T>(T control) where T : Control
+        {
+            if (control.Margin == DefaultMargin) control.Margin = new Padding(0, Host.Px(3), 0, Host.Px(3));
+            Stack.RowCount = Stack.Controls.Count + 1;
+            Stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Stack.Controls.Add(control, 0, Stack.Controls.Count);
+            return control;
+        }
+
+        protected Label Section(string text)
+        {
+            Label label = new Label { Text = text, AutoSize = true, Font = Host.SectionFont, ForeColor = SettingsForm.Ink };
+            label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(18), 0, Host.Px(4));
+            return Add(label);
+        }
+
+        protected Label Note(string text)
+        {
+            return Add(NoteLabel(text));
+        }
+
+        protected Label NoteLabel(string text)
+        {
+            Label label = new Label { Text = text, AutoSize = true, ForeColor = SettingsForm.Muted, MaximumSize = new Size(Host.Px(560), 0) };
+            label.Margin = new Padding(Host.Px(2), 0, 0, Host.Px(6));
+            return label;
+        }
+
+        protected Label ErrorLabel()
+        {
+            Label label = new Label { AutoSize = true, ForeColor = SettingsForm.ErrorRed, Visible = false, MaximumSize = new Size(Host.Px(560), 0) };
+            label.AccessibleRole = AccessibleRole.Alert;
+            return Add(label);
+        }
+
+        protected CheckBox Check(string text, Action<bool> changed)
+        {
+            CheckBox box = new CheckBox { Text = text, AutoSize = true, ForeColor = SettingsForm.Ink };
+            box.CheckedChanged += delegate { if (!Host.Loading) changed(box.Checked); };
+            return Add(box);
+        }
+
+        protected ComboBox Combo(string accessibleName, string[] items, Action<int> changed)
+        {
+            ComboBox combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = accessibleName, Width = Host.Px(320) };
+            combo.Items.AddRange(items);
+            combo.SelectedIndexChanged += delegate { if (!Host.Loading && combo.SelectedIndex >= 0) changed(combo.SelectedIndex); };
+            return combo;
+        }
+
+        protected NumericUpDown Number(string accessibleName, int min, int max, int step, Action<int> changed)
+        {
+            NumericUpDown number = new NumericUpDown { Minimum = min, Maximum = max, Increment = step, Width = Host.Px(80), AccessibleName = accessibleName, TextAlign = HorizontalAlignment.Right };
+            number.ValueChanged += delegate { if (!Host.Loading) changed((int)number.Value); };
+            return number;
+        }
+
+        protected Button MakeButton(string text, EventHandler click)
+        {
+            Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, UseVisualStyleBackColor = true };
+            button.Padding = new Padding(Host.Px(8), Host.Px(2), Host.Px(8), Host.Px(2));
+            button.Click += click;
+            return button;
+        }
+
+        // A label column of fixed width, then the controls side by side.
+        protected FlowLayoutPanel Row(string label, params Control[] controls)
+        {
+            FlowLayoutPanel row = Flow();
+            if (label != null)
+            {
+                Label caption = new Label { Text = label, AutoSize = false, Width = Host.Px(168), Height = Font.Height + Host.Px(10), TextAlign = ContentAlignment.MiddleLeft, ForeColor = SettingsForm.Ink };
+                caption.Margin = new Padding(0, Host.Px(2), Host.Px(8), Host.Px(2));
+                row.Controls.Add(caption);
+                foreach (Control control in controls)
+                    if (String.IsNullOrEmpty(control.AccessibleName)) control.AccessibleName = label;
+            }
+            foreach (Control control in controls)
+            {
+                control.Margin = new Padding(0, Host.Px(2), Host.Px(8), Host.Px(2));
+                row.Controls.Add(control);
+            }
+            return Add(row);
+        }
+
+        protected FlowLayoutPanel Flow()
+        {
+            return new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0) };
+        }
+
+        protected Label Inline(string text)
+        {
+            return new Label { Text = text, AutoSize = true, ForeColor = SettingsForm.Muted, Padding = new Padding(0, Host.Px(6), 0, 0) };
+        }
+
+        protected static void Select(ComboBox combo, int index)
+        {
+            if (combo.SelectedIndex != index) combo.SelectedIndex = index;
+        }
+
+        protected static void SetNumber(NumericUpDown number, int value)
+        {
+            number.Value = Math.Max(number.Minimum, Math.Min(number.Maximum, value));
+        }
+    }
+
+    // Click (or Enter/Space) to record; then the next shortcut pressed is captured. While
+    // recording, the tray's shortcuts are suspended so Ctrl+Space or Right Ctrl reach this box.
+    internal sealed class RecorderBox : Control
+    {
+        private const int WmKeyDown = 0x0100, WmKeyUp = 0x0101, WmSysKeyDown = 0x0104, WmSysKeyUp = 0x0105;
+        private readonly ShortcutRecorder _recorder = new ShortcutRecorder();
+        private readonly Timer _timeout = new Timer { Interval = 30000 };
+        private ShortcutBinding _binding = ShortcutBinding.None;
+        private bool _recording;
+        public bool AllowNone;
+        public event Action<ShortcutBinding> Recorded;
+
+        public RecorderBox()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            BackColor = Color.White;
+            AccessibleRole = AccessibleRole.PushButton;
+            _timeout.Tick += delegate { Stop(); };
+        }
+
+        public ShortcutBinding Binding
+        {
+            get { return _binding; }
+            set
+            {
+                _binding = value ?? ShortcutBinding.None;
+                AccessibleDescription = "Current shortcut: " + _binding.Label + ". Press Enter to record a new one.";
+                Invalidate();
+            }
+        }
+
+        public bool IsRecording { get { return _recording; } }
+
+        private void Start()
+        {
+            if (_recording) return;
+            _recorder.Reset();
+            _recording = true;
+            SettingsIpc.Post(SettingsIpc.SuspendShortcuts, new IntPtr(Process.GetCurrentProcess().Id));
+            _timeout.Start();
+            AccessibleDescription = "Recording. Press the new shortcut, or Esc to cancel." + (AllowNone ? " Backspace sets None." : "");
+            AccessibilityNotifyClients(AccessibleEvents.DescriptionChange, -1);
+            Invalidate();
+        }
+
+        private void Stop()
+        {
+            if (!_recording) return;
+            _recording = false;
+            _timeout.Stop();
+            SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);
+            Binding = _binding;
+            AccessibilityNotifyClients(AccessibleEvents.DescriptionChange, -1);
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            Focus();
+            Start();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!_recording && (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)) { Start(); e.Handled = true; }
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Stop();
+            Invalidate();
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        // While recording, Tab, Enter, Alt and F10 are keys to capture, not dialog navigation.
+        public override bool PreProcessMessage(ref Message msg)
+        {
+            if (_recording) return false;
+            return base.PreProcessMessage(ref msg);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return _recording || base.IsInputKey(keyData);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (_recording && (m.Msg == WmKeyDown || m.Msg == WmSysKeyDown || m.Msg == WmKeyUp || m.Msg == WmSysKeyUp))
+            {
+                long l = m.LParam.ToInt64();
+                int vk = (int)(m.WParam.ToInt64() & 0xFF);
+                bool extended = ((l >> 24) & 1) != 0;
+                int scan = (int)((l >> 16) & 0xFF);
+                bool down = m.Msg == WmKeyDown || m.Msg == WmSysKeyDown;
+                RecorderOutcome outcome = down ? _recorder.KeyDown(vk, extended, scan) : _recorder.KeyUp(vk, extended, scan);
+                if (outcome == RecorderOutcome.Recorded) Finish(_recorder.Result);
+                else if (outcome == RecorderOutcome.Cancelled) Stop();
+                else if (outcome == RecorderOutcome.Cleared) { if (AllowNone) Finish(ShortcutBinding.None); else Stop(); }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void Finish(ShortcutBinding binding)
+        {
+            Stop();
+            if (Recorded != null && binding != null) Recorded(binding);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush back = new SolidBrush(_recording ? Color.FromArgb(245, 245, 245) : Color.White))
+                e.Graphics.FillRectangle(back, box);
+            Color line = Focused || _recording ? SettingsForm.Ink : Color.FromArgb(180, 180, 180);
+            using (Pen pen = new Pen(line, Focused || _recording ? 2f : 1f))
+                e.Graphics.DrawRectangle(pen, Focused || _recording ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
+            string text = _recording ? "Press keys…  (Esc cancels)" : _binding.Label;
+            TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(8, 0, Width - 16, Height),
+                _recording ? SettingsForm.Muted : SettingsForm.Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { Stop(); _timeout.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class GeneralPane : SettingsPane
+    {
+        private CheckBox _autostart, _keepHistory;
+        private ComboBox _placement;
+        private NumericUpDown _limit;
+        private Button _clear;
+
+        public GeneralPane(SettingsForm host) : base(host) { }
+
+        public override void Build()
+        {
+            Section("Startup");
+            _autostart = Check("Start Murmur when you sign in to Windows", delegate(bool on)
+            {
+                Autostart.Set(on, Host.ExecutablePath);
+                if (Autostart.IsEnabled() == on) Host.ShowSaved();
+                else Host.ShowError("Windows didn't accept the startup change.");
+            });
+            Section("Voice indicator");
+            _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
+            Row("Position", _placement);
+            Section("History");
+            _keepHistory = Check("Keep recent transcripts (encrypted, on this PC only)", delegate(bool on)
+            {
+                if (!on && MessageBox.Show(this, "Turning history off deletes the saved transcripts. Continue?", SettingsProgram.WindowTitle,
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                {
+                    Host.Loading = true; _keepHistory.Checked = true; Host.Loading = false;
+                    return;
+                }
+                Host.UpdateSettings(delegate(AppSettings s) { s.KeepHistory = on; });
+                _limit.Enabled = on;
+            });
+            _limit = Number("Number of transcripts to keep", 1, 200, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.HistoryLimit = value; }); });
+            Row("Keep the last", _limit, Inline("transcripts"));
+            _clear = MakeButton("Clear history…", delegate
+            {
+                if (MessageBox.Show(this, "Delete all saved transcripts?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                {
+                    string error = HistoryOps.Clear(Host);
+                    if (error == null) Host.ShowSaved(); else Host.ShowError(error);
+                }
+            });
+            Add(_clear);
+            Section("Troubleshooting");
+            Add(MakeButton("Open logs folder", delegate { Host.OpenFolder(Host.DataDirectory); }));
+            Note("Logs never contain what you said.");
+        }
+
+        public override void Reload()
+        {
+            AppSettings s = Host.Current;
+            bool autostart;
+            try { autostart = Autostart.IsEnabled(); } catch (Exception) { autostart = false; }
+            _autostart.Checked = autostart;
+            Select(_placement, s.Placement == OverlayPlacement.TopCenter ? 1 : 0);
+            _keepHistory.Checked = s.KeepHistory;
+            SetNumber(_limit, s.HistoryLimit);
+            _limit.Enabled = s.KeepHistory;
+        }
+
+        public override void OnExternalChange(bool settingsChanged) { Reload(); }
+    }
+
+    internal sealed class ShortcutsPane : SettingsPane
+    {
+        private static readonly string[] Presets = { "Ctrl+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space", "Alt+Shift+Space", "RCtrl", "RAlt" };
+        private static readonly string[] ModeNotes = {
+            "Tap to start and tap again to stop, or hold while you speak and let go to finish.",
+            "Hold the shortcut while you speak. Letting go finishes.",
+            "Press once to start and again to stop." };
+        private RecorderBox _dictation, _pasteLast, _meeting;
+        private ComboBox _preset, _mode, _mouse;
+        private NumericUpDown _hold;
+        private Label _modeNote, _error;
+        private CheckBox _escape;
+
+        public ShortcutsPane(SettingsForm host) : base(host) { }
+
+        public override void Build()
+        {
+            Section("Dictation");
+            _dictation = Recorder("Dictation shortcut", false);
+            _dictation.Recorded += delegate(ShortcutBinding b) { Apply(b, Host.Current.PasteLastShortcut, Host.Current.MeetingShortcut); };
+            string[] labels = new string[Presets.Length + 1];
+            for (int i = 0; i < Presets.Length; i++) labels[i] = ShortcutBinding.Parse(Presets[i]).Label;
+            labels[Presets.Length] = "Custom";
+            _preset = Combo("Shortcut presets", labels, delegate(int index)
+            {
+                if (index < Presets.Length) Apply(ShortcutBinding.Parse(Presets[index]), Host.Current.PasteLastShortcut, Host.Current.MeetingShortcut);
+                else _dictation.Focus();
+            });
+            _preset.Width = Host.Px(170);
+            Row("Shortcut", _dictation, _preset);
+            Note("Click the box and press the keys you want. A modifier on its own works too, for example Right Ctrl. Esc cancels.");
+            _mode = Combo("Shortcut mode", new string[] { "Hybrid", "Hold to talk", "Press to start and stop" }, delegate(int index)
+            {
+                ShortcutMode mode = index == 0 ? ShortcutMode.Hybrid : index == 1 ? ShortcutMode.Hold : ShortcutMode.Toggle;
+                Host.UpdateSettings(delegate(AppSettings s) { s.ShortcutMode = mode; });
+                ShowMode(mode);
+            });
+            _mode.Width = Host.Px(220);
+            Row("Mode", _mode);
+            _modeNote = Note("");
+            _hold = Number("Hold threshold in milliseconds", 100, 1000, 50, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.HoldThresholdMs = value; }); });
+            Row("Hold threshold", _hold, Inline("ms (a longer press counts as a hold)"));
+            _mouse = Combo("Mouse side button", new string[] { "Off", "Back button (X1)", "Forward button (X2)" }, delegate(int index)
+            {
+                MouseTrigger trigger = index == 1 ? MouseTrigger.XButton1 : index == 2 ? MouseTrigger.XButton2 : MouseTrigger.None;
+                Host.UpdateSettings(delegate(AppSettings s) { s.MouseTrigger = trigger; });
+            });
+            _mouse.Width = Host.Px(220);
+            Row("Mouse side button", _mouse);
+            _escape = Check("Esc cancels a recording", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.EscapeCancels = on; }); });
+
+            Section("Other shortcuts");
+            _pasteLast = Recorder("Paste last transcript shortcut", true);
+            _pasteLast.Recorded += delegate(ShortcutBinding b) { Apply(Host.Current.DictationShortcut, b, Host.Current.MeetingShortcut); };
+            Row("Paste last transcript", _pasteLast);
+            _meeting = Recorder("Meeting shortcut", true);
+            _meeting.Recorded += delegate(ShortcutBinding b) { Apply(Host.Current.DictationShortcut, Host.Current.PasteLastShortcut, b); };
+            Row("Start or stop a meeting", _meeting);
+            Note("Backspace while recording sets None. Meetings arrive in a later update.");
+            _error = ErrorLabel();
+        }
+
+        private RecorderBox Recorder(string name, bool allowNone)
+        {
+            RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name };
+            box.Size = new Size(Host.Px(200), Font.Height + Host.Px(12));
+            return box;
+        }
+
+        private void Apply(ShortcutBinding dictation, ShortcutBinding pasteLast, ShortcutBinding meeting)
+        {
+            string error = ShortcutValidation.Check(dictation, pasteLast, meeting);
+            if (error != null)
+            {
+                _error.Text = error;
+                _error.Visible = true;
+                Reload();
+                return;
+            }
+            _error.Visible = false;
+            Host.UpdateSettings(delegate(AppSettings s) { s.DictationShortcut = dictation; s.PasteLastShortcut = pasteLast; s.MeetingShortcut = meeting; });
+            Reload();
+        }
+
+        private void ShowMode(ShortcutMode mode)
+        {
+            _modeNote.Text = ModeNotes[mode == ShortcutMode.Hybrid ? 0 : mode == ShortcutMode.Hold ? 1 : 2];
+            _hold.Enabled = mode != ShortcutMode.Toggle;
+        }
+
+        public override void Reload()
+        {
+            bool loading = Host.Loading;
+            Host.Loading = true;
+            try
+            {
+                AppSettings s = Host.Current;
+                _dictation.Binding = s.DictationShortcut;
+                int preset = Presets.Length;
+                for (int i = 0; i < Presets.Length; i++) if (ShortcutBinding.Parse(Presets[i]).Equals(s.DictationShortcut)) preset = i;
+                Select(_preset, preset);
+                Select(_mode, s.ShortcutMode == ShortcutMode.Hybrid ? 0 : s.ShortcutMode == ShortcutMode.Hold ? 1 : 2);
+                ShowMode(s.ShortcutMode);
+                SetNumber(_hold, s.HoldThresholdMs);
+                Select(_mouse, s.MouseTrigger == MouseTrigger.XButton1 ? 1 : s.MouseTrigger == MouseTrigger.XButton2 ? 2 : 0);
+                _escape.Checked = s.EscapeCancels;
+                _pasteLast.Binding = s.PasteLastShortcut;
+                _meeting.Binding = s.MeetingShortcut;
+            }
+            finally { Host.Loading = loading; }
+        }
+    }
+
+    internal sealed class PastePane : SettingsPane
+    {
+        private CheckBox _auto, _enter, _private;
+        private ComboBox _into;
+
+        public PastePane(SettingsForm host) : base(host) { }
+
+        public override void Build()
+        {
+            Section("After a transcript is ready");
+            _auto = Check("Paste automatically", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoPaste = on; }); Enable(); });
+            Note("Murmur always copies the transcript. With this on, it also pastes it for you. Password fields are never pasted into.");
+            _into = Combo("Paste destination", new string[] { "Window focused when transcription finishes", "Window where dictation started" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = index == 1 ? PasteDestination.OriginalWindow : PasteDestination.CurrentWindow; }); });
+            Row("Paste into", _into);
+            _enter = Check("Press Enter after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.SendEnterAfterPaste = on; }); });
+            Note("Sends the message straight away in chat apps and terminals.");
+            Section("Privacy");
+            _private = Check("Keep transcripts out of clipboard history", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.PrivateClipboard = on; }); });
+            Note("Hides transcripts from Win+V history and cloud clipboard sync.");
+        }
+
+        private void Enable()
+        {
+            _into.Enabled = _auto.Checked;
+            _enter.Enabled = _auto.Checked;
+        }
+
+        public override void Reload()
+        {
+            AppSettings s = Host.Current;
+            _auto.Checked = s.AutoPaste;
+            Select(_into, s.PasteInto == PasteDestination.OriginalWindow ? 1 : 0);
+            _enter.Checked = s.SendEnterAfterPaste;
+            _private.Checked = s.PrivateClipboard;
+            Enable();
+        }
+    }
+
+    internal sealed class EnginePane : SettingsPane
+    {
+        private RadioButton _always, _sleep, _demand;
+        private NumericUpDown _minutes;
+
+        public EnginePane(SettingsForm host) : base(host) { }
+
+        public override void Build()
+        {
+            Section("Claude lifetime");
+            _always = Radio("Always ready", EngineMode.AlwaysReady);
+            Add(_always);
+            Note("Starts instantly. Claude stays loaded and uses about 380 MB while idle.");
+            _sleep = Radio("Sleep after", EngineMode.UnloadWhenIdle);
+            _minutes = Number("Minutes idle before Claude sleeps", 1, 240, 5, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.IdleUnloadMinutes = value; }); });
+            FlowLayoutPanel sleepRow = Flow();
+            _sleep.Margin = new Padding(0, Host.Px(4), Host.Px(4), 0);
+            _minutes.Margin = new Padding(0, Host.Px(2), Host.Px(6), 0);
+            sleepRow.Controls.Add(_sleep);
+            sleepRow.Controls.Add(_minutes);
+            sleepRow.Controls.Add(Inline("minutes idle"));
+            Add(sleepRow);
+            Note("Frees the memory when you're not dictating. The first take after a sleep starts a little slower.");
+            _demand = Radio("Start on demand", EngineMode.OnDemand);
+            Add(_demand);
+            Note("Least memory: Claude starts for each take and closes afterwards.");
+
+            Section("Transcriber");
+            GroupBox group = new GroupBox { Text = "Transcriber: Auto (Claude, local fallback)", Enabled = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+            group.Padding = new Padding(Host.Px(10), Host.Px(6), Host.Px(10), Host.Px(8));
+            Label later = new Label { Text = "Local engine arrives in a later update.", AutoSize = true, Dock = DockStyle.Top };
+            group.Controls.Add(later);
+            group.MinimumSize = new Size(Host.Px(420), 0);
+            Add(group);
+        }
+
+        private RadioButton Radio(string text, EngineMode mode)
+        {
+            RadioButton radio = new RadioButton { Text = text, AutoSize = true };
+            radio.CheckedChanged += delegate
+            {
+                if (Host.Loading || !radio.Checked) return;
+                Host.UpdateSettings(delegate(AppSettings s) { s.Engine = mode; });
+                _minutes.Enabled = mode == EngineMode.UnloadWhenIdle;
+            };
+            return radio;
+        }
+
+        public override void Reload()
+        {
+            AppSettings s = Host.Current;
+            _always.Checked = s.Engine == EngineMode.AlwaysReady;
+            _sleep.Checked = s.Engine == EngineMode.UnloadWhenIdle;
+            _demand.Checked = s.Engine == EngineMode.OnDemand;
+            SetNumber(_minutes, s.IdleUnloadMinutes);
+            _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
+        }
+    }
+
+    internal sealed class AboutPane : SettingsPane
+    {
+        internal const string RepositoryUrl = "https://github.com/AkshayReddyGujjula/murmur";
+
+        public AboutPane(SettingsForm host) : base(host) { }
+
+        public override void Build()
+        {
+            FlowLayoutPanel brand = Flow();
+            PictureBox logo = new PictureBox { Size = new Size(Host.Px(48), Host.Px(48)), AccessibleName = "Murmur logo", AccessibleRole = AccessibleRole.Graphic };
+            logo.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Logo.Draw(e.Graphics, new RectangleF(0, 0, logo.Width - 1, logo.Height - 1), false);
+            };
+            Label name = new Label { Text = "Murmur", AutoSize = true, Font = Host.HeadingFont, Padding = new Padding(Host.Px(8), Host.Px(8), 0, 0) };
+            brand.Controls.Add(logo);
+            brand.Controls.Add(name);
+            Add(brand);
+            Note("Version " + Version());
+            Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed by Claude Code, using your own Claude account.");
+            Section("Links");
+            Add(Link("Read me and help", RepositoryUrl + "#readme"));
+            Add(Link("Releases and updates", RepositoryUrl + "/releases"));
+            Section("Licences");
+            Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
+                 "Claude Code is installed separately and is covered by Anthropic's terms. " +
+                 "Speech models you import keep their own licences.");
+        }
+
+        private LinkLabel Link(string text, string url)
+        {
+            LinkLabel link = new LinkLabel { Text = text, AutoSize = true, LinkColor = Color.FromArgb(0, 95, 184), ActiveLinkColor = Color.FromArgb(0, 70, 140), AccessibleName = text };
+            link.LinkClicked += delegate { Host.OpenUrl(url); };
+            return link;
+        }
+
+        // build.mjs embeds the VERSION file; test builds and older builds say so instead.
+        internal static string Version()
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Murmur.VERSION"))
+                {
+                    if (stream == null) return "(development build)";
+                    using (StreamReader reader = new StreamReader(stream)) return reader.ReadToEnd().Trim();
+                }
+            }
+            catch (Exception) { return "(development build)"; }
+        }
+
+        public override void Reload() { }
+    }
+}

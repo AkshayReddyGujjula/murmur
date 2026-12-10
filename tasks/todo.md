@@ -12,6 +12,15 @@ Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Pha
 - All downloads go to `D:\murmur-dev\` (C: is nearly full), and the app's model store must be configurable. Keep RAM below 93%.
 - Git: local checkpoint commits and branches are allowed; never push.
 - Eval: `take1.wav` is the user's **normal-pace** read. A fast take will be recorded later.
+- Shortcuts:
+  - Paste-last stays **Ctrl+Alt+V**; Ctrl+Shift+V was rejected (plain-text paste in browsers and Office, and the terminal paste chord).
+  - Meeting stays **Ctrl+Alt+M**, reserved until Phase 7.
+  - **Paste-last always pastes**, even when auto paste is off, under the same delivery safety rules.
+- Microphone: always follow the current Windows default capture device (resolved per take); no separate picker.
+- After each stage: one Gemini 4 Neon (high) efficiency pass, with tests green before and after.
+- **Queued Phase 3b** (after Phase 2 lands, because both touch Program.cs):
+  - Paste-last always pastes.
+  - Keep `RegisterHotKey` registered alongside the low-level hook for non-modifier-only bindings, so shortcuts still work while an elevated window is focused (the hook swallows the key when it sees it, so it can't double-fire; verify live).
 
 ### Baseline (measured 2026-12-10, desktop i5-10400F / 16 GB / GTX 1660 Ti, Win11 26300)
 | Process | Working set | Private bytes |
@@ -57,6 +66,19 @@ Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Pha
   - NPU: Whisper-turbo through OpenVINO only, as an optional low-power path (first compile takes about 2.5 min).
   - Recommender: probe hardware (DXGI VRAM, never WMI AdapterRAM; NVML; the Vulkan instance; CPU features; RAM; AC power), predict latency from measured anchors, score speed/accuracy/fit/stability, then calibrate with an on-device 5 s micro-benchmark.
 - **Spike 1 incident:** whole-clip decoding of a 5 min file grew to 4.5 GB and pushed RAM to 97%. The process was killed and the watchdog re-armed at a 91% threshold. **Production rule: always segment long audio.**
+
+### DECISION: local engine (2026-12-10, from Spike 1b, `docs/TRANSCRIBE-CPP-SPIKE.md`)
+- **Runtime: transcribe.cpp v0.6.0** (MIT, CPU + Vulkan, C API) in a `--asr-worker` process. sherpa-onnx is dropped; its harness stays only as a reference.
+- **Default model for this desktop: `cohere-transcribe-2.0-Q8_0` on Vulkan, `clean` style.** On take1 it scored 14.6% clean WER raw (before TextPipeline) and 18/22 terms. A 10 s clip takes 328 ms warm, with 253 MiB working set and 2.3 GB VRAM.
+- **CPU / low-VRAM / battery tier: `cohere-transcribe-2.0-nano-Q8_0`.** 16.2% clean WER, 17/22 terms; 10 s clip in 857 ms on CPU (144 ms on Vulkan).
+- **Optional: `parakeet-unified-en-0.6b`** for streaming and native vocabulary biasing.
+- Recommender tiers:
+  - dGPU with ≥ 4 GB free VRAM → 2B on Vulkan.
+  - 1.5–3.9 GB VRAM → Nano on Vulkan.
+  - CPU-only → Nano on CPU.
+  - Low-end machines → Nano Q4_K_M.
+  - Every GPU backend is validated with a 5 s clip in a child process first.
+- Remaining errors on take1 are for the vocabulary and clean-up layer: "Wasapi" → WASAPI, "miclevermeter.cs" → MicLevelMeter.cs, "Sherpa Onyx", "localhost 3000" → localhost:3000, "Tuesday. Sorry, Wednesday." (self-correction across a sentence break), "which is, which is".
 
 ## Phase 0: Spikes. Throwaway code under `tools/spikes/`, results recorded in `docs/`
 

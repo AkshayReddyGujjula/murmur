@@ -32,10 +32,10 @@ namespace Murmur.App.Core
 
     public sealed class TextRules
     {
-        private const int MaxEntries = 2000;
-        private const int MaxAliases = 16;
+        internal const int MaxEntries = 2000;
+        internal const int MaxAliases = 16;
         internal const int MaxPhraseLength = 200;
-        private const int MaxSnippetLength = 4000;
+        internal const int MaxSnippetLength = 4000;
         private const int MaxFileBytes = 16 * 1024 * 1024;
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly string[] Help = {
@@ -49,6 +49,7 @@ namespace Murmur.App.Core
         public bool RemoveFillers = true;
         public bool FixSelfCorrections = true;
         public bool FuzzyVocabulary = true;
+        public bool FormatTechnicalText = true;
         public List<ReplacementRule> Replacements = new List<ReplacementRule>();
         public List<VocabularyRule> Vocabulary = new List<VocabularyRule>();
         public List<SnippetRule> Snippets = new List<SnippetRule>();
@@ -95,6 +96,7 @@ namespace Murmur.App.Core
             json.Append("  \"RemoveFillers\": ").Append(serializer.Serialize(rules.RemoveFillers)).AppendLine(",");
             json.Append("  \"FixSelfCorrections\": ").Append(serializer.Serialize(rules.FixSelfCorrections)).AppendLine(",");
             json.Append("  \"FuzzyVocabulary\": ").Append(serializer.Serialize(rules.FuzzyVocabulary)).AppendLine(",");
+            json.Append("  \"FormatTechnicalText\": ").Append(serializer.Serialize(rules.FormatTechnicalText)).AppendLine(",");
             AppendList(json, serializer, "Replacements", rules.Replacements).AppendLine(",");
             AppendList(json, serializer, "Vocabulary", rules.Vocabulary).AppendLine(",");
             AppendList(json, serializer, "Snippets", rules.Snippets).AppendLine();
@@ -141,7 +143,8 @@ namespace Murmur.App.Core
         {
             TextRules rules = new TextRules {
                 Verbatim = Verbatim, RemoveFillers = RemoveFillers,
-                FixSelfCorrections = FixSelfCorrections, FuzzyVocabulary = FuzzyVocabulary
+                FixSelfCorrections = FixSelfCorrections, FuzzyVocabulary = FuzzyVocabulary,
+                FormatTechnicalText = FormatTechnicalText
             };
             if (Replacements != null)
                 rules.Replacements.AddRange(Replacements.Take(MaxEntries).Where(rule =>
@@ -187,25 +190,38 @@ namespace Murmur.App.Core
         private static readonly string CorrectionItem = @"(?:[+-]?\p{Nd}+|" + NumberPhrase + "|" + SpeechWord + ")";
         private const string TimeSuffix = @"[ \t]*(?i:[ap](?:\.?m)\b\.?)";
         private const string PathTail = @"[^\s<>""'`“”‘’]";
+        private const string RepeatSeparator = @"(?:[ \t]+|[ \t]*,[ \t]*)";
+        private const string TechnicalTld = "com|org|net|io|dev|ai|co|uk|edu|gov";
+        private const string DomainLabel = @"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+        private const string TechnicalStart = @"(?<![\w@./\\:+-])";
+        private const string TechnicalEnd = @"(?![\w@/\\:#%'-]|’|\.[\w.-]|,\d|\?\S)";
         private static readonly Regex Fillers = new Regex(@"(?<![\w'’-])(?:um|uh|erm|er|ah|uhm|hmm|mm)(?![\w'’-]),?[ \t]*", WordOptions);
         private static readonly Regex Stutters = new Regex(
-            @"(?<![\w'’-])(?<word>" + SpeechWord + @")(?<second>[ \t]+\k<word>(?![\w'’-]))(?:[ \t]+\k<word>(?![\w'’-]))*", WordOptions);
+            @"(?<![\w'’-])(?<word>" + SpeechWord + @")(?<second>" + RepeatSeparator + @"\k<word>(?![\w'’-]))" +
+            @"(?:" + RepeatSeparator + @"\k<word>(?![\w'’-]))*", WordOptions);
         private static readonly Regex PhraseRepeats = new Regex(
             @"(?<![\w'’-])(?<phrase>(?<first>" + SpeechWord + @")[ \t]+(?<second>" + SpeechWord + @")" +
-            @"(?:[ \t]+(?<third>" + SpeechWord + @"))?)(?:[ \t]+\k<first>[ \t]+\k<second>(?(third)[ \t]+\k<third>)(?![\w'’-]))+", WordOptions);
+            @"(?:[ \t]+(?<third>" + SpeechWord + @"))?)(?:" + RepeatSeparator +
+            @"\k<first>[ \t]+\k<second>(?(third)[ \t]+\k<third>)(?![\w'’-]))+", WordOptions);
         private static readonly Regex HyphenStutters = new Regex(
             @"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions);
         private static readonly Regex Corrections = new Regex(
-            @"(?<![\w'’+/-])(?<before>" + CorrectionItem + @")[ \t]*,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*" +
-            @"(?=(?<after>" + CorrectionItem + @")(?![\w'’+/-]))", WordOptions);
+            @"(?<![\w'’+/-])(?<before>" + CorrectionItem + @")[ \t]*" +
+            @"(?:,[ \t]*(?<shortReply>no[ \t]+wait[ \t]*,[ \t]*actually)(?:[ \t]*,[ \t]*|[ \t]+)" +
+            @"|(?<shortReply>[.!])[ \t]+(?:no|sorry|i[ \t]+mean)[ \t]*,[ \t]*" +
+            @"|,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
+            @"(?=(?<after>" + CorrectionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions);
         private static readonly Regex ProtectedText = new Regex(
-            @"(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
+            @"(?<quoted>(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
             @"|""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
-            @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w)" +
+            @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w))" +
             @"|(?<![\w@])[\w.!#$%&'*+/=?^_{}`|~\-]+@[\w\-]+(?:\.[\w\-]+)+(?![\w@])" +
             @"|(?<!\w)(?i:[a-z][a-z0-9+.\-]*://|www\.)" + PathTail + "+" +
             @"|(?<!\w)(?:[a-zA-Z]:[/\\]|(?:\.\.?|~)?/|\\\\|[\w.\-]+[/\\])" + PathTail + "*" +
-            @"|(?<![\w@.-])(?i:(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|app|ai|me|co|uk|us|ca|au|de))(?![\w-])(?:[/?:#]" + PathTail + "*)?" +
+            @"|(?<![\w@.-])(?i:(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|app|ai|me|co|uk|us|ca|au|de))(?![\w-]|\.[\w-])" +
+            @"(?:/" + PathTail + "*|[?:#]" + PathTail + "+)?" +
+            @"|(?<![\w@.-])(?=[\w.-]*\p{L})(?:\.[\w-]+|[\w-]+\.[\w-]+)(?:\.[\w-]+)*(?![\w-]|\.[\w-])" +
+            @"|(?<![\w@.-])(?i:localhost):[0-9]+(?!\w)" +
             @"|(?<![\w-])--[\w-]+(?:=" + PathTail + "+)?" +
             @"|(?<!\w)(?=[\w]*[\p{L}\p{Nd}])\w*_\w*(?!\w)" +
             @"|(?<!\w)(?=\w*\p{Ll})\p{L}[\p{L}\p{M}\p{Nd}]*\p{Lu}[\p{L}\p{M}\p{Nd}]*(?!\w)" +
@@ -218,6 +234,12 @@ namespace Murmur.App.Core
             "|" + NumericToken + "(?:" + TimeSuffix + "|%)" +
             "|(?<integer>" + NumericToken + @")(?!\w)", RegexOptions.CultureInvariant);
         private static readonly Regex Spaces = new Regex(@"[ \t]+");
+        private static readonly Regex TechnicalText = new Regex(
+            TechnicalStart + @"(?:(?<host>(?i:localhost))[ \t]+(?<port>[0-9]+)" +
+            @"|(?<=\A|[.!?][ \t]+|\n[ \t]*|\b(?i:to|email|mail|at)[ \t]+)" +
+            @"(?<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)[ \t]+(?i:at)[ \t]+(?<domain>(?i:(?:" + DomainLabel + @"\.)+(?:" + TechnicalTld + @")))" +
+            @"|(?<label>" + DomainLabel + @")[ \t]+(?i:dot)[ \t]+(?<tld>(?i:" + TechnicalTld + @")))" + TechnicalEnd,
+            RegexOptions.CultureInvariant);
         private static readonly Regex AsciiWords = new Regex(@"[A-Za-z]+");
         private static readonly Regex AsciiPhrase = new Regex(@"\A[A-Za-z]+(?:[ \t]+[A-Za-z]+)*\z");
         private static readonly HashSet<string> LegitimateDoubles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "that", "had", "is" };
@@ -406,7 +428,7 @@ namespace Murmur.App.Core
             public Span(int start, int end, bool isProtected = false) { Start = start; End = end; Protected = isProtected; }
         }
 
-        private readonly bool verbatim, removeFillers, fixSelfCorrections;
+        private readonly bool verbatim, removeFillers, fixSelfCorrections, formatTechnicalText;
         private readonly Dictionary<string, string> snippets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<char, Phrase[]> replacements, aliases, casing;
         private readonly Dictionary<int, Dictionary<string, List<FuzzyTerm>>> fuzzy = new Dictionary<int, Dictionary<string, List<FuzzyTerm>>>();
@@ -418,6 +440,7 @@ namespace Murmur.App.Core
             verbatim = rules.Verbatim;
             removeFillers = rules.RemoveFillers;
             fixSelfCorrections = rules.FixSelfCorrections;
+            formatTechnicalText = rules.FormatTechnicalText;
             foreach (SnippetRule rule in rules.Snippets)
             {
                 if (rule.Enabled && !snippets.ContainsKey(rule.Trigger)) snippets.Add(rule.Trigger, rule.Text);
@@ -462,12 +485,21 @@ namespace Murmur.App.Core
             foreach (Match match in ProtectedText.Matches(text))
             {
                 AppendProcessed(text, start, match.Index, transcript, result, literalSpans, ref fuzzyRemaining);
-                literalSpans.Add(new Span(result.Length, result.Length + match.Length, true));
-                result.Append(text, match.Index, match.Length);
+                string token = match.Value;
+                string rewrite = null;
+                if (!match.Groups["quoted"].Success && !token.Any(char.IsWhiteSpace))
+                {
+                    string alias = MatchWholeToken(token, aliases);
+                    rewrite = MatchWholeToken(alias ?? token, replacements) ?? alias;
+                }
+                token = rewrite ?? token;
+                literalSpans.Add(new Span(result.Length, result.Length + token.Length, rewrite == null));
+                result.Append(token);
                 start = match.Index + match.Length;
             }
             AppendProcessed(text, start, text.Length, transcript, result, literalSpans, ref fuzzyRemaining);
-            return Tidy(result.ToString(), literalSpans);
+            text = Tidy(result.ToString(), literalSpans);
+            return formatTechnicalText ? FormatTechnical(text, literalSpans) : text;
         }
 
         private void AppendProcessed(string text, int start, int end, string transcript, StringBuilder result,
@@ -496,17 +528,56 @@ namespace Murmur.App.Core
 
         private static string Tidy(string text, List<Span> literalSpans)
         {
+            literalSpans.RemoveAll(span => span.Start == span.End);
             if (literalSpans.Count == 0) return TidyPart(text, 0, text.Length);
             StringBuilder result = new StringBuilder(text.Length);
             int start = 0;
-            foreach (Span span in literalSpans)
+            for (int i = 0; i < literalSpans.Count; i++)
             {
-                if (span.Start == span.End) continue;
+                Span span = literalSpans[i];
                 result.Append(TidyPart(text, start, span.Start, span.Protected));
+                int outputStart = result.Length;
                 result.Append(text, span.Start, span.End - span.Start);
+                literalSpans[i] = new Span(outputStart, result.Length, span.Protected);
                 start = span.End;
             }
             return result.Append(TidyPart(text, start, text.Length)).ToString();
+        }
+
+        private static string FormatTechnical(string text, List<Span> literalSpans)
+        {
+            StringBuilder result = null;
+            int copied = 0;
+            int spanIndex = 0;
+            foreach (Match match in TechnicalText.Matches(text))
+            {
+                Group port = match.Groups["port"];
+                Group name = match.Groups["name"];
+                Group domain = match.Groups["domain"];
+                while (spanIndex < literalSpans.Count && literalSpans[spanIndex].End <= match.Index) spanIndex++;
+                bool blocked = false;
+                for (int i = spanIndex; i < literalSpans.Count && literalSpans[i].Start < match.Index + match.Length; i++)
+                {
+                    Span span = literalSpans[i];
+                    if (span.Protected && (Covers(span, port) || Covers(span, name) || Covers(span, domain))) continue;
+                    blocked = true;
+                    break;
+                }
+                if (blocked) continue;
+
+                if (result == null) result = new StringBuilder(text.Length);
+                result.Append(text, copied, match.Index - copied);
+                if (port.Success) result.Append(match.Groups["host"].Value).Append(':').Append(port.Value);
+                else if (domain.Success) result.Append(name.Value).Append('@').Append(domain.Value);
+                else result.Append(match.Groups["label"].Value).Append('.').Append(match.Groups["tld"].Value.ToLowerInvariant());
+                copied = match.Index + match.Length;
+            }
+            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        private static bool Covers(Span span, Group group)
+        {
+            return group.Success && span.Start == group.Index && span.End == group.Index + group.Length;
         }
 
         private static string TidyPart(string text, int start, int end, bool nextIsProtected = false)
@@ -542,6 +613,8 @@ namespace Murmur.App.Core
                 Group after = match.Groups["after"];
                 CorrectionKind kind = KindOf(before.Value);
                 if (kind == CorrectionKind.None || kind != KindOf(after.Value)) continue;
+                if (match.Groups["shortReply"].Success &&
+                    (after.Value == "I" || after.Value.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).Length > 3)) continue;
                 while (protectedMatch.Success && (protectedMatch.Index + protectedMatch.Length <= match.Index ||
                     protectedMatch.Groups["integer"].Success))
                     protectedMatch = protectedMatch.NextMatch();
@@ -592,6 +665,15 @@ namespace Murmur.App.Core
         {
             return phrases.GroupBy(phrase => char.ToUpperInvariant(phrase.From[0])).ToDictionary(
                 group => group.Key, group => group.OrderByDescending(phrase => phrase.From.Length).ToArray());
+        }
+
+        private static string MatchWholeToken(string token, Dictionary<char, Phrase[]> index)
+        {
+            Phrase[] phrases;
+            if (token.Length > 0 && index.TryGetValue(char.ToUpperInvariant(token[0]), out phrases))
+                foreach (Phrase phrase in phrases)
+                    if (string.Equals(token, phrase.From, StringComparison.OrdinalIgnoreCase)) return phrase.To;
+            return null;
         }
 
         private static string RewritePhrases(string text, Dictionary<char, Phrase[]> index, List<Span> matches, int offset = 0)

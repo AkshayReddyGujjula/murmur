@@ -10,6 +10,12 @@ namespace Murmur.App.Models
     {
         internal const int BufferSize = 81920;
 
+        // The default model store, used while the ModelsDirectory setting is empty.
+        internal static string DefaultRoot(string dataRoot)
+        {
+            return Path.Combine(dataRoot, "models");
+        }
+
         internal static string NormalizeRoot(string path)
         {
             if (String.IsNullOrWhiteSpace(path)) throw new ArgumentException("A model store path is required.", "path");

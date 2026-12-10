@@ -22,6 +22,24 @@ namespace Murmur.App
             return args != null && args.Length == 1 && args[0] == BackgroundSwitch;
         }
 
+        // The settings window: its own short-lived process, outside the tray's single-instance
+        // mutex, self-install and startup checks. Exact and case-sensitive like --background.
+        internal const string SettingsSwitch = "--settings";
+
+        public static bool IsSettings(string[] args)
+        {
+            return args != null && args.Length == 1 && args[0] == SettingsSwitch;
+        }
+
+        // Prints a hardware summary to stdout and exits. The settings window runs it as a child so
+        // the drivers the probe loads (WMI, Vulkan, NVIDIA) never stay in a long-lived process.
+        internal const string HardwareSummarySwitch = "--hardware-summary";
+
+        public static bool IsHardwareSummary(string[] args)
+        {
+            return args != null && args.Length == 1 && args[0] == HardwareSummarySwitch;
+        }
+
         public static bool IsValidLaunch(string[] args)
         {
             return args != null && (args.Length == 0 || IsBackground(args));
