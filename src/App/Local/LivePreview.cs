@@ -64,6 +64,8 @@ namespace Murmur.App.Local
         public int StrideMs;
         public int FirstPreviewMs;
         public int OverlapMs;
+        public int PollIntervalMs = 250;
+        public int TailStabilityMarginMs = LocalAgreementCommitter.TailStabilityMarginMs;
         public double NominalRtf;
     }
 
@@ -93,6 +95,9 @@ namespace Murmur.App.Local
         private LivePreviewProfile profile;
         private int currentWindowMs;
         private int currentStrideMs;
+        private int minimumStrideMs;
+        private long dutyCooldownMs;
+        private int dutyRecoveryStreak;
         private long lastTriggeredAudioMs;
         private double calibratedRtf;
         private int calibrationCount;
@@ -112,16 +117,18 @@ namespace Murmur.App.Local
         public string DisabledReason { get { return disabledReason; } }
         public int CurrentWindowMs { get { return currentWindowMs; } }
         public int CurrentStrideMs { get { return currentStrideMs; } }
-        public int MaxWindowMs { get { return profile == null ? 10000 : profile.MaxWindowMs; } }
+        public int PollIntervalMs { get { return profile.PollIntervalMs; } }
+        public int TailStabilityMarginMs { get { return profile.TailStabilityMarginMs; } }
+        public int MaxWindowMs { get { return profile == null ? 10000 : profile.MaxWindowMs - (profile.WindowMs - currentWindowMs); } }
         public double CalibratedRtf { get { return calibratedRtf; } }
         public int BackoffSteps { get { return backoffSteps; } }
 
         // Pure tier selection:
         // - 2B on CPU: disabled (RTF ~0.33 makes preview impossible)
-        // - Discrete GPU (Vulkan + >= 4 GiB VRAM or 2B on Vulkan): 8 s window / 1.2 s stride
+        // - Discrete GPU (Vulkan + >= 4 GiB VRAM or 2B on Vulkan): 5 s window / 550 ms stride
         // - iGPU (Vulkan + < 4 GiB VRAM with Nano/Parakeet/Other): 6 s window / 1.5 s stride
         // - CPU with Nano/Parakeet/Other: 5 s window / 2.0 s stride
-        // First preview at 2.5 s, 1.0 s overlap.
+        // Discrete GPU starts at 1.1 s and retains more context to stabilize shorter updates.
         public static LivePreviewProfile SelectProfile(LocalModelTier tier, AsrBackend backend, long freeVramMiB)
         {
             LivePreviewProfile p = new LivePreviewProfile();
@@ -139,9 +146,13 @@ namespace Murmur.App.Local
                 bool discrete = tier == LocalModelTier.Cohere2B || freeVramMiB < 0 || freeVramMiB >= LocalModelResolver.Min2BVramMiB;
                 if (discrete)
                 {
-                    p.WindowMs = 8000;
-                    p.MaxWindowMs = 10000;
-                    p.StrideMs = 1200;
+                    p.WindowMs = 5000;
+                    p.MaxWindowMs = 5000;
+                    p.StrideMs = 550;
+                    p.FirstPreviewMs = 1100;
+                    p.OverlapMs = 1300;
+                    p.PollIntervalMs = 50;
+                    p.TailStabilityMarginMs = 180;
                     p.NominalRtf = tier == LocalModelTier.Cohere2B ? 0.028 : 0.015;
                 }
                 else
@@ -207,7 +218,7 @@ namespace Murmur.App.Local
                 return false;
             }
             currentWindowMs = profile.WindowMs;
-            currentStrideMs = profile.StrideMs;
+            minimumStrideMs = currentStrideMs = profile.StrideMs;
             calibratedRtf = profile.NominalRtf;
             reason = "";
             return true;
@@ -233,7 +244,7 @@ namespace Murmur.App.Local
                 plan.SkipReason = "Waiting for initial audio.";
                 return plan;
             }
-            if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < currentStrideMs)
+            if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < Math.Max(currentStrideMs, dutyCooldownMs))
             {
                 plan.SkipReason = "Waiting for stride.";
                 return plan;
@@ -279,13 +290,12 @@ namespace Murmur.App.Local
             }
             if (audioMs <= 0 || runMs <= 0) return;
 
-            // Floor denominator at 5 s so fixed per-call GPU overhead on short 2-3 s windows
-            // does not masquerade as RTF drift compared to an 8 s window.
+            // Floor the denominator at 5 s to account for fixed overhead on short windows.
             double rtf = runMs / Math.Max(audioMs, 5000.0);
-            double duty = runMs / Math.Max(1.0, currentStrideMs);
+            dutyCooldownMs = (long)Math.Ceiling(runMs / MaxDuty);
 
             // Calibrate baseline RTF from the first two healthy updates (first call may include
-            // warm-up and a short 2.5 s window whose fixed overhead inflates raw RTF).
+            // session warm-up).
             calibrationCount++;
             if (calibrationCount == 1)
             {
@@ -319,8 +329,11 @@ namespace Murmur.App.Local
                     if (mildDriftStreak >= 3)
                     {
                         mildDriftStreak = 0;
-                        BackOff(runMs);
-                        return;
+                        minimumStrideMs = Math.Min(MaxStrideMs, (int)Math.Ceiling(currentStrideMs * 1.5));
+                        if (currentStrideMs == MaxStrideMs && dutyCooldownMs <= MaxStrideMs) ShrinkWindowOrDisable();
+                        currentStrideMs = minimumStrideMs;
+                        dutyRecoveryStreak = 0;
+                        backoffSteps++;
                     }
                 }
                 else
@@ -329,26 +342,35 @@ namespace Murmur.App.Local
                 }
             }
 
-            // Predicted / observed duty cap (<= 30%): increase stride x1.5, then shrink window, then disable.
-            if (duty > MaxDuty)
+            // Reserve enough audio time to pay for the latest decode. Return toward the
+            // normal cadence after several cheap decodes, including after session warm-up.
+            if (disabledForTake) return;
+            if (dutyCooldownMs > currentStrideMs)
             {
-                BackOff(runMs);
+                currentStrideMs = (int)Math.Min(MaxStrideMs, dutyCooldownMs);
+                if (dutyCooldownMs > MaxStrideMs) ShrinkWindowOrDisable();
+                dutyRecoveryStreak = 0;
+                backoffSteps++;
+            }
+            else if (currentStrideMs > minimumStrideMs && dutyCooldownMs <= currentStrideMs * 0.75)
+            {
+                if (++dutyRecoveryStreak >= 3)
+                {
+                    currentStrideMs = Math.Max(minimumStrideMs, (int)Math.Ceiling(currentStrideMs * 0.8));
+                    dutyRecoveryStreak = 0;
+                }
+            }
+            else
+            {
+                dutyRecoveryStreak = 0;
             }
         }
 
-        private void BackOff(double lastRunMs)
+        private void ShrinkWindowOrDisable()
         {
-            backoffSteps++;
-            int nextStride = (int)Math.Round(currentStrideMs * 1.5);
-            if (nextStride <= MaxStrideMs && currentStrideMs < MaxStrideMs)
+            if (currentWindowMs > MinWindowMs)
             {
-                currentStrideMs = Math.Min(MaxStrideMs, nextStride);
-                if (lastRunMs / currentStrideMs <= MaxDuty * 1.15) return;
-            }
-            int nextWindow = (int)Math.Round(currentWindowMs * 0.75);
-            if (nextWindow >= MinWindowMs && currentWindowMs > MinWindowMs)
-            {
-                currentWindowMs = Math.Max(MinWindowMs, nextWindow);
+                currentWindowMs = Math.Max(MinWindowMs, (int)Math.Round(currentWindowMs * 0.75));
                 return;
             }
             Disable("Live preview paused: exceeded 30% duty budget.");
@@ -359,6 +381,9 @@ namespace Murmur.App.Local
             profile = null;
             currentWindowMs = 0;
             currentStrideMs = 0;
+            minimumStrideMs = 0;
+            dutyCooldownMs = 0;
+            dutyRecoveryStreak = 0;
             lastTriggeredAudioMs = 0;
             calibratedRtf = 0;
             calibrationCount = 0;
@@ -391,16 +416,22 @@ namespace Murmur.App.Local
     // Committed text is strictly append-only; tentative text is everything after the commit frontier.
     public sealed class LocalAgreementCommitter
     {
-        public const long TailStabilityMarginMs = 300;
+        public const int TailStabilityMarginMs = 300;
         public const long SeamToleranceMs = 50;
 
         private readonly List<AsrWord> committed = new List<AsrWord>();
         private readonly StringBuilder committedBuilder = new StringBuilder();
+        private readonly int tailStabilityMarginMs;
         private List<AsrWord> previousUncommitted = new List<AsrWord>();
         private List<AsrWord> currentTentative = new List<AsrWord>();
         private long committedEndMs;
         private string lastCommittedNormalized = "";
         private string lastTentativeText = "";
+
+        public LocalAgreementCommitter(int tailStabilityMarginMs = TailStabilityMarginMs)
+        {
+            this.tailStabilityMarginMs = tailStabilityMarginMs;
+        }
 
         public string CommittedText { get { return committedBuilder.ToString(); } }
         public string TentativeText { get { return lastTentativeText; } }
@@ -423,10 +454,10 @@ namespace Murmur.App.Local
             List<AsrWord> hypothesis = PrepareWords(rawWords, fallbackText, windowStartMs, windowEndMs);
             List<AsrWord> uncommitted = FilterAfterCommitted(hypothesis);
 
-            // Exclude trailing words that end within TailStabilityMarginMs of the live audio edge
+            // Exclude trailing words that end within the stability margin of the live audio edge
             // from being committed yet; they remain visible in the tentative span.
             int committableCount = uncommitted.Count;
-            long stableCutoffMs = windowEndMs - TailStabilityMarginMs;
+            long stableCutoffMs = windowEndMs - tailStabilityMarginMs;
             while (committableCount > 0 && uncommitted[committableCount - 1].EndMs > stableCutoffMs)
                 committableCount--;
 

@@ -51,6 +51,7 @@ namespace Murmur.Tests.App
                 TestLiveTypingGuardsAndFocusStop();
                 TestLiveTypingReconciliation();
                 TestLiveTypingCommandGuardAndUnicode();
+                TestLiveTypingPacing();
                 TestTailPatchDelivery();
                 TestUiaPasswordCheck();
                 Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, tail-patch retry and UIA password checks.");
@@ -1095,6 +1096,16 @@ namespace Murmur.Tests.App
             Check(divergedFirstWord.Action == ReconcileAction.DivergedClipboardOnly && divergedFirstWord.ClipboardText == "hello", "inputDiverged on first word still falls back safely");
             ReconcilePlan divergedEmpty = LiveTypingReconciler.Plan("hello", "", false, true, false, true);
             Check(divergedEmpty.Action == ReconcileAction.EmptyLeftInPlace && divergedEmpty.ClipboardText == "", "inputDiverged with empty final never copies empty");
+        }
+
+        private static void TestLiveTypingPacing()
+        {
+            Check(LiveTypingPace.WordDelayMs(2, 650) == 110, "small updates get a visible pause between words");
+            Check(LiveTypingPace.WordDelayMs(8, 650) * 7 <= 325, "larger updates drain within half a decode interval");
+            Check(LiveTypingPace.RunLength("abcdefghijk", 0) == 8, "long words send short input runs");
+            string withPair = "abcdefg\U0001F600h";
+            Check(LiveTypingPace.RunLength(withPair, 0) == 7 && LiveTypingPace.RunLength(withPair, 7) == 3,
+                "a UTF-16 surrogate pair stays in one input run");
         }
 
         private static void TestLiveTypingCommandGuardAndUnicode()

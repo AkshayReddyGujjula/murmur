@@ -81,7 +81,7 @@ namespace Murmur.App.Ui
             lastTentative = "";
         }
 
-        public void Update(string committed, string tentative, double nowSeconds)
+        public void Update(string committed, string tentative, double nowSeconds, int previewStrideMs = 0)
         {
             string c = committed ?? "";
             string t = tentative ?? "";
@@ -101,12 +101,13 @@ namespace Murmur.App.Ui
             {
                 bool isTentative = i >= committedWords.Count;
                 string word = isTentative ? tentativeWords[i - committedWords.Count] : committedWords[i];
-                next.Add(new LiveWordToken(word, isTentative, nowSeconds));
+                next.Add(new LiveWordToken(word, isTentative, Double.NaN));
             }
 
             // Preserve original AppearedAt for matching prefix words so neither existing committed
             // words nor tentative words promoting to committed ever flicker or re-fade.
             int offset = FindAlignmentOffset(tokens, next);
+            int newWords = next.Count;
             for (int i = 0; i < next.Count; i++)
             {
                 int oldIdx = i + offset;
@@ -114,7 +115,25 @@ namespace Murmur.App.Ui
                     && String.Equals(tokens[oldIdx].Text, next[i].Text, StringComparison.OrdinalIgnoreCase))
                 {
                     next[i] = new LiveWordToken(next[i].Text, next[i].Tentative, tokens[oldIdx].AppearedAt);
+                    newWords--;
                 }
+            }
+
+            // Show the first new word immediately. Finish revealing this update well before
+            // the next decode, even when many words arrived together.
+            double budget = Math.Min(0.360, previewStrideMs / 2000.0);
+            double spacing = Math.Min(0.110, budget / Math.Max(1, newWords - 1));
+            double nextAt = nowSeconds;
+            for (int i = 0; i < next.Count; i++)
+            {
+                LiveWordToken token = next[i];
+                if (Double.IsNaN(token.AppearedAt))
+                {
+                    token = new LiveWordToken(token.Text, token.Tentative, Math.Min(nextAt, nowSeconds + budget));
+                    next[i] = token;
+                }
+                if (token.AppearedAt >= nowSeconds)
+                    nextAt = Math.Max(nextAt, token.AppearedAt + spacing);
             }
 
             tokens.Clear();
@@ -135,6 +154,7 @@ namespace Murmur.App.Ui
         public static float WordOpacity(double appearedAt, double nowSeconds, bool tentative, bool animate)
         {
             float target = tentative ? TentativeAlpha : CommittedAlpha;
+            if (nowSeconds < appearedAt) return 0f;
             if (!animate) return target;
             double age = nowSeconds - appearedAt;
             if (age <= 0.0) return 0f;

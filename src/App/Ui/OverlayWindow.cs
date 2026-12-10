@@ -169,7 +169,7 @@ namespace Murmur.App.Ui
 
         // Updates the live preview content inside the active Recording pill without restarting the
         // entrance animation. Width and height ease smoothly via LivePillSizeSpring and new words fade in.
-        public void SetLivePreview(OverlayLivePreviewKind kind, string committed, string tentative)
+        public void SetLivePreview(OverlayLivePreviewKind kind, string committed, string tentative, int previewStrideMs = 0)
         {
             if (disposed || state.Mode != OverlayMode.Recording) return;
             if (kind == OverlayLivePreviewKind.None)
@@ -186,7 +186,7 @@ namespace Murmur.App.Ui
             if (kind == OverlayLivePreviewKind.TypingLive)
                 liveCaption.Reset();
             else
-                liveCaption.Update(kind == OverlayLivePreviewKind.TypingLiveTentative ? "" : committed, tentative, now);
+                liveCaption.Update(kind == OverlayLivePreviewKind.TypingLiveTentative ? "" : committed, tentative, now, previewStrideMs);
 
             RebuildLiveLayout(cache);
             if (entering)
@@ -219,7 +219,7 @@ namespace Murmur.App.Ui
             compactResult = false;
             liveKind = OverlayLivePreviewKind.Caption;
             liveSettledFinal = false;
-            liveCaption.Update(committed, "", animation.Elapsed.TotalSeconds);
+            liveCaption.SetFinal(committed, animation.Elapsed.TotalSeconds);
             RebuildLiveLayout(cache);
             Render(animation.Elapsed.TotalSeconds);
             if (state.Mode == OverlayMode.Hidden) return;

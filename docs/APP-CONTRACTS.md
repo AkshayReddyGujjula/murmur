@@ -995,7 +995,9 @@ App module; the caller passes paths, a hardware key and settings in. Test group 
 real worker, `--fake-worker <mode>` runs the real worker loop with a scripted engine).
 `MURMUR_LIVE_ASR=1` adds a live run against `D:\murmur-dev` (override with
 `MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`; `MURMUR_LIVE_VALIDATE=1` also
-runs the Vulkan validation). The default runtime is
+runs the Vulkan validation). The real-time preview benchmark uses Nano on Vulkan.
+Set `MURMUR_LIVE_PREVIEW_ONLY=1` to limit the live run to that benchmark or
+`MURMUR_LIVE_PREVIEW_2B=1` to benchmark Cohere 2B. The default runtime is
 `D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan`.
 `RuntimeInstaller` installed it with a private DACL, because the worker refuses a runtime that
 other users can write.
@@ -1207,17 +1209,24 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   fallback to `TRANSCRIBE_TIMESTAMPS_NONE`, adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to
   the default private-byte cap when used). The worker coalesces pending `Preview` frames (keeping only
   the latest window) and always prioritizes `Transcribe`/`Diarize`/`Unload`/`Shutdown`. Sending
-  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview immediately at
-  key-up so the final transcription is not delayed.
-- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete GPU (Vulkan): 8 s window / 1.2 s stride;
-  iGPU (Vulkan, < 4 GiB VRAM): 6 s / 1.5 s; CPU with Nano/Parakeet/Other: 5 s / 2.0 s; Cohere 2B on CPU:
-  disabled. First preview at 2.5 s of audio; 1.0 s overlap. Auto-off on battery (default), Windows Battery
-  Saver (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. Enforces
-  duty ≤ 30% and RTF drift guardrails (> 1.5× for 3 updates backs off stride ×1.5 then shrinks window;
-  > 2.5× for 2 updates or budget exhaustion disables for the rest of the take). Power state is injectable
+  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview. At key-up,
+  a take cancellation token also prevents queued preview requests from reaching the worker.
+- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete Vulkan GPUs start at 1.1 s with a
+  5 s window, 550 ms stride, and 50 ms polling. Integrated Vulkan GPUs use a 6 s window and 1.5 s
+  stride. CPU with Nano, Parakeet, or Other uses a 5 s window and 2 s stride. These slower profiles
+  start at 2.5 s and poll every 250 ms. Cohere 2B on CPU has no live preview. Windowing keeps up to
+  1.3 s of committed audio for context on discrete Vulkan GPUs and 1 s on other profiles.
+  Auto-off on battery (default), Windows Battery Saver
+  (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. The next
+  decode waits long enough to keep the observed decode cost within 30% duty. After three low-cost
+  updates the stride can move back toward its normal cadence. RTF drift above 1.5× for three updates
+  raises the minimum stride by 50%. A 5 s stride cap triggers window reduction when further backoff
+  is needed. RTF drift above 2.5× for two updates or budget exhaustion disables preview for the
+  rest of the take. Power state is injectable
   (`IPowerStateProvider`) for offline testing.
-- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with a 300 ms
-  live-edge stability margin and seam deduplication. Standalone left-attaching punctuation tokens attach
+- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with
+  seam deduplication. The live-edge stability margin is 180 ms on discrete Vulkan GPUs and
+  300 ms on other profiles. Standalone left-attaching punctuation tokens attach
   to the preceding word in `PrepareWords`, and remaining punctuation-only tokens compare raw text so
   standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text
   is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
@@ -1225,12 +1234,14 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
 - **Caption pill (`OverlayLivePreview.cs`).** Grows smoothly (exponential width/height spring, bottom-
   or top-anchored inside a reusable layered surface) to show the last 1–2 lines alongside a compact
   7-bar reactive waveform. Committed words render in full colour (`#F4F4F5`), tentative words dimmed
-  (~55%), and newly arrived words fade in smoothly (200 ms). At key-up tentative words drop, and on
-  final completion the pill swaps once to the final text and auto-hides, stopping the render timer
-  (zero idle cost).
+  (~55%). The first new word starts fading in immediately. Additional words are spaced by up to
+  110 ms, with each update revealed within half the decode stride or 360 ms, whichever is shorter.
+  At key-up tentative words drop, and on final completion the pill swaps once to the final text
+  and auto-hides, stopping the render timer (zero idle cost).
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
-  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, paced (~12 ms
-  between words), typing complete UTF-16 surrogate pairs atomically (unpaired surrogates and control
+  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, with a
+  25–110 ms word delay shortened for larger updates. Long words use runs of up to eight UTF-16
+  code units with a 25 ms delay between runs. It types complete surrogate pairs atomically (unpaired surrogates and control
   characters stripped), never sending Enter or Tab. Reuses every `AutoPaste` guard including COM UIA
   password detection (fresh at take start and final reconciliation, cached 250 ms during live bursts,
   bounded to 150 ms so a hung UIA provider stops live typing and delivers via normal paste with existing
@@ -1264,8 +1275,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   live-typed takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter`
   command is skipped with a log line). Every non-empty live-typed take is recorded in `UsageStats` and
   `TranscriptHistory` / `_lastTranscript`.
-- **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` plus only the untyped
-  tentative words.
+- **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` and untyped preview
+  text. A queued word disappears from the caption when its final typing run succeeds.
 
 ## Meetings (Phase 7, `src/App/Meetings/`, namespace `Murmur.App.Meetings`)
 

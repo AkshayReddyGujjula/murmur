@@ -155,7 +155,8 @@ namespace Murmur.App.Local
 
         // Runs a rolling-window preview on the worker's dedicated preview session. Never restarts
         // the worker and never blocks behind Prewarm or final Transcribe (returns Cancelled if busy).
-        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs)
+        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken))
         {
             if (pcm16k == null || pcm16k.Length == 0 || pcm16k.Length > PreviewRequest.MaxSamples)
                 return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
@@ -181,9 +182,29 @@ namespace Murmur.App.Local
                 int effectiveTimeout = timeoutMs > 0 ? timeoutMs : 8000;
                 Frame reply;
                 string message;
-                Interlocked.Exchange(ref activePreviewId, (long)id);
                 AsrError error;
-                try { error = Request(request.Encode(), MessageType.PreviewReply, effectiveTimeout, out reply, out message); }
+                Frame frame = request.Encode();
+                try
+                {
+                    error = RequestStreamed(delegate(Stream pipe)
+                    {
+                        // Publish before checking cancellation so key-up either sees this ID
+                        // or this write sees the cancelled take, even if the thread queued late.
+                        Interlocked.Exchange(ref activePreviewId, (long)id);
+                        if (cancellation.IsCancellationRequested)
+                        {
+                            Interlocked.Exchange(ref activePreviewId, 0);
+                            cancellation.ThrowIfCancellationRequested();
+                        }
+                        FrameIo.Write(pipe, frame);
+                    }, MessageType.PreviewReply, effectiveTimeout, out reply, out message);
+                }
+                catch (OperationCanceledException)
+                {
+                    AsrPreviewResult cancelled = AsrPreviewResult.Failure(id, revision, windowStartMs, AsrError.Cancelled, "Take ended.");
+                    cancelled.Aborted = true;
+                    return cancelled;
+                }
                 finally { Interlocked.Exchange(ref activePreviewId, 0); }
                 Touch();
                 if (error != AsrError.Ok) return AsrPreviewResult.Failure(id, revision, windowStartMs, error, message);
@@ -200,10 +221,16 @@ namespace Murmur.App.Local
         // Cancels only the in-flight preview (never a final Transcribe). Safe from any thread.
         public void CancelPreview()
         {
-            Worker w = worker;
-            ulong id = (ulong)Interlocked.Read(ref activePreviewId);
-            if (w == null || id == 0) return;
-            try { lock (writeLock) FrameIo.Write(w.Pipe, SimpleRequest.Cancel(id)); }
+            if (Interlocked.Read(ref activePreviewId) == 0) return;
+            try
+            {
+                lock (writeLock)
+                {
+                    Worker w = worker;
+                    ulong id = (ulong)Interlocked.Read(ref activePreviewId);
+                    if (w != null && id != 0) FrameIo.Write(w.Pipe, SimpleRequest.Cancel(id));
+                }
+            }
             catch (IOException) { }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
