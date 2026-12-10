@@ -624,7 +624,7 @@ namespace Murmur.App.Settings
                 _model.SelectedIndex = selected;
 
                 string resolved = LocalRuntime.Resolve(s.RuntimeDirectory, root);
-                string shown = String.IsNullOrEmpty(s.RuntimeDirectory) ? "Default (" + LocalRuntime.DefaultFolder(root) + ")" : s.RuntimeDirectory;
+                string shown = String.IsNullOrEmpty(s.RuntimeDirectory) ? "Default (" + (resolved ?? DefaultInstallFolder(s)) + ")" : s.RuntimeDirectory;
                 _runtime.Text = shown + (resolved == null ? "\r\nNot found: put transcribe.cpp 0.6.0 (transcribe.dll) here." : "");
                 _runtime.ForeColor = resolved == null ? SettingsForm.ErrorRed : SettingsForm.Ink;
                 _test.Enabled = !_testing;
@@ -632,10 +632,16 @@ namespace Murmur.App.Settings
             finally { Host.Loading = loading; }
         }
 
+        // Where "Download recommended model" installs the runtime when no folder is configured.
+        private static string DefaultInstallFolder(AppSettings s)
+        {
+            return LocalRuntime.InstallFolder(s.ModelsDirectory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        }
+
         private void ChangeRuntime()
         {
             AppSettings s = Host.Current;
-            string start = s.RuntimeDirectory ?? LocalRuntime.DefaultFolder(ModelsPane.StoreRoot(s));
+            string start = s.RuntimeDirectory ?? DefaultInstallFolder(s);
             using (FolderBrowserDialog dialog = new FolderBrowserDialog { Description = "Choose the transcribe.cpp 0.6.0 runtime folder (it holds transcribe.dll).", ShowNewFolderButton = false })
             {
                 if (!String.IsNullOrEmpty(start) && Directory.Exists(start)) dialog.SelectedPath = start;
