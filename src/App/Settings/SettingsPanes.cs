@@ -403,7 +403,7 @@ namespace Murmur.App.Settings
             _meeting = Recorder("Meeting shortcut", true);
             _meeting.Recorded += delegate(ShortcutBinding b) { Apply(Host.Current.DictationShortcut, Host.Current.PasteLastShortcut, b); };
             Row("Start or stop a meeting", _meeting);
-            Note("Backspace while recording sets None. Meetings arrive in a later update.");
+            Note("Backspace while recording sets None.");
             _error = ErrorLabel();
         }
 

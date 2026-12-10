@@ -76,6 +76,12 @@ namespace Murmur.App.Local
                     throw new AsrException(AsrError.BackendLocked, "This worker was started without that backend; restart it.");
                 return;
             }
+            string problem = TranscribeNative.PrepareBackendInit(directory);
+            if (problem != null)
+            {
+                TranscribeNative.ReleaseBackendLocks();
+                throw new AsrException(AsrError.RuntimeVerificationFailed, problem);
+            }
             TranscribeNative.TranscribeBackendInitParams p = new TranscribeNative.TranscribeBackendInitParams();
             TranscribeNative.transcribe_backend_init_params_init(ref p);
             IntPtr dir = TranscribeNative.StringToUtf8Ptr(directory);
@@ -87,7 +93,11 @@ namespace Murmur.App.Local
                 if (status != TranscribeNative.TRANSCRIBE_OK)
                     throw new AsrException(AsrError.BackendUnavailable, "Backend init failed: " + TranscribeNative.StatusString(status));
             }
-            finally { Marshal.FreeHGlobal(dir); }
+            finally
+            {
+                Marshal.FreeHGlobal(dir);
+                TranscribeNative.ReleaseBackendLocks();
+            }
             backendMask = mask;
         }
 

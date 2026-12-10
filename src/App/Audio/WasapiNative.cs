@@ -4,7 +4,7 @@ using System.Threading;
 
 namespace Murmur.App.Audio
 {
-    internal enum WasapiPacketStatus
+    public enum WasapiPacketStatus
     {
         Empty = 0,
         Data = 1,
@@ -24,22 +24,31 @@ namespace Murmur.App.Audio
 
     internal static class WasapiNative
     {
+        public const int EDataFlowRender = 0;
         public const int EDataFlowCapture = 1;
         public const int ERoleConsole = 0;
         public const uint ClsCtxAll = 0x17;
         public const int AudclntShareModeShared = 0;
+        public const uint AudclntStreamFlagsLoopback = 0x00020000;
         public const uint AudclntStreamFlagsEventCallback = 0x00040000;
+        public const uint AudclntBufferFlagsDataDiscontinuity = 0x1;
         public const uint AudclntBufferFlagsSilent = 0x2;
+        public const uint AudclntBufferFlagsTimestampError = 0x4;
+        public const uint StgmRead = 0;
 
         // 20 ms in 100-nanosecond REFERENCE_TIME units.
         public const long TargetBufferDurationHns = 200000L;
 
         public const int AudclntSBufferEmpty = 0x08890001;
         public const int AudclntEDeviceInvalidated = unchecked((int)0x88890004);
+        public const int AudclntEDeviceInUse = unchecked((int)0x8889000A);
+        public const int AudclntEExclusiveModeNotAllowed = unchecked((int)0x8889000E);
         public const int ErrorNotFound = unchecked((int)0x80070490);
 
         public static readonly Guid IidAudioClient = new Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
         public static readonly Guid IidAudioCaptureClient = new Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
+        public static readonly Guid PkeyDeviceFriendlyNameFmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
+        public const uint PkeyDeviceFriendlyNamePid = 14;
 
         [ComImport]
         [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
@@ -141,6 +150,100 @@ namespace Murmur.App.Audio
 
             [PreserveSig]
             int GetNextPacketSize(out uint pNumFramesInNextPacket);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROPERTYKEY
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROPVARIANT
+        {
+            public ushort vt;
+            public ushort reserved1;
+            public ushort reserved2;
+            public ushort reserved3;
+            public IntPtr ptrValue;
+            public IntPtr extra;
+        }
+
+        [ComImport]
+        [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IPropertyStore
+        {
+            [PreserveSig]
+            int GetCount(out uint cProps);
+
+            [PreserveSig]
+            int GetAt(uint iProp, out PROPERTYKEY pkey);
+
+            [PreserveSig]
+            int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+
+            [PreserveSig]
+            int SetValue(ref PROPERTYKEY key, ref PROPVARIANT propvar);
+
+            [PreserveSig]
+            int Commit();
+        }
+
+        [DllImport("ole32.dll")]
+        internal static extern int PropVariantClear(ref PROPVARIANT pvar);
+
+        internal static string TryGetDeviceFriendlyName(IMMDevice device)
+        {
+            if (device == null) return null;
+            IntPtr storePtr = IntPtr.Zero;
+            IPropertyStore store = null;
+            PROPVARIANT pv = new PROPVARIANT();
+            bool hasPv = false;
+            try
+            {
+                int hr = device.OpenPropertyStore(StgmRead, out storePtr);
+                if (hr < 0 || storePtr == IntPtr.Zero) return null;
+                store = (IPropertyStore)Marshal.GetObjectForIUnknown(storePtr);
+                PROPERTYKEY key = new PROPERTYKEY();
+                key.fmtid = PkeyDeviceFriendlyNameFmtid;
+                key.pid = PkeyDeviceFriendlyNamePid;
+                hr = store.GetValue(ref key, out pv);
+                if (hr < 0) return null;
+                hasPv = true;
+                // VT_LPWSTR = 31
+                if (pv.vt == 31 && pv.ptrValue != IntPtr.Zero)
+                {
+                    return Marshal.PtrToStringUni(pv.ptrValue);
+                }
+                return null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                if (hasPv)
+                {
+                    try { PropVariantClear(ref pv); }
+                    catch (Exception) { }
+                }
+                if (store != null)
+                {
+                    try
+                    {
+                        if (Marshal.IsComObject(store)) Marshal.FinalReleaseComObject(store);
+                    }
+                    catch (Exception) { }
+                }
+                if (storePtr != IntPtr.Zero)
+                {
+                    try { Marshal.Release(storePtr); }
+                    catch (Exception) { }
+                }
+            }
         }
 
         public static string FormatHr(int hr)

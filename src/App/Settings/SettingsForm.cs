@@ -23,7 +23,7 @@ namespace Murmur.App.Settings
         internal static readonly Color SavedGreen = Color.FromArgb(16, 124, 16);
         private static readonly Color Sidebar = Color.FromArgb(243, 243, 243);
         private static readonly Color SidebarSelected = Color.FromArgb(228, 228, 228);
-        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "History", "About" };
+        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "History", "About" };
 
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
@@ -232,6 +232,7 @@ namespace Murmur.App.Settings
                 case "Engine": return new EnginePane(this);
                 case "Text": return new TextPane(this);
                 case "Models": return new ModelsPane(this);
+                case "Meetings": return new MeetingsPane(this);
                 case "History": return new HistoryPane(this);
                 default: return new AboutPane(this);
             }

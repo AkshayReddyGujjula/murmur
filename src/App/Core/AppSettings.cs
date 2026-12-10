@@ -78,6 +78,10 @@ namespace Murmur.App.Core
         public int LocalIdleMinutes = 5;        // the local worker exits after this long idle (1..240)
         public LocalStyleMode LocalStyle = LocalStyleMode.Clean;   // text-rules Verbatim forces Verbatim
         public string RuntimeDirectory = null;  // null = <models root>\runtime\transcribe-cpp-0.6.0
+        public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
+        public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
+        public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
+        public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -274,6 +278,25 @@ namespace Murmur.App.Core
                         {
                             result.RuntimeDirectory = CleanDirectory(value);
                         }
+                        else if (string.Equals(key, "MeetingsDirectory", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.MeetingsDirectory = CleanDirectory(value);
+                        }
+                        else if (string.Equals(key, "MeetingAudioRetentionDays", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedRetention;
+                            if (int.TryParse(value, out parsedRetention)) result.MeetingAudioRetentionDays = parsedRetention;
+                        }
+                        else if (string.Equals(key, "MeetingEchoDedup", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedDedup;
+                            if (TryParseBool(value, out parsedDedup)) result.MeetingEchoDedup = parsedDedup;
+                        }
+                        else if (string.Equals(key, "MeetingConsentAcknowledged", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedConsent;
+                            if (TryParseBool(value, out parsedConsent)) result.MeetingConsentAcknowledged = parsedConsent;
+                        }
                     }
                     catch
                     {
@@ -284,6 +307,7 @@ namespace Murmur.App.Core
                 result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
                 result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
+                result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -300,6 +324,7 @@ namespace Murmur.App.Core
             IdleUnloadMinutes = Clamp(IdleUnloadMinutes, 1, 240);
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
             LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
+            MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -331,6 +356,11 @@ namespace Murmur.App.Core
             lines.Add("LocalStyle=" + LocalStyle.ToString());
             RuntimeDirectory = CleanDirectory(RuntimeDirectory);
             lines.Add("RuntimeDirectory=" + (RuntimeDirectory ?? ""));
+            MeetingsDirectory = CleanDirectory(MeetingsDirectory);
+            lines.Add("MeetingsDirectory=" + (MeetingsDirectory ?? ""));
+            lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
+            lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
+            lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {

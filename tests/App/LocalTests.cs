@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using Murmur.App.Local;
@@ -35,6 +37,8 @@ namespace Murmur.Tests.App
                 TestTranscriberPolicy();
                 TestClaudeHealth();
                 TestModelScanAndRuntime();
+                TestRuntimeSecurityOffline();
+                TestRuntimeCopyVerification();
                 TestModelResolver();
                 TestHardwareFacts();
                 TestLocalTranscriber();
@@ -374,23 +378,294 @@ namespace Murmur.Tests.App
                 Check(LocalModels.TierOf("whisper-small") == LocalModelTier.Other, "unknown family");
                 Check(LocalModels.Scan(Path.Combine(root, "missing")).Count == 0 && LocalModels.Scan(null).Count == 0, "missing root is empty");
 
-                Check(LocalRuntime.Resolve(null, models) == null, "no runtime anywhere");
-                // Developer layout: D:\murmur-dev\models + D:\murmur-dev\runtime\transcribe-cpp-0.6.0\<platform>\transcribe.dll
-                string platform = Path.Combine(root, "runtime", LocalRuntime.FolderName, "transcribe-native-windows-x86_64-cpu-vulkan");
-                Touch(Path.Combine(platform, "transcribe.dll"), 1);
+                string fakeAppData = Path.Combine(root, "appdata");
+                Check(LocalRuntime.Resolve(null, models, fakeAppData) == null, "no runtime anywhere");
+
+                // Parent-directory fallback MUST be removed (runtime beside models root is NOT resolved).
+                string parentPlatform = Path.Combine(root, "runtime", LocalRuntime.FolderName, "transcribe-native-windows-x86_64-cpu-vulkan");
+                Touch(Path.Combine(parentPlatform, "transcribe.dll"), 1);
                 Directory.CreateDirectory(Path.Combine(root, "runtime", LocalRuntime.FolderName, "ref"));
-                Check(LocalRuntime.Resolve(null, models) == platform, "runtime beside the models root, in its platform subfolder");
+                Check(LocalRuntime.Resolve(null, models, fakeAppData) == null, "parent-directory fallback must be removed");
+
+                // Resolution order: explicit -> <models>\runtime\transcribe-cpp-0.6.0 -> %LOCALAPPDATA%\Murmur\runtime\transcribe-cpp-0.6.0.
+                string appDataPlatform = Path.Combine(fakeAppData, "Murmur", "runtime", LocalRuntime.FolderName, "transcribe-native-windows-x86_64-cpu-vulkan");
+                Touch(Path.Combine(appDataPlatform, "transcribe.dll"), 1);
+                Check(LocalRuntime.Resolve(null, models, fakeAppData) == appDataPlatform, "falls back to LocalAppData runtime when models runtime is absent");
+
                 string inside = Path.Combine(models, "runtime", LocalRuntime.FolderName);
                 Touch(Path.Combine(inside, "transcribe.dll"), 1);
-                Check(LocalRuntime.Resolve(null, models) == inside, "default <models>\\runtime\\transcribe-cpp-0.6.0 wins");
-                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), models) == platform, "configured folder is used");
-                Check(LocalRuntime.Resolve(Path.Combine(root, "nowhere"), models) == null, "a configured folder never falls back");
-                Check(LocalRuntime.Resolve("relative\\path", models) == null, "relative runtime refused");
+                Check(LocalRuntime.Resolve(null, models, fakeAppData) == inside, "<models>\\runtime\\transcribe-cpp-0.6.0 wins over LocalAppData");
+
+                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), models, fakeAppData) == parentPlatform, "configured folder wins over defaults");
+                Check(LocalRuntime.Resolve(Path.Combine(root, "nowhere"), models, fakeAppData) == null, "a configured folder never falls back");
+
+                // Reject relative, drive-relative, root-relative, UNC, extended, and device paths.
+                Check(LocalRuntime.Resolve("relative\\path", models, fakeAppData) == null, "relative runtime refused");
+                Check(LocalRuntime.Resolve("C:relative", models, fakeAppData) == null, "drive-relative runtime refused");
+                Check(LocalRuntime.Resolve("\\root-relative", models, fakeAppData) == null, "root-relative runtime refused");
+                Check(LocalRuntime.Resolve(@"\\server\share\runtime", models, fakeAppData) == null, "UNC runtime refused");
+                Check(LocalRuntime.Resolve("//server/share/runtime", models, fakeAppData) == null, "forward-slash UNC runtime refused");
+                Check(LocalRuntime.Resolve(@"\\?\" + inside, models, fakeAppData) == null, "extended device path refused");
+                Check(LocalRuntime.Resolve(@"\\.\" + inside, models, fakeAppData) == null, "Win32 device path refused");
+
                 Touch(Path.Combine(root, "runtime", LocalRuntime.FolderName, "second", "transcribe.dll"), 1);
-                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), null) == null, "two candidate subfolders are ambiguous");
+                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), null, fakeAppData) == null, "two candidate subfolders are ambiguous");
                 Check(LocalModels.Scan(models).Count == 3, "the runtime folder is not a model");
+
+                // Reject reparse points (direct junction, junction ancestor, and junction platform subfolder).
+                string realTarget = Path.Combine(root, "real-target");
+                Touch(Path.Combine(realTarget, "transcribe.dll"), 1);
+                Touch(Path.Combine(realTarget, "sub", "transcribe.dll"), 1);
+                string junction = Path.Combine(root, "runtime-junction");
+                string parentWithJunctionChild = Path.Combine(root, "junction-holder");
+                Directory.CreateDirectory(parentWithJunctionChild);
+                string childJunction = Path.Combine(parentWithJunctionChild, "platform-link");
+                CreateJunction(junction, realTarget);
+                CreateJunction(childJunction, realTarget);
+                try
+                {
+                    Check(LocalRuntime.Resolve(junction, null, null) == null, "direct reparse-point runtime rejected");
+                    Check(LocalRuntime.Resolve(Path.Combine(junction, "sub"), null, null) == null, "ancestor reparse-point runtime rejected");
+                    Check(LocalRuntime.Resolve(parentWithJunctionChild, null, null) == null, "reparse-point platform subfolder rejected");
+                }
+                finally
+                {
+                    if (Directory.Exists(childJunction)) Directory.Delete(childJunction, false);
+                    if (Directory.Exists(junction)) Directory.Delete(junction, false);
+                }
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static void CreateJunction(string linkPath, string targetPath)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + linkPath + "\" \"" + targetPath + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            using (Process p = Process.Start(psi))
+            {
+                p.WaitForExit(5000);
+                Check(p.ExitCode == 0, "mklink /J failed: " + p.StandardError.ReadToEnd());
+            }
+        }
+
+        private static HelloReply ProbeRealWorkerHello(string runtimeDir)
+        {
+            string name = "murmur-asr-sec-" + Guid.NewGuid().ToString("N");
+            using (NamedPipeServerStream pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None))
+            {
+                ProcessStartInfo start = new ProcessStartInfo(self, "--asr-worker " + name);
+                start.UseShellExecute = false;
+                start.CreateNoWindow = true;
+                start.RedirectStandardError = true;
+                start.RedirectStandardOutput = true;
+                using (Process process = Process.Start(start))
+                {
+                    process.ErrorDataReceived += delegate { };
+                    process.OutputDataReceived += delegate { };
+                    process.BeginErrorReadLine();
+                    process.BeginOutputReadLine();
+                    pipe.WaitForConnection();
+                    FrameIo.Write(pipe, new HelloRequest { ProtocolVersion = HelloRequest.CurrentVersion, RuntimeDirectory = runtimeDir, IdleExitSeconds = 60 }.Encode());
+                    HelloReply reply = HelloReply.Decode(FrameIo.Read(pipe));
+                    FrameIo.Write(pipe, SimpleRequest.Empty(MessageType.Shutdown));
+                    FrameIo.Read(pipe);
+                    Check(process.WaitForExit(5000), "real worker exited cleanly after shutdown");
+                    return reply;
+                }
+            }
+        }
+
+        private static void TestRuntimeSecurityOffline()
+        {
+            // Manifest sanity check: all 14 files from transcribe.cpp 0.6.0 windows-x86_64-cpu-vulkan.
+            Check(RuntimeSecurity.PinnedFiles.Length == 14, "expected 14 pinned runtime files");
+            for (int i = 0; i < RuntimeSecurity.PinnedFiles.Length; i++)
+            {
+                PinnedRuntimeFile pin = RuntimeSecurity.PinnedFiles[i];
+                Check(pin.SizeBytes > 0 && pin.Sha256 != null && pin.Sha256.Length == 64, "valid pin entry for " + pin.Name);
+            }
+
+            string root = LocalScratch();
+            try
+            {
+                string dir = Path.Combine(root, "fake-runtime");
+                Directory.CreateDirectory(dir);
+                VerifiedRuntimeLock locked;
+
+                // Missing files refused.
+                Touch(Path.Combine(dir, "transcribe.dll"), 16);
+                string missing = RuntimeSecurity.VerifyAndLock(dir, out locked);
+                Check(missing != null && missing.Contains(RuntimeSecurity.VerificationFailedMessage) && locked == null, "missing runtime files refused: " + missing);
+
+                // Wrong size / mismatched hash refused.
+                for (int i = 0; i < RuntimeSecurity.PinnedFiles.Length; i++)
+                    Touch(Path.Combine(dir, RuntimeSecurity.PinnedFiles[i].Name), 16);
+                string mismatch = RuntimeSecurity.VerifyAndLock(dir, out locked);
+                Check(mismatch != null && mismatch.Contains(RuntimeSecurity.VerificationFailedMessage) && locked == null, "mismatched runtime files refused: " + mismatch);
+
+                // Unexpected DLL refused.
+                Touch(Path.Combine(dir, "evil.dll"), 16);
+                string extra = RuntimeSecurity.CheckNoUnexpectedDlls(dir);
+                Check(extra != null && extra.Contains(RuntimeSecurity.VerificationFailedMessage), "unexpected DLL refused: " + extra);
+                File.Delete(Path.Combine(dir, "evil.dll"));
+
+                // Real worker refuses tampered/missing synthetic directory over IPC.
+                HelloReply reply = ProbeRealWorkerHello(dir);
+                Check(reply.Error == AsrError.RuntimeVerificationFailed
+                    && reply.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                    "real worker refuses unverified runtime: " + reply.Error + " " + reply.Message);
+
+                // Reparse point refused by VerifyAndLock and real worker.
+                string junction = Path.Combine(root, "sec-junction");
+                CreateJunction(junction, dir);
+                try
+                {
+                    string repErr = RuntimeSecurity.VerifyAndLock(junction, out locked);
+                    Check(repErr != null && repErr.Contains(RuntimeSecurity.VerificationFailedMessage) && locked == null, "VerifyAndLock refuses reparse point");
+                    HelloReply repReply = ProbeRealWorkerHello(junction);
+                    Check(repReply.Error == AsrError.RuntimeVerificationFailed, "real worker refuses reparse point: " + repReply.Error);
+                }
+                finally { if (Directory.Exists(junction)) Directory.Delete(junction, false); }
+
+                // UNC path refused by VerifyAndLock.
+                string uncErr = RuntimeSecurity.VerifyAndLock(@"\\server\share\runtime", out locked);
+                Check(uncErr != null && uncErr.Contains(RuntimeSecurity.VerificationFailedMessage), "VerifyAndLock refuses UNC path");
+
+                // Defence-in-depth DACL inspection: tight ACL -> no warning; writable by Authenticated Users -> warning.
+                string aclDir = Path.Combine(root, "acl-test");
+                Directory.CreateDirectory(aclDir);
+                DirectorySecurity tight = new DirectorySecurity();
+                tight.SetAccessRuleProtection(true, false);
+                SecurityIdentifier currentUser = WindowsIdentity.GetCurrent().User;
+                SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                SecurityIdentifier authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+                SecurityIdentifier usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+                tight.AddAccessRule(new FileSystemAccessRule(currentUser, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                tight.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                tight.AddAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(aclDir, tight);
+                Touch(Path.Combine(aclDir, "transcribe.dll"), 4);
+                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "tight ACL produces no warning");
+
+                // Read-only for Users is still tight (no write rights).
+                tight.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(aclDir, tight);
+                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "read-only Users ACL produces no warning");
+
+                // Granting Modify to Authenticated Users produces a warning.
+                tight.AddAccessRule(new FileSystemAccessRule(authUsersSid, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(aclDir, tight);
+                string aclWarning = RuntimeSecurity.CheckDirectoryAcl(aclDir);
+                Check(aclWarning != null && aclWarning.Contains("writable by non-admin"), "permissive ACL produces warning: " + aclWarning);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void TestRuntimeCopyVerification()
+        {
+            string source = Environment.GetEnvironmentVariable("MURMUR_ASR_RUNTIME")
+                ?? @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
+            if (!Directory.Exists(source) || !File.Exists(Path.Combine(source, "transcribe.dll"))) return;
+
+            string tempRoot = Directory.Exists(@"D:\murmur-dev") ? @"D:\murmur-dev\tmp" : Path.GetTempPath();
+            string copyDir = Path.Combine(tempRoot, "runtime-test");
+            if (Directory.Exists(copyDir)) Directory.Delete(copyDir, true);
+            Directory.CreateDirectory(copyDir);
+            string modelsDir = Path.Combine(tempRoot, "runtime-test-models-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                // Copy only the 14 pinned runtime files (read-only from source; never touch real runtime folder).
+                for (int i = 0; i < RuntimeSecurity.PinnedFiles.Length; i++)
+                {
+                    string name = RuntimeSecurity.PinnedFiles[i].Name;
+                    File.Copy(Path.Combine(source, name), Path.Combine(copyDir, name), true);
+                }
+
+                // 1. Correct copy passes verification and loads in a real --asr-worker process.
+                Check(RuntimeSecurity.QuickCheckLayout(copyDir) == null, "correct copy passes QuickCheckLayout");
+                VerifiedRuntimeLock locked;
+                string verifyErr = RuntimeSecurity.VerifyAndLock(copyDir, out locked);
+                Check(verifyErr == null && locked != null, "correct copy passes VerifyAndLock: " + verifyErr);
+                locked.Dispose();
+
+                HelloReply good = ProbeRealWorkerHello(copyDir);
+                Check(good.Error == AsrError.Ok && good.RuntimeVersion == TranscribeNative.PinnedVersion,
+                    "real worker accepts verified runtime copy: " + good.Error + " " + good.Message);
+
+                // 2. Flip 1 byte in transcribe.dll (same file size) -> worker refuses to load;
+                //    LocalTranscriber reports failure and marks local unavailable for Auto mode.
+                string copyDll = Path.Combine(copyDir, "transcribe.dll");
+                byte[] originalDll = File.ReadAllBytes(copyDll);
+                byte[] tamperedDll = (byte[])originalDll.Clone();
+                tamperedDll[tamperedDll.Length / 2] ^= 0x01;
+                File.WriteAllBytes(copyDll, tamperedDll);
+
+                HelloReply badCore = ProbeRealWorkerHello(copyDir);
+                Check(badCore.Error == AsrError.RuntimeVerificationFailed
+                    && badCore.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                    "1-byte tampered transcribe.dll refused: " + badCore.Error + " " + badCore.Message);
+
+                Touch(Path.Combine(modelsDir, "dummy", "cohere-transcribe-2.0-nano-Q8_0.gguf"), 1024);
+                LocalEngineConfig cfg = new LocalEngineConfig();
+                cfg.WorkerPath = self;
+                cfg.WorkerArguments = new[] { "--asr-worker" };
+                cfg.ModelsRoot = modelsDir;
+                cfg.RuntimeDirectory = copyDir;
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(false, -1); }))
+                {
+                    local.Configure(cfg);
+                    float[] speech = new float[16000];
+                    for (int i = 0; i < speech.Length; i++) speech[i] = 0.2f * (float)Math.Sin(i * 0.05);
+                    LocalOutcome outcome = local.Transcribe(speech, null);
+                    Check(!outcome.Ok && outcome.Error == AsrError.RuntimeVerificationFailed
+                        && outcome.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                        "LocalTranscriber refuses tampered runtime: " + outcome.Error + " " + outcome.Message);
+                    string why;
+                    bool ready = local.IsReady(out why);
+                    Check(!ready && why != null && why.Contains(RuntimeSecurity.VerificationFailedMessage),
+                        "LocalTranscriber marks local unavailable after verification failure: " + why);
+                    Check(TranscriberPolicy.RouteAtStart(true, true, false, ready) == TakeRoute.Claude,
+                        "Auto transcriber treats local as unavailable when verification failed");
+                }
+                File.WriteAllBytes(copyDll, originalDll);
+
+                // 3. Flip 1 byte in a backend DLL (ggml-cpu-x64.dll) -> worker refuses to load.
+                string copyCpu = Path.Combine(copyDir, "ggml-cpu-x64.dll");
+                byte[] originalCpu = File.ReadAllBytes(copyCpu);
+                byte[] tamperedCpu = (byte[])originalCpu.Clone();
+                tamperedCpu[tamperedCpu.Length / 2] ^= 0x01;
+                File.WriteAllBytes(copyCpu, tamperedCpu);
+                HelloReply badBackend = ProbeRealWorkerHello(copyDir);
+                Check(badBackend.Error == AsrError.RuntimeVerificationFailed
+                    && badBackend.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                    "1-byte tampered backend DLL refused: " + badBackend.Error + " " + badBackend.Message);
+                File.WriteAllBytes(copyCpu, originalCpu);
+
+                // 4. Planted extra DLL -> worker refuses to load.
+                string planted = Path.Combine(copyDir, "ggml-cpu-evil.dll");
+                File.WriteAllBytes(planted, new byte[] { 0x4D, 0x5A });
+                HelloReply plantedReply = ProbeRealWorkerHello(copyDir);
+                Check(plantedReply.Error == AsrError.RuntimeVerificationFailed
+                    && plantedReply.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                    "extra planted DLL refused: " + plantedReply.Error + " " + plantedReply.Message);
+                File.Delete(planted);
+
+                // 5. Missing file -> worker refuses to load.
+                File.Delete(Path.Combine(copyDir, "ggml-cpu-sse42.dll"));
+                HelloReply missingReply = ProbeRealWorkerHello(copyDir);
+                Check(missingReply.Error == AsrError.RuntimeVerificationFailed
+                    && missingReply.Message.Contains(RuntimeSecurity.VerificationFailedMessage),
+                    "missing backend DLL refused: " + missingReply.Error + " " + missingReply.Message);
+            }
+            finally
+            {
+                try { if (Directory.Exists(copyDir)) Directory.Delete(copyDir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                try { if (Directory.Exists(modelsDir)) Directory.Delete(modelsDir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
 
         private static LocalModelInfo Model(string id, long size)
@@ -449,7 +724,7 @@ namespace Murmur.Tests.App
             {
                 string models = Path.Combine(root, "models");
                 Touch(Path.Combine(models, "broken", "fake-vulkan-broken-model.gguf"), 1024);
-                Touch(Path.Combine(root, "runtime", LocalRuntime.FolderName, "win-x64", "transcribe.dll"), 1);
+                Touch(Path.Combine(models, "runtime", LocalRuntime.FolderName, "win-x64", "transcribe.dll"), 1);
                 LocalEngineConfig config = new LocalEngineConfig();
                 config.WorkerPath = self;
                 config.WorkerArguments = new[] { "--fake-worker", "ok" };
@@ -819,13 +1094,14 @@ namespace Murmur.Tests.App
                 Console.WriteLine("LIVE: system RAM after worker exit {0:F1}% used", 100.0 * (t2 - a2) / t2);
             }
 
-            // The tray's controller on the real developer layout: runtime found beside the models
-            // folder, recommended model (hardware unknown -> Nano, Vulkan with CPU fallback).
+            // The tray's controller on the real developer layout: explicit runtime directory (parent
+            // fallback is disabled for security), recommended model (hardware unknown -> Nano, Vulkan with CPU fallback).
             LocalEngineConfig config = new LocalEngineConfig();
             config.WorkerPath = self;
             config.ModelsRoot = models;
+            config.RuntimeDirectory = runtime;
             config.IdleMinutes = 1;
-            Console.WriteLine("LIVE CONTROLLER: runtime resolved to " + LocalRuntime.Resolve(null, models));
+            Console.WriteLine("LIVE CONTROLLER: runtime resolved to " + LocalRuntime.Resolve(runtime, models));
             LocalOutcome selfTest = LocalTranscriber.SelfTest(config, null);
             Console.WriteLine("LIVE CONTROLLER self-test: ok={0} {1} model={2} backend={3} load={4:F0} ms run={5:F0} ms",
                 selfTest.Ok, selfTest.Error, selfTest.ModelId, selfTest.Backend, selfTest.LoadMs, selfTest.RunMs);

@@ -98,6 +98,9 @@ Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Pha
   - Make PrivacyFormats read-only; remove or guard TrySendCtrlV; FlattenForTerminal should collapse spaces.
 - **Contracts:** document the System.Web.Extensions reference in APP-CONTRACTS.md (framework assembly; approved). Keep test output limited to the synthetic eval script (take1.md is a script written by the orchestrator, not a user transcript).
 
+### Security (2026-12-10)
+- HIGH: the transcribe.cpp runtime DLL was loaded from a folder derived from the user-chosen models root, with a parent-dir fallback. D: folders are writable by Authenticated Users by default, so this allowed DLL planting. Fix in progress: per-DLL SHA-256 pinning verified under a no-write-share handle before LoadLibraryEx, SetDefaultDllDirectories, no parent fallback, reparse/UNC rejection, an ACL warning. The Phase 6c downloader must apply the same pins.
+
 ## Phase 0: Spikes. Throwaway code under `tools/spikes/`, results recorded in `docs/`
 
 1. **Local ASR from .NET 4.8:** P/Invoke `sherpa-onnx-c-api.dll` with Parakeet v2 int8. Measure load time, RTF on 10 s, 60 s and 5 min clips, peak private bytes, and private bytes after the worker exits.

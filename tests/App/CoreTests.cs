@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -36,7 +37,7 @@ namespace Murmur.Tests.App
                 TestTextSelfCorrections();
                 TestTechnicalTextFormatting();
                 TestTextRulesPersistence(baseDir);
-                TestTextPipelineEquivalence(baseDir);
+                TestTextPipelineEquivalence();
                 TestTextEvaluation();
                 Console.WriteLine("PASS: text rules, transcript cleanup, fuzzy vocabulary and bounded JSON persistence.");
                 TestHistory(baseDir);
@@ -259,6 +260,10 @@ namespace Murmur.Tests.App
                 "MURMURCLIENT", "KUBERNETES_CLIENT", "KUBERNETESCONFIG", "PYTORCHMODEL", "KUBECTLCLIENT", "4096", "07:30", "2026-12-10" })
                 rules.Vocabulary.Add(new VocabularyRule { Term = term });
             rules.Replacements.Add(new ReplacementRule { From = "kubernetes", To = "changed" });
+            rules.Replacements.Add(new ReplacementRule { From = "path", To = "location" });
+            rules.Replacements.Add(new ReplacementRule { From = "Force", To = "Overwrite" });
+            rules.Replacements.Add(new ReplacementRule { From = "v", To = "verbose" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "config.json", SoundsLike = new[] { "config.txt" } });
             for (int i = 0; i < 1950; i++)
                 rules.Vocabulary.Add(new VocabularyRule { Term = "Technical" + (char)('a' + i / (26 * 26)) +
                     (char)('a' + i / 26 % 26) + (char)('a' + i % 26) });
@@ -271,29 +276,64 @@ namespace Murmur.Tests.App
                 "--pytorch --kubernetis --config=kubernetis murmurClient kubernetes_client kubernetesConfig PyTorchModel _pytorch",
                 "abc1234 8c0ffee 0xabc1234 4096 07:30 2026-12-10 2026-12-10T07:30:00Z 3:45 pm 7 p.m. May 5 5 May",
                 "`kubernetis` ``pytorch  um um !`` \"pie torch  kubernetes\" 'pytorch' “kubernetis” ‘it's pytorch’",
-                "“Tuesday, sorry, Wednesday” `4096, no, 8192` \"Um, um, PyTorch.\""
+                "“Tuesday, sorry, Wednesday” `4096, no, 8192` \"Um, um, PyTorch.\"",
+                "config.cs README.md kubernetis.cs os.path.join os.kubernetis.join -Force -v -kubernetis",
+                "````````kubernetis, uh. `um` ````````"
             };
             foreach (string line in corpus)
                 Check(pipeline.Apply(line) == line, "protected text passes through unchanged: " + line);
+            string extensions = "cs js ts tsx jsx py json md txt yml yaml toml cpp h hpp c go rs java kt rb php sh ps1 bat cmd html css xml sql gguf onnx wav exe dll";
+            foreach (string extension in extensions.Split(' '))
+            {
+                string filename = "kubernetis." + extension;
+                Check(pipeline.Apply(filename) == filename, "technical filename stays unchanged: " + filename);
+            }
             Check(pipeline.Apply("`pytorch` kubernetis, pie torch, kubernetes \"um um\"") ==
                 "`pytorch` changed, PyTorch, changed \"um um\"", "explicit rules and fuzzy matching still apply outside protected spans");
+            Check(pipeline.Apply("Use config.txt and `config.txt`.") == "Use config.json and `config.txt`.",
+                "whole-token aliases still apply to bare filenames outside quotes");
+            string backticks = new string('`', 24000);
+            Stopwatch timer = Stopwatch.StartNew();
+            string unchanged = pipeline.Apply(backticks);
+            timer.Stop();
+            Check(unchanged == backticks && timer.ElapsedMilliseconds < 200,
+                "24,000 consecutive backticks stay unchanged in under 200 ms (actual: " + timer.ElapsedMilliseconds + " ms)");
         }
 
         private static void TestTextSnippetsAndCleanup()
         {
             TextRules rules = new TextRules();
-            const string expansion = "  Thanks,  \r\nAlex!\n";
+            const string expansion = "  Um, thanks,,  \r\nAlex!\n";
             rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = expansion });
             rules.Snippets.Add(new SnippetRule { Trigger = "disabled snippet", Text = "expand", Enabled = false });
+            rules.Snippets.Add(new SnippetRule { Trigger = "empty snippet", Text = "" });
             TextPipeline pipeline = new TextPipeline(rules);
             Check(pipeline.Apply("  MY SIGNATURE .?!  ") == expansion, "snippet preserves verbatim multiline output");
             Check(pipeline.Apply("please add my signature.") == "please add my signature.", "snippet only matches a whole transcript");
-            Check(pipeline.Apply("um, my signature.") == "my signature.", "snippet matching precedes cleanup");
+            Check(pipeline.Apply("um, my signature") == expansion, "snippet matching also runs after speech cleanup");
+            Check(pipeline.Apply("empty snippet") == "empty snippet", "empty snippet expansions are rejected");
             Check(pipeline.Apply("disabled snippet.") == "disabled snippet.", "disabled snippets do not expand");
             Check(pipeline.Apply("Um, uh, i i I think the the answer is is that that had had was was good  .") ==
                 "I think the answer is is that that had had was good.", "fillers, stutters, allowlisted doubles, spacing and capitalisation");
-            Check(pipeline.Apply("erm, er, ah, uhm, hmm, mm, all aboard; human summer hammer umami, no, Wednesday.") ==
-                "all aboard; human summer hammer umami, no, Wednesday.", "all specified fillers are removed only as individual words");
+            Check(pipeline.Apply("erm, uhm, hmm, all aboard; human summer hammer umami, no, Wednesday.") ==
+                "all aboard; human summer hammer umami, no, Wednesday.", "fillers are removed as standalone words");
+            Check(pipeline.Apply("mm") == "mm" && pipeline.Apply("hmm, mm") == "hmm, mm", "mm stays and protects an adjacent ambiguous filler");
+            Check(pipeline.Apply("er, that's fine, ah, and, hmm, worth doing.") == "that's fine, and, worth doing.",
+                "lowercase ambiguous fillers are removed in ordinary speech");
+            foreach (string quantity in new[] { "The ER is on the fifth floor.", "The gap is 5 mm wide.", "It is 10 mm.",
+                "train an HMM model", "a 5 Ah battery", "a 5 ah battery", "it is two er units", "use hmm 5 volts", "use hmm -5 volts",
+                "Use ah kg here." })
+                Check(pipeline.Apply(quantity) == quantity, "ambiguous filler stays around numbers or units and when uppercased: " + quantity);
+            Check(pipeline.Apply("I think that's fine, uh.") == "I think that's fine.", "filler removal keeps the terminal period");
+            Check(pipeline.Apply("So, um. Let's go.") == "So. Let's go.", "filler removal keeps the sentence break");
+            Check(pipeline.Apply("Send it to Alice, uh. Thanks.") == "Send it to Alice. Thanks.", "cleanup keeps both sentences");
+            Check(pipeline.Apply("Hello , um , world") == "Hello, world", "cleanup keeps one comma around a filler");
+            Check(pipeline.Apply("It costs $5, uh.") == "It costs $5.", "filler removal keeps punctuation after a protected number");
+            Check(pipeline.Apply("He said `yes`, um.") == "He said `yes`.", "filler removal keeps punctuation after protected code");
+            Check(pipeline.Apply("The number is 42. Um, that is all.") == "The number is 42. That is all.",
+                "filler removal capitalizes the next word after a sentence break");
+            Check(pipeline.Apply("Wait,? Yes,, no,! Go,.") == "Wait? Yes, no! Go." && pipeline.Apply("Done, ") == "Done" &&
+                pipeline.Apply("Keep `a,, b,.`.") == "Keep `a,, b,.`.", "punctuation normalization preserves protected text");
             Check(pipeline.Apply("That that that I I, I think.") == "That that I think.", "allowlisted doubles are preserved across whitespace and commas");
             Check(pipeline.Apply("that, that") == "that, that", "an allowlisted comma-separated double retains its comma");
             Check(pipeline.Apply("which is, which is pretty good") == "which is pretty good", "comma-separated phrase repeats collapse");
@@ -328,6 +368,13 @@ namespace Murmur.Tests.App
             Check(pipeline.Apply("set it to four thousand and ninety-six, no, 8192") == "set it to 8192", "self-correction accepts mixed number forms");
             Check(pipeline.Apply("send it in March, I mean, April") == "send it in April", "self-correction with month names");
             Check(pipeline.Apply("send it to Alice, actually, Bob") == "send it to Bob", "self-correction with capitalized words");
+            Check(pipeline.Apply("I moved from New York, actually, Boston.") == "I moved from Boston.", "the full old name is removed");
+            Check(pipeline.Apply("She works at Goldman Sachs, sorry, Morgan Stanley.") == "She works at Morgan Stanley.",
+                "the full replacement name is retained");
+            Check(pipeline.Apply("I met John Smith, actually, Bob Jones.") == "I met Bob Jones.", "both names can contain multiple words");
+            Check(pipeline.Apply("I saw John Paul Jones. Sorry, Mary Jane Watson.") == "I saw Mary Jane Watson.",
+                "short replies handle three-word names on both sides");
+            Check(pipeline.Apply("Tuesday. Sorry, Wednesday.") == "Wednesday.", "a standalone weekday can be corrected across a sentence break");
             Check(pipeline.Apply("ship Tuesday, no, Wednesday, sorry, Thursday") == "ship Thursday", "chained corrections keep the final item");
             Check(pipeline.Apply("Let's ship it on Tuesday. Sorry, Wednesday.") == "Let's ship it on Wednesday.",
                 "a weekday correction can span a sentence break");
@@ -340,6 +387,9 @@ namespace Murmur.Tests.App
             Check(pipeline.Apply("Set it to 4096, no wait, actually 8192.") == "Set it to 8192." &&
                 pipeline.Apply("Choose Alice, no wait, actually, Bob.") == "Choose Bob.", "compound cues accept an optional comma after actually");
             string[] untouched = {
+                "Well, sorry, John.", "Thanks, sorry, Alice is out today.", "No, sorry, Sam.", "Okay, sorry, Dave.",
+                "Alice, sorry, Bob.", "Alice. Sorry, Bob.", "He said thanks, sorry, Bob.", "He said Thank You, sorry, Bob.",
+                "I visited New York City Hall, actually, Boston.",
                 "No, I think that's right", "there is no way, actually", "I mean, it works",
                 "ship it on Tuesday sorry Wednesday", "ship it on Tuesday, sorry Wednesday",
                 "set it to Tuesday, no, 8192", "set it to 12:30, no, 13:30", "use 12/10/2026, no, 12/11/2026",
@@ -352,13 +402,18 @@ namespace Murmur.Tests.App
             };
             foreach (string line in untouched)
                 Check(pipeline.Apply(line) == line, "unsafe self-correction stays untouched: " + line);
+            Check(pipeline.Apply("He said Thank  You, sorry, Bob.") == "He said Thank You, sorry, Bob.",
+                "the two-word apology guard accepts multiple spaces");
             rules.FixSelfCorrections = false;
             Check(new TextPipeline(rules).Apply("um, Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday",
                 "self-correction can be disabled independently of filler removal");
             rules.FixSelfCorrections = true;
             rules.RemoveFillers = false;
+            Check(new TextPipeline(rules).Apply("um, Tuesday, sorry, Wednesday") == "um, Wednesday",
+                "self-correction still runs with filler removal disabled");
+            rules.Verbatim = true;
             Check(new TextPipeline(rules).Apply("um, Tuesday, sorry, Wednesday") == "um, Tuesday, sorry, Wednesday",
-                "filler removal must be enabled for self-correction");
+                "verbatim bypasses self-correction");
         }
 
         private static void TestTechnicalTextFormatting()
@@ -458,7 +513,8 @@ namespace Murmur.Tests.App
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "Normalised clean WER: {0:P2} ({1}/{2}) before, {3:P2} ({4}/{2}) after.",
                 (double)before / referenceWords.Length, before, referenceWords.Length, (double)after / referenceWords.Length, after));
-            Check(after < before, "pipeline improves the Cohere eval's normalised clean WER");
+            Check(after < before && after * 10000 <= 1077 * referenceWords.Length,
+                "pipeline improves the Cohere eval's normalised clean WER and stays at or below 10.77%");
         }
 
         private static string EvaluationLine(string markdown, string heading)
@@ -523,6 +579,11 @@ namespace Murmur.Tests.App
                 loaded.Snippets[0].Text == rules.Snippets[0].Text, "word rules roundtrip all three collections and preserve text");
             Check(File.ReadAllText(path).Contains("\"_help\"") && Directory.GetFiles(baseDir, "text-rules.json.*.tmp").Length == 0,
                 "atomic save includes editing help and clears the staging file");
+            File.WriteAllText(path, "{\"Snippets\":[{\"Trigger\":\"empty\",\"Text\":\"\"}," +
+                "{\"Trigger\":\"blank\",\"Text\":\" \\t\"},{\"Trigger\":\"keep rule\",\"Text\":\"kept\"}]}", new UTF8Encoding(false));
+            loaded = TextRules.Load(path);
+            Check(loaded.Snippets.Count == 1 && loaded.Snippets[0].Trigger == "keep rule",
+                "loading drops empty and whitespace-only snippets while keeping valid entries");
 
             string overlongPhrase = new string('a', 201);
             string overlongSnippet = new string('x', 4001);
@@ -566,11 +627,12 @@ namespace Murmur.Tests.App
         }
 
         // Randomized equivalence test comparing the optimized TextPipeline (PhraseIndex,
-        // pre-filtered protected/correction/technical scanners, fast filler/repeat collapse,
-        // integer Soundex) against a direct reference implementation of the original algorithm.
-        private static void TestTextPipelineEquivalence(string baseDir)
+        // protected and technical scanners, repeat collapse and integer Soundex) against a direct
+        // reference. Filler removal and self-corrections have separate regression cases.
+        private static void TestTextPipelineEquivalence()
         {
             TextRules rules = TechnicalVocabulary();
+            rules.FixSelfCorrections = false;
             rules.Vocabulary.Add(new VocabularyRule { Term = ".NET", SoundsLike = new[] { "dot net" } });
             rules.Vocabulary.Add(new VocabularyRule { Term = "C++", SoundsLike = new[] { "see plus plus" } });
             rules.Vocabulary.Add(new VocabularyRule { Term = "MicLevelMeter.cs", SoundsLike = new[] { "miclevermeter.cs", "mic level meter dot cs" } });
@@ -593,12 +655,11 @@ namespace Murmur.Tests.App
             ReferenceTextPipeline reference = new ReferenceTextPipeline(rules);
 
             string[] fragments = {
-                "um,", "uh", "erm,", "er", "ah,", "uhm", "hmm,", "mm,",
                 "the", "the", "that", "that", "that,", "had", "had", "is", "is",
                 "we need to", "we need to,", "which is", "I- I know", "re- really",
                 "new", "new york", "new york city", "new's", "pytorch", "PyTorch's", "pytorch’s", "murmurs", "apis",
                 "pie torch", "postgress sequel", "sherpa onyx", "dot net", "see plus plus", "miclevermeter.cs",
-                "kubernetis", "grafana lobs", "zarkaaom", "readme.txt", "--old", "--fast", "murmur app",
+                "kubernetis", "grafana lobs", "zarkaaom", "readme.txt", "os.path.join", "--old", "--fast", "-Force", "-v", "murmur app",
                 "Tuesday, sorry, Wednesday", "(4096, no, 8192)", "twenty-one, no wait, twenty-two",
                 "March. I mean, April!", "Alice, no wait, actually Bob.", "Tuesday, no, Wednesday, sorry, Thursday",
                 "localhost 3000", "email alex at example.com", "mail ops_team at mail.example.co.uk",
@@ -634,24 +695,18 @@ namespace Murmur.Tests.App
                         "\nActual:   " + actual);
                 }
             }
-            if (baseDir == null) throw new Exception("unreachable");
         }
 
-        // Direct reference implementation matching the original unoptimized regex + linear-scan TextPipeline.
+        // Direct regex and linear-scan reference for the stages exercised by the randomized corpus.
         private sealed class ReferenceTextPipeline
         {
             private const RegexOptions WordOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
             private const string SpeechWord = @"\p{L}[\p{L}\p{M}]*(?:['’][\p{L}\p{M}]+)*";
             private const string Months = "january|february|march|april|may|june|july|august|september|october|november|december";
             private const string Weekdays = "monday|tuesday|wednesday|thursday|friday|saturday|sunday";
             private const string DayOfMonth = @"\d{1,2}(?:st|nd|rd|th)?";
-            private const string NumberWords = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen " +
-                "sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion trillion";
             private const string NumericToken = @"(?<![\w+-])[+-]?\p{Nd}+";
-            private static readonly string NumberWord = "(?:" + NumberWords.Replace(' ', '|') + @")(?![\w'’])";
-            private static readonly string NumberPhrase = NumberWord +
-                @"(?:(?:[ \t-]+|(?<=hundred|thousand|million|billion|trillion)[ \t]+and[ \t]+)" + NumberWord + @"){0,5}";
-            private static readonly string CorrectionItem = @"(?:[+-]?\p{Nd}+|" + NumberPhrase + "|" + SpeechWord + ")";
             private const string TimeSuffix = @"[ \t]*(?i:[ap](?:\.?m)\b\.?)";
             private const string PathTail = @"[^\s<>""'`“”‘’]";
             private const string RepeatSeparator = @"(?:[ \t]+|[ \t]*,[ \t]*)";
@@ -659,24 +714,17 @@ namespace Murmur.Tests.App
             private const string DomainLabel = @"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
             private const string TechnicalStart = @"(?<![\w@./\\:+-])";
             private const string TechnicalEnd = @"(?![\w@/\\:#%'-]|’|\.[\w.-]|,\d|\?\S)";
-            private static readonly Regex Fillers = new Regex(@"(?<![\w'’-])(?:um|uh|erm|er|ah|uhm|hmm|mm)(?![\w'’-]),?[ \t]*", WordOptions);
             private static readonly Regex Stutters = new Regex(
                 @"(?<![\w'’-])(?<word>" + SpeechWord + @")(?<second>" + RepeatSeparator + @"\k<word>(?![\w'’-]))" +
-                @"(?:" + RepeatSeparator + @"\k<word>(?![\w'’-]))*", WordOptions);
+                @"(?:" + RepeatSeparator + @"\k<word>(?![\w'’-]))*", WordOptions, MatchTimeout);
             private static readonly Regex PhraseRepeats = new Regex(
                 @"(?<![\w'’-])(?<phrase>(?<first>" + SpeechWord + @")[ \t]+(?<second>" + SpeechWord + @")" +
                 @"(?:[ \t]+(?<third>" + SpeechWord + @"))?)(?:" + RepeatSeparator +
-                @"\k<first>[ \t]+\k<second>(?(third)[ \t]+\k<third>)(?![\w'’-]))+", WordOptions);
+                @"\k<first>[ \t]+\k<second>(?(third)[ \t]+\k<third>)(?![\w'’-]))+", WordOptions, MatchTimeout);
             private static readonly Regex HyphenStutters = new Regex(
-                @"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions);
-            private static readonly Regex Corrections = new Regex(
-                @"(?<![\w'’+/-])(?<before>" + CorrectionItem + @")[ \t]*" +
-                @"(?:,[ \t]*(?<shortReply>no[ \t]+wait[ \t]*,[ \t]*actually)(?:[ \t]*,[ \t]*|[ \t]+)" +
-                @"|(?<shortReply>[.!])[ \t]+(?:no|sorry|i[ \t]+mean)[ \t]*,[ \t]*" +
-                @"|,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
-                @"(?=(?<after>" + CorrectionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions);
+                @"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions, MatchTimeout);
             private static readonly Regex ProtectedText = new Regex(
-                @"(?<quoted>(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
+                @"(?<quoted>(?<!`)(?<ticks>`{1,8})(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
                 @"|""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
                 @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w))" +
                 @"|(?<![\w@])[\w.!#$%&'*+/=?^_{}`|~\-]+@[\w\-]+(?:\.[\w\-]+)+(?![\w@])" +
@@ -686,7 +734,7 @@ namespace Murmur.Tests.App
                 @"(?:/" + PathTail + "*|[?:#]" + PathTail + "+)?" +
                 @"|(?<![\w@.-])(?=[\w.-]*\p{L})(?:\.[\w-]+|[\w-]+\.[\w-]+)(?:\.[\w-]+)*(?![\w-]|\.[\w-])" +
                 @"|(?<![\w@.-])(?i:localhost):[0-9]+(?!\w)" +
-                @"|(?<![\w-])--[\w-]+(?:=" + PathTail + "+)?" +
+                @"|(?<![\w-])-(?:-[\w-]+|\p{L}[\w-]*)(?:=" + PathTail + "+)?" +
                 @"|(?<!\w)(?=[\w]*[\p{L}\p{Nd}])\w*_\w*(?!\w)" +
                 @"|(?<!\w)(?=\w*\p{Ll})\p{L}[\p{L}\p{M}\p{Nd}]*\p{Lu}[\p{L}\p{M}\p{Nd}]*(?!\w)" +
                 @"|(?<!\w)(?i:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?!\w)" +
@@ -696,24 +744,19 @@ namespace Murmur.Tests.App
                 @"|(?<!\w)\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?!\w)" +
                 "|" + NumericToken + @"(?:[.,:/-]\p{Nd}+)+(?:" + TimeSuffix + @"|%)?(?!\w)" +
                 "|" + NumericToken + "(?:" + TimeSuffix + "|%)" +
-                "|(?<integer>" + NumericToken + @")(?!\w)", RegexOptions.CultureInvariant);
-            private static readonly Regex Spaces = new Regex(@"[ \t]+");
+                "|(?<integer>" + NumericToken + @")(?!\w)", RegexOptions.CultureInvariant, MatchTimeout);
+            private static readonly Regex Spaces = new Regex(@"[ \t]+", RegexOptions.None, MatchTimeout);
+            private static readonly Regex RedundantCommas = new Regex(@",(?=[,.!?])", RegexOptions.None, MatchTimeout);
             private static readonly Regex TechnicalText = new Regex(
                 TechnicalStart + @"(?:(?<host>(?i:localhost))[ \t]+(?<port>[0-9]+)" +
                 @"|(?<=\A|[.!?][ \t]+|\n[ \t]*|\b(?i:to|email|mail|at)[ \t]+)" +
                 @"(?<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)[ \t]+(?i:at)[ \t]+(?<domain>(?i:(?:" + DomainLabel + @"\.)+(?:" + TechnicalTld + @")))" +
                 @"|(?<label>" + DomainLabel + @")[ \t]+(?i:dot)[ \t]+(?<tld>(?i:" + TechnicalTld + @")))" + TechnicalEnd,
-                RegexOptions.CultureInvariant);
-            private static readonly Regex AsciiWords = new Regex(@"[A-Za-z]+");
-            private static readonly Regex AsciiPhrase = new Regex(@"\A[A-Za-z]+(?:[ \t]+[A-Za-z]+)*\z");
-            private static readonly Regex SpokenNumber = new Regex(@"\A" + NumberPhrase + @"\z", WordOptions);
+                RegexOptions.CultureInvariant, MatchTimeout);
+            private static readonly Regex AsciiWords = new Regex(@"[A-Za-z]+", RegexOptions.None, MatchTimeout);
+            private static readonly Regex AsciiPhrase = new Regex(@"\A[A-Za-z]+(?:[ \t]+[A-Za-z]+)*\z", RegexOptions.None, MatchTimeout);
             private static readonly System.Collections.Generic.HashSet<string> Doubles =
                 new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase) { "that", "had", "is" };
-            private static readonly System.Collections.Generic.HashSet<string> WeekdaySet =
-                new System.Collections.Generic.HashSet<string>(Weekdays.Split('|'), StringComparer.OrdinalIgnoreCase);
-            private static readonly System.Collections.Generic.HashSet<string> MonthSet =
-                new System.Collections.Generic.HashSet<string>(Months.Split('|'), StringComparer.OrdinalIgnoreCase);
-
             private sealed class P { public string F, T; public P(string f, string t) { F = f; T = t; } }
             private sealed class FT { public string Term, Letters; public string[] Words; public FT(string t, string[] w) { Term = t; Words = w; Letters = string.Concat(w).ToLowerInvariant(); } }
             private struct Sp { public int S, E; public bool Pr; public Sp(int s, int e, bool pr = false) { S = s; E = e; Pr = pr; } }
@@ -761,15 +804,14 @@ namespace Murmur.Tests.App
                 replacements = Index(rules.Replacements.Where(r => r.Enabled).Select(r => new P(r.From, r.To)));
             }
 
-            public string Apply(string transcript)
+            public string Apply(string text)
             {
-                string text = FixCorrections(transcript);
                 StringBuilder res = new StringBuilder(text.Length);
                 var lit = new System.Collections.Generic.List<Sp>();
                 int start = 0, rem = 3;
                 foreach (Match m in ProtectedText.Matches(text))
                 {
-                    AppendPart(text, start, m.Index, transcript, res, lit, ref rem);
+                    AppendPart(text, start, m.Index, res, lit, ref rem);
                     string tok = m.Value, rw = null;
                     if (!m.Groups["quoted"].Success && !tok.Any(char.IsWhiteSpace))
                     {
@@ -781,16 +823,16 @@ namespace Murmur.Tests.App
                     res.Append(tok);
                     start = m.Index + m.Length;
                 }
-                AppendPart(text, start, text.Length, transcript, res, lit, ref rem);
+                AppendPart(text, start, text.Length, res, lit, ref rem);
                 text = Tidy(res.ToString(), lit);
                 return FormatTechnical(text, lit);
             }
 
-            private void AppendPart(string text, int start, int end, string transcript, StringBuilder res, System.Collections.Generic.List<Sp> lit, ref int rem)
+            private void AppendPart(string text, int start, int end, StringBuilder res, System.Collections.Generic.List<Sp> lit, ref int rem)
             {
                 if (start == end) return;
                 string part = text.Substring(start, end - start);
-                part = CleanSpeech(part, start == 0 ? transcript : null);
+                part = CollapseRepeats(part, start == 0 ? text : null);
                 part = Rewrite(part, aliases, null);
                 var exact = maxFuzzyWords > 0 && rem > 0 ? new System.Collections.Generic.List<Sp>() : null;
                 part = Rewrite(part, casing, exact);
@@ -799,53 +841,21 @@ namespace Murmur.Tests.App
                 res.Append(part);
             }
 
-            private static string FixCorrections(string text)
+            private static string CollapseRepeats(string part, string original)
             {
-                Match first = Corrections.Match(text);
-                if (!first.Success) return text;
-                Match pm = ProtectedText.Match(text);
-                StringBuilder res = new StringBuilder(text.Length);
-                int copied = 0;
-                for (Match m = first; m.Success; m = m.NextMatch())
-                {
-                    Group b = m.Groups["before"], a = m.Groups["after"];
-                    int kb = Kind(b.Value);
-                    if (kb == 0 || kb != Kind(a.Value)) continue;
-                    if (m.Groups["shortReply"].Success && (a.Value == "I" || a.Value.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).Length > 3)) continue;
-                    while (pm.Success && (pm.Index + pm.Length <= m.Index || pm.Groups["integer"].Success)) pm = pm.NextMatch();
-                    if (pm.Success && pm.Index < a.Index + a.Length) continue;
-                    res.Append(text, copied, m.Index - copied);
-                    copied = a.Index;
-                }
-                return res.Append(text, copied, text.Length - copied).ToString();
-            }
-
-            private static int Kind(string s)
-            {
-                int f = s[0] == '-' || s[0] == '+' ? 1 : 0;
-                if (char.IsDigit(s[f]) || SpokenNumber.IsMatch(s)) return 1;
-                if (WeekdaySet.Contains(s)) return 2;
-                if (MonthSet.Contains(s)) return 3;
-                if (char.IsUpper(s[0])) return 4;
-                return 0;
-            }
-
-            private static string CleanSpeech(string text, string orig)
-            {
-                string clean = Fillers.Replace(text, "");
-                if (clean.Length != text.Length && clean.All(c => char.IsWhiteSpace(c) || char.IsPunctuation(c))) return "";
-                clean = HyphenStutters.Replace(clean, "");
+                string clean = HyphenStutters.Replace(part, "");
                 clean = PhraseRepeats.Replace(clean, "${phrase}");
-                clean = Stutters.Replace(clean, m => { string w = m.Groups["word"].Value; return Doubles.Contains(w) ? w + m.Groups["second"].Value : w; });
-                if (orig == null) return clean;
-                int ol = FirstLetter(orig);
-                if (ol < 0 || !char.IsUpper(orig[ol])) return clean;
-                int fl = FirstLetter(clean);
-                if (fl >= 0 && char.IsLower(clean[fl])) clean = clean.Substring(0, fl) + char.ToUpperInvariant(clean[fl]) + clean.Substring(fl + 1);
-                return clean;
+                clean = Stutters.Replace(clean, m => {
+                    string word = m.Groups["word"].Value;
+                    return Doubles.Contains(word) ? word + m.Groups["second"].Value : word;
+                });
+                if (original == null || !char.IsUpper(original.FirstOrDefault(char.IsLetter))) return clean;
+                int first = Array.FindIndex(clean.ToCharArray(), char.IsLetter);
+                return first >= 0 && char.IsLower(clean[first])
+                    ? clean.Substring(0, first) + char.ToUpperInvariant(clean[first]) + clean.Substring(first + 1)
+                    : clean;
             }
 
-            private static int FirstLetter(string s) { for (int i = 0; i < s.Length; i++) if (char.IsLetter(s[i])) return i; return -1; }
             private static System.Collections.Generic.Dictionary<char, P[]> Index(System.Collections.Generic.IEnumerable<P> ps)
             {
                 return ps.GroupBy(p => char.ToUpperInvariant(p.F[0])).ToDictionary(g => g.Key, g => g.OrderByDescending(p => p.F.Length).ToArray());
@@ -897,13 +907,16 @@ namespace Murmur.Tests.App
             }
             private static string TidyPart(string text, int start, int end, bool nextPr)
             {
+                bool isLast = end == text.Length;
                 if (start == 0) while (start < end && char.IsWhiteSpace(text[start])) start++;
-                if (end == text.Length) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
-                return Spaces.Replace(text.Substring(start, end - start), m => {
+                if (isLast) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
+                string part = Spaces.Replace(text.Substring(start, end - start), m => {
                     int next = start + m.Index + m.Length;
                     if (next < text.Length && (next < end || !nextPr) && ",.?!:;".IndexOf(text[next]) >= 0) return "";
                     return m.Length == 1 ? m.Value : " ";
                 });
+                part = RedundantCommas.Replace(part, "");
+                return isLast ? part.TrimEnd(',') : part;
             }
             private static string FormatTechnical(string text, System.Collections.Generic.List<Sp> lit)
             {

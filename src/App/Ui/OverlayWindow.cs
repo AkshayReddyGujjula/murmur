@@ -42,6 +42,9 @@ namespace Murmur.App.Ui
         private string caption;
         private float pendingLevel;
         private bool hasLevel;
+        private float pendingYouLevel, pendingThemLevel;
+        private float smoothYouLevel, smoothThemLevel;
+        private long meetingLevelAt;
         private bool faulted;
         private bool disposed;
 
@@ -113,6 +116,40 @@ namespace Murmur.App.Ui
             }
         }
 
+        public void PushMeetingLevels(float youLevel, float themLevel)
+        {
+            if (disposed) return;
+            if (Single.IsNaN(youLevel) || youLevel < 0f) youLevel = 0f;
+            if (youLevel > 1f) youLevel = 1f;
+            if (Single.IsNaN(themLevel) || themLevel < 0f) themLevel = 0f;
+            if (themLevel > 1f) themLevel = 1f;
+            lock (sync)
+            {
+                pendingYouLevel = youLevel;
+                pendingThemLevel = themLevel;
+                meetingLevelAt = Stopwatch.GetTimestamp();
+            }
+        }
+
+        // Updates the meeting pill text (e.g. elapsed timer) without restarting the entrance spring.
+        public void UpdateMeetingCaption(string text)
+        {
+            if (disposed || state.Mode != OverlayMode.Meeting) return;
+            string next = text ?? String.Empty;
+            if (next == caption) return;
+            caption = next;
+            AccessibleName = "Meeting recording " + caption;
+            float scale = GetScale();
+            Size measured = Measure(OverlayMode.Meeting, caption, scale);
+            if (Math.Abs(measured.Width - targetSize.Width) > 8f)
+            {
+                fromSize = targetSize;
+                targetSize = measured;
+                ApplyBounds();
+            }
+            Render(animation.Elapsed.TotalSeconds);
+        }
+
         public void ShowMode(OverlayMode overlayMode, string text)
         {
             ShowModeCore(overlayMode, text, false);
@@ -160,6 +197,17 @@ namespace Murmur.App.Ui
                     pendingLevel = 0f;
                     hasLevel = false;
                     animatedWave.Clear();
+                }
+            }
+            else if (overlayMode == OverlayMode.Meeting)
+            {
+                lock (sync)
+                {
+                    pendingYouLevel = 0f;
+                    pendingThemLevel = 0f;
+                    smoothYouLevel = 0f;
+                    smoothThemLevel = 0f;
+                    meetingLevelAt = 0;
                 }
             }
 
@@ -220,6 +268,18 @@ namespace Murmur.App.Ui
                     nextWaveSample = seconds + 1.0 / 45.0;
                 }
                 animatedWave.Step(samples, seconds - lastTick);
+            }
+            else if (state.Mode == OverlayMode.Meeting)
+            {
+                float targetYou, targetThem;
+                lock (sync)
+                {
+                    double age = meetingLevelAt > 0 ? (Stopwatch.GetTimestamp() - meetingLevelAt) / (double)Stopwatch.Frequency : 99.0;
+                    targetYou = age < 0.25 ? pendingYouLevel : 0f;
+                    targetThem = age < 0.25 ? pendingThemLevel : 0f;
+                }
+                smoothYouLevel = SmoothDot(smoothYouLevel, targetYou);
+                smoothThemLevel = SmoothDot(smoothThemLevel, targetThem);
             }
             lastTick = seconds;
             Render(seconds);
@@ -329,13 +389,13 @@ namespace Murmur.App.Ui
             float exit = animate ? OverlayMotion.Ease((duration - seconds) / 0.18) : 1f;
             float shrink = 0.94f + 0.06f * exit;
             pill.Inflate(-pill.Width * (1f - shrink) / 2f, -pill.Height * (1f - shrink) / 2f);
-            OverlayVisual.Pill(graphics, pill, opacity);
+            OverlayVisual.Pill(graphics, pill, opacity, state.Mode == OverlayMode.Meeting);
             float blend = animate ? OverlayMotion.Ease(seconds / 0.16) : 1f;
             if (previousMode != OverlayMode.Hidden && blend < 1f)
                 OverlayVisual.Content(graphics, pill, previousMode, previousCompact, previousCaption,
-                    animatedWave.Values, 0.6, opacity * (1f - blend), animate);
+                    animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate);
             OverlayVisual.Content(graphics, pill, state.Mode, compactResult, caption,
-                animatedWave.Values, seconds, opacity * blend, animate);
+                animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate);
         }
 
         private static Font CreateFont(float scale)
@@ -350,6 +410,16 @@ namespace Murmur.App.Ui
             {
                 case OverlayMode.Recording:
                     return new Size((int)Math.Round(OverlayMotion.RecordingWidth * scale), height);
+                case OverlayMode.Meeting:
+                {
+                    float width = MeasureText(string.IsNullOrEmpty(text) ? "00:00" : text, scale) + 64f * scale;
+                    int minimum = (int)Math.Round(132f * scale);
+                    int maximum = (int)Math.Round(380f * scale);
+                    int w = (int)Math.Ceiling(width);
+                    if (w < minimum) w = minimum;
+                    if (w > maximum) w = maximum;
+                    return new Size(w, height);
+                }
                 case OverlayMode.Starting:
                 case OverlayMode.Working:
                     return new Size((int)Math.Round(110f * scale), height);
@@ -419,6 +489,11 @@ namespace Murmur.App.Ui
             {
             }
             return 1f;
+        }
+
+        private static float SmoothDot(float current, float target)
+        {
+            return target > current ? current + (target - current) * 0.45f : current + (target - current) * 0.16f;
         }
 
         private static float ClampScale(float value)

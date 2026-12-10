@@ -9,11 +9,20 @@ namespace Murmur.App.Core
     {
         public readonly IntPtr WindowHandle;
         public readonly uint ClipboardSequence;
+        // Murmur's private clipboard marker (ClipboardWriter.MarkerFormat).
+        // Guid.Empty skips the marker check.
+        public readonly Guid ClipboardMarker;
 
         public AutoPasteTarget(IntPtr windowHandle, uint clipboardSequence)
+            : this(windowHandle, clipboardSequence, Guid.Empty)
+        {
+        }
+
+        public AutoPasteTarget(IntPtr windowHandle, uint clipboardSequence, Guid clipboardMarker)
         {
             WindowHandle = windowHandle;
             ClipboardSequence = clipboardSequence;
+            ClipboardMarker = clipboardMarker;
         }
 
         public bool IsCaptured
@@ -24,7 +33,7 @@ namespace Murmur.App.Core
 
     public enum PasteChord { CtrlV, CtrlShiftV, ShiftInsert }
 
-    public enum PasteRoute { Inject, ClipboardOnlyElevated, RefusePassword }
+    public enum PasteRoute { Inject, ClipboardOnlyElevated, ClipboardOnlyUnknown, RefusePassword }
 
     public struct KeyStroke
     {
@@ -39,9 +48,11 @@ namespace Murmur.App.Core
     }
 
     // What Murmur could learn about the paste target. Unknown values stay
-    // null or -1 and never block delivery on their own.
+    // null or -1. With a known window, an unknown integrity level means
+    // clipboard-only (Decide).
     public sealed class PasteTargetInfo
     {
+        public bool HasWindow;
         public string ProcessName;
         public string ClassName;
         public int TargetIntegrity = -1;
@@ -60,6 +71,7 @@ namespace Murmur.App.Core
     {
         public const string KeysHeldError = "Auto-paste skipped: a modifier key is held.";
         public const string PasswordError = "Auto-paste skipped: the focused field is a password box.";
+        public const string ClipboardChangedError = "Auto-paste skipped: clipboard changed.";
         // dwExtraInfo on every injected key event ('MRMR'), so a future
         // keyboard hook can ignore Murmur's own input.
         public const int InjectedTag = 0x4D524D52;
@@ -67,7 +79,7 @@ namespace Murmur.App.Core
         public static AutoPasteTarget SelectTarget(PasteDestination destination, IntPtr originalWindow, AutoPasteTarget current)
         {
             return destination == PasteDestination.OriginalWindow
-                ? new AutoPasteTarget(originalWindow, current.ClipboardSequence) : current;
+                ? new AutoPasteTarget(originalWindow, current.ClipboardSequence, current.ClipboardMarker) : current;
         }
         private const uint INPUT_KEYBOARD = 1;
         private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -181,7 +193,7 @@ namespace Murmur.App.Core
             }
             if (clipboardSequence != target.ClipboardSequence)
             {
-                error = "Auto-paste skipped: clipboard changed.";
+                error = ClipboardChangedError;
                 return false;
             }
             if (modifierKeyHeld)
@@ -214,27 +226,43 @@ namespace Murmur.App.Core
                         injectError = PasswordError;
                         return false;
                     }
+                    // Another app may have replaced the clipboard between
+                    // Murmur's write and the sequence baseline.
+                    if (target.ClipboardMarker != Guid.Empty && !ClipboardWriter.HasMarker(target.ClipboardMarker))
+                    {
+                        injectError = ClipboardChangedError;
+                        return false;
+                    }
                     return SendStrokes(BuildPasteStrokes(PlanModifierRelease(KeyDownCheck), chord), out injectError);
                 },
                 out error);
         }
 
-        // Enter after a successful paste: same window and no held modifier
-        // (so it cannot become Ctrl+Enter). The clipboard may change freely.
-        public static bool TrySendEnter(AutoPasteTarget target, out string error)
+        // Enter after a successful paste: same window, same focused control
+        // (captured right after the paste), not a password field, and no held
+        // modifier (so it cannot become Ctrl+Enter). The clipboard may change.
+        public static bool TrySendEnter(AutoPasteTarget target, IntPtr pastedFocus, out string error)
         {
             return TrySendToTarget(
                 target,
                 ForegroundProvider,
                 delegate { return target.ClipboardSequence; },
                 ModifierDownProvider,
-                SendEnterStrokes,
+                delegate(out string injectError)
+                {
+                    if (!EnterAllowed(pastedFocus, FocusOf(target.WindowHandle), FocusIsPassword(target.WindowHandle), out injectError)) return false;
+                    return SendStrokes(EnterStrokes, out injectError);
+                },
                 out error);
         }
 
-        private static bool SendEnterStrokes(out string injectError)
+        // Pure. An unknown focus (zero) never gets Enter.
+        public static bool EnterAllowed(IntPtr pastedFocus, IntPtr currentFocus, bool password, out string error)
         {
-            return SendStrokes(EnterStrokes, out injectError);
+            error = null;
+            if (pastedFocus == IntPtr.Zero || currentFocus != pastedFocus) error = "focused control changed.";
+            else if (password) error = "the focused field is a password box.";
+            return error == null;
         }
 
         // Injectable guard for tests and callers that supply their own state.
@@ -399,7 +427,8 @@ namespace Murmur.App.Core
         }
 
         // A multi-line terminal paste can run commands (and Windows Terminal
-        // asks for confirmation), so each run of line breaks becomes one space.
+        // asks for confirmation), so each run of line breaks, together with the
+        // spaces and tabs around it, becomes one space.
         public static string FlattenForTerminal(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
@@ -411,11 +440,18 @@ namespace Murmur.App.Core
                 char c = text[i];
                 if (c == '\r' || c == '\n')
                 {
+                    int end = result.Length;
+                    while (end > 0 && (result[end - 1] == ' ' || result[end - 1] == '\t')) end--;
+                    result.Length = end;
                     pendingBreak = true;
                     continue;
                 }
-                if (pendingBreak && result.Length > 0 && result[result.Length - 1] != ' ' && c != ' ') result.Append(' ');
-                pendingBreak = false;
+                if (pendingBreak)
+                {
+                    if (c == ' ' || c == '\t') continue;
+                    if (result.Length > 0) result.Append(' ');
+                    pendingBreak = false;
+                }
                 result.Append(c);
             }
             return result.ToString();
@@ -447,6 +483,9 @@ namespace Murmur.App.Core
             decision.Chord = terminal.HasValue ? terminal.Value : PasteChord.CtrlV;
             if (info.PasswordField) decision.Route = PasteRoute.RefusePassword;
             else if (TargetIsMoreTrusted(info.TargetIntegrity, info.OwnIntegrity)) decision.Route = PasteRoute.ClipboardOnlyElevated;
+            // A known window whose integrity cannot be read (often an elevated or
+            // protected process) may silently drop input: do not claim "Pasted".
+            else if (info.HasWindow && (info.TargetIntegrity < 0 || info.OwnIntegrity < 0)) decision.Route = PasteRoute.ClipboardOnlyUnknown;
             else decision.Route = PasteRoute.Inject;
             return decision;
         }
@@ -515,6 +554,7 @@ namespace Murmur.App.Core
             PasteTargetInfo info = new PasteTargetInfo();
             info.OwnIntegrity = CurrentIntegrity();
             if (window == IntPtr.Zero) return info;
+            info.HasWindow = true;
             try
             {
                 StringBuilder cls = new StringBuilder(256);
@@ -582,6 +622,25 @@ namespace Murmur.App.Core
 
         // Classic edit controls only. UI Automation IsPassword (browsers,
         // WPF, UWP) is not queried: it needs extra assemblies and can be slow.
+        // The focused control of the window's GUI thread, or zero if unknown.
+        public static IntPtr FocusOf(IntPtr window)
+        {
+            if (window == IntPtr.Zero) return IntPtr.Zero;
+            try
+            {
+                uint processId;
+                uint thread = GetWindowThreadProcessId(window, out processId);
+                if (thread == 0) return IntPtr.Zero;
+                GUITHREADINFO gui = new GUITHREADINFO();
+                gui.cbSize = (uint)GuiThreadInfoSize;
+                return GetGUIThreadInfo(thread, ref gui) ? gui.hwndFocus : IntPtr.Zero;
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
         public static bool FocusIsPassword(IntPtr window)
         {
             if (window == IntPtr.Zero) return false;
@@ -612,14 +671,11 @@ namespace Murmur.App.Core
 
         // ---- Input injection ----
 
+        // Kept for callers without a captured target: Ctrl+V into the current
+        // foreground window through the guarded path (held keys, password field).
         public static bool TrySendCtrlV(out string error)
         {
-            return SendCtrlVInputs(out error);
-        }
-
-        private static bool SendCtrlVInputs(out string error)
-        {
-            return SendStrokes(BuildPasteStrokes(EmptyUshorts, PasteChord.CtrlV), out error);
+            return TrySendPaste(CaptureTarget(), PasteChord.CtrlV, false, out error);
         }
 
         // One SendInput call so no physical input interleaves with the batch.

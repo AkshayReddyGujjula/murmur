@@ -311,11 +311,11 @@ namespace Murmur.App.Core
     public sealed class ShortcutDeduper
     {
         public const int WindowMs = 300;
-        private readonly long[] lastMs = new long[2];
-        private readonly ShortcutSource[] lastSource = new ShortcutSource[2];
-        private readonly bool[] seen = new bool[2];
+        private readonly long[] lastMs = new long[3];
+        private readonly ShortcutSource[] lastSource = new ShortcutSource[3];
+        private readonly bool[] seen = new bool[3];
 
-        // Groups: 0 dictation (Start, Stop, Lock, Discard), 1 paste-last. Others always pass.
+        // Groups: 0 dictation (Start, Stop, Lock, Discard), 1 paste-last, 2 meeting. Others always pass.
         public bool Accept(ShortcutSource source, ShortcutAction action, long nowMs)
         {
             int group = Group(action);
@@ -338,6 +338,8 @@ namespace Murmur.App.Core
                     return 0;
                 case ShortcutAction.PasteLast:
                     return 1;
+                case ShortcutAction.Meeting:
+                    return 2;
                 default:
                     return -1;
             }

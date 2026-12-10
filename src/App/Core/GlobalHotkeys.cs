@@ -9,11 +9,13 @@ namespace Murmur.App.Core
         public event Action Pressed;
         public event Action CancelPressed;
         public event Action PasteLastPressed;
+        public event Action MeetingPressed;
 
         private const int HotId = 1;
         private const int HotIdAlt = 3;
         private const int CancelId = 2;
         private const int PasteLastId = 4;
+        private const int MeetingId = 5;
 
         private int activeHotId;
         private bool cancelActive;
@@ -58,6 +60,25 @@ namespace Murmur.App.Core
             try
             {
                 return RegisterHotKey(Handle, PasteLastId, modifiers | 0x4000, key);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool RegisterMeeting(ShortcutBinding binding)
+        {
+            uint modifiers;
+            uint key;
+            if (disposed || binding == null || !binding.TryDescribeHotKey(out modifiers, out key))
+            {
+                return false;
+            }
+            EnsureHandle();
+            try
+            {
+                return RegisterHotKey(Handle, MeetingId, modifiers | 0x4000, key);
             }
             catch
             {
@@ -123,6 +144,7 @@ namespace Murmur.App.Core
                     UnregisterHotKey(Handle, activeHotId);
                 }
                 UnregisterHotKey(Handle, PasteLastId);
+                UnregisterHotKey(Handle, MeetingId);
             }
             catch
             {
@@ -251,6 +273,14 @@ namespace Murmur.App.Core
                         handler();
                     }
                 }
+                else if (id == MeetingId)
+                {
+                    Action handler = MeetingPressed;
+                    if (handler != null)
+                    {
+                        handler();
+                    }
+                }
             }
             base.WndProc(ref m);
         }
@@ -288,6 +318,13 @@ namespace Murmur.App.Core
                         try
                         {
                             UnregisterHotKey(Handle, PasteLastId);
+                        }
+                        catch
+                        {
+                        }
+                        try
+                        {
+                            UnregisterHotKey(Handle, MeetingId);
                         }
                         catch
                         {

@@ -287,7 +287,8 @@ namespace Murmur.App.Core
                 for (int i = 0; i < limit; i++)
                 {
                     SnippetRule rule = Snippets[i];
-                    if (rule != null && IsPhrase(rule.Trigger) && rule.Text != null && rule.Text.Length <= MaxSnippetLength)
+                    if (rule != null && IsPhrase(rule.Trigger) && rule.Text != null && rule.Text.Length <= MaxSnippetLength &&
+                        !string.IsNullOrWhiteSpace(rule.Text))
                         rules.Snippets.Add(rule);
                 }
             }
@@ -695,7 +696,9 @@ namespace Murmur.App.Core
     {
         private const RegexOptions WordOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
         private const int MaxFuzzyReplacements = 3;
+        private const int MaxBacktickDelimiter = 8;
         private const string SpeechWord = @"\p{L}[\p{L}\p{M}]*(?:['’][\p{L}\p{M}]+)*";
+        private const string CapitalizedNameWord = @"(?=(?-i:\p{Lu}))(?!I(?![\w'’]))" + SpeechWord;
         private const string Months = "january|february|march|april|may|june|july|august|september|october|november|december";
         private const string Weekdays = "monday|tuesday|wednesday|thursday|friday|saturday|sunday";
         private const string DayOfMonth = @"\d{1,2}(?:st|nd|rd|th)?";
@@ -710,6 +713,7 @@ namespace Murmur.App.Core
         private const string TechnicalEnd = @"(?![\w@/\\:#%'-]|’|\.[\w.-]|,\d|\?\S)";
 
         // Lazy regexes: avoid static initialization cost until actually required.
+        private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
         private static readonly object RegexInitLock = new object();
         private static volatile Regex hyphenStuttersRegex;
         private static volatile Regex correctionsAnchoredRegex;
@@ -724,7 +728,7 @@ namespace Murmur.App.Core
             lock (RegexInitLock)
             {
                 if (hyphenStuttersRegex == null)
-                    hyphenStuttersRegex = new Regex(@"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions);
+                    hyphenStuttersRegex = new Regex(@"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions, MatchTimeout);
                 return hyphenStuttersRegex;
             }
         }
@@ -744,13 +748,14 @@ namespace Murmur.App.Core
             {
                 if (correctionsAnchoredRegex == null)
                 {
-                    string correctionItem = @"(?:[+-]?\p{Nd}+|" + BuildNumberPhrasePattern() + "|" + SpeechWord + ")";
+                    string name = CapitalizedNameWord + @"(?:[ \t]+" + CapitalizedNameWord + "){1,2}";
+                    string correctionItem = @"(?:[+-]?\p{Nd}+|" + BuildNumberPhrasePattern() + "|" + name + "|" + SpeechWord + ")";
                     correctionsAnchoredRegex = new Regex(
                         @"\G(?<![\w'’+/-])(?<before>" + correctionItem + @")[ \t]*" +
                         @"(?:,[ \t]*(?<shortReply>no[ \t]+wait[ \t]*,[ \t]*actually)(?:[ \t]*,[ \t]*|[ \t]+)" +
-                        @"|(?<shortReply>[.!])[ \t]+(?:no|sorry|i[ \t]+mean)[ \t]*,[ \t]*" +
-                        @"|,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
-                        @"(?=(?<after>" + correctionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions);
+                        @"|(?<shortReply>[.!])[ \t]+(?:no|(?<sorry>sorry)|i[ \t]+mean)[ \t]*,[ \t]*" +
+                        @"|,[ \t]*(?:no(?:[ \t]+wait)?|(?<sorry>sorry)|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
+                        @"(?=(?<after>" + correctionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions, MatchTimeout);
                 }
                 return correctionsAnchoredRegex;
             }
@@ -765,8 +770,7 @@ namespace Murmur.App.Core
                 if (protectedTextAnchoredRegex == null)
                 {
                     protectedTextAnchoredRegex = new Regex(
-                        @"\G(?:(?<quoted>(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
-                        @"|""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
+                        @"\G(?:(?<quoted>""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
                         @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w))" +
                         @"|(?<![\w@])[\w.!#$%&'*+/=?^_{}`|~\-]+@[\w\-]+(?:\.[\w\-]+)+(?![\w@])" +
                         @"|(?<!\w)(?i:[a-z][a-z0-9+.\-]*://|www\.)" + PathTail + "+" +
@@ -775,7 +779,7 @@ namespace Murmur.App.Core
                         @"(?:/" + PathTail + "*|[?:#]" + PathTail + "+)?" +
                         @"|(?<![\w@.-])(?=[\w.-]*\p{L})(?:\.[\w-]+|[\w-]+\.[\w-]+)(?:\.[\w-]+)*(?![\w-]|\.[\w-])" +
                         @"|(?<![\w@.-])(?i:localhost):[0-9]+(?!\w)" +
-                        @"|(?<![\w-])--[\w-]+(?:=" + PathTail + "+)?" +
+                        @"|(?<![\w-])-(?:-[\w-]+|\p{L}[\w-]*)(?:=" + PathTail + "+)?" +
                         @"|(?<!\w)(?=[\w]*[\p{L}\p{Nd}])\w*_\w*(?!\w)" +
                         @"|(?<!\w)(?=\w*\p{Ll})\p{L}[\p{L}\p{M}\p{Nd}]*\p{Lu}[\p{L}\p{M}\p{Nd}]*(?!\w)" +
                         @"|(?<!\w)(?i:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?!\w)" +
@@ -785,7 +789,7 @@ namespace Murmur.App.Core
                         @"|(?<!\w)\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?!\w)" +
                         "|" + NumericToken + @"(?:[.,:/-]\p{Nd}+)+(?:" + TimeSuffix + @"|%)?(?!\w)" +
                         "|" + NumericToken + "(?:" + TimeSuffix + "|%)" +
-                        "|(?<integer>" + NumericToken + @")(?!\w))", RegexOptions.CultureInvariant);
+                        "|(?<integer>" + NumericToken + @")(?!\w))", RegexOptions.CultureInvariant, MatchTimeout);
                 }
                 return protectedTextAnchoredRegex;
             }
@@ -804,7 +808,7 @@ namespace Murmur.App.Core
                         @"|(?<=\A|[.!?][ \t]+|\n[ \t]*|\b(?i:to|email|mail|at)[ \t]+)" +
                         @"(?<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)[ \t]+(?i:at)[ \t]+(?<domain>(?i:(?:" + DomainLabel + @"\.)+(?:" + TechnicalTld + @")))" +
                         @"|(?<label>" + DomainLabel + @")[ \t]+(?i:dot)[ \t]+(?<tld>(?i:" + TechnicalTld + @")))" + TechnicalEnd,
-                        RegexOptions.CultureInvariant);
+                        RegexOptions.CultureInvariant, MatchTimeout);
                 }
                 return technicalTextAnchoredRegex;
             }
@@ -817,7 +821,7 @@ namespace Murmur.App.Core
             lock (RegexInitLock)
             {
                 if (spokenNumberRegex == null)
-                    spokenNumberRegex = new Regex(@"\A" + BuildNumberPhrasePattern() + @"\z", WordOptions);
+                    spokenNumberRegex = new Regex(@"\A" + BuildNumberPhrasePattern() + @"\z", WordOptions, MatchTimeout);
                 return spokenNumberRegex;
             }
         }
@@ -1269,9 +1273,25 @@ namespace Murmur.App.Core
             string snippet;
             if (snippets.Count != 0 && snippets.TryGetValue(TrimTrigger(transcript), out snippet)) return snippet;
 
-            string text = removeFillers && fixSelfCorrections ? FixCorrections(transcript) : transcript;
-            List<ProtectedMatch> protectedMatches = FindProtectedMatches(text);
+            string text = transcript;
+            List<ProtectedMatch> protectedMatches = null;
+            if (fixSelfCorrections)
+            {
+                try { text = FixCorrections(text, ref protectedMatches); }
+                catch (RegexMatchTimeoutException) { }
+            }
+            if (protectedMatches == null)
+            {
+                try { protectedMatches = FindProtectedMatches(text); }
+                catch (RegexMatchTimeoutException) { return text; }
+            }
+
+            if (snippets.Count != 0 && !object.ReferenceEquals(text, transcript) &&
+                snippets.TryGetValue(TrimTrigger(text), out snippet)) return snippet;
+
             StringBuilder result = new StringBuilder(text.Length);
+            bool checkCleanedSnippet = removeFillers && snippets.Count != 0;
+            StringBuilder snippetInput = checkCleanedSnippet && protectedMatches.Count != 0 ? new StringBuilder(text.Length) : null;
             List<Span> literalSpans = new List<Span>(protectedMatches.Count);
             int start = 0;
             int fuzzyRemaining = MaxFuzzyReplacements;
@@ -1280,7 +1300,9 @@ namespace Murmur.App.Core
             for (int m = 0; m < protectedMatches.Count; m++)
             {
                 ProtectedMatch match = protectedMatches[m];
-                AppendProcessed(text, start, match.Index, transcript, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
+                string part = PrepareSpeech(text, start, match.Index, transcript);
+                AppendProcessed(part, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
+                if (snippetInput != null) snippetInput.Append(part).Append(text, match.Index, match.Length);
                 string rewrite = null;
                 if (!match.IsQuoted && !HasWhiteSpace(text, match.Index, match.Length))
                 {
@@ -1303,9 +1325,17 @@ namespace Murmur.App.Core
                 }
                 start = match.Index + match.Length;
             }
-            AppendProcessed(text, start, text.Length, transcript, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
+            string tail = PrepareSpeech(text, start, text.Length, transcript);
+            if (checkCleanedSnippet)
+            {
+                string cleaned = snippetInput == null ? tail : snippetInput.Append(tail).ToString();
+                if (!object.ReferenceEquals(cleaned, text) && snippets.TryGetValue(TrimTrigger(cleaned), out snippet)) return snippet;
+            }
+            AppendProcessed(tail, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
             text = Tidy(result.ToString(), literalSpans);
-            return formatTechnicalText ? FormatTechnical(text, literalSpans) : text;
+            if (!formatTechnicalText) return text;
+            try { return FormatTechnical(text, literalSpans); }
+            catch (RegexMatchTimeoutException) { return text; }
         }
 
         private sealed class FuzzyWorkspace
@@ -1318,12 +1348,17 @@ namespace Murmur.App.Core
             public readonly List<Span> ExactTerms = new List<Span>(8);
         }
 
-        private void AppendProcessed(string text, int start, int end, string transcript, StringBuilder result,
+        private string PrepareSpeech(string text, int start, int end, string original)
+        {
+            if (start == end) return "";
+            string part = start == 0 && end == text.Length ? text : text.Substring(start, end - start);
+            return removeFillers ? CleanSpeech(text, start, end, part, start == 0 ? original : null) : part;
+        }
+
+        private void AppendProcessed(string part, StringBuilder result,
             List<Span> literalSpans, ref int fuzzyRemaining, ref FuzzyWorkspace fuzzyWork)
         {
-            if (start == end) return;
-            string part = (start == 0 && end == text.Length) ? text : text.Substring(start, end - start);
-            if (removeFillers) part = CleanSpeech(part, start == 0 ? transcript : null);
+            if (part.Length == 0) return;
             part = RewritePhrases(part, aliases, null);
             List<Span> exactTerms = null;
             if (maxFuzzyWords > 0 && fuzzyRemaining > 0)
@@ -1401,16 +1436,47 @@ namespace Murmur.App.Core
             return words;
         }
 
-        // Fast pre-filtered scanner using exact \G-anchored ProtectedText grammar.
+        // Pre-filter the anchored grammar and scan backtick runs separately.
         private static List<ProtectedMatch> FindProtectedMatches(string text)
         {
             List<ProtectedMatch> matches = new List<ProtectedMatch>();
             int len = text.Length;
             Regex anchored = null;
+            int[] nextBacktickRuns = null;
             int i = 0;
             while (i < len)
             {
                 char c = text[i];
+                if (c == '`')
+                {
+                    int runEnd = EndOfBacktickRun(text, i);
+                    int length = runEnd - i;
+                    if (length > MaxBacktickDelimiter)
+                    {
+                        i = runEnd;
+                        continue;
+                    }
+                    if (nextBacktickRuns == null) nextBacktickRuns = new int[MaxBacktickDelimiter + 1];
+                    int close = nextBacktickRuns[length];
+                    if (close < runEnd)
+                        nextBacktickRuns[length] = close = FindBacktickRun(text, runEnd, length);
+                    if (close < len)
+                    {
+                        matches.Add(new ProtectedMatch { Index = i, Length = close + length - i, IsQuoted = true });
+                        i = close + length;
+                        continue;
+                    }
+                    // An unmatched run can still start the local part of an email address.
+                    if (anchored == null) anchored = GetProtectedTextAnchoredRegex();
+                    Match email = anchored.Match(text, i);
+                    if (email.Success)
+                    {
+                        matches.Add(new ProtectedMatch { Index = i, Length = email.Length });
+                        runEnd = i + email.Length;
+                    }
+                    i = runEnd;
+                    continue;
+                }
                 // Characters that can never start any ProtectedText branch.
                 if (c <= ' ' || c == ',' || c == ';' || c == ':' || c == '(' || c == ')' ||
                     c == '[' || c == ']' || c == '<' || c == '>' || c == '”' || c == '’')
@@ -1419,7 +1485,7 @@ namespace Murmur.App.Core
                     continue;
                 }
 
-                bool isQuoteOpener = c == '`' || c == '"' || c == '“' || c == '‘' ||
+                bool isQuoteOpener = c == '"' || c == '“' || c == '‘' ||
                     (c == '\'' && (i == 0 || !IsRegexWordChar(text[i - 1])));
 
                 if (!isQuoteOpener)
@@ -1468,6 +1534,26 @@ namespace Murmur.App.Core
                 }
             }
             return matches;
+        }
+
+        private static int EndOfBacktickRun(string text, int start)
+        {
+            int end = start + 1;
+            while (end < text.Length && text[end] == '`') end++;
+            return end;
+        }
+
+        private static int FindBacktickRun(string text, int start, int length)
+        {
+            // Each delimiter length advances its own cursor through the transcript.
+            int i = text.IndexOf('`', start);
+            while (i >= 0)
+            {
+                int end = EndOfBacktickRun(text, i);
+                if (end - i == length) return i;
+                i = text.IndexOf('`', end);
+            }
+            return text.Length;
         }
 
         private static bool IsSafePlainWordTerminator(string text, int j)
@@ -1551,13 +1637,26 @@ namespace Murmur.App.Core
 
         private static void AppendTidyPart(StringBuilder result, string text, int start, int end, bool nextIsProtected)
         {
+            bool isLast = end == text.Length;
             if (start == 0) while (start < end && char.IsWhiteSpace(text[start])) start++;
-            if (end == text.Length) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
+            if (isLast) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
             int copied = start;
             int i = start;
             while (i < end)
             {
                 char c = text[i];
+                if (c == ',')
+                {
+                    int next = i + 1;
+                    while (next < end && IsHorizontalSpace(text[next])) next++;
+                    if ((next == end && isLast) ||
+                        (next < end && (text[next] == ',' || IsSentencePunctuation(text[next]))))
+                    {
+                        if (i > copied) result.Append(text, copied, i - copied);
+                        copied = i = next;
+                        continue;
+                    }
+                }
                 if (c != ' ' && c != '\t')
                 {
                     i++;
@@ -1707,12 +1806,20 @@ namespace Murmur.App.Core
 
         private enum CorrectionKind { None, Number, Weekday, Month, Name }
 
-        private static string FixCorrections(string text)
+        private static readonly HashSet<string> SorryOpeners = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "well", "thanks", "thank you", "hi", "hey", "right", "okay", "ok", "no", "yes", "yeah", "sure", "so", "oh", "sorry", "please"
+        };
+
+        private static readonly HashSet<string> CorrectionLeadWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "call", "choose", "email", "meet", "open", "pick", "send", "set", "ship", "tell", "use"
+        };
+
+        private static string FixCorrections(string text, ref List<ProtectedMatch> protectedMatches)
         {
             int len = text.Length;
             Regex anchored = null;
-            List<ProtectedMatch> protectedMatches = null;
             int protectedIdx = 0;
+            int[] starts = null;
             StringBuilder result = null;
             int copied = 0;
             int i = 0;
@@ -1735,7 +1842,8 @@ namespace Murmur.App.Core
                 while (beforeEnd > copied && (text[beforeEnd - 1] == ' ' || text[beforeEnd - 1] == '\t')) beforeEnd--;
                 if (beforeEnd <= copied) { i++; continue; }
 
-                Match match = TryMatchCorrectionBefore(text, copied, beforeEnd, i, ref anchored);
+                if (starts == null) starts = new int[12];
+                Match match = TryMatchCorrectionBefore(text, copied, beforeEnd, i, starts, ref anchored);
                 if (match == null)
                 {
                     i++;
@@ -1744,14 +1852,23 @@ namespace Murmur.App.Core
 
                 Group before = match.Groups["before"];
                 Group after = match.Groups["after"];
-                CorrectionKind kind = KindOf(before.Value);
-                if (kind == CorrectionKind.None || kind != KindOf(after.Value))
+                string beforeItem = before.Value;
+                string afterItem = after.Value;
+                CorrectionKind kind = KindOf(beforeItem);
+                if (kind == CorrectionKind.None || kind != KindOf(afterItem))
                 {
                     i = match.Index + match.Length;
                     continue;
                 }
-                if (match.Groups["shortReply"].Success &&
-                    (after.Value == "I" || CountHorizontalWords(text, after.Index, after.Length) > 3))
+                bool shortReply = match.Groups["shortReply"].Success;
+                if (shortReply && (afterItem == "I" || CountHorizontalWords(text, after.Index, after.Length) > 3))
+                {
+                    i = match.Index + match.Length;
+                    continue;
+                }
+
+                if (match.Groups["sorry"].Success && (IsSorryOpener(beforeItem) ||
+                    (IsSentenceStart(text, before.Index) && (!shortReply || kind == CorrectionKind.Name))))
                 {
                     i = match.Index + match.Length;
                     continue;
@@ -1773,7 +1890,18 @@ namespace Murmur.App.Core
                 copied = after.Index;
                 i = match.Index + match.Length;
             }
-            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+            if (result == null) return text;
+            protectedMatches = null;
+            return result.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        private static bool IsSorryOpener(string item)
+        {
+            if (SorryOpeners.Contains(item)) return true;
+            if (item.Length <= 9 || !EqualsAsciiIgnoreCase(item, 0, "thank")) return false;
+            int i = 5;
+            while (i < item.Length && IsHorizontalSpace(item[i])) i++;
+            return i > 5 && i + 3 == item.Length && EqualsAsciiIgnoreCase(item, i, "you");
         }
 
         private static bool StartsCorrectionCue(string text, int pos, bool isComma)
@@ -1788,11 +1916,10 @@ namespace Murmur.App.Core
             return false;
         }
 
-        private static Match TryMatchCorrectionBefore(string text, int minStart, int beforeEnd, int punctPos, ref Regex anchored)
+        private static Match TryMatchCorrectionBefore(string text, int minStart, int beforeEnd, int punctPos, int[] starts, ref Regex anchored)
         {
             // Collect up to 11 candidate token starts walking backward from beforeEnd.
             // (Longest NumberPhrase is 6 number words + up to 5 "and"s = 11 tokens.)
-            int[] starts = new int[12];
             int count = 0;
             int p = beforeEnd;
             while (p > minStart && count < 12)
@@ -1828,10 +1955,43 @@ namespace Murmur.App.Core
             for (int k = count - 1; k >= 0; k--)
             {
                 Match m = anchored.Match(text, starts[k]);
-                if (m.Success && m.Index + m.Length > punctPos) return m;
+                if (!m.Success || m.Index + m.Length <= punctPos) continue;
+                // In "Call Alice. No, Bob.", the initial verb belongs to the sentence.
+                Group before = m.Groups["before"];
+                int wordEnd = before.Index;
+                while (wordEnd < before.Index + before.Length && !IsHorizontalSpace(text[wordEnd])) wordEnd++;
+                if (wordEnd < before.Index + before.Length && IsSentenceStart(text, before.Index) &&
+                    IsCorrectionLead(text, before.Index, wordEnd)) continue;
+
+                if (k + 1 < count && char.IsUpper(text[before.Index]) && char.IsUpper(text[starts[k + 1]]) &&
+                    CountHorizontalWords(text, before.Index, before.Length) == 3)
+                {
+                    // Avoid treating the last three words of a longer name as the full item.
+                    int previous = starts[k + 1];
+                    int previousEnd = before.Index;
+                    while (previousEnd > previous && IsHorizontalSpace(text[previousEnd - 1])) previousEnd--;
+                    if (previousEnd < before.Index && !(IsSentenceStart(text, previous) && IsCorrectionLead(text, previous, previousEnd)))
+                        return null;
+                }
+                return m;
             }
             return null;
         }
+
+        private static bool IsCorrectionLead(string text, int start, int end)
+        {
+            return (end - start == 1 && text[start] == 'I') || CorrectionLeadWords.Contains(text.Substring(start, end - start));
+        }
+
+        private static bool IsSentenceStart(string text, int index)
+        {
+            while (index > 0 && IsHorizontalSpace(text[index - 1])) index--;
+            return index == 0 || IsSentencePunctuation(text[index - 1]) || text[index - 1] == '\r' || text[index - 1] == '\n';
+        }
+
+        private static bool IsHorizontalSpace(char c) { return c == ' ' || c == '\t'; }
+
+        private static bool IsSentencePunctuation(char c) { return c == '.' || c == '!' || c == '?'; }
 
         private static int CountHorizontalWords(string text, int start, int length)
         {
@@ -1896,11 +2056,15 @@ namespace Murmur.App.Core
             }
         }
 
-        private static string CleanSpeech(string text, string originalStart)
+        private static string CleanSpeech(string text, int start, int end, string part, string originalStart)
         {
-            string clean = RemoveFillersFast(text);
-            if (clean.Length != text.Length && IsOnlyWhitespaceOrPunctuation(clean)) return "";
-            if (HasHyphenSpace(clean)) clean = GetHyphenStuttersRegex().Replace(clean, "");
+            string clean = RemoveFillersFast(text, start, end, part);
+            if (clean.Length != part.Length && start == 0 && end == text.Length && IsOnlyWhitespaceOrPunctuation(clean)) return "";
+            if (HasHyphenSpace(clean))
+            {
+                try { clean = GetHyphenStuttersRegex().Replace(clean, ""); }
+                catch (RegexMatchTimeoutException) { }
+            }
             clean = CollapseRepeatsFast(clean);
             if (originalStart == null) return clean;
             int originalLetter = FirstLetter(originalStart);
@@ -1931,51 +2095,105 @@ namespace Murmur.App.Core
             return false;
         }
 
-        // Exact equivalent of Fillers.Replace(text, "") for (?<![\w'’-])(?:um|uh|erm|er|ah|uhm|hmm|mm)(?![\w'’-]),?[ \t]*
-        private static string RemoveFillersFast(string text)
+        private static readonly HashSet<string> QuantityWords = new HashSet<string>((NumberWords +
+            " mm cm m km ft yd mi mg g kg lb lbs oz ml l ms s min hr hz khz mhz ghz kb mb gb tb mah v mv w kw wh kwh" +
+            " amps amperes volts watts meters metres centimeters millimeters kilograms grams liters litres milliseconds").Split(' '),
+            StringComparer.OrdinalIgnoreCase);
+
+        private static string RemoveFillersFast(string text, int start, int end, string part)
         {
-            int len = text.Length;
-            StringBuilder sb = null;
-            int copied = 0;
-            int i = 0;
-            while (i < len)
+            StringBuilder result = null;
+            int copied = start;
+            int capitalizeAt = -1;
+            bool startedSentence = false;
+            int i = start;
+            while (i < end)
             {
                 char c = AsciiLower(text[i]);
-                if (c != 'u' && c != 'e' && c != 'a' && c != 'h' && c != 'm')
+                if ((c != 'u' && c != 'e' && c != 'a' && c != 'h') ||
+                    (i > start && IsSpeechBoundaryChar(text[i - 1])))
                 {
                     i++;
                     continue;
                 }
-                if (i > 0 && IsSpeechBoundaryChar(text[i - 1]))
-                {
-                    i++;
-                    continue;
-                }
-                int matchLen = MatchFillerWord(text, i, c);
+                int matchLen = MatchFillerWord(text, i, c, end - i);
                 if (matchLen == 0)
                 {
                     i++;
                     continue;
                 }
-                int end = i + matchLen;
-                if (end < len && IsSpeechBoundaryChar(text[end]))
+                int next = i + matchLen;
+                if (next < end && IsSpeechBoundaryChar(text[next]))
                 {
-                    i = end;
+                    i = next;
                     continue;
                 }
-                if (end < len && text[end] == ',') end++;
-                while (end < len && (text[end] == ' ' || text[end] == '\t')) end++;
-                if (sb == null) sb = new StringBuilder(len);
-                if (i > copied) sb.Append(text, copied, i - copied);
-                copied = end;
-                i = end;
+                bool ambiguous = c == 'a' || c == 'h' || (c == 'e' && matchLen == 2);
+                if (ambiguous && (!IsLowercaseAscii(text, i, next) ||
+                    HasQuantityNeighbor(text, i - 1, -1) || HasQuantityNeighbor(text, next, 1)))
+                {
+                    i = next;
+                    continue;
+                }
+
+                bool consecutive = i == copied && result != null;
+                startedSentence = consecutive ? startedSentence : IsSentenceStart(text, i);
+                bool capitalize = startedSentence && (consecutive ? capitalizeAt == i : i != 0 || char.IsUpper(text[i]));
+                while (next < end && IsHorizontalSpace(text[next])) next++;
+                if (next < end && (text[next] == ',' || (startedSentence && IsSentencePunctuation(text[next])))) next++;
+                while (next < end && IsHorizontalSpace(text[next])) next++;
+
+                if (result == null) result = new StringBuilder(end - start);
+                AppendWithCapital(result, text, copied, i, capitalizeAt);
+                capitalizeAt = capitalize ? next : -1;
+                copied = i = next;
             }
-            return sb == null ? text : sb.Append(text, copied, len - copied).ToString();
+            if (result == null) return part;
+            AppendWithCapital(result, text, copied, end, capitalizeAt);
+            return result.ToString();
         }
 
-        private static int MatchFillerWord(string text, int i, char c0)
+        private static void AppendWithCapital(StringBuilder result, string text, int start, int end, int capitalizeAt)
         {
-            int rem = text.Length - i;
+            if (capitalizeAt >= start && capitalizeAt < end && char.IsLower(text[capitalizeAt]))
+            {
+                result.Append(text, start, capitalizeAt - start).Append(char.ToUpperInvariant(text[capitalizeAt]));
+                start = capitalizeAt + 1;
+            }
+            result.Append(text, start, end - start);
+        }
+
+        private static bool IsLowercaseAscii(string text, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+                if (!IsAsciiLower(text[i])) return false;
+            return true;
+        }
+
+        private static bool HasQuantityNeighbor(string text, int index, int direction)
+        {
+            while (index >= 0 && index < text.Length && IsHorizontalSpace(text[index])) index += direction;
+            if (index < 0 || index >= text.Length) return false;
+            if (text[index] == ',')
+            {
+                index += direction;
+                while (index >= 0 && index < text.Length && IsHorizontalSpace(text[index])) index += direction;
+            }
+            if (direction > 0 && index < text.Length && (text[index] == '+' || text[index] == '-')) index++;
+            if (index >= 0 && index < text.Length && (text[index] == '%' || char.GetUnicodeCategory(text[index]) == UnicodeCategory.CurrencySymbol))
+                index += direction;
+            int edge = index;
+            while (index >= 0 && index < text.Length && IsRegexWordChar(text[index]))
+            {
+                if (char.IsDigit(text[index])) return true;
+                index += direction;
+            }
+            int length = Math.Abs(index - edge);
+            return length > 0 && length <= 12 && QuantityWords.Contains(text.Substring(direction > 0 ? edge : index + 1, length));
+        }
+
+        private static int MatchFillerWord(string text, int i, char c0, int rem)
+        {
             if (rem < 2) return 0;
             char c1 = AsciiLower(text[i + 1]);
             switch (c0)
@@ -1991,8 +2209,6 @@ namespace Murmur.App.Core
                     return c1 == 'h' ? 2 : 0;
                 case 'h':
                     return (rem >= 3 && c1 == 'm' && AsciiLower(text[i + 2]) == 'm') ? 3 : 0;
-                case 'm':
-                    return c1 == 'm' ? 2 : 0;
                 default:
                     return 0;
             }

@@ -39,6 +39,10 @@ namespace Murmur.Tests.App
                 TestSettings(baseDir);
                 TestInspectionIsSafe();
                 Console.WriteLine("PASS: private clipboard formats, delivery settings, safe inspection.");
+                TestEnterAllowed();
+                TestStalledDelivery();
+                TestRulesReader(baseDir);
+                Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload keeps last good rules.");
                 return 0;
             }
             catch (Exception error)
@@ -82,6 +86,10 @@ namespace Murmur.Tests.App
             Check(AutoPaste.FlattenForTerminal("") == "", "empty stays empty");
             Check(AutoPaste.FlattenForTerminal(null) == null, "null stays null");
             Check(AutoPaste.FlattenForTerminal("tab\there") == "tab\there", "tabs untouched");
+            Check(AutoPaste.FlattenForTerminal("a  \r\n   b") == "a b", "spaces around a break collapse to one");
+            Check(AutoPaste.FlattenForTerminal("a\t\n\tb") == "a b", "tabs around a break collapse too");
+            Check(AutoPaste.FlattenForTerminal("x  y\nz") == "x  y z", "spaces away from breaks untouched");
+            Check(AutoPaste.FlattenForTerminal("end  \r\n") == "end", "trailing spaces before an edge break dropped");
         }
 
         private static void TestIntegrityAndDecision()
@@ -92,13 +100,28 @@ namespace Murmur.Tests.App
             Check(AutoPaste.TargetIsMoreTrusted(high, medium), "elevated target is clipboard only");
             Check(AutoPaste.TargetIsMoreTrusted(system, high), "system target above high");
             Check(AutoPaste.TargetIsMoreTrusted(medium, low), "low murmur cannot reach medium target");
-            Check(!AutoPaste.TargetIsMoreTrusted(-1, medium), "unknown target proceeds");
-            Check(!AutoPaste.TargetIsMoreTrusted(high, -1), "unknown own level proceeds");
+            Check(!AutoPaste.TargetIsMoreTrusted(-1, medium), "unknown target is not 'more trusted'");
+            Check(!AutoPaste.TargetIsMoreTrusted(high, -1), "unknown own level is not 'more trusted'");
 
             PasteTargetInfo info = new PasteTargetInfo();
-            Check(info.TargetIntegrity == -1 && info.OwnIntegrity == -1 && !info.PasswordField, "inspection defaults are unknown");
+            Check(info.TargetIntegrity == -1 && info.OwnIntegrity == -1 && !info.PasswordField && !info.HasWindow, "inspection defaults are unknown");
             PasteDecision decision = AutoPaste.Decide(info);
-            Check(decision.Route == PasteRoute.Inject && decision.Chord == PasteChord.CtrlV && !decision.IsTerminal, "unknown target injects ctrl+v");
+            Check(decision.Route == PasteRoute.Inject && decision.Chord == PasteChord.CtrlV && !decision.IsTerminal, "no window leaves the paste guard to decide");
+
+            // A known window whose integrity cannot be read is clipboard-only, never "Pasted".
+            info.HasWindow = true;
+            info.OwnIntegrity = medium;
+            Check(AutoPaste.Decide(info).Route == PasteRoute.ClipboardOnlyUnknown, "unknown target integrity is clipboard only");
+            info.TargetIntegrity = medium;
+            info.OwnIntegrity = -1;
+            Check(AutoPaste.Decide(info).Route == PasteRoute.ClipboardOnlyUnknown, "unknown own integrity is clipboard only");
+            info.OwnIntegrity = medium;
+            Check(AutoPaste.Decide(info).Route == PasteRoute.Inject, "known same level injects");
+            info.TargetIntegrity = -1;
+            info.PasswordField = true;
+            Check(AutoPaste.Decide(info).Route == PasteRoute.RefusePassword, "password refusal wins over unknown integrity");
+            info = new PasteTargetInfo();
+            info.HasWindow = true;
 
             info.ProcessName = "WindowsTerminal.exe";
             info.TargetIntegrity = high;
@@ -190,7 +213,12 @@ namespace Murmur.Tests.App
 
             AutoPasteDelivery delivery = new AutoPasteDelivery();
             Check(delivery.Attempt(0, send, release, out error) == PasteProgress.WaitingForKeys, "held keys wait first");
-            Check(delivery.Attempt(AutoPasteDelivery.ReleaseAfterMilliseconds - 1, send, release, out error) == PasteProgress.WaitingForKeys, "still waits before release point");
+            long t = 0;
+            while (t + 25 < AutoPasteDelivery.ReleaseAfterMilliseconds)
+            {
+                t += 25;
+                Check(delivery.Attempt(t, send, release, out error) == PasteProgress.WaitingForKeys, "still waits before release point at " + t);
+            }
             Check(releasing == 0, "no synthetic release during the wait");
             Check(delivery.Attempt(AutoPasteDelivery.ReleaseAfterMilliseconds, send, release, out error) == PasteProgress.Sent, "keys still held are released and paste sent");
             Check(releasing == 1, "release injector used once");
@@ -205,6 +233,7 @@ namespace Murmur.Tests.App
             Check(delivery.Attempt(1000, send, release, out error) == PasteProgress.Skipped && releasing == 1, "late timer after deadline never pastes");
 
             delivery = new AutoPasteDelivery();
+            held = true;
             AutoPaste.Injector failing = delegate(out string message) { releasing++; message = "Auto-paste skipped: foreground window changed."; return false; };
             Check(delivery.Attempt(650, send, failing, out error) == PasteProgress.Skipped, "release attempt keeps target guards");
             Check(error == "Auto-paste skipped: foreground window changed.", "release attempt reports guard error");
@@ -260,14 +289,15 @@ namespace Murmur.Tests.App
 
         private static void TestClipboardFormats()
         {
-            Check(ClipboardWriter.PrivacyFormats.Length == 3, "three privacy formats");
-            Check(Array.IndexOf(ClipboardWriter.PrivacyFormats, "ExcludeClipboardContentFromMonitorProcessing") >= 0, "monitor exclusion format");
-            Check(Array.IndexOf(ClipboardWriter.PrivacyFormats, "CanIncludeInClipboardHistory") >= 0, "history exclusion format");
-            Check(Array.IndexOf(ClipboardWriter.PrivacyFormats, "CanUploadToCloudClipboard") >= 0, "cloud exclusion format");
+            Check(ClipboardWriter.PrivacyFormats.Count == 3, "three privacy formats");
+            Check(ClipboardWriter.PrivacyFormats.Contains("ExcludeClipboardContentFromMonitorProcessing"), "monitor exclusion format");
+            Check(ClipboardWriter.PrivacyFormats.Contains("CanIncludeInClipboardHistory"), "history exclusion format");
+            Check(ClipboardWriter.PrivacyFormats.Contains("CanUploadToCloudClipboard"), "cloud exclusion format");
+            Check(((ICollection<string>)ClipboardWriter.PrivacyFormats).IsReadOnly, "privacy formats are read-only");
 
             DataObject privateData = ClipboardWriter.BuildDataObject("hello transcript", true);
             Check((string)privateData.GetData(DataFormats.UnicodeText) == "hello transcript", "private copy keeps unicode text");
-            for (int i = 0; i < ClipboardWriter.PrivacyFormats.Length; i++)
+            for (int i = 0; i < ClipboardWriter.PrivacyFormats.Count; i++)
             {
                 string format = ClipboardWriter.PrivacyFormats[i];
                 byte[] bytes = Render(privateData, format);
@@ -277,11 +307,23 @@ namespace Murmur.Tests.App
 
             DataObject plainData = ClipboardWriter.BuildDataObject("hello transcript", false);
             Check((string)plainData.GetData(DataFormats.UnicodeText) == "hello transcript", "plain copy keeps unicode text");
-            for (int i = 0; i < ClipboardWriter.PrivacyFormats.Length; i++)
+            for (int i = 0; i < ClipboardWriter.PrivacyFormats.Count; i++)
                 Check(Render(plainData, ClipboardWriter.PrivacyFormats[i]) == null, ClipboardWriter.PrivacyFormats[i] + " absent when setting is off");
+
+            Check(Render(privateData, ClipboardWriter.MarkerFormat) == null, "no marker without an id");
+            Guid id = Guid.NewGuid();
+            DataObject marked = ClipboardWriter.BuildDataObject("hello transcript", false, id);
+            byte[] markerBytes = Render(marked, ClipboardWriter.MarkerFormat);
+            Check(markerBytes != null && markerBytes.Length >= 16, "marker format offered");
+            byte[] first16 = new byte[16];
+            Array.Copy(markerBytes, first16, 16);
+            Check(new Guid(first16) == id, "marker carries this write's id");
+            Check(!ClipboardWriter.HasMarker(Guid.Empty), "empty marker never matches");
 
             string error;
             Check(!ClipboardWriter.TrySetText("", true, out error) && error != null, "empty text never touches the clipboard");
+            Guid none;
+            Check(!ClipboardWriter.TrySetText("", true, out none, out error) && none == Guid.Empty, "failed write has no marker");
         }
 
         private static void TestSettings(string baseDir)
@@ -314,10 +356,95 @@ namespace Murmur.Tests.App
         {
             PasteTargetInfo none = AutoPaste.Inspect(IntPtr.Zero);
             Check(none.ProcessName == null && none.ClassName == null && !none.PasswordField, "no window gives unknown target");
-            Check(AutoPaste.Decide(none).Route == PasteRoute.Inject, "no window leaves the paste guard to decide");
+            Check(!none.HasWindow && AutoPaste.Decide(none).Route == PasteRoute.Inject, "no window leaves the paste guard to decide");
+            Check(AutoPaste.FocusOf(IntPtr.Zero) == IntPtr.Zero, "no window has no focus");
             Check(!AutoPaste.FocusIsPassword(IntPtr.Zero), "no window is not a password field");
             int own = AutoPaste.CurrentIntegrity();
             Check(own >= 0x1000 && own <= 0x4000, "own integrity level is readable (" + own.ToString("X") + ")");
+        }
+
+        private static void TestEnterAllowed()
+        {
+            IntPtr edit = new IntPtr(101), other = new IntPtr(102);
+            string error;
+            Check(AutoPaste.EnterAllowed(edit, edit, false, out error) && error == null, "same focused control gets enter");
+            Check(!AutoPaste.EnterAllowed(edit, other, false, out error) && error != null, "moved focus gets no enter");
+            Check(!AutoPaste.EnterAllowed(IntPtr.Zero, IntPtr.Zero, false, out error), "unknown focus gets no enter");
+            Check(!AutoPaste.EnterAllowed(edit, edit, true, out error) && error != null, "password field gets no enter");
+        }
+
+        // UI-thread work after BeginAutoPaste delays the timer; the stall must not
+        // use up the wait so the next tick still tries.
+        private static void TestStalledDelivery()
+        {
+            bool held = true;
+            int sends = 0;
+            AutoPaste.Injector send = delegate(out string message) {
+                message = held ? AutoPaste.KeysHeldError : null;
+                if (!held) sends++;
+                return !held;
+            };
+            string error;
+            AutoPasteDelivery delivery = new AutoPasteDelivery();
+            Check(delivery.Attempt(0, send, out error) == PasteProgress.WaitingForKeys, "first attempt waits for held keys");
+            held = false;
+            Check(delivery.Attempt(1500, send, out error) == PasteProgress.Sent && sends == 1, "first tick after a 1.5 s stall still pastes");
+
+            delivery = new AutoPasteDelivery();
+            held = true;
+            int releases = 0;
+            AutoPaste.Injector release = delegate(out string message) { releases++; message = null; return true; };
+            Check(delivery.Attempt(0, send, release, out error) == PasteProgress.WaitingForKeys, "held keys wait");
+            Check(delivery.Attempt(2000, send, release, out error) == PasteProgress.WaitingForKeys && releases == 0, "a stall counts as one capped step, not the release point");
+
+            // Steady 25 ms ticks still reach the bound.
+            delivery = new AutoPasteDelivery();
+            PasteProgress last = PasteProgress.WaitingForKeys;
+            long t = 0;
+            for (; t <= 2000 && last == PasteProgress.WaitingForKeys; t += 25) last = delivery.Attempt(t, send, out error);
+            Check(last == PasteProgress.Skipped && t <= AutoPasteDelivery.DeadlineMilliseconds + 50, "held keys still time out after about one second");
+
+            delivery = new AutoPasteDelivery();
+            held = false;
+            Check(delivery.Attempt(AutoPasteDelivery.DeadlineMilliseconds, send, out error) == PasteProgress.Skipped, "a delivery whose first attempt is already late never pastes");
+        }
+
+        private static void TestRulesReader(string baseDir)
+        {
+            TextRules rules;
+            string missing = Path.Combine(baseDir, "no-such-rules.json");
+            Check(TextRulesReader.Read(missing, null, out rules) == TextRulesReadStatus.Missing && rules != null, "missing file gives defaults");
+            Check(TextRulesReader.Read(Path.Combine(baseDir, "no-dir", "r.json"), null, out rules) == TextRulesReadStatus.Missing, "missing folder gives defaults");
+
+            string path = Path.Combine(baseDir, "text-rules.json");
+            TextRules saved = new TextRules();
+            saved.Verbatim = true;
+            saved.Save(path);
+            Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Loaded && rules.Verbatim, "valid file loads");
+
+            File.WriteAllText(path, "{ not json", new UTF8Encoding(false));
+            Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Invalid && rules != null && !rules.Verbatim, "invalid JSON gives defaults");
+
+            // Busy writer (e.g. an editor mid-save) holding the file with FileShare.Read.
+            saved.Save(path);
+            using (FileStream writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
+            {
+                byte[] partial = Encoding.UTF8.GetBytes("{ \"Verbatim\": fal");
+                writer.Write(partial, 0, partial.Length);
+                writer.Flush();
+                Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Busy && rules == null, "half-written file while held is busy (keep previous rules)");
+                byte[] rest = Encoding.UTF8.GetBytes("se }");
+                writer.Write(rest, 0, rest.Length);
+                writer.Flush();
+                // Complete JSON while still held: a writer that just keeps its handle open does not block.
+                Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Loaded && !rules.Verbatim, "complete file loads even while a writer holds it");
+            }
+            Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Loaded && !rules.Verbatim, "released file loads the new rules");
+
+            // An exclusive lock (no sharing) is busy too.
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Busy, "exclusive lock is busy");
+            Check(Directory.GetFiles(baseDir, "*.tmp").Length == 0, "no snapshot files left behind");
         }
     }
 }

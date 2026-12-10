@@ -23,6 +23,7 @@ namespace Murmur.App.Local
         Cancelled = 12,
         MemoryLimit = 13,
         BadAudio = 14,
+        RuntimeVerificationFailed = 15,
         Timeout = 16,
         WorkerCrashed = 17,
         WorkerStartFailed = 18,

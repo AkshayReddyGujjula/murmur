@@ -371,8 +371,6 @@ namespace Murmur.App.Local
 
         // ---- Safe loading -------------------------------------------------------------------
 
-        private const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
-        private const uint LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
         private const uint LOAD_LIBRARY_SEARCH_USER_DIRS = 0x00000400;
         private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
 
@@ -391,6 +389,8 @@ namespace Murmur.App.Local
 
         private static TranscribeLogCallback logPin;
         private static IntPtr module;
+        private static string loadedDirectory;
+        private static VerifiedRuntimeLock backendLock;
 
         // Reads contract.json next to the DLL; returns null when it matches the pinned build.
         internal static string CheckContract(string contractJson)
@@ -404,62 +404,133 @@ namespace Murmur.App.Local
             return null;
         }
 
-        // Loads transcribe.dll from an explicit absolute directory only (never PATH or the current
-        // directory), then checks version and every bound struct size. Call once per process.
+        // Verifies every pinned native file (SHA-256 while held open with FileShare.Read only to
+        // mitigate TOCTOU), restricts the worker's DLL search path to System32 + the verified dir,
+        // loads core DLLs by absolute path, then checks version and every bound struct size.
+        // Call once per worker process.
         internal static string Load(string runtimeDirectory, TranscribeLogCallback log, out AsrError error)
         {
             error = AsrError.Ok;
             if (module != IntPtr.Zero) return null;
-            if (String.IsNullOrEmpty(runtimeDirectory) || !Path.IsPathRooted(runtimeDirectory) || runtimeDirectory.StartsWith(@"\\", StringComparison.Ordinal))
-            {
-                error = AsrError.RuntimeMissing;
-                return "The runtime directory must be an absolute local path.";
-            }
-            string directory = Path.GetFullPath(runtimeDirectory);
-            string dll = Path.Combine(directory, DllName);
-            string contract = Path.Combine(directory, "contract.json");
-            if (!File.Exists(dll) || !File.Exists(contract))
-            {
-                error = AsrError.RuntimeMissing;
-                return "transcribe.dll or contract.json is missing from the runtime directory.";
-            }
-            string problem = CheckContract(File.ReadAllText(contract));
-            if (problem != null) { error = AsrError.VersionMismatch; return problem; }
 
-            if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) || AddDllDirectory(directory) == IntPtr.Zero)
-            {
-                error = AsrError.RuntimeMissing;
-                return "Could not restrict the DLL search path (" + Marshal.GetLastWin32Error() + ").";
-            }
-            IntPtr handle = LoadLibraryExW(dll, IntPtr.Zero, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
-            if (handle == IntPtr.Zero)
-            {
-                error = AsrError.RuntimeMissing;
-                return "transcribe.dll failed to load (" + Marshal.GetLastWin32Error() + ").";
-            }
-            StringBuilder loaded = new StringBuilder(1024);
-            GetModuleFileNameW(handle, loaded, 1024);
-            if (!String.Equals(Path.GetFullPath(loaded.ToString()), dll, StringComparison.OrdinalIgnoreCase))
-            {
-                error = AsrError.RuntimeMissing;
-                return "A different transcribe.dll is already loaded.";
-            }
-            module = handle;
+            // Prevent ggml from loading an out-of-tree backend DLL via environment override.
+            try { Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", null); }
+            catch (System.Security.SecurityException) { }
 
-            string runtimeVersion = PtrToUtf8String(transcribe_version());
-            if (runtimeVersion != PinnedVersion)
+            VerifiedRuntimeLock verified;
+            string problem = RuntimeSecurity.VerifyAndLock(runtimeDirectory, out verified);
+            if (problem != null)
             {
-                error = AsrError.VersionMismatch;
-                return "transcribe.dll reports version " + runtimeVersion + "; Murmur needs " + PinnedVersion + ".";
+                error = AsrError.RuntimeVerificationFailed;
+                return problem;
             }
-            problem = VerifyAbiSizes();
-            if (problem != null) { error = AsrError.AbiMismatch; return problem; }
-            if (log != null)
+
+            try
             {
-                logPin = log;   // pinned for the process lifetime: native threads may log at any time
-                transcribe_log_set(logPin, IntPtr.Zero);
+                string contractProblem = CheckContract(verified.ContractJson);
+                if (contractProblem != null)
+                {
+                    error = AsrError.RuntimeVerificationFailed;
+                    return RuntimeSecurity.VerificationFailedMessage + ": " + contractProblem;
+                }
+
+                // Defence in depth: warn when ACLs are permissive, but allow loading because all
+                // pinned SHA-256 hashes matched.
+                string aclWarning = RuntimeSecurity.CheckDirectoryAcl(verified.Directory);
+                if (aclWarning != null)
+                {
+                    try { Console.Error.WriteLine("WARN: " + aclWarning); }
+                    catch (IOException) { }
+                }
+
+                uint searchFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS;
+                if (!SetDefaultDllDirectories(searchFlags) || AddDllDirectory(verified.Directory) == IntPtr.Zero)
+                {
+                    error = AsrError.RuntimeMissing;
+                    return "Could not restrict the DLL search path (" + Marshal.GetLastWin32Error() + ").";
+                }
+
+                // Load core DLLs in dependency order (ggml-base -> ggml -> transcribe) by absolute path
+                // while their FileShare.Read handles remain held open.
+                IntPtr transcribeHandle = IntPtr.Zero;
+                for (int i = 0; i < RuntimeSecurity.PinnedFiles.Length; i++)
+                {
+                    PinnedRuntimeFile pin = RuntimeSecurity.PinnedFiles[i];
+                    if (!pin.IsCoreDll) continue;
+                    string dllPath = Path.Combine(verified.Directory, pin.Name);
+                    IntPtr handle = LoadLibraryExW(dllPath, IntPtr.Zero, searchFlags);
+                    if (handle == IntPtr.Zero)
+                    {
+                        error = AsrError.RuntimeMissing;
+                        return pin.Name + " failed to load (" + Marshal.GetLastWin32Error() + ").";
+                    }
+                    StringBuilder loaded = new StringBuilder(1024);
+                    uint length = GetModuleFileNameW(handle, loaded, (uint)loaded.Capacity);
+                    if (length == 0 || length >= (uint)loaded.Capacity
+                        || !String.Equals(Path.GetFullPath(loaded.ToString()), dllPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = AsrError.RuntimeVerificationFailed;
+                        return RuntimeSecurity.VerificationFailedMessage + ": a different " + pin.Name + " is already loaded.";
+                    }
+                    if (String.Equals(pin.Name, DllName, StringComparison.OrdinalIgnoreCase))
+                        transcribeHandle = handle;
+                }
+
+                // Core DLLs are now mapped by the OS loader; release their FileShare.Read handles while
+                // keeping the backend DLL handles open until transcribe_init_backends_ex completes.
+                verified.ReleaseCoreHandles();
+                if (transcribeHandle == IntPtr.Zero)
+                {
+                    error = AsrError.RuntimeVerificationFailed;
+                    return RuntimeSecurity.VerificationFailedMessage + ": transcribe.dll was not loaded.";
+                }
+
+                module = transcribeHandle;
+                loadedDirectory = verified.Directory;
+
+                string runtimeVersion = PtrToUtf8String(transcribe_version());
+                if (runtimeVersion != PinnedVersion)
+                {
+                    error = AsrError.VersionMismatch;
+                    return "transcribe.dll reports version " + runtimeVersion + "; Murmur needs " + PinnedVersion + ".";
+                }
+                problem = VerifyAbiSizes();
+                if (problem != null) { error = AsrError.AbiMismatch; return problem; }
+                if (log != null)
+                {
+                    logPin = log;   // pinned for the process lifetime: native threads may log at any time
+                    transcribe_log_set(logPin, IntPtr.Zero);
+                }
+
+                backendLock = verified;
+                verified = null;
+                return null;
             }
-            return null;
+            finally
+            {
+                if (verified != null) verified.Dispose();
+            }
+        }
+
+        // Re-checks the verified runtime directory right before transcribe_init_backends_ex loads
+        // ggml-cpu-*.dll / ggml-vulkan.dll (whose FileShare.Read handles are still held open).
+        internal static string PrepareBackendInit(string directory)
+        {
+            try { Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", null); }
+            catch (System.Security.SecurityException) { }
+            if (String.IsNullOrEmpty(loadedDirectory)
+                || !String.Equals(Path.GetFullPath(directory ?? ""), loadedDirectory, StringComparison.OrdinalIgnoreCase))
+                return RuntimeSecurity.VerificationFailedMessage + ": backend directory does not match verified runtime.";
+            if (RuntimeSecurity.HasReparsePoint(loadedDirectory))
+                return RuntimeSecurity.VerificationFailedMessage + ": runtime directory uses a reparse point.";
+            return RuntimeSecurity.CheckNoUnexpectedDlls(loadedDirectory);
+        }
+
+        internal static void ReleaseBackendLocks()
+        {
+            VerifiedRuntimeLock held = backendLock;
+            backendLock = null;
+            if (held != null) held.Dispose();
         }
 
         internal static string VerifyAbiSizes()

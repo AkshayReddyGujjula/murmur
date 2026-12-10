@@ -3,7 +3,7 @@ using System.Drawing;
 
 namespace Murmur.App.Ui
 {
-    public enum OverlayMode { Hidden, Starting, Recording, Working, Done, Error }
+    public enum OverlayMode { Hidden, Starting, Recording, Working, Done, Error, Meeting }
 
     public static class OverlayLayout
     {

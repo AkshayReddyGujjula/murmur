@@ -11,6 +11,7 @@ using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Engine;
 using Murmur.App.Local;
+using Murmur.App.Meetings;
 using Murmur.App.Ui;
 using Murmur.Handoff;
 
@@ -319,6 +320,10 @@ namespace Murmur.App
         private bool _takeLocal, _takeRescued, _rescueNoticeShown;
         private string _rescueReason;
         private string _resultNote;     // appended to "Copied"/"Pasted" for a rescued take
+        private MeetingSession _meeting;
+        private System.Windows.Forms.Timer _meetingUiTimer;
+        private string _meetingWarning;
+        private DateTime _meetingWarningUntilUtc;
 
         public TrayApp()
         {
@@ -366,6 +371,9 @@ namespace Murmur.App
             _hotkeys.PasteLastPressed += delegate {
                 if (_dedup.Accept(ShortcutSource.HotKey, ShortcutAction.PasteLast, Environment.TickCount)) PasteLast();
             };
+            _hotkeys.MeetingPressed += delegate {
+                if (_dedup.Accept(ShortcutSource.HotKey, ShortcutAction.Meeting, Environment.TickCount)) ToggleMeeting();
+            };
             _local = new LocalTranscriber(HardwareFacts);
             _local.Diagnostic += delegate(string line) { _log.Info(line); };
             ConfigureLocal();
@@ -409,6 +417,7 @@ namespace Murmur.App
             else if (!background) CheckSignIn();
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             _idleTimer.Start();
+            StartMeetingMaintenance();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
             if (!background) AnnounceLaunch();
@@ -454,6 +463,8 @@ namespace Murmur.App
             else if (background) _tray.Notify("Hold-to-talk unavailable", "Using " + ShortcutLabel() + " to start and stop.");
             if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                 _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
+            if (!_settings.MeetingShortcut.IsEmpty && !_hotkeys.RegisterMeeting(_settings.MeetingShortcut))
+                _log.Info("Meeting shortcut unavailable: " + _settings.MeetingShortcut.Label);
         }
 
         // A non-elevated hook sees no input while an elevated window is focused (UIPI), but
@@ -467,6 +478,8 @@ namespace Murmur.App
                 _log.Info("RegisterHotKey unavailable for " + _settings.DictationShortcut.Label + "; it won't work while an administrator window is focused.");
             if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                 _log.Info("RegisterHotKey unavailable for paste-last " + _settings.PasteLastShortcut.Label + ".");
+            if (!_settings.MeetingShortcut.IsEmpty && !_hotkeys.RegisterMeeting(_settings.MeetingShortcut))
+                _log.Info("RegisterHotKey unavailable for meeting " + _settings.MeetingShortcut.Label + ".");
         }
 
         // RegisterHotKey cannot express modifier-only bindings; those fall back to Ctrl+Space.
@@ -521,7 +534,7 @@ namespace Murmur.App
                     PasteLast();
                     break;
                 case ShortcutAction.Meeting:
-                    _log.Info("Meeting shortcut pressed (Phase 7).");
+                    ToggleMeeting();
                     break;
             }
         }
@@ -610,7 +623,7 @@ namespace Murmur.App
             bool claudeTake = _takeId != 0 && !_takeLocal;
             if (!ClaudeAllowed) { if (!claudeTake) _engine.Unload(); }
             else if (_settings.Engine != EngineMode.OnDemand) WarmEngine();   // as at startup
-            if (!LocalAllowed && !(_takeId != 0 && _takeLocal)) _local.Stop();
+            if (!LocalAllowed && !(_takeId != 0 && _takeLocal) && !IsMeetingActive) _local.Stop();
         }
 
         private void ReapplyShortcuts()
@@ -627,6 +640,8 @@ namespace Murmur.App
                 if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Choose another in Settings.");
                 if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                     _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
+                if (!_settings.MeetingShortcut.IsEmpty && !_hotkeys.RegisterMeeting(_settings.MeetingShortcut))
+                    _log.Info("Meeting shortcut unavailable: " + _settings.MeetingShortcut.Label);
             }
             SetCancelKey(_takeId != 0);
         }
@@ -755,6 +770,11 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
                 return;
             }
+            if (IsMeetingRecording)
+            {
+                if (_tray != null) _tray.Notify("Dictation paused during meeting", "Stop the meeting recording (" + _settings.MeetingShortcut.Label + ") before dictating.");
+                return;
+            }
             _lastActivityUtc = DateTime.UtcNow;
             if (_takeId == 0)
             {
@@ -871,7 +891,7 @@ namespace Murmur.App
         private void OnEngineState(EngineState state)
         {
             _log.Info("Engine " + state + ".");
-            if (_tray != null && !_takeLocal) _tray.SetState(state == EngineState.Recording, "Murmur - " + StatusText(state));
+            if (_tray != null && !_takeLocal && !IsMeetingRecording) _tray.SetState(state == EngineState.Recording, "Murmur - " + StatusText(state));
             if (state != EngineState.Recording && _takeId == 0) _mic.Stop(); // a take's capture runs from press to stop
             if (state == EngineState.Ready && _welcomePending && _tray != null)
             {
@@ -928,11 +948,17 @@ namespace Murmur.App
                 text = _textPipeline.Apply(text);
             }
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
-            if (string.IsNullOrEmpty(text))
+            if (String.IsNullOrWhiteSpace(text))
             {
-                // Text rules removed everything (e.g. only "um"): a plain failure, no rescue.
-                if (_takeLocal) FailLocalTake(id, "No text to copy");
-                else TakeFailed(id, "No text to copy", false);
+                // Text rules removed everything (e.g. only "um", or an empty snippet): a quiet
+                // "No text" result, not a failed take (no rescue, no tray alert).
+                if (id != _takeId) return;
+                _log.Info("Take " + id + " has no text after text rules.");
+                _lastResultNotice = "No text";
+                EndTakeUi(false);
+                _takeAudio.Discard();
+                _overlay.ShowResult(false, "No text");
+                UnloadIfOnDemand();
                 return;
             }
             EndTakeUi(false);
@@ -973,6 +999,7 @@ namespace Murmur.App
         private void Deliver(string text, IntPtr pasteWindow, string what, bool explicitPaste)
         {
             string error;
+            Guid marker;
             // With auto paste the destination is known before copying, so a
             // password field is refused before the clipboard is written and
             // terminals receive single-line text. History keeps the original.
@@ -990,13 +1017,16 @@ namespace Murmur.App
                 _log.Info("The " + what + " was not copied or pasted: the focused field is a password box.");
                 _lastResultNotice = "Not pasted into a password field - copy it from Recent";
                 _overlay.ShowResult(false, "Not pasted into a password field");
+                if (_overlayFailed && _tray != null) _tray.Notify("Not pasted", "The focused field is a password box. Copy the transcript from Recent in the Murmur tray menu.");
             }
-            else if (ClipboardWriter.TrySetText(clipboardText, _settings.PrivateClipboard, out error))
+            else if (ClipboardWriter.TrySetText(clipboardText, _settings.PrivateClipboard, out marker, out error))
             {
                 _log.Info("Copied " + what + " (" + clipboardText.Length + " chars).");
                 _lastResultNotice = null;
+                // The sequence baseline is read after the write; the marker proves the
+                // clipboard still holds this write when the paste is sent.
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence), decision, explicitPaste);
+                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence, marker), decision, explicitPaste);
                 else _overlay.ShowResult(true, "Copied" + _resultNote);
             }
             else
@@ -1020,7 +1050,13 @@ namespace Murmur.App
             DateTime lastWrite = File.GetLastWriteTimeUtc(_textRulesPath);
             if (_textRulesWriteTimeUtc == lastWrite) return;
             TextRules rules;
-            TextRules.TryLoad(_textRulesPath, _log, out rules);
+            if (TextRulesReader.Read(_textRulesPath, _log, out rules) == TextRulesReadStatus.Busy)
+            {
+                // Editor lock or save in progress: keep the last good rules and leave the
+                // write time uncached so the next take retries.
+                _log.Info("Word rules are busy; keeping the previous rules.");
+                return;
+            }
             _textPipeline = new TextPipeline(rules);
             _textRules = rules;
             _textRulesWriteTimeUtc = lastWrite;
@@ -1051,6 +1087,15 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Transcript copied", "Windows blocks automatic paste into apps running as administrator. Press " + chord + " to paste.");
                 return;
             }
+            if (decision.Route == PasteRoute.ClipboardOnlyUnknown)
+            {
+                // Integrity unreadable (often elevated or protected): input could be dropped silently.
+                _log.Info("Auto-paste skipped: the target app's integrity level is unknown.");
+                _lastResultNotice = "Copied - press " + chord + " to paste";
+                _overlay.ShowResult(true, _lastResultNotice);
+                if (_tray != null) _tray.Notify("Transcript copied", "Murmur could not check this app, so it did not paste. Press " + chord + " to paste.");
+                return;
+            }
             System.Windows.Forms.Timer paste = new System.Windows.Forms.Timer();
             _pasteTimer = paste;
             paste.Interval = 25;
@@ -1068,14 +1113,15 @@ namespace Murmur.App
                 if (progress == PasteProgress.Sent)
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote);
-                    if (_settings.SendEnterAfterPaste) BeginEnterAfterPaste(target);
+                    // Never into terminals: Enter there runs the pasted text as a command.
+                    if (_settings.SendEnterAfterPaste && !decision.IsTerminal) BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle));
                 }
                 else
                 {
                     _log.Info(error);
-                    // Focus rejection can precede the clipboard guard. Check the
-                    // sequence again before telling the user Ctrl+V is available.
-                    bool stillCopied = AutoPaste.CaptureTarget().ClipboardSequence == target.ClipboardSequence;
+                    // Focus rejection can precede the clipboard guard. Check Murmur's
+                    // marker before telling the user Ctrl+V is available.
+                    bool stillCopied = ClipboardWriter.HasMarker(target.ClipboardMarker);
                     bool password = error == AutoPaste.PasswordError;
                     _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
                         : password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
@@ -1091,9 +1137,9 @@ namespace Murmur.App
             if (_pasteTimer == paste) paste.Start();
         }
 
-        // Some targets (terminals, browsers) paste asynchronously, so Enter
-        // follows after a short delay and only into the same window.
-        private void BeginEnterAfterPaste(AutoPasteTarget target)
+        // Some targets (browsers) paste asynchronously, so Enter follows after a short
+        // delay and only into the same window and focused control (pastedFocus).
+        private void BeginEnterAfterPaste(AutoPasteTarget target, IntPtr pastedFocus)
         {
             System.Windows.Forms.Timer enter = new System.Windows.Forms.Timer();
             _pasteTimer = enter;
@@ -1103,7 +1149,7 @@ namespace Murmur.App
                 CancelPendingPaste();
                 if (_takeId != 0 || !_settings.AutoPaste || !_settings.SendEnterAfterPaste) return;
                 string error;
-                if (!AutoPaste.TrySendEnter(target, out error)) _log.Info("Enter after paste skipped: " + error);
+                if (!AutoPaste.TrySendEnter(target, pastedFocus, out error)) _log.Info("Enter after paste skipped: " + error);
             };
             enter.Start();
         }
@@ -1398,6 +1444,211 @@ namespace Murmur.App
             }
         }
 
+        // ---- Meetings (Phase 7: local dual-track recording) ----
+
+        private bool IsMeetingRecording { get { return _meeting != null && _meeting.State == MeetingSessionState.Recording; } }
+        private bool IsMeetingFinishing { get { return _meeting != null && _meeting.State == MeetingSessionState.Finishing; } }
+        private bool IsMeetingActive { get { return IsMeetingRecording || IsMeetingFinishing; } }
+
+        private void StartMeetingMaintenance()
+        {
+            string meetingsDir = MeetingPaths.ResolveDirectory(_settings.MeetingsDirectory);
+            int retentionDays = _settings.MeetingAudioRetentionDays;
+            bool echoDedup = _settings.MeetingEchoDedup;
+            LocalMeetingTranscriber adapter = new LocalMeetingTranscriber(_local, null);
+            Func<string, string> postProcess = CreateMeetingPostProcessor();
+            string[] vocabSnapshot = VocabularyTerms();
+            MeetingRecovery.RecoverAllAsync(
+                meetingsDir,
+                adapter,
+                postProcess,
+                delegate { return vocabSnapshot; },
+                echoDedup,
+                delegate(string line) { _log.Info(line); },
+                delegate(int count)
+                {
+                    Post(delegate
+                    {
+                        if (_tray != null)
+                            _tray.Notify("Meeting recovered", "Recovered " + count + (count == 1 ? " interrupted meeting." : " interrupted meetings."));
+                    });
+                });
+            if (retentionDays > 0 && Directory.Exists(meetingsDir))
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { MeetingRetention.Apply(meetingsDir, retentionDays, DateTime.UtcNow, null, delegate(string line) { _log.Info(line); }); }
+                    catch (Exception error) { _log.Error("Meeting retention check failed.", error); }
+                });
+            }
+        }
+
+        private Func<string, string> CreateMeetingPostProcessor()
+        {
+            TextPipeline safe = MeetingTextRules.CreateSafePipeline(_textRules);
+            return delegate(string raw)
+            {
+                try { return safe.Apply(raw); }
+                catch (Exception) { return raw; }
+            };
+        }
+
+        private void ToggleMeeting()
+        {
+            if (_disposed) return;
+            if (IsMeetingRecording) { StopMeeting(); return; }
+            if (IsMeetingFinishing)
+            {
+                if (_tray != null) _tray.Notify("Finishing meeting transcript", "Wait for the previous meeting to finish saving before starting another.");
+                return;
+            }
+            StartMeeting();
+        }
+
+        private void StartMeeting()
+        {
+            if (_takeId != 0)
+            {
+                if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
+                return;
+            }
+            ConfigureLocal();
+            string whyNotReady;
+            if (!_local.IsReady(out whyNotReady))
+            {
+                string message = "Meetings require a local speech model (" + (whyNotReady ?? "open Settings > Models") + ").";
+                _log.Info("Meeting start blocked: " + message);
+                if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Error, "Meetings need a local model - see Settings > Models");
+                if (_tray != null) _tray.Notify("Local model required", message);
+                return;
+            }
+            if (!_settings.MeetingConsentAcknowledged)
+            {
+                bool agreed = StartupFailure.Ask(
+                    "Recording others may require their consent.\r\n\r\n" +
+                    "Murmur records your microphone and system audio locally on this PC and never uploads it. " +
+                    "Make sure everyone on the call knows if local law or policy requires it.\r\n\r\n" +
+                    "Start recording this meeting?",
+                    "Start recording",
+                    "Cancel");
+                if (!agreed) return;
+                _settings.MeetingConsentAcknowledged = true;
+                Save();
+            }
+
+            try { ReloadTextRules(); }
+            catch (Exception error) { LogTextRulesError("Could not check word rules", error); }
+
+            MeetingOptions options = new MeetingOptions();
+            options.MeetingsDirectory = _settings.MeetingsDirectory;
+            options.RetentionDays = _settings.MeetingAudioRetentionDays;
+            options.EchoDedup = _settings.MeetingEchoDedup;
+            options.PostProcessText = CreateMeetingPostProcessor();
+            string[] vocab = VocabularyTerms();
+            options.VocabularyProvider = delegate { return vocab; };
+
+            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(_local, null));
+            session.Diagnostic += delegate(string line) { _log.Info(line); };
+            session.LevelsUpdated += delegate(float you, float them) { if (!_overlayFailed) _overlay.PushMeetingLevels(you, them); };
+            session.Warning += delegate(string warning)
+            {
+                Post(delegate
+                {
+                    if (_meeting != session) return;
+                    _meetingWarning = warning;
+                    _meetingWarningUntilUtc = DateTime.UtcNow.AddSeconds(6);
+                    if (!_overlayFailed) _overlay.UpdateMeetingCaption(warning);
+                    if (_tray != null) _tray.Notify("Meeting audio notice", warning);
+                });
+            };
+            session.Finishing += delegate(int remaining)
+            {
+                Post(delegate
+                {
+                    if (_meeting != session) return;
+                    StopMeetingUiTimer();
+                    if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Hidden, "");
+                    if (_tray != null) _tray.SetState(false, "Murmur - Finishing meeting transcript...");
+                });
+            };
+            session.Finished += delegate(MeetingManifest finishedManifest, string folder)
+            {
+                Post(delegate
+                {
+                    if (_meeting == session) _meeting = null;
+                    StopMeetingUiTimer();
+                    if (_tray != null && _takeId == 0)
+                        _tray.SetState(_engine.State == EngineState.Recording, "Murmur - " + StatusText(_engine.State));
+                    if (_tray != null)
+                        _tray.Notify("Meeting saved", "Saved transcript to " + Path.GetFileName(folder) + ".");
+                });
+            };
+
+            try
+            {
+                _meeting = session;
+                _meetingWarning = null;
+                session.Start();
+                if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Meeting, "00:00");
+                if (_tray != null) _tray.SetState(true, "Murmur - Recording meeting (00:00)");
+                StartMeetingUiTimer();
+            }
+            catch (Exception error)
+            {
+                _meeting = null;
+                session.Dispose();
+                _log.Error("Could not start meeting recording.", error);
+                if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Error, "Could not start meeting recording");
+                if (_tray != null) _tray.Notify("Meeting recording failed", error.Message);
+            }
+        }
+
+        private void StopMeeting()
+        {
+            MeetingSession session = _meeting;
+            if (session == null || session.State != MeetingSessionState.Recording) return;
+            StopMeetingUiTimer();
+            if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Hidden, "");
+            if (_tray != null) _tray.SetState(false, "Murmur - Finishing meeting transcript...");
+            session.StopAsync();
+        }
+
+        private void StartMeetingUiTimer()
+        {
+            StopMeetingUiTimer();
+            _meetingUiTimer = new System.Windows.Forms.Timer();
+            _meetingUiTimer.Interval = 500;
+            _meetingUiTimer.Tick += delegate { UpdateMeetingUi(); };
+            _meetingUiTimer.Start();
+        }
+
+        private void StopMeetingUiTimer()
+        {
+            if (_meetingUiTimer != null)
+            {
+                _meetingUiTimer.Stop();
+                _meetingUiTimer.Dispose();
+                _meetingUiTimer = null;
+            }
+        }
+
+        private void UpdateMeetingUi()
+        {
+            MeetingSession session = _meeting;
+            if (session == null || session.State != MeetingSessionState.Recording) { StopMeetingUiTimer(); return; }
+            string elapsed = FormatMeetingClock(session.Elapsed);
+            bool showWarn = !String.IsNullOrEmpty(_meetingWarning) && DateTime.UtcNow < _meetingWarningUntilUtc;
+            if (!_overlayFailed) _overlay.UpdateMeetingCaption(showWarn ? _meetingWarning : elapsed);
+            if (_tray != null) _tray.SetState(true, "Murmur - Recording meeting (" + elapsed + ")");
+        }
+
+        private static string FormatMeetingClock(TimeSpan elapsed)
+        {
+            if (elapsed.TotalHours >= 1.0)
+                return ((int)elapsed.TotalHours).ToString() + ":" + elapsed.Minutes.ToString("00") + ":" + elapsed.Seconds.ToString("00");
+            return elapsed.Minutes.ToString("00") + ":" + elapsed.Seconds.ToString("00");
+        }
+
         // ---- Tray menu ----
 
         private List<TrayItem> BuildMenu()
@@ -1406,9 +1657,12 @@ namespace Murmur.App
             menu.Add(Header("Murmur  ·  " + (ClaudeAllowed ? StatusText(_engine.State) : "Local engine")));
             menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - change it in Settings"));
             if (_hookFallback) menu.Add(Header("Hold-to-talk unavailable; using toggle"));
+            if (IsMeetingRecording) menu.Add(Header("Meeting recording · " + FormatMeetingClock(_meeting.Elapsed)));
+            else if (IsMeetingFinishing) menu.Add(Header("Finishing meeting transcript…"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
             menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
+            menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
             menu.Add(Choice("Auto paste", _settings.AutoPaste, delegate {
                 _settings.AutoPaste = !_settings.AutoPaste;
                 CancelPendingPasteFromSettings(); Save();
@@ -1730,6 +1984,7 @@ namespace Murmur.App
             _disposed = true;
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
             CancelPendingPaste();
+            StopMeetingUiTimer();
             _overlay.ShowMode(OverlayMode.Hidden, "");
             _idleTimer.Stop(); _idleTimer.Dispose();
             if (_signalWait != null) { _signalWait.Unregister(null); _signalWait = null; }
@@ -1740,6 +1995,7 @@ namespace Murmur.App
             _hotkeys.Dispose();
             _mic.Dispose();
             _takeAudio.Discard();
+            if (_meeting != null) { _meeting.Dispose(); _meeting = null; }
             if (_tray != null) _tray.Dispose(); // icon disappears immediately
             if (_local != null) _local.Dispose(); // stops the local worker; all its memory returns
             if (_engine != null) _engine.Dispose(); // closes the owned Claude child (bounded wait)

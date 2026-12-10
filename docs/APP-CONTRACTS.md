@@ -135,7 +135,7 @@ public sealed class AppSettings {
     public ShortcutMode ShortcutMode = ShortcutMode.Hybrid;  // existing INI without the key: Toggle
     public int HoldThresholdMs = 300;           // clamp 100..1000
     public ShortcutBinding PasteLastShortcut = Ctrl+Alt+V;  // "None" turns it off
-    public ShortcutBinding MeetingShortcut = Ctrl+Alt+M;    // Phase 7 stub: logs only
+    public ShortcutBinding MeetingShortcut = Ctrl+Alt+M;    // Phase 7: starts/stops local meeting recording
     public MouseTrigger MouseTrigger = MouseTrigger.None;   // None | XButton1 | XButton2
     public void NormalizeShortcuts();           // invalid/duplicate bindings -> defaults (see Input)
     public EngineMode Engine = EngineMode.UnloadWhenIdle;
@@ -154,6 +154,10 @@ public sealed class AppSettings {
     public int LocalIdleMinutes = 5;            // clamp 1..240; the local worker exits after this long idle
     public LocalStyleMode LocalStyle = Clean;   // Clean | Verbatim; TextRules.Verbatim forces Verbatim
     public string RuntimeDirectory = null;      // absolute folder; null = <models root>\runtime\transcribe-cpp-0.6.0
+    public string MeetingsDirectory = null;     // absolute folder; null = %USERPROFILE%\Documents\Murmur Meetings
+    public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
+    public bool MeetingEchoDedup = true;        // text-level speaker bleed filter for You vs Them
+    public bool MeetingConsentAcknowledged = false; // one-time consent dialog before first recording
     public static AppSettings Load(string path);   // missing file uses new defaults; existing files use legacy fallbacks
     public void Save(string path);                 // key=value lines, atomic (temp + replace)
 }
@@ -165,6 +169,13 @@ public sealed class TextRules {
     public bool FormatTechnicalText = true;
     public static TextRules Load(string path, AppLog log = null); // missing or corrupt file uses defaults
     public void Save(string path);                // bounded JSON, atomic replacement
+}
+public enum TextRulesReadStatus { Loaded, Missing, Invalid, Busy }
+public static class TextRulesReader {              // the tray's reload path
+    // FileShare.ReadWrite|Delete read. Missing -> defaults; invalid JSON -> defaults + log;
+    // IO/sharing failure, or half-written JSON while another process holds the file for
+    // writing -> Busy (rules = null): keep the last good pipeline and retry next take.
+    public static TextRulesReadStatus Read(string path, AppLog log, out TextRules rules);
 }
 public sealed class TextPipeline {
     public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, and snippets
@@ -186,10 +197,14 @@ public sealed class AppLog {
     // thread-safe, never throws, timestamp + level per line, single-line messages
 }
 public static class ClipboardWriter {                  // STA caller, retries (10 x 60 ms)
-    public static readonly string[] PrivacyFormats;   // ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory, CanUploadToCloudClipboard
+    public static readonly ReadOnlyCollection<string> PrivacyFormats; // ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory, CanUploadToCloudClipboard
+    public const string MarkerFormat = "Murmur.TranscriptId";        // 16-byte GUID per write
     public static bool TrySetText(string text, out string error);                        // private
     public static bool TrySetText(string text, bool privateClipboard, out string error);
+    public static bool TrySetText(string text, bool privateClipboard, out Guid marker, out string error);
     public static DataObject BuildDataObject(string text, bool privateClipboard);       // pure: Unicode text (+ DWORD 0 privacy formats)
+    public static DataObject BuildDataObject(string text, bool privateClipboard, Guid marker); // + marker unless Guid.Empty
+    public static bool HasMarker(Guid marker);    // clipboard still holds that write; unopenable clipboard = false
 }
 public sealed class GlobalHotkeys : IDisposable {  // message-only NativeWindow; fallback when the hook fails
     public event Action Pressed; public event Action CancelPressed; public event Action PasteLastPressed;
@@ -205,20 +220,23 @@ public static class Autostart {                    // HKCU\Software\Microsoft\Wi
     public static string CommandFor(string exePath); // pure: quoted path plus --background
 }
 public enum PasteChord { CtrlV, CtrlShiftV, ShiftInsert }
-public enum PasteRoute { Inject, ClipboardOnlyElevated, RefusePassword }
+public enum PasteRoute { Inject, ClipboardOnlyElevated, ClipboardOnlyUnknown, RefusePassword }
 public static class AutoPaste {                    // SendInput, only when user enabled
     public const int InjectedTag = 0x4D524D52;     // dwExtraInfo on every injected key ('MRMR')
     public static PasteTargetInfo Inspect(IntPtr window);       // read-only Win32, never throws, unknowns stay null/-1
-    public static PasteDecision Decide(PasteTargetInfo info);   // pure: password > elevated > inject; chord; IsTerminal
+    public static PasteDecision Decide(PasteTargetInfo info);   // pure: password > elevated > unknown integrity (HasWindow) > inject; chord; IsTerminal
     public static PasteChord ChordFor(string process, string windowClass);   // pure
-    public static string FlattenForTerminal(string text);       // pure: each run of line breaks -> one space
+    public static string FlattenForTerminal(string text);       // pure: each run of line breaks plus adjacent spaces/tabs -> one space
     public static bool TargetIsMoreTrusted(int target, int own);// pure: false when either level is unknown
     public static bool IsPasswordEdit(string windowClass, long style);       // pure: ES_PASSWORD on edit classes only
     public static ushort[] PlanModifierRelease(Func<int, bool> isKeyDown);   // pure: sided Shift/Ctrl/Alt/Win
     public static KeyStroke[] BuildPasteStrokes(ushort[] release, PasteChord chord); // pure
     public static bool TrySendPaste(AutoPasteTarget target, PasteChord chord, bool releaseHeldModifiers, out string error);
-    public static bool TrySendEnter(AutoPasteTarget target, out string error);
+    public static bool TrySendEnter(AutoPasteTarget target, IntPtr pastedFocus, out string error);
+    public static bool EnterAllowed(IntPtr pastedFocus, IntPtr currentFocus, bool password, out string error); // pure
+    public static IntPtr FocusOf(IntPtr window);                // focused control of the window's GUI thread, or zero
     public static bool TrySendToTarget(AutoPasteTarget target, out string error);    // Ctrl+V, waits for keys
+    public static bool TrySendCtrlV(out string error);          // guarded Ctrl+V into the current foreground window
     public static void SendCtrlV();
 }
 ```
@@ -241,26 +259,41 @@ clipboard data object in-process and never writes the real clipboard or sends in
   paste off the destination is unknown and the transcript is always copied.
 - **Elevated targets.** The target's token integrity (`PROCESS_QUERY_LIMITED_INFORMATION`, `TOKEN_QUERY`,
   `TokenIntegrityLevel`) is compared with Murmur's. A higher target is clipboard-only: "Copied - this app
-  runs as administrator; press Ctrl+V". If either query fails, delivery proceeds as before.
+  runs as administrator; press Ctrl+V". If the target window is known but either level cannot be read
+  (often an elevated or protected process), delivery is also clipboard-only (`ClipboardOnlyUnknown`):
+  "Copied - press Ctrl+V to paste", never "Pasted". With no window at all the paste guard decides.
 - **Terminals.** Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`, `WindowsTerminal.exe`,
   `OpenConsole.exe`), Alacritty and WezTerm get Ctrl+Shift+V. Classic conhost (`ConsoleWindowClass`)
   keeps Ctrl+V because its Ctrl+Shift+V option is off by default; mintty gets its default Shift+Insert.
-  VS Code is not detected. For all of these the clipboard text is flattened to one line. History keeps
-  the original.
+  VS Code is not detected. For all of these the clipboard text is flattened to one line (spaces and tabs
+  around each break collapse into the single space). History keeps the original.
 - **Held modifiers.** Delivery waits for Shift, Ctrl, Alt and Win (left and right, including AltGr) to be
   released. If any are still held at 600 ms, it sends synthetic key-ups for the logically down keys, then
   the chord, in one `SendInput` batch. Keys are never re-pressed. Alt and Win releases are preceded by
   the unassigned key 0xE8 so the release opens no menu bar or Start menu. After 1 s the paste is
-  skipped. All target guards (window, clipboard sequence) still apply.
+  skipped. All target guards (window, clipboard sequence, marker) still apply. The first attempt runs
+  synchronously when the clipboard is written; after that the 600 ms / 1 s budget is counted in attempt
+  time, where each gap between timer ticks counts for at most 100 ms. UI-thread work after the copy
+  (encrypted history write, GC) therefore delays the next tick but cannot use up the wait. A delivery
+  whose first attempt is already past 1 s never pastes.
+- **Clipboard ownership.** Every write carries the private `Murmur.TranscriptId` format holding a fresh
+  GUID. The sequence number is baselined after the write (cheap per-tick check), and right before the
+  chord is injected Murmur reopens the clipboard and requires its GUID. If another app replaced the
+  clipboard between Murmur's write and the baseline, nothing is pasted ("Clipboard changed").
 - **Enter after paste** (`SendEnterAfterPaste`, off by default) is sent 150 ms after a successful
-  injection. It needs the same foreground window and no held modifier. Terminals are included because
-  the user opted in.
+  injection. It needs the same foreground window, the same focused control as right after the paste
+  (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.
+  Terminals never get Enter: it would run the pasted text as a command.
+- **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
+  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue.
 - **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
-  clipboard-only state with the chord to press, or the password or clipboard-changed state.
+  clipboard-only state with the chord to press, or the password or clipboard-changed state. The
+  pre-copy password refusal also raises a tray notification when the overlay is unavailable.
 
 Existing INI files use Always ready and 15 minutes when those engine settings are absent or invalid.
-Murmur reloads `text-rules.json` by modification time and processes completed takes before clipboard
-delivery and history. The installed default is `%LOCALAPPDATA%\Murmur\text-rules.json`.
+Murmur reloads `text-rules.json` by modification time (through `TextRulesReader`) and processes completed
+takes before clipboard delivery and history. A busy file keeps the last good rules and the modification
+time is not cached, so the next take retries. The installed default is `%LOCALAPPDATA%\Murmur\text-rules.json`.
 Portable copies and installs with a configured data location use their resolved data root.
 
 Fuzzy vocabulary matches require at least five ASCII letters in the term, equal Soundex codes
@@ -272,18 +305,34 @@ rewrites. Explicit sounds-like entries and exact vocabulary casing work with sho
 
 Vocabulary uses the configured display form even at sentence start. Exact matches retain a
 possessive apostrophe and suffix, and regular plurals formed with a simple trailing `s` keep that
-suffix. URLs, email addresses, paths, filenames, flags, code identifiers, hashes, numbers, dates,
-and times are protected from casing, fuzzy matching, and partial rewrites. An explicit
-`SoundsLike` or `Replacement` entry can match a whole unquoted protected token, including its
-extension. Quoted and backticked text stays protected.
+suffix. URLs, email addresses, paths, bare filenames such as `config.cs`, single- and double-dash
+flags such as `-Force` and `--force`, dotted identifiers such as `os.path.join`, other code
+identifiers, hashes, numbers, dates, and times are protected from casing, fuzzy matching, and partial
+rewrites. An explicit `SoundsLike` or `Replacement` entry can match a whole unquoted protected
+token, including its extension. Quoted text and code delimited by matching runs of one to eight
+backticks stay protected.
+Regex-based passes have a 250 ms match timeout and keep their input if a match times out.
 
-With `RemoveFillers` enabled, cleanup can collapse repeated words and two- or three-word phrases
-across whitespace or a comma, and hyphenated stutters with a matching prefix. Allowlisted doubles
-such as `that, that` keep both words. `FixSelfCorrections` requires two items of the same kind
-(weekdays, months, single capitalized words, or numbers). It accepts cues between commas. A period
-or exclamation mark before `Sorry,`, `No,` or `I mean,`, or the compound cue `, no wait, actually`,
-requires a replacement of at most three words that ends the reply. Standalone integers are eligible
-for correction. Structured numeric text and quoted or code spans stay protected.
+`RemoveFillers` removes standalone `um`, `uh`, `erm` and `uhm`. Lowercase `er`, `ah` and `hmm`
+are removed away from adjacent numbers and units. `mm` is retained. A filler at the start of a
+sentence leaves the next word capitalized. For example, `So, um. Let's go.` becomes `So. Let's go.`.
+Punctuation cleanup collapses consecutive commas and drops commas before sentence-ending marks
+or at the end of the take. Protected text keeps its punctuation. Cleanup can also collapse
+repeated words and two- or three-word phrases across whitespace or a comma, and hyphenated stutters
+with a matching prefix. Allowlisted doubles such as `that, that` keep both words.
+
+`FixSelfCorrections` runs independently of `RemoveFillers`. It requires two items of the same kind
+(weekdays, months, capitalized names of up to three words, or numbers) and accepts cues between
+commas. The `sorry` cue preserves ordinary apologies after openers such as `well` and `thanks`
+and after sentence-initial names. A period or exclamation before `Sorry,`, `No,` or `I mean,`, or
+the compound cue `, no wait, actually`, requires a replacement of at most three words that ends the
+reply. A standalone weekday such as `Tuesday. Sorry, Wednesday.` can be corrected across the
+sentence break. Standalone integers are eligible for correction. Structured numeric text and
+quoted or code spans stay protected.
+
+An enabled snippet expands on a case-insensitive whole-utterance match, either on the original
+take or after speech cleanup. Leading and trailing whitespace and trailing punctuation are ignored.
+Snippet output is returned as configured. Entries with empty or whitespace-only output are dropped.
 
 `FormatTechnicalText` defaults to `true` in `text-rules.json`. It joins `localhost` and a standalone
 digit sequence with a colon. It joins a single lowercase email name containing letters, digits,
@@ -632,15 +681,29 @@ and the worker keeps serving.
 
 Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
 5 AbiMismatch, 6 VersionMismatch, 7 LoadFailed, 8 InsufficientMemory, 9 BackendUnavailable,
-10 BackendLocked, 11 RunFailed, 12 Cancelled, 13 MemoryLimit, 14 BadAudio; client only:
-16 Timeout, 17 WorkerCrashed, 18 WorkerStartFailed; 19 NotInitialized.
+10 BackendLocked, 11 RunFailed, 12 Cancelled, 13 MemoryLimit, 14 BadAudio,
+15 RuntimeVerificationFailed; client only: 16 Timeout, 17 WorkerCrashed, 18 WorkerStartFailed;
+19 NotInitialized.
 
 ### Worker rules
-- **Native loading:** `transcribe.dll` only from the absolute runtime directory
-  (`SetDefaultDllDirectories` + `AddDllDirectory` + `LoadLibraryEx` with an explicit path,
-  never PATH or CWD); the loaded module path is re-checked. Refused on a `contract.json`
-  mismatch, a `transcribe_version()` other than 0.6.0, or any bound struct whose size differs
-  from `transcribe_abi_struct_size`. The log callback delegate is pinned for the process.
+- **Native loading & runtime pinning:** every native file in the transcribe.cpp 0.6.0 Windows
+  x86_64 cpu+vulkan package (`transcribe.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-vulkan.dll`,
+  all 9 `ggml-cpu-*.dll` ISA variants, and `contract.json`) has its SHA-256 pinned in code
+  (`RuntimeSecurity`). Before loading, the worker rejects non-local/UNC/device/reparse-point
+  paths, clears `GGML_BACKEND_PATH`, rejects unexpected `*.dll` files in the runtime folder,
+  opens every pinned file with `FileShare.Read` only (no write/delete sharing) to mitigate
+  TOCTOU, verifies handle attributes and SHA-256 hashes, restricts the DLL search path via
+  `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)` +
+  `AddDllDirectory(verified dir)`, and loads `ggml-base.dll`, `ggml.dll`, and `transcribe.dll`
+  by absolute path via `LoadLibraryExW` while keeping the read-only handles open (backend DLL
+  handles remain open until `transcribe_init_backends_ex` completes). Loaded module paths are
+  re-checked with `GetModuleFileNameW`, followed by `contract.json`, `transcribe_version()`,
+  and `transcribe_abi_struct_size` checks. Any verification mismatch returns
+  `RuntimeVerificationFailed` ("Local engine runtime failed verification") and Auto mode treats
+  local as unavailable. Defence in depth: DACLs on the runtime folder and pinned DLLs are
+  inspected; write/append/delete permissions granted to principals other than the current user,
+  SYSTEM, and Administrators log a warning without failing if all hashes match. The log callback
+  delegate is pinned for the process.
 - **Backends:** `transcribe_init_backends_ex` runs once, at the first Load: CPU-only mask for a
   CPU load (the Vulkan driver never loads), CPU+Vulkan for a Vulkan load. A later Load that
   needs a backend outside the mask returns `BackendLocked`; the client restarts the worker.
@@ -702,9 +765,11 @@ controller; Program wires them.
   bench.json key). Tier by name: `cohere-transcribe` + `nano` → Nano, `cohere-transcribe` → 2B,
   `parakeet` → Parakeet, else Other. Pointing `ModelsDirectory` at `D:\murmur-dev\models` works.
 - **Runtime.** `LocalRuntime.Resolve(setting, modelsRoot)`: the configured folder only, else
-  `<models root>\runtime\transcribe-cpp-0.6.0`, else `<parent of models root>\runtime\transcribe-cpp-0.6.0`.
-  A candidate counts when it, or exactly one of its subfolders (the release zip's platform folder), holds
-  `transcribe.dll`.
+  `<models root>\runtime\transcribe-cpp-0.6.0`, else `%LOCALAPPDATA%\Murmur\runtime\transcribe-cpp-0.6.0`
+  (no parent-directory fallback). Relative, UNC/network, device, and reparse-point paths are rejected.
+  A candidate counts when it, or exactly one of its non-reparse-point subfolders (the release zip's
+  platform folder), holds a non-reparse-point `transcribe.dll`. Future runtime downloads (Phase 6c)
+  must verify the pinned tarball SHA-256 and satisfy the same per-DLL pins.
 - **Resolver** (`LocalModelResolver.Resolve`). A chosen model wins (backend: forced, else Vulkan when
   usable and not marked bad). Otherwise: 2B on Vulkan when Vulkan is usable, not bad for 2B and free VRAM
   ≥ 4096 MiB (forced CPU never picks 2B); else Nano, then Parakeet, then Other, then 2B, each on Vulkan
@@ -746,3 +811,53 @@ controller; Program wires them.
   then plans CPU for that model. The first good Vulkan take writes an `ok` record if none exists.
   `BackendValidator` stays available for an explicit check.
 - **Transcript text** is never logged; the tray logs model, backend, load/run ms and audio seconds.
+
+## Meetings (Phase 7, `src/App/Meetings/`, namespace `Murmur.App.Meetings`)
+
+Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Audio` (`LoopbackCapture.cs`,
+`MeetingAudioStream`, `TrackTimelineAligner`) and adapts the tray's shared `LocalTranscriber` via
+`IMeetingTranscriber` (`src/App/MeetingWiring.cs`). Zero resident cost when no meeting is active.
+
+- **Capture.** Two independent streams on dedicated MTA threads sharing one wall-clock/QPC anchor:
+  default capture endpoint (`eConsole`) = `You`; default render endpoint in shared-mode WASAPI loopback
+  (`AUDCLNT_STREAMFLAGS_LOOPBACK`, polled every 15 ms) = `Them`. Both resample to 16 kHz mono s16 via
+  `PcmResampler`. Loopback silence (no packets) and device outages are zero-filled against the shared
+  anchor (`TrackTimelineAligner`, 80 ms jitter tolerance). On `AUDCLNT_E_DEVICE_INVALIDATED` or open/read
+  failure, the affected track reopens the current default with exponential backoff (250 ms..4 s), records
+  a gap marker in `manifest.json`, and never stops the sibling track.
+- **Storage.** Folder `<MeetingsDirectory>\yyyy-MM-dd HHmm\` (with ` (2)`.. suffix on collision).
+  `mic.wav` and `system.wav` (16 kHz mono s16) rewrite their 44-byte RIFF/data headers every 30 s and on
+  close (`CrashSafeWavWriter`). `manifest.json` (atomic write) stores version, id, title, start/end UTC,
+  duration_ms, status (`recording`|`finished`|`interrupted`), devices, gaps, model, retention_days,
+  audio_deleted. `transcript.jsonl` appends one JSON segment per line (`track`, `start_ms`, `end_ms`,
+  `text`). On finish, `MeetingExporter` writes `meeting.md` (`**You** · HH:MM:SS — text`),
+  `transcript.srt` (`HH:MM:SS,mmm --> HH:MM:SS,mmm`, `You: …`), and `transcript.vtt`
+  (`WEBVTT`, `HH:MM:SS.mmm --> HH:MM:SS.mmm`, `<v You>…`).
+- **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
+  in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
+  last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset
+  descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
+  worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`
+  (never Claude, regardless of `Transcriber`). Text post-processing applies a faithful `TextPipeline`
+  copy (replacements + vocabulary enabled; snippets, filler removal, and self-corrections disabled).
+- **Echo/bleed dedup.** Before rendering outputs, `EchoDeduplicator` (when `MeetingEchoDedup` is on)
+  drops any `You` segment with ≥ 3 normalized words whose ordered LCS containment in overlapping `Them`
+  segment(s) within ±2 s is ≥ 80%; 1- and 2-word backchannels are always kept.
+- **UX & dictation interaction.** `MeetingShortcut` (default `Ctrl+Alt+M`, registered in hook and
+  `GlobalHotkeys`) or tray menu toggles recording. First start shows a one-time consent dialog
+  (`MeetingConsentAcknowledged`). While recording, `OverlayWindow` shows `OverlayMode.Meeting` (click-through
+  red-accented pill with elapsed time and You/Them level dots) and the tray icon shows its red recording
+  dot. MVP dictation interaction: dictation is blocked with a clear tray notification while a meeting is
+  recording (and starting a meeting while a dictation take is active is refused) so the shared local
+  worker and overlay pill never conflict.
+- **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
+  the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
+  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged.
+- **Crash recovery & retention.** On startup, `MeetingRecovery` scans for `status="recording"` manifests,
+  repairs WAV headers from file length (`CrashSafeWavWriter.RepairHeader`), transcribes any remaining tail
+  in 1 s streaming reads, renders md/srt/vtt, and marks `status="interrupted"`. `MeetingRetention` deletes
+  only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
+  `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
+- **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
+  shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
+  (open `meeting.md`, open folder, delete to Recycle Bin).

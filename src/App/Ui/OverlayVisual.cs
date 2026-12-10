@@ -9,15 +9,27 @@ namespace Murmur.App.Ui
     {
         internal static void Pill(Graphics g, RectangleF bounds, float opacity)
         {
+            Pill(g, bounds, opacity, false);
+        }
+
+        internal static void Pill(Graphics g, RectangleF bounds, float opacity, bool redAccent)
+        {
             using (GraphicsPath path = Logo.Rounded(bounds, bounds.Height / 2f))
             using (SolidBrush black = new SolidBrush(Colour(Color.Black, opacity))) g.FillPath(black, path);
             RectangleF border = bounds; border.Inflate(-0.5f, -0.5f);
+            Color borderColor = redAccent ? Color.FromArgb(180, 56, 48) : Color.FromArgb(42, 42, 42);
             using (GraphicsPath path = Logo.Rounded(border, border.Height / 2f))
-            using (Pen pen = new Pen(Colour(Color.FromArgb(42, 42, 42), opacity), 1f)) g.DrawPath(pen, path);
+            using (Pen pen = new Pen(Colour(borderColor, opacity), redAccent ? 1.25f : 1f)) g.DrawPath(pen, path);
         }
 
         internal static void Content(Graphics g, RectangleF bounds, OverlayMode mode, bool compact,
             string caption, float[] bars, double seconds, float opacity, bool animate)
+        {
+            Content(g, bounds, mode, compact, caption, bars, 0f, 0f, seconds, opacity, animate);
+        }
+
+        internal static void Content(Graphics g, RectangleF bounds, OverlayMode mode, bool compact,
+            string caption, float[] bars, float youLevel, float themLevel, double seconds, float opacity, bool animate)
         {
             if (opacity <= 0f) return;
             GraphicsState saved = g.Save();
@@ -60,6 +72,41 @@ namespace Murmur.App.Ui
                         path.AddArc(x, cy + barHeight / 2f - bar, bar, bar, 0f, 180f);
                         path.CloseFigure();
                         g.FillPath(white, path);
+                    }
+                    return;
+                }
+                if (mode == OverlayMode.Meeting)
+                {
+                    // Pulsing red recording dot on the left.
+                    float pulse = animate ? 1f + 0.12f * (float)Math.Sin(seconds * 3.5) : 1f;
+                    float dotRadius = 3.2f * scale * pulse;
+                    using (SolidBrush red = new SolidBrush(Colour(Color.FromArgb(255, 69, 58), opacity)))
+                        g.FillEllipse(red, 16f * scale - dotRadius, cy - dotRadius, dotRadius * 2f, dotRadius * 2f);
+
+                    // Two level dots on the right: You (mic) and Them (system).
+                    float rightPad = 14f * scale;
+                    float dotGap = 11f * scale;
+                    float themX = width - rightPad;
+                    float youX = themX - dotGap;
+                    DrawLevelDot(g, youX, cy, scale, youLevel, opacity, true);
+                    DrawLevelDot(g, themX, cy, scale, themLevel, opacity, false);
+
+                    // Elapsed time (or brief warning text) in the center.
+                    float textLeft = 26f * scale;
+                    float textRight = youX - 9f * scale;
+                    if (textRight > textLeft)
+                    {
+                        using (Font font = new Font("Segoe UI", 9f * scale, FontStyle.Regular, GraphicsUnit.Point))
+                        using (StringFormat format = new StringFormat())
+                        using (SolidBrush white = new SolidBrush(Colour(Color.White, opacity)))
+                        {
+                            format.Alignment = StringAlignment.Center;
+                            format.LineAlignment = StringAlignment.Center;
+                            format.Trimming = StringTrimming.EllipsisCharacter;
+                            format.FormatFlags = StringFormatFlags.NoWrap;
+                            g.DrawString(string.IsNullOrEmpty(caption) ? "00:00" : caption, font, white,
+                                new RectangleF(textLeft, 0f, textRight - textLeft, height), format);
+                        }
                     }
                     return;
                 }
@@ -109,6 +156,16 @@ namespace Murmur.App.Ui
                     Stroke(g, pen, new PointF(cx + 5f * unit, cy - 5f * unit), new PointF(cx - 5f * unit, cy + 5f * unit), progress);
                 }
             }
+        }
+
+        private static void DrawLevelDot(Graphics g, float cx, float cy, float scale, float level, float opacity, bool filledCore)
+        {
+            float clamped = Single.IsNaN(level) ? 0f : Math.Max(0f, Math.Min(1f, level));
+            float radius = (2.1f + 1.4f * clamped) * scale;
+            float alpha = opacity * (0.28f + 0.72f * clamped);
+            Color color = filledCore ? Color.White : Color.FromArgb(200, 200, 200);
+            using (SolidBrush brush = new SolidBrush(Colour(color, alpha)))
+                g.FillEllipse(brush, cx - radius, cy - radius, radius * 2f, radius * 2f);
         }
 
         private static void Stroke(Graphics g, Pen pen, PointF a, PointF b, float progress)

@@ -72,8 +72,9 @@ namespace Murmur.App.Local
     }
 
     // The transcribe.cpp runtime folder: the configured one, else <models root>\runtime\transcribe-cpp-0.6.0,
-    // else a "runtime" folder beside the models root. A candidate counts when it, or exactly one
-    // of its subfolders (the release zip's platform folder), holds transcribe.dll.
+    // else %LOCALAPPDATA%\Murmur\runtime\transcribe-cpp-0.6.0. A candidate counts when it, or exactly one
+    // of its non-reparse-point subfolders (the release zip's platform folder), holds transcribe.dll.
+    // Relative, UNC/network, device, and reparse-point paths are always rejected.
     public static class LocalRuntime
     {
         public const string FolderName = "transcribe-cpp-0.6.0";
@@ -84,33 +85,51 @@ namespace Murmur.App.Local
             return String.IsNullOrEmpty(modelsRoot) ? null : Path.Combine(Path.Combine(modelsRoot, "runtime"), FolderName);
         }
 
+        public static string AppDataFolder(string localAppData)
+        {
+            return String.IsNullOrEmpty(localAppData) ? null
+                : Path.Combine(Path.Combine(Path.Combine(localAppData, "Murmur"), "runtime"), FolderName);
+        }
+
         public static string Resolve(string configured, string modelsRoot)
+        {
+            string localAppData = null;
+            try { localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+            catch (ArgumentException) { }
+            catch (PlatformNotSupportedException) { }
+            return Resolve(configured, modelsRoot, localAppData);
+        }
+
+        public static string Resolve(string configured, string modelsRoot, string localAppData)
         {
             if (!String.IsNullOrWhiteSpace(configured)) return Find(configured.Trim());
             string found = Find(DefaultFolder(modelsRoot));
-            if (found != null || String.IsNullOrEmpty(modelsRoot)) return found;
-            try
-            {
-                string parent = Path.GetDirectoryName(Path.GetFullPath(modelsRoot).TrimEnd('\\'));
-                return parent == null ? null : Find(Path.Combine(Path.Combine(parent, "runtime"), FolderName));
-            }
-            catch (ArgumentException) { return null; }
+            if (found != null) return found;
+            return Find(AppDataFolder(localAppData));
         }
 
         private static string Find(string folder)
         {
             try
             {
-                if (String.IsNullOrEmpty(folder) || !Path.IsPathRooted(folder) || !Directory.Exists(folder)) return null;
-                if (File.Exists(Path.Combine(folder, LibraryName))) return Path.GetFullPath(folder);
+                string directory, reason;
+                if (!RuntimeSecurity.TryValidateLocalDirectory(folder, out directory, out reason)) return null;
+                string directDll = Path.Combine(directory, LibraryName);
+                if (File.Exists(directDll))
+                    return RuntimeSecurity.IsReparsePoint(directDll) ? null : directory;
+
                 string match = null;
-                foreach (string child in Directory.GetDirectories(folder))
+                foreach (string child in Directory.GetDirectories(directory))
                 {
-                    if (!File.Exists(Path.Combine(child, LibraryName))) continue;
+                    if (RuntimeSecurity.IsReparsePoint(child)) continue;
+                    string childDll = Path.Combine(child, LibraryName);
+                    if (!File.Exists(childDll) || RuntimeSecurity.IsReparsePoint(childDll)) continue;
                     if (match != null) return null;   // ambiguous
                     match = child;
                 }
-                return match == null ? null : Path.GetFullPath(match);
+                if (match == null) return null;
+                string resolved, childReason;
+                return RuntimeSecurity.TryValidateLocalDirectory(match, out resolved, out childReason) ? resolved : null;
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }

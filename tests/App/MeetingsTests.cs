@@ -1,0 +1,781 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Murmur.App.Audio;
+using Murmur.App.Core;
+using Murmur.App.Meetings;
+
+namespace Murmur.Tests.App
+{
+    internal static class MeetingsTests
+    {
+        private static int checks;
+
+        private static void Check(bool condition, string name)
+        {
+            if (!condition) throw new Exception(name);
+            checks++;
+        }
+
+        [STAThread]
+        public static int Main()
+        {
+            try
+            {
+                CheckTimelineAlignmentAndBluetooth();
+                CheckStreamInvalidationAndIndependentTracks();
+                CheckWavHeaderRewriteAndRepair();
+                CheckManifestRoundTrip();
+                CheckChunkerBoundaries();
+                CheckJsonlAndExportRendering();
+                CheckEchoDeduplication();
+                CheckRecoveryFlowWithTruncatedWav();
+                CheckRetentionSelectionAndApply();
+                CheckSettingsDefaultsAndMeetingTextRules();
+                CheckBacklogQueueAndSlowTranscriberSession();
+                Console.WriteLine("PASS: Meetings timeline alignment, WAV rewrite/repair, manifest, chunker, export, echo dedup, recovery, retention, settings and backlog queue (" + checks + " checks).");
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("FAIL: " + error.Message);
+                return 1;
+            }
+        }
+
+        private static string NewTempDir(string tag)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "murmur-meetings-" + tag + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static void DeleteDirSafe(string dir)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+            catch (Exception) { }
+        }
+
+        private static short[] MakeTone(int sampleCount, double freqHz, double amplitude)
+        {
+            short[] buf = new short[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+            {
+                double v = amplitude * Math.Sin(2.0 * Math.PI * freqHz * i / 16000.0);
+                int s = (int)Math.Round(v * 32767.0);
+                if (s > short.MaxValue) s = short.MaxValue;
+                if (s < short.MinValue) s = short.MinValue;
+                buf[i] = (short)s;
+            }
+            return buf;
+        }
+
+        private static void CheckTimelineAlignmentAndBluetooth()
+        {
+            TrackTimelineAligner aligner = new TrackTimelineAligner(16000, 80.0);
+            // Normal 20 ms jitter does not trigger zero padding.
+            Check(aligner.ComputePadBeforePacket(20.0) == 0, "small jitter does not pad");
+            aligner.RecordWritten(320); // 20 ms written
+            Check(aligner.ComputePadBeforePacket(50.0) == 0, "within 80ms jitter tolerance does not pad");
+
+            // Loopback silence gap: packet starts at 5000 ms while only 20 ms written -> pad 4980 ms.
+            long pad = aligner.ComputePadBeforePacket(5000.0);
+            Check(pad == 4980L * 16L, "silence gap pads exact missing samples (" + pad + ")");
+            aligner.RecordWritten(pad);
+            aligner.RecordWritten(320); // 5020 ms written
+
+            // Idle pad keeps a cushion (120 ms) and steps once >= 250 ms behind.
+            Check(aligner.ComputeIdlePad(5200.0) == 0, "idle pad waits for min step");
+            long idlePad = aligner.ComputeIdlePad(6000.0); // target 5880 ms -> 860 ms pad
+            Check(idlePad == 860L * 16L, "idle pad advances smoothly during silence");
+            aligner.RecordWritten(idlePad);
+
+            // Final pad aligns to end time.
+            long finalPad = aligner.ComputeFinalPad(6500.0);
+            Check(finalPad == 620L * 16L, "final pad reaches exact meeting stop time");
+
+            // QPC resolution: valid QPC used, bad/timestamp-error falls back to wall clock.
+            long anchorHns = 1000000000L; // 100 s
+            double qpcStart = TrackTimelineAligner.ResolvePacketStartMs((ulong)(anchorHns + 25000000L), false, anchorHns, 2520.0, 20.0);
+            Check(Math.Abs(qpcStart - 2500.0) < 0.01, "valid QPC timestamp resolves accurately");
+            double fallbackErr = TrackTimelineAligner.ResolvePacketStartMs((ulong)(anchorHns + 25000000L), true, anchorHns, 2550.0, 20.0);
+            Check(Math.Abs(fallbackErr - 2530.0) < 0.01, "timestamp error falls back to wall clock");
+            double fallbackEpoch = TrackTimelineAligner.ResolvePacketStartMs(999999999999UL, false, anchorHns, 2550.0, 20.0);
+            Check(Math.Abs(fallbackEpoch - 2530.0) < 0.01, "wildly divergent QPC epoch falls back to wall clock");
+
+            // Bluetooth Hands-Free detection.
+            Check(AudioEndpointInfo.DetectBluetoothHandsFree("Headset (AirPods Hands-Free AG Audio)"), "detects Hands-Free AG Audio");
+            Check(AudioEndpointInfo.DetectBluetoothHandsFree("WH-1000XM5 HandsFree"), "detects HandsFree");
+            Check(AudioEndpointInfo.DetectBluetoothHandsFree("Jabra (HFP)"), "detects HFP");
+            Check(!AudioEndpointInfo.DetectBluetoothHandsFree("Headphones (CMF Headphone Pro)"), "normal headphones not flagged as HFP");
+            Check(!AudioEndpointInfo.DetectBluetoothHandsFree("Microphone (USB Audio Device)"), "USB mic not flagged as HFP");
+        }
+
+        private sealed class FakeStreamBackend : IAudioStreamBackend
+        {
+            private readonly AudioFormat fmt = new AudioFormat(AudioSampleEncoding.Pcm, 16000, 1, 16, 16, 2, false);
+            private readonly Queue<Func<WasapiPacketStatus>> actions = new Queue<Func<WasapiPacketStatus>>();
+            private readonly string name;
+            private readonly bool failOpen;
+            public int OpenCalls;
+
+            public FakeStreamBackend(string name, bool failOpen)
+            {
+                this.name = name;
+                this.failOpen = failOpen;
+            }
+
+            public void QueuePacket(short value, int frames)
+            {
+                actions.Enqueue(delegate { return WasapiPacketStatus.Data; });
+                packetPayloads.Enqueue(new KeyValuePair<short, int>(value, frames));
+            }
+
+            public void QueueInvalidate()
+            {
+                actions.Enqueue(delegate { return WasapiPacketStatus.DeviceInvalidated; });
+            }
+
+            private readonly Queue<KeyValuePair<short, int>> packetPayloads = new Queue<KeyValuePair<short, int>>();
+
+            public int Open(bool loopback, AutoResetEvent callbackEvent, out AudioEndpointInfo info, out string error)
+            {
+                OpenCalls++;
+                if (failOpen)
+                {
+                    info = null;
+                    error = "Simulated open failure";
+                    return WasapiNative.ErrorNotFound;
+                }
+                info = new AudioEndpointInfo();
+                info.DeviceId = "fake-" + name;
+                info.FriendlyName = name;
+                info.Format = fmt;
+                info.IsBluetoothHandsFree = AudioEndpointInfo.DetectBluetoothHandsFree(name);
+                error = null;
+                if (callbackEvent != null) callbackEvent.Set();
+                return 0;
+            }
+
+            public int Start() { return 0; }
+
+            public WasapiPacketStatus ReadNextPacket(
+                ref byte[] buffer,
+                out int byteCount,
+                out int frameCount,
+                out bool silent,
+                out bool discontinuity,
+                out ulong qpcPosition100Ns,
+                out bool timestampError,
+                out int hresult)
+            {
+                byteCount = 0; frameCount = 0; silent = false; discontinuity = false;
+                qpcPosition100Ns = 0; timestampError = true; hresult = 0;
+                if (actions.Count == 0) return WasapiPacketStatus.Empty;
+                WasapiPacketStatus st = actions.Dequeue()();
+                if (st == WasapiPacketStatus.DeviceInvalidated)
+                {
+                    hresult = WasapiNative.AudclntEDeviceInvalidated;
+                    return st;
+                }
+                if (st == WasapiPacketStatus.Data && packetPayloads.Count > 0)
+                {
+                    KeyValuePair<short, int> payload = packetPayloads.Dequeue();
+                    frameCount = payload.Value;
+                    byteCount = frameCount * 2;
+                    if (buffer == null || buffer.Length < byteCount) buffer = new byte[byteCount];
+                    for (int i = 0, b = 0; i < frameCount; i++, b += 2)
+                    {
+                        buffer[b] = (byte)(payload.Key & 0xFF);
+                        buffer[b + 1] = (byte)((payload.Key >> 8) & 0xFF);
+                    }
+                    return WasapiPacketStatus.Data;
+                }
+                return WasapiPacketStatus.Empty;
+            }
+
+            public void Stop() { }
+            public void Close() { }
+        }
+
+        private static void CheckStreamInvalidationAndIndependentTracks()
+        {
+            double fakeMs = 0.0;
+            int micAttempts = 0;
+            int gaps = 0;
+            long micWritten = 0;
+            long sysWritten = 0;
+            ManualResetEvent reconnected = new ManualResetEvent(false);
+
+            Func<IAudioStreamBackend> micFactory = delegate
+            {
+                micAttempts++;
+                FakeStreamBackend b = new FakeStreamBackend("Headset (Test Hands-Free)", false);
+                if (micAttempts == 1)
+                {
+                    b.QueuePacket(5000, 320);
+                    b.QueueInvalidate();
+                }
+                else
+                {
+                    b.QueuePacket(5000, 320);
+                }
+                return b;
+            };
+
+            // System track always fails open -> must zero-fill and never crash or stop mic track.
+            Func<IAudioStreamBackend> failingSysFactory = delegate
+            {
+                return new FakeStreamBackend("Missing Output", true);
+            };
+
+            bool btSeen = false;
+            using (MeetingAudioStream mic = new MeetingAudioStream(false, "You", micFactory, delegate { fakeMs += 40.0; return fakeMs; }, 0, delegate(short[] s, int o, int c) { Interlocked.Add(ref micWritten, c); }))
+            using (MeetingAudioStream sys = new MeetingAudioStream(true, "Them", failingSysFactory, delegate { return 500.0; }, 0, delegate(short[] s, int o, int c) { Interlocked.Add(ref sysWritten, c); }))
+            {
+                mic.DeviceOpened += delegate(AudioEndpointInfo info)
+                {
+                    if (info.IsBluetoothHandsFree) btSeen = true;
+                    if (micAttempts >= 2) reconnected.Set();
+                };
+                mic.GapRecorded += delegate(long s, long e, string r) { Interlocked.Increment(ref gaps); };
+                mic.Start();
+                sys.Start();
+                Check(reconnected.WaitOne(4000), "mic stream reopens after AUDCLNT_E_DEVICE_INVALIDATED");
+                Thread.Sleep(150);
+                mic.Stop(3000);
+                sys.Stop(3000);
+            }
+            reconnected.Close();
+            Check(micAttempts >= 2, "mic attempted reconnect (" + micAttempts + ")");
+            Check(gaps >= 1, "gap marker logged after device invalidation (" + gaps + ")");
+            Check(btSeen, "Bluetooth Hands-Free endpoint detected on open");
+            Check(micWritten > 0, "mic produced samples despite failing system track");
+            Check(sysWritten > 0, "failing system track still zero-filled timeline");
+        }
+
+        private static void CheckWavHeaderRewriteAndRepair()
+        {
+            string dir = NewTempDir("wav");
+            try
+            {
+                string wavPath = Path.Combine(dir, "mic.wav");
+                short[] tone = MakeTone(16000, 440.0, 0.5);
+                using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wavPath, 50))
+                {
+                    writer.Write(tone, 0, 8000);
+                    Thread.Sleep(70);
+                    writer.Write(tone, 8000, 8000);
+                    Check(writer.HeaderRewriteCount >= 1, "periodic header rewrite triggered");
+                    writer.FlushData();
+
+                    // Read back samples while writer is still open (no audio duplication).
+                    float[] readBack = CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, 4000, 1000);
+                    Check(readBack.Length == 1000, "read back 1000 samples while writer open");
+                    Check(Math.Abs(readBack[0] - tone[4000] / 32768f) < 1e-4f, "read-back sample matches written PCM");
+                }
+
+                // Verify header sizes after close.
+                byte[] bytes = File.ReadAllBytes(wavPath);
+                Check(bytes.Length == 44 + 16000 * 2, "WAV total length exact");
+                uint riffSize = BitConverter.ToUInt32(bytes, 4);
+                uint dataSize = BitConverter.ToUInt32(bytes, 40);
+                Check(dataSize == 32000u && riffSize == 32036u, "WAV header sizes match written data");
+
+                // Simulate crash: zero out header sizes AND append an odd trailing byte.
+                using (FileStream fs = new FileStream(wavPath, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    byte[] zeroHeader = CrashSafeWavWriter.BuildHeader(0);
+                    fs.Position = 0;
+                    fs.Write(zeroHeader, 0, 44);
+                    fs.Position = fs.Length;
+                    fs.WriteByte(0xAB); // truncated odd byte
+                }
+                long repairedSamples = CrashSafeWavWriter.RepairHeader(wavPath);
+                Check(repairedSamples == 16000, "repaired sample count exact after odd-byte truncation (" + repairedSamples + ")");
+                byte[] repaired = File.ReadAllBytes(wavPath);
+                Check(repaired.Length == 44 + 32000, "odd trailing byte trimmed");
+                Check(BitConverter.ToUInt32(repaired, 40) == 32000u && BitConverter.ToUInt32(repaired, 4) == 32036u, "repaired header sizes exact");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckManifestRoundTrip()
+        {
+            string dir = NewTempDir("manifest");
+            try
+            {
+                string path = Path.Combine(dir, "manifest.json");
+                MeetingManifest m = new MeetingManifest();
+                m.Id = "abc123";
+                m.Title = "Weekly Sync \"Q4\"";
+                m.StartUtc = new DateTime(2026, 12, 10, 14, 0, 0, DateTimeKind.Utc);
+                m.EndUtc = new DateTime(2026, 12, 10, 14, 30, 5, DateTimeKind.Utc);
+                m.DurationMs = 1805000;
+                m.Status = MeetingManifest.StatusFinished;
+                m.MicDevice = "USB Mic";
+                m.SystemDevice = "Headphones";
+                m.Model = "cohere-transcribe-2.0-Q8_0";
+                m.RetentionDays = 14;
+                m.AudioDeleted = true;
+                MeetingGap gap = new MeetingGap();
+                gap.Track = "You"; gap.StartMs = 12000; gap.EndMs = 14500; gap.Reason = "Device changed";
+                m.Gaps.Add(gap);
+                m.Save(path);
+
+                MeetingManifest loaded = MeetingManifest.Load(path);
+                Check(loaded != null, "manifest loaded");
+                Check(loaded.Version == 1 && loaded.Id == "abc123", "version and id round-trip");
+                Check(loaded.Title == "Weekly Sync \"Q4\"", "escaped title round-trips");
+                Check(loaded.StartUtc == m.StartUtc && loaded.EndUtc == m.EndUtc, "UTC timestamps round-trip");
+                Check(loaded.DurationMs == 1805000 && loaded.Status == MeetingManifest.StatusFinished, "duration and status round-trip");
+                Check(loaded.MicDevice == "USB Mic" && loaded.SystemDevice == "Headphones", "devices round-trip");
+                Check(loaded.Model == "cohere-transcribe-2.0-Q8_0" && loaded.RetentionDays == 14 && loaded.AudioDeleted, "model/retention/audio_deleted round-trip");
+                Check(loaded.Gaps.Count == 1 && loaded.Gaps[0].StartMs == 12000 && loaded.Gaps[0].EndMs == 14500 && loaded.Gaps[0].Reason == "Device changed", "gaps round-trip");
+
+                // Folder allocation collision handling and catalog listing order.
+                DateTime t = new DateTime(2026, 12, 10, 14, 5, 0, DateTimeKind.Local);
+                string f1 = MeetingPaths.AllocateMeetingFolder(dir, t);
+                string f2 = MeetingPaths.AllocateMeetingFolder(dir, t);
+                Check(Path.GetFileName(f1) == "2026-12-10 1405", "first folder named yyyy-MM-dd HHmm");
+                Check(Path.GetFileName(f2) == "2026-12-10 1405 (2)", "same-minute collision gets (2) suffix");
+                m.StartUtc = new DateTime(2026, 12, 10, 14, 0, 0, DateTimeKind.Utc);
+                m.Save(Path.Combine(f1, MeetingPaths.ManifestName));
+                MeetingManifest m2 = new MeetingManifest { Id = "newer", StartUtc = new DateTime(2026, 12, 10, 15, 0, 0, DateTimeKind.Utc), Status = MeetingManifest.StatusFinished };
+                m2.Save(Path.Combine(f2, MeetingPaths.ManifestName));
+                List<MeetingSummary> listed = MeetingCatalog.ListMeetings(dir);
+                Check(listed.Count == 2 && listed[0].Manifest.Id == "newer" && listed[1].Manifest.Id == "abc123", "catalog lists meetings newest first");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckChunkerBoundaries()
+        {
+            short[] silence1s = new short[16000];
+            short[] speech1s = MakeTone(16000, 300.0, 0.2);
+
+            // 1) Silence skipped, then 7 s speech + 1 s silence -> cuts around 7-8 s.
+            MeetingChunker chunker = new MeetingChunker("You");
+            Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "leading silence emits nothing");
+            Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "more silence emits nothing");
+            List<MeetingChunkSpec> emitted = new List<MeetingChunkSpec>();
+            for (int i = 0; i < 7; i++)
+            {
+                List<MeetingChunkSpec> res = chunker.Feed(speech1s, 0, speech1s.Length);
+                if (res != null) emitted.AddRange(res);
+            }
+            Check(emitted.Count == 0, "continuous 7s speech hasn't cut yet");
+            List<MeetingChunkSpec> afterPause = chunker.Feed(silence1s, 0, silence1s.Length);
+            Check(afterPause != null && afterPause.Count == 1, "1s pause after 7s speech cuts chunk");
+            double chunkSec = (afterPause[0].CoreEndSample - afterPause[0].CoreStartSample) / 16000.0;
+            Check(chunkSec >= 6.5 && chunkSec <= 8.5, "natural chunk duration in range (" + chunkSec + "s)");
+            Check(afterPause[0].ReadStartSample <= afterPause[0].CoreStartSample, "read window includes lead padding");
+
+            // 2) Continuous 31 s speech with a brief quiet dip at 27.5 s -> hard cap cuts near 27.5 s!
+            MeetingChunker capChunker = new MeetingChunker("Them");
+            List<MeetingChunkSpec> capChunks = new List<MeetingChunkSpec>();
+            short[] lowDip = MakeTone(1600, 300.0, 0.01); // 100 ms quieter but still speech
+            for (int sec = 0; sec < 31; sec++)
+            {
+                if (sec == 27)
+                {
+                    // Put a low-energy window at 27.5 s inside the last 5 s before the 30 s cap.
+                    List<MeetingChunkSpec> r1 = capChunker.Feed(speech1s, 0, 8000);
+                    if (r1 != null) capChunks.AddRange(r1);
+                    List<MeetingChunkSpec> r2 = capChunker.Feed(lowDip, 0, 1600);
+                    if (r2 != null) capChunks.AddRange(r2);
+                    List<MeetingChunkSpec> r3 = capChunker.Feed(speech1s, 9600, 6400);
+                    if (r3 != null) capChunks.AddRange(r3);
+                }
+                else
+                {
+                    List<MeetingChunkSpec> r = capChunker.Feed(speech1s, 0, speech1s.Length);
+                    if (r != null) capChunks.AddRange(r);
+                }
+            }
+            Check(capChunks.Count == 1, "30s hard cap emits chunk");
+            double capEndSec = capChunks[0].CoreEndSample / 16000.0;
+            Check(capEndSec >= 27.4 && capEndSec <= 27.8, "hard cap cut at lowest-energy point at 27.5s (got " + capEndSec + "s)");
+            MeetingChunkSpec flushed = capChunker.Flush();
+            Check(flushed != null && flushed.ContiguousWithPrevious, "flush emits remaining tail marked contiguous");
+        }
+
+        private static void CheckJsonlAndExportRendering()
+        {
+            string dir = NewTempDir("export");
+            try
+            {
+                string jsonl = Path.Combine(dir, MeetingPaths.TranscriptJsonlName);
+                MeetingTranscriptStore.AppendSegment(jsonl, new TranscriptSegment("You", 83000, 86500, "Check <tag> & *bold* --> ok\nline2"));
+                MeetingTranscriptStore.AppendSegment(jsonl, new TranscriptSegment("Them", 1250, 4100, "Welcome everyone."));
+                // Append a simulated truncated line from a crash.
+                File.AppendAllText(jsonl, "{\"track\":\"You\",\"start_ms\":90000,\"text\":\"trun", new UTF8Encoding(false));
+
+                List<TranscriptSegment> read = MeetingTranscriptStore.ReadSegments(jsonl);
+                Check(read.Count == 2, "JSONL reader recovers valid lines and ignores truncated tail");
+
+                MeetingManifest manifest = new MeetingManifest();
+                manifest.Title = "Design Review";
+                manifest.StartUtc = new DateTime(2026, 12, 10, 15, 0, 0, DateTimeKind.Utc);
+                manifest.DurationMs = 90000;
+                manifest.Status = MeetingManifest.StatusFinished;
+                manifest.Model = "cohere-transcribe-2.0-Q8_0";
+
+                MeetingExporter.WriteAll(dir, manifest, read, false);
+                string md = File.ReadAllText(Path.Combine(dir, MeetingPaths.MarkdownName), Encoding.UTF8);
+                string srt = File.ReadAllText(Path.Combine(dir, MeetingPaths.SrtName), Encoding.UTF8);
+                string vtt = File.ReadAllText(Path.Combine(dir, MeetingPaths.VttName), Encoding.UTF8);
+
+                // Chronological sort: Them at 00:00:01 comes before You at 00:01:23.
+                int themPos = md.IndexOf("**Them** \u00B7 00:00:01 \u2014 Welcome everyone.", StringComparison.Ordinal);
+                int youPos = md.IndexOf("**You** \u00B7 00:01:23 \u2014 ", StringComparison.Ordinal);
+                Check(themPos >= 0 && youPos > themPos, "Markdown sorted with exact speaker/time/dash format");
+                Check(md.Contains("\\<tag\\>") && md.Contains("\\*bold\\*") && !md.Contains("ok\nline2"), "Markdown escapes special chars and collapses newlines");
+
+                Check(srt.Contains("1\r\n00:00:01,250 --> 00:00:04,100\r\nThem: Welcome everyone.") || srt.Contains("1\n00:00:01,250 --> 00:00:04,100\nThem: Welcome everyone."), "SRT cue 1 format with comma millis");
+                Check(srt.Contains("00:01:23,000 --> 00:01:26,500") && srt.Contains("You: Check &lt;tag&gt; & *bold* --&gt; ok line2"), "SRT escapes arrow and angle brackets");
+
+                Check(vtt.StartsWith("WEBVTT", StringComparison.Ordinal), "VTT starts with WEBVTT header");
+                Check(vtt.Contains("00:00:01.250 --> 00:00:04.100") && vtt.Contains("<v Them>Welcome everyone."), "VTT dot millis and voice tag");
+                Check(vtt.Contains("00:01:23.000 --> 00:01:26.500") && vtt.Contains("<v You>Check &lt;tag&gt; &amp; *bold* --&gt; ok line2"), "VTT escapes &, <, >");
+
+                // Overlap trimming helper.
+                Check(MeetingExporter.TrimOverlapPrefix("we should ship tomorrow", "ship tomorrow morning") == "morning", "overlap prefix trims repeated words");
+                Check(MeetingExporter.TrimOverlapPrefix("hello world", "different sentence") == "different sentence", "non-overlapping prefix preserved");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckEchoDeduplication()
+        {
+            List<TranscriptSegment> segs = new List<TranscriptSegment>();
+            // Them speaks at 10..15 s
+            segs.Add(new TranscriptSegment("Them", 10000, 15000, "We should ship the new release tomorrow morning."));
+            // Positive 1: Exact speaker bleed on You within +/-2 s (10.3..15.2 s) -> DROP
+            segs.Add(new TranscriptSegment("You", 10300, 15200, "We should ship the new release tomorrow morning"));
+            // Positive 2: >= 80% ordered containment (4/5 = 80%) within +/-2 s -> DROP
+            segs.Add(new TranscriptSegment("You", 14500, 16800, "um ship the new release"));
+            // Negative 1: 1-word backchannel during Them -> KEEP
+            segs.Add(new TranscriptSegment("You", 12000, 12500, "Yeah."));
+            // Negative 2: 2-word backchannel -> KEEP
+            segs.Add(new TranscriptSegment("You", 13000, 13600, "Sounds good."));
+            // Negative 3: Distinct speech at same time (< 80% overlap) -> KEEP
+            segs.Add(new TranscriptSegment("You", 11000, 14000, "Actually let us wait until Friday afternoon."));
+            // Negative 4: Same words, but outside +/-2 s window (25..30 s) -> KEEP
+            segs.Add(new TranscriptSegment("You", 25000, 30000, "We should ship the new release tomorrow morning."));
+            // Positive 3: Bleed spanning two consecutive Them chunks -> DROP
+            segs.Add(new TranscriptSegment("Them", 40000, 43000, "First we test the database"));
+            segs.Add(new TranscriptSegment("Them", 43000, 46000, "and then deploy to production"));
+            segs.Add(new TranscriptSegment("You", 42000, 45500, "test the database and then deploy to production"));
+
+            List<TranscriptSegment> filtered = EchoDeduplicator.Filter(segs, true);
+            Check(filtered.Count == 7, "echo dedup dropped exactly the 3 speaker-bleed segments (kept " + filtered.Count + ")");
+            bool keptBackchannel1 = false, keptBackchannel2 = false, keptDistinct = false, keptLater = false;
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                if (filtered[i].Text == "Yeah.") keptBackchannel1 = true;
+                if (filtered[i].Text == "Sounds good.") keptBackchannel2 = true;
+                if (filtered[i].Text.StartsWith("Actually", StringComparison.Ordinal)) keptDistinct = true;
+                if (filtered[i].Track == "You" && filtered[i].StartMs == 25000) keptLater = true;
+            }
+            Check(keptBackchannel1 && keptBackchannel2, "1-word and 2-word backchannels kept");
+            Check(keptDistinct, "distinct overlapping You speech kept");
+            Check(keptLater, "identical phrase outside +/-2s window kept");
+
+            List<TranscriptSegment> disabled = EchoDeduplicator.Filter(segs, false);
+            Check(disabled.Count == segs.Count, "echo dedup disabled keeps all segments");
+        }
+
+        private sealed class FakeTranscriber : IMeetingTranscriber
+        {
+            public int DelayMs;
+            public int CallCount;
+            public int MaxConcurrent;
+            private int inFlight;
+            private int counter;
+
+            public bool IsReady(out string reason) { reason = null; return true; }
+            public void Prewarm() { }
+
+            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            {
+                int cur = Interlocked.Increment(ref inFlight);
+                if (cur > MaxConcurrent) MaxConcurrent = cur;
+                try
+                {
+                    if (DelayMs > 0) Thread.Sleep(DelayMs);
+                    int n = Interlocked.Increment(ref counter);
+                    Interlocked.Increment(ref CallCount);
+                    MeetingTranscribeOutcome o = new MeetingTranscribeOutcome();
+                    o.Ok = true;
+                    o.ModelId = "fake-local-model";
+                    o.Text = "segment number " + n;
+                    return o;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref inFlight);
+                }
+            }
+        }
+
+        private static void CheckRecoveryFlowWithTruncatedWav()
+        {
+            string root = NewTempDir("recovery");
+            try
+            {
+                string folder = Path.Combine(root, "2026-12-10 1000");
+                Directory.CreateDirectory(folder);
+                MeetingManifest m = new MeetingManifest();
+                m.Id = "crash1";
+                m.Title = "Interrupted Call";
+                m.StartUtc = new DateTime(2026, 12, 10, 10, 0, 0, DateTimeKind.Utc);
+                m.Status = MeetingManifest.StatusRecording;
+                m.Save(Path.Combine(folder, MeetingPaths.ManifestName));
+
+                // Write a mic WAV with 6 s of tone, then corrupt its header to 0 bytes (simulating crash).
+                string micPath = Path.Combine(folder, MeetingPaths.MicWavName);
+                short[] tone = MakeTone(16000 * 6, 350.0, 0.25);
+                using (CrashSafeWavWriter w = new CrashSafeWavWriter(micPath, 60000))
+                {
+                    w.Write(tone, 0, tone.Length);
+                }
+                using (FileStream fs = new FileStream(micPath, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    byte[] stale = CrashSafeWavWriter.BuildHeader(0);
+                    fs.Position = 0;
+                    fs.Write(stale, 0, 44);
+                }
+                // First 2 s were already transcribed before crash.
+                MeetingTranscriptStore.AppendSegment(
+                    Path.Combine(folder, MeetingPaths.TranscriptJsonlName),
+                    new TranscriptSegment("You", 0, 2000, "Earlier spoken words."));
+
+                List<string> found = MeetingRecovery.ScanInterrupted(root);
+                Check(found.Count == 1 && found[0] == folder, "scanner finds interrupted status=recording folder");
+
+                FakeTranscriber fake = new FakeTranscriber();
+                MeetingManifest recovered = MeetingRecovery.RecoverMeeting(folder, fake, null, null, true, null);
+                Check(recovered != null && recovered.Status == MeetingManifest.StatusInterrupted, "manifest marked interrupted");
+                Check(recovered.DurationMs == 6000, "duration recovered from WAV file length");
+                Check(fake.CallCount >= 1, "untranscribed tail was transcribed (" + fake.CallCount + ")");
+                byte[] repairedHeader = File.ReadAllBytes(micPath);
+                Check(BitConverter.ToUInt32(repairedHeader, 40) == (uint)(tone.Length * 2), "truncated WAV header repaired");
+                Check(File.Exists(Path.Combine(folder, MeetingPaths.MarkdownName)), "meeting.md rendered on recovery");
+                Check(File.Exists(Path.Combine(folder, MeetingPaths.SrtName)), "transcript.srt rendered on recovery");
+                Check(File.Exists(Path.Combine(folder, MeetingPaths.VttName)), "transcript.vtt rendered on recovery");
+                string md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName), Encoding.UTF8);
+                Check(md.Contains("Earlier spoken words.") && md.Contains("segment number 1"), "recovered markdown contains both pre-crash and recovered tail segments");
+                Check(MeetingRecovery.ScanInterrupted(root).Count == 0, "recovered meeting no longer flagged as recording");
+            }
+            finally { DeleteDirSafe(root); }
+        }
+
+        private static void CheckRetentionSelectionAndApply()
+        {
+            string root = NewTempDir("retention");
+            try
+            {
+                DateTime now = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+                // 1) Old finished meeting (10 days old) -> WAVs deleted, transcripts kept.
+                string oldDir = CreateFakeMeeting(root, "2026-12-10 0900", now.AddDays(-10), MeetingManifest.StatusFinished);
+                // 2) Recent finished meeting (3 days old) -> untouched.
+                string recentDir = CreateFakeMeeting(root, "2026-12-17 0900", now.AddDays(-3), MeetingManifest.StatusFinished);
+                // 3) Old but still status=recording -> NEVER deleted.
+                string activeDir = CreateFakeMeeting(root, "2026-12-01 0900", now.AddDays(-19), MeetingManifest.StatusRecording);
+
+                // retentionDays = 0 -> keep forever.
+                Check(MeetingRetention.FindExpiredAudio(root, 0, now).Count == 0, "retentionDays=0 keeps all audio forever");
+
+                List<ExpiredMeetingAudio> expired = MeetingRetention.FindExpiredAudio(root, 7, now);
+                Check(expired.Count == 1 && expired[0].FolderPath == oldDir && expired[0].AudioFiles.Count == 2, "only old finished WAVs selected");
+
+                List<string> deleted = new List<string>();
+                int count = MeetingRetention.Apply(root, 7, now, delegate(string file)
+                {
+                    deleted.Add(file);
+                    File.Delete(file);
+                    return true;
+                }, null);
+                Check(count == 2 && deleted.Count == 2, "deleted mic.wav and system.wav of expired meeting");
+                Check(!File.Exists(Path.Combine(oldDir, MeetingPaths.MicWavName)) && !File.Exists(Path.Combine(oldDir, MeetingPaths.SystemWavName)), "expired WAVs removed");
+                Check(File.Exists(Path.Combine(oldDir, MeetingPaths.MarkdownName)) && File.Exists(Path.Combine(oldDir, MeetingPaths.TranscriptJsonlName)), "transcripts kept forever");
+                Check(MeetingManifest.Load(Path.Combine(oldDir, MeetingPaths.ManifestName)).AudioDeleted, "manifest marks audio_deleted=true");
+                Check(File.Exists(Path.Combine(recentDir, MeetingPaths.MicWavName)), "recent WAV untouched");
+                Check(File.Exists(Path.Combine(activeDir, MeetingPaths.MicWavName)), "recording meeting WAV untouched");
+            }
+            finally { DeleteDirSafe(root); }
+        }
+
+        private static string CreateFakeMeeting(string root, string name, DateTime endUtc, string status)
+        {
+            string dir = Path.Combine(root, name);
+            Directory.CreateDirectory(dir);
+            MeetingManifest m = new MeetingManifest();
+            m.Id = name;
+            m.StartUtc = endUtc.AddMinutes(-10);
+            m.EndUtc = endUtc;
+            m.Status = status;
+            m.Save(Path.Combine(dir, MeetingPaths.ManifestName));
+            File.WriteAllBytes(Path.Combine(dir, MeetingPaths.MicWavName), CrashSafeWavWriter.BuildHeader(0));
+            File.WriteAllBytes(Path.Combine(dir, MeetingPaths.SystemWavName), CrashSafeWavWriter.BuildHeader(0));
+            File.WriteAllText(Path.Combine(dir, MeetingPaths.TranscriptJsonlName), "{\"track\":\"You\",\"start_ms\":0,\"end_ms\":1000,\"text\":\"hello\"}\n");
+            File.WriteAllText(Path.Combine(dir, MeetingPaths.MarkdownName), "# Test\n");
+            return dir;
+        }
+
+        private static void CheckSettingsDefaultsAndMeetingTextRules()
+        {
+            string dir = NewTempDir("settings");
+            try
+            {
+                AppSettings def = new AppSettings();
+                Check(def.MeetingsDirectory == null, "MeetingsDirectory defaults to null (Documents\\Murmur Meetings)");
+                Check(def.MeetingAudioRetentionDays == 7, "MeetingAudioRetentionDays defaults to 7");
+                Check(def.MeetingEchoDedup, "MeetingEchoDedup defaults to true");
+                Check(!def.MeetingConsentAcknowledged, "MeetingConsentAcknowledged defaults to false");
+                Check(def.MeetingShortcut.ToString() == "Ctrl+Alt+M", "MeetingShortcut defaults to Ctrl+Alt+M");
+
+                string ini = Path.Combine(dir, "settings.ini");
+                def.MeetingsDirectory = @"D:\murmur-dev\meetings";
+                def.MeetingAudioRetentionDays = 0;
+                def.MeetingEchoDedup = false;
+                def.MeetingConsentAcknowledged = true;
+                def.Save(ini);
+
+                AppSettings loaded = AppSettings.Load(ini);
+                Check(loaded.MeetingsDirectory == @"D:\murmur-dev\meetings", "MeetingsDirectory round-trips");
+                Check(loaded.MeetingAudioRetentionDays == 0, "retention 0 (keep forever) round-trips");
+                Check(!loaded.MeetingEchoDedup, "MeetingEchoDedup=false round-trips");
+                Check(loaded.MeetingConsentAcknowledged, "MeetingConsentAcknowledged=true round-trips");
+
+                File.WriteAllText(ini, "MeetingsDirectory=relative\\path\r\nMeetingAudioRetentionDays=-5\r\n");
+                AppSettings clamped = AppSettings.Load(ini);
+                Check(clamped.MeetingsDirectory == null, "relative MeetingsDirectory rejected");
+                Check(clamped.MeetingAudioRetentionDays == 0, "negative retention clamped to 0");
+
+                // Faithful meeting text pipeline: replacements + vocabulary apply, snippets + self-corrections + fillers do NOT.
+                TextRules userRules = new TextRules();
+                userRules.RemoveFillers = true;
+                userRules.FixSelfCorrections = true;
+                userRules.Replacements.Add(new ReplacementRule { From = "murmur app", To = "Murmur", Enabled = true });
+                userRules.Vocabulary.Add(new VocabularyRule { Term = "WASAPI", SoundsLike = new string[] { "wasapi" }, Enabled = true });
+                userRules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "EXPANDED", Enabled = true });
+
+                TextRules safe = new TextRules();
+                safe.Verbatim = userRules.Verbatim;
+                safe.RemoveFillers = false;
+                safe.FixSelfCorrections = false;
+                safe.FuzzyVocabulary = userRules.FuzzyVocabulary;
+                safe.FormatTechnicalText = userRules.FormatTechnicalText;
+                safe.Replacements = new List<ReplacementRule>(userRules.Replacements);
+                safe.Vocabulary = new List<VocabularyRule>(userRules.Vocabulary);
+                safe.Snippets = new List<SnippetRule>();
+                TextPipeline meetingPipe = new TextPipeline(safe);
+
+                Check(meetingPipe.Apply("my signature") == "my signature", "snippets disabled for meetings");
+                string processed = meetingPipe.Apply("um we use murmur app with wasapi on Monday, sorry, Tuesday");
+                Check(processed.Contains("Murmur") && processed.Contains("WASAPI"), "replacements and vocabulary applied in meetings");
+                Check(processed.Contains("um") && processed.Contains("Monday"), "fillers and self-corrections kept faithful in meetings");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckBacklogQueueAndSlowTranscriberSession()
+        {
+            string dir = NewTempDir("backlog");
+            try
+            {
+                // 1) Direct test of DiskBackedChunkQueue spilling and FIFO ordering.
+                string spill = Path.Combine(dir, MeetingPaths.PendingQueueName);
+                using (DiskBackedChunkQueue q = new DiskBackedChunkQueue(spill, 2))
+                {
+                    for (int i = 0; i < 6; i++)
+                    {
+                        MeetingChunkJob job = new MeetingChunkJob();
+                        job.Track = (i % 2 == 0) ? "You" : "Them";
+                        job.WavPath = Path.Combine(dir, "mic.wav");
+                        job.CoreStartSample = i * 16000L;
+                        job.CoreEndSample = (i + 1) * 16000L;
+                        job.ReadStartSample = job.CoreStartSample;
+                        job.ReadSampleCount = 16000;
+                        q.Enqueue(job);
+                    }
+                    Check(q.PeakInMemory == 2, "in-memory queue strictly bounded at maxInMemory=2");
+                    Check(q.TotalSpilled == 4, "overflow 4 jobs spilled to disk");
+                    Check(File.Exists(spill), "spill file created on disk");
+                    q.Complete();
+
+                    long expectedStart = 0;
+                    int dequeued = 0;
+                    MeetingChunkJob next;
+                    while (q.TryDequeue(out next, 1000))
+                    {
+                        Check(next.CoreStartSample == expectedStart, "strict FIFO order across memory + disk spill (" + dequeued + ")");
+                        expectedStart += 16000L;
+                        dequeued++;
+                    }
+                    Check(dequeued == 6, "all 6 jobs drained");
+                    Check(!File.Exists(spill), "spill file cleaned up after drain");
+                }
+
+                // 2) Full MeetingSession with fake slow transcriber + synthetic audio streams.
+                string meetingsRoot = Path.Combine(dir, "meetings");
+                FakeTranscriber slow = new FakeTranscriber();
+                slow.DelayMs = 80;
+
+                // Build a fake mic backend that feeds 2 s of loud tone then 2 s of silence (forces a chunk).
+                int micPacketsLeft = 200; // 200 * 160 = 32000 samples (2 s tone) + 200 * 160 silent (2 s pause)
+                Func<IAudioStreamBackend> micFactory = delegate
+                {
+                    FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
+                    for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320); // 2 s speech
+                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    Interlocked.Decrement(ref micPacketsLeft);
+                    return b;
+                };
+                Func<IAudioStreamBackend> sysFactory = delegate
+                {
+                    FakeStreamBackend b = new FakeStreamBackend("Fake Speakers", false);
+                    for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 10000 : -10000), 320); // 2 s speech
+                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    return b;
+                };
+
+                MeetingOptions opts = new MeetingOptions();
+                opts.MeetingsDirectory = meetingsRoot;
+                opts.MaxInMemoryQueue = 1; // force spill if >1 chunk queued
+                opts.MicBackendFactory = micFactory;
+                opts.LoopbackBackendFactory = sysFactory;
+
+                ManualResetEvent finishedEvent = new ManualResetEvent(false);
+                string savedFolder = null;
+                MeetingManifest savedManifest = null;
+                using (MeetingSession session = new MeetingSession(opts, slow))
+                {
+                    session.Finished += delegate(MeetingManifest mf, string fp)
+                    {
+                        savedManifest = mf;
+                        savedFolder = fp;
+                        finishedEvent.Set();
+                    };
+                    session.Start();
+                    Thread.Sleep(400);
+                    Check(session.StopAndWait(10000), "StopAndWait finishes slow transcriber backlog");
+                }
+                Check(finishedEvent.WaitOne(2000), "Finished event fired");
+                finishedEvent.Close();
+                Check(slow.MaxConcurrent == 1, "transcription calls strictly serialized (maxConcurrent=" + slow.MaxConcurrent + ")");
+                Check(slow.CallCount >= 2, "both You and Them chunks transcribed (" + slow.CallCount + ")");
+                Check(savedManifest != null && savedManifest.Status == MeetingManifest.StatusFinished, "session manifest finished");
+                Check(savedFolder != null && File.Exists(Path.Combine(savedFolder, MeetingPaths.MarkdownName)), "meeting.md created");
+                Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.SrtName)), "transcript.srt created");
+                Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.VttName)), "transcript.vtt created");
+                Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.TranscriptJsonlName)), "transcript.jsonl created");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+    }
+}

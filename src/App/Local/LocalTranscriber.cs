@@ -56,9 +56,19 @@ namespace Murmur.App.Local
         private readonly Dictionary<string, int> strikes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private LocalEngineConfig config;
         private AsrClient client;
+        private sealed class FailedRuntime
+        {
+            internal readonly string Path;
+            internal readonly string Stamp;
+            internal readonly string Reason;
+            internal FailedRuntime(string path, string stamp, string reason) { Path = path; Stamp = stamp; Reason = reason; }
+        }
+
         private string clientKey;
         private string loadedKey;          // plan key of the last successful load
         private AsrLoadResult lastLoad;
+        private volatile FailedRuntime failedRuntime;
+        private string aclWarnedPath;
         private volatile bool cancelRequested;
         private bool disposed;
 
@@ -76,17 +86,46 @@ namespace Murmur.App.Local
             {
                 config = value == null ? null : value.Clone();
                 string key = config == null ? null : config.ProcessKey();
+                string resolved = config == null ? null : LocalRuntime.Resolve(config.RuntimeDirectory, config.ModelsRoot);
+                FailedRuntime failed = failedRuntime;
+                if (failed != null && !String.Equals(resolved, failed.Path, StringComparison.OrdinalIgnoreCase))
+                    failedRuntime = null;
                 if (client != null && key != clientKey) { stale = client; client = null; loadedKey = null; }
             }
             if (stale != null) ThreadPool.QueueUserWorkItem(delegate { stale.Dispose(); });
         }
 
-        // Cheap file checks for take routing (UI thread): a runtime and at least one model.
+        private static bool IsFakeWorker(LocalEngineConfig c)
+        {
+            if (c == null || c.WorkerArguments == null) return false;
+            for (int i = 0; i < c.WorkerArguments.Length; i++)
+                if (String.Equals(c.WorkerArguments[i], "--fake-worker", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        // Cheap file checks for take routing (UI thread): a verified-layout runtime and at least one model.
         public bool IsReady(out string reason)
         {
             LocalEngineConfig c = config;
             if (c == null) { reason = "The local engine is not configured."; return false; }
-            if (LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot) == null) { reason = "Local engine runtime not found - see Settings > Engine"; return false; }
+            string runtime = LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot);
+            if (runtime == null) { reason = "Local engine runtime not found - see Settings > Engine"; return false; }
+            FailedRuntime failed = failedRuntime;
+            if (failed != null && String.Equals(runtime, failed.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                string currentStamp = RuntimeSecurity.DirectoryStamp(runtime);
+                if (currentStamp == failed.Stamp)
+                {
+                    reason = failed.Reason ?? RuntimeSecurity.VerificationFailedMessage;
+                    return false;
+                }
+                failedRuntime = null;
+            }
+            if (!IsFakeWorker(c))
+            {
+                string quickProblem = RuntimeSecurity.QuickCheckLayout(runtime);
+                if (quickProblem != null) { reason = quickProblem; return false; }
+            }
             if (LocalModels.Scan(c.ModelsRoot).Count == 0) { reason = "No local model installed - see Settings > Models"; return false; }
             reason = null;
             return true;
@@ -234,10 +273,18 @@ namespace Murmur.App.Local
             string key = c.ProcessKey();
             if (client != null && clientKey == key) return client;
             if (client != null) client.Dispose();
+            string resolved = LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot);
+            if (!IsFakeWorker(c) && !String.IsNullOrEmpty(resolved)
+                && !String.Equals(resolved, aclWarnedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                aclWarnedPath = resolved;
+                string aclWarning = RuntimeSecurity.CheckDirectoryAcl(resolved);
+                if (aclWarning != null) Log("WARNING: " + aclWarning);
+            }
             AsrClientOptions options = new AsrClientOptions();
             options.WorkerPath = c.WorkerPath;
             options.WorkerArguments = c.WorkerArguments;
-            options.RuntimeDirectory = LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot);
+            options.RuntimeDirectory = resolved;
             options.IdleUnload = TimeSpan.FromMinutes(Math.Max(1, Math.Min(240, c.IdleMinutes)));
             client = new AsrClient(options);
             clientKey = key;
@@ -260,6 +307,18 @@ namespace Murmur.App.Local
             AsrLoadResult result = c.Load(request);
             lastLoad = result;
             loadedKey = result.Ok ? key : null;
+            if (result.Error == AsrError.RuntimeVerificationFailed)
+            {
+                string runtime = LocalRuntime.Resolve(config.RuntimeDirectory, config.ModelsRoot);
+                failedRuntime = new FailedRuntime(
+                    runtime,
+                    RuntimeSecurity.DirectoryStamp(runtime),
+                    String.IsNullOrEmpty(result.Message) ? RuntimeSecurity.VerificationFailedMessage : result.Message);
+            }
+            else if (result.Ok)
+            {
+                failedRuntime = null;
+            }
             Log("Local model " + plan.Model.Id + " load on " + BenchStore.Name(backend) + ": " + result.Error
                 + (result.Ok ? " (" + result.BackendUsed + ", " + Math.Round(result.LoadMs) + " ms)" : " " + result.Message));
             return result;
