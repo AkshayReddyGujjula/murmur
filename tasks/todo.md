@@ -273,6 +273,12 @@ Open for the user: default meetings folder is Documents (uploads if OneDrive syn
 - Live preview UI (user choice after mockups `D:\murmur-dev\mockups\live-preview.html`): option **A caption pill** and option **C type live into the app**; a Settings choice: A, C, or both. Pill should feel more reactive/animated, in Murmur's style.
 - User does the manual checklist at the very end; the offline model download comes later.
 
+### Round 2 progress (2026-12-10 evening)
+- Merged into murmur-0.2: signed auto-update (real RSA-3072 public key embedded; private key `D:\Murmur\release-key\murmur-release-private.pem`, user-only ACL; BACK IT UP), Claude Code meetings skill (button), clipboard restore, first-run setup wizard, voice commands + Teach a word + vocabulary from History, usage stats, offline file transcription (RTF 0.013 warm on take1, nano Vulkan).
+- Research results: Claude mode has NO interim text (live preview is offline-only); speaker labels use transcribe.dll's built-in DIARIZE role + Nemotron-3 Diarization GGUF (104 MB, OpenMDW-1.1); process loopback needs build 20348+, browsers only whole-browser, new Teams may give zeros; meeting detection via WASAPI capture-session events; code signing: no free route (SignPath needs an OSI licence + reputation, others cost money) -> skipped per user rule.
+- User answers: bare "new line"/"new paragraph" inserts the break; capitalise after new paragraph only; keep "send" as a press-Enter trigger; file transcription defaults to .txt + .md.
+- In progress: live preview (Gemini), speaker labels (Sol), record-one-app, meeting detection, paste-into-original-window (Opus), dark theme (Muse), follow-ups (DeepSeek), updater security review (Gemini).
+
 ### Manual checklist (needs the user)
 
 Setup
