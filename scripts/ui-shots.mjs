@@ -1,6 +1,6 @@
 // Builds and runs the off-screen UI screenshot harness (tools/ui-shots/UiShots.cs).
 //
-//   node scripts/ui-shots.mjs [--out <folder>]
+//   node scripts/ui-shots.mjs [--out <folder>] [--overlay-only]
 //
 // The harness exe is compiled from the real app sources into a scratch folder
 // under D:\murmur-dev\tmp (never the repo, never the installed Murmur), with
@@ -22,10 +22,12 @@ if (process.platform !== 'win32') throw new Error('The UI screenshot harness is 
 const args = process.argv.slice(2);
 let outDir = 'D:\\murmur-dev\\ui-audit\\before';
 let scratch = 'D:\\murmur-dev\\tmp\\ui-shots';
+let overlayOnly = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--out' && args[i + 1]) outDir = resolve(args[++i]);
   else if (args[i] === '--scratch' && args[i + 1]) scratch = resolve(args[++i]);
-  else throw new Error('Usage: node scripts/ui-shots.mjs [--out <folder>] [--scratch <folder>]');
+  else if (args[i] === '--overlay-only') overlayOnly = true;
+  else throw new Error('Usage: node scripts/ui-shots.mjs [--out <folder>] [--scratch <folder>] [--overlay-only]');
 }
 if (!/^d:[\\/]/i.test(scratch)) throw new Error(`Scratch folder must be on D: (got ${scratch}). C: is nearly full.`);
 const tmpRoot = join(scratch, '..');
@@ -75,7 +77,7 @@ const env = {
 for (const name of readdirSync(outDir)) {
   if (/\.png$/i.test(name) || name === 'index.md' || name === 'harness.log') rmSync(join(outDir, name), { force: true });
 }
-const run = spawnSync(exe, [outDir], { cwd: scratch, stdio: 'inherit', windowsHide: true, shell: false, env, timeout: 420000 });
+const run = spawnSync(exe, overlayOnly ? [outDir, '--overlay-only'] : [outDir], { cwd: scratch, stdio: 'inherit', windowsHide: true, shell: false, env, timeout: 420000 });
 if (run.error) throw run.error;
 if (run.status !== 0) {
   console.error(`UiShots exited with ${run.status}. See ${join(outDir, 'harness.log')}`);

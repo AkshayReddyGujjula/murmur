@@ -771,42 +771,40 @@ namespace Murmur.UiShots
                 SetOverlayFloat(overlay, "smoothThemLevel", 0.35f);
                 OverlayShot(overlay, presenter, OverlayMode.Meeting, "12:34", false, "overlay-meeting.png", "Overlay pill: Meeting recording (elapsed clock, You/Them dots)");
 
+                // Offline live preview: the stock recording pill with the caption card under it
+                // (only when the caption is enabled). Rendered on a dark backdrop and on a mock
+                // work area so the position relative to the screen edge is visible.
+                Step("overlay claude recording", delegate
+                {
+                    LiveOverlayShot(overlay, presenter, true, null, null,
+                        "overlay-claude-recording.png", "Claude mode recording pill (reference for every live-preview mode)");
+                });
                 Step("overlay live caption", delegate
                 {
-                    EnterOverlay(overlay, OverlayMode.Recording, "");
-                    overlay.Size = new Size(760, 180);
-                    overlay.SetLivePreview(OverlayLivePreviewKind.Caption, "hello world this is a microphone test", "and the tentative words follow");
-                    Pump(250);
-                    LogOverlayLive(overlay, "caption");
-                    RenderOverlayFrame(overlay, presenter, 760, 180, "overlay-live-caption.png", "Overlay pill: live caption preview (committed bright, tentative dimmed)");
+                    LiveOverlayShot(overlay, presenter, true, "Let's send the revised plan", "to the whole",
+                        "overlay-live-caption.png", "Live preview: caption card under the stock pill, tentative tail muted");
+                });
+                Step("overlay live caption two lines", delegate
+                {
+                    LiveOverlayShot(overlay, presenter, true,
+                        "Before Friday let's send the revised plan and the budget notes to the whole team on Tuesday",
+                        "and ask everyone for feedback",
+                        "overlay-live-caption-2lines.png", "Live preview: caption wrapped to two lines, oldest words dropped, newest visible");
                 });
                 Step("overlay typing live", delegate
                 {
-                    EnterOverlay(overlay, OverlayMode.Recording, "");
-                    overlay.Size = new Size(760, 180);
-                    overlay.SetLivePreview(OverlayLivePreviewKind.TypingLive, "hello world", "");
-                    Pump(250);
-                    LogOverlayLive(overlay, "typing");
-                    RenderOverlayFrame(overlay, presenter, 760, 180, "overlay-typing-live.png", "Overlay pill: typing-live preview tag");
+                    LiveOverlayShot(overlay, presenter, true, null, null,
+                        "overlay-typing-live.png", "Live preview, type live only: exactly the stock recording pill, no caption");
                 });
-                // (live-final step below renders at the animation clock's
-                // current elapsed time, like the real pill.)
+                Step("overlay live caption bottom edge", delegate
+                {
+                    LiveOverlayShot(overlay, presenter, false, "Let's send the revised plan to the whole team", "on Tuesday",
+                        "overlay-live-caption-bottom.png", "Live preview at the bottom screen edge: pill moved up, card on-screen above the taskbar line");
+                });
                 Step("overlay live final", delegate
                 {
-                    EnterOverlay(overlay, OverlayMode.Done, "hello world this is the final transcript");
-                    overlay.Size = new Size(760, 180);
-                    object captionAnimator = GetPrivateField<object>(overlay, "liveCaption");
-                    InvokeOn(captionAnimator, "SetFinal", new object[] { "hello world this is the final transcript", 0.0 });
-                    SetPrivateField(overlay, "liveKind", OverlayLivePreviewKind.Caption);
-                    SetPrivateField(overlay, "liveSettledFinal", true);
-                    object cache = InvokePrivate(overlay, "EnsureDrawCache", null);
-                    InvokePrivate(overlay, "RebuildLiveLayout", new object[] { cache });
-                    object spring = GetPrivateField<object>(overlay, "liveSize");
-                    float w = (float)spring.GetType().GetProperty("TargetWidth").GetValue(spring, null);
-                    float h = (float)spring.GetType().GetProperty("TargetHeight").GetValue(spring, null);
-                    InvokeOn(spring, "Snap", new object[] { w, h });
-                    LogOverlayLive(overlay, "final");
-                    RenderOverlayFrame(overlay, presenter, 760, 180, "overlay-live-final.png", "Overlay pill: live caption settled on final text");
+                    LiveOverlayShot(overlay, presenter, true, "Let's send the revised plan to the whole team on Tuesday", null,
+                        "overlay-live-final.png", "Live preview finished: compact check pill with the final transcript in the card", true);
                 });
             }
             finally
@@ -831,56 +829,78 @@ namespace Murmur.UiShots
             SetPrivateField(overlay, "fromSize", new SizeF(size.Width, size.Height));
             int width = size.Width + 48;
             int height = size.Height + 36;
+            SetPrivateField(overlay, "voiceCanvasHeight", height);
             double seconds = (mode == OverlayMode.Done || mode == OverlayMode.Error) ? 0.6 : 1.0;
             InvokePrivate(overlay, "RenderFrame", new object[] { seconds, IntPtr.Zero, width, height });
             SavePresenterFrame(presenter, fileName, description);
             ClearLive(overlay);
         }
 
-        private static void LogOverlayLive(OverlayWindow overlay, string label)
+        // Lays the overlay out exactly as the app does on a fake 1280x720 work area (no window is
+        // created or shown), applies the caption, then saves the presenter frame twice: on a dark
+        // backdrop, and placed inside a mock work area (dashed line = work-area edge).
+        private static void LiveOverlayShot(OverlayWindow overlay, OverlayFramePresenter presenter, bool top,
+            string committed, string tentative, string fileName, string description, bool final = false)
         {
-            try
-            {
-                object state = GetPrivateField<object>(overlay, "state");
-                object mode = InvokeOn(state, "get_Mode", null);
-                object animator = GetPrivateField<object>(overlay, "liveCaption");
-                object hasText = animator.GetType().GetProperty("HasText").GetValue(animator, null);
-                object tokens = animator.GetType().GetProperty("Tokens").GetValue(animator, null);
-                int tokenCount = ((System.Collections.IList)tokens).Count;
-                object block = GetPrivateField<object>(overlay, "liveBlock");
-                int lines = -1;
-                if (block != null)
-                {
-                    object blockLines = block.GetType().GetField("Lines").GetValue(block);
-                    lines = ((System.Collections.IList)blockLines).Count;
-                }
-                object spring = GetPrivateField<object>(overlay, "liveSize");
-                object curW = spring.GetType().GetProperty("CurrentWidth").GetValue(spring, null);
-                object curH = spring.GetType().GetProperty("CurrentHeight").GetValue(spring, null);
-                object tgtW = spring.GetType().GetProperty("TargetWidth").GetValue(spring, null);
-                object tgtH = spring.GetType().GetProperty("TargetHeight").GetValue(spring, null);
-                Log("overlay live " + label + ": mode=" + mode + " kind=" + GetPrivateFieldValue(overlay, "liveKind") + " hasText=" + hasText + " tokens=" + tokenCount + " lines=" + lines + " springCur=" + curW + "x" + curH + " springTgt=" + tgtW + "x" + tgtH + " form=" + overlay.Width + "x" + overlay.Height);
-            }
-            catch (Exception error) { Log("overlay live diag failed: " + error.Message); }
-        }
-
-        private static void RenderOverlayFrame(OverlayWindow overlay, OverlayFramePresenter presenter, int width, int height, string fileName, string description)
-        {
-            // The size spring only steps on the overlay's animation timer,
-            // which never runs here (the window is never shown); snap it to
-            // the layout target so the pill is drawn at its settled size.
-            // (targetSize, not the spring's own Target: SetLivePreview's
-            // entrance Snap overwrites the spring target with a
-            // mid-animation size.)
-            object spring = GetPrivateField<object>(overlay, "liveSize");
-            SizeF settled = GetPrivateField<SizeF>(overlay, "targetSize");
-            if (settled.Width > 0 && settled.Height > 0) InvokeOn(spring, "Snap", new object[] { settled.Width, settled.Height });
-            // Live-preview word fades are timestamped on the overlay's own
-            // animation clock, so render at its current elapsed time.
+            Rectangle area = new Rectangle(0, 0, 1280, 720);
+            EnterOverlay(overlay, final ? OverlayMode.Done : OverlayMode.Recording, final ? "Pasted" : "");
+            WavePattern(overlay, 0.65f);
+            overlay.PlaceAtTop = top;
+            SetPrivateField(overlay, "workArea", area);
+            SetPrivateField(overlay, "animate", false);
+            SetPrivateField(overlay, "compactResult", final);
+            Size voice = final ? new Size((int)Math.Round(OverlayMotion.Height), (int)Math.Round(OverlayMotion.Height))
+                : new Size((int)OverlayMotion.RecordingWidth, (int)Math.Round(OverlayMotion.Height));
+            SetPrivateField(overlay, "targetSize", new SizeF(voice.Width, voice.Height));
+            SetPrivateField(overlay, "fromSize", new SizeF(voice.Width, voice.Height));
             Stopwatch clock = (Stopwatch)GetPrivateFieldValue(overlay, "animation");
-            double seconds = clock.Elapsed.TotalSeconds + 0.35;
-            InvokePrivate(overlay, "RenderFrame", new object[] { seconds, IntPtr.Zero, width, height });
-            SavePresenterFrame(presenter, fileName, description);
+            if (final)
+            {
+                object animator = GetPrivateField<object>(overlay, "liveCaption");
+                InvokeOn(animator, "SetFinal", new object[] { committed, 0.0 });
+                InvokePrivate(overlay, "RebuildLiveLayout", new object[] { clock.Elapsed.TotalSeconds });
+                InvokePrivate(overlay, "ApplyBounds", new object[] { false });
+            }
+            else
+            {
+                InvokePrivate(overlay, "ApplyBounds", new object[] { false });
+                if (committed != null) overlay.SetLiveCaption(committed, tentative ?? "", 0);
+            }
+            SetPrivateField(overlay, "cardSize", GetPrivateField<SizeF>(overlay, "cardTarget"));
+            Log("overlay live " + fileName + ": bounds=" + overlay.Bounds + " block=" + (GetPrivateFieldValue(overlay, "liveBlock") != null));
+            double seconds = final ? 0.6 : clock.Elapsed.TotalSeconds + 1.0;
+            InvokePrivate(overlay, "RenderFrame", new object[] { seconds, IntPtr.Zero, overlay.Width, overlay.Height });
+            Bitmap frame = presenter.Frame;
+            if (frame == null) throw new InvalidOperationException("overlay presenter has no frame");
+            Color backdrop = Color.FromArgb(0x15, 0x16, 0x1B);
+            using (Bitmap dark = new Bitmap(frame.Width + 96, frame.Height + 64, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(dark))
+                {
+                    g.Clear(backdrop);
+                    g.DrawImage(frame, 48, 32, frame.Width, frame.Height);
+                }
+                SavePng(dark, fileName, description + " (exact presenter frame on a dark backdrop)");
+            }
+            // Mock work-area crop: 520 px wide, the 200 px nearest the chosen edge.
+            Rectangle crop = new Rectangle(area.Left + area.Width / 2 - 260, top ? area.Top : area.Bottom - 200, 520, 200);
+            using (Bitmap screen = new Bitmap(crop.Width, crop.Height + 24, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(screen))
+                using (Pen edge = new Pen(Color.FromArgb(0x84, 0xB8, 0xFF), 1f))
+                {
+                    g.Clear(Color.FromArgb(0x2A, 0x2D, 0x36));
+                    int edgeY = top ? 24 : crop.Height;
+                    using (SolidBrush taskbar = new SolidBrush(Color.FromArgb(0x10, 0x10, 0x13)))
+                        g.FillRectangle(taskbar, 0, top ? 0 : edgeY, crop.Width, 24);
+                    edge.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
+                    g.DrawLine(edge, 0, edgeY, crop.Width, edgeY);
+                    int offsetY = top ? 24 : 0;
+                    g.DrawImage(frame, overlay.Left - crop.Left, overlay.Top - crop.Top + offsetY, frame.Width, frame.Height);
+                }
+                SavePng(screen, Path.GetFileNameWithoutExtension(fileName) + "-onscreen.png",
+                    description + " (placed on a mock " + (top ? "top" : "bottom") + " work-area edge, 24px taskbar strip)");
+            }
             ClearLive(overlay);
         }
 
@@ -912,11 +932,13 @@ namespace Murmur.UiShots
 
         private static void ClearLive(OverlayWindow overlay)
         {
-            SetPrivateField(overlay, "liveKind", OverlayLivePreviewKind.None);
-            SetPrivateField(overlay, "liveBlock", null);
-            SetPrivateField(overlay, "liveSettledFinal", false);
             object animator = GetPrivateField<object>(overlay, "liveCaption");
             if (animator != null) InvokeOn(animator, "Reset", null);
+            SetPrivateField(overlay, "liveBlock", null);
+            SetPrivateField(overlay, "fadingBlock", null);
+            SetPrivateField(overlay, "cardSize", SizeF.Empty);
+            SetPrivateField(overlay, "stackReserved", false);
+            SetPrivateField(overlay, "liftFrom", 0f);
         }
 
         private static void WavePattern(OverlayWindow overlay, float level)

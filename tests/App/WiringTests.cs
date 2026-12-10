@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.Serialization;
+using System.Text;
 using System.Windows.Forms;
 using Murmur.App;
+using Murmur.App.Core;
 
 namespace Murmur.Tests.App
 {
@@ -18,6 +21,8 @@ namespace Murmur.Tests.App
                 RejectLateTranscript(0, 0, "invalid take");
                 CancelDelayedPaste();
                 StaleLivePreviewResultPreservesInFlight();
+                PacedLiveTypingStopsAtKeyUp();
+                LivePreviewModesRouteCaptionAndTyping();
                 PasteRules();
                 BareLineBreakDelivery();
                 IdleTimerStopsWhenIdle();
@@ -30,6 +35,55 @@ namespace Murmur.Tests.App
             {
                 Console.Error.WriteLine("FAIL: " + error);
                 return 1;
+            }
+        }
+
+        // Caption pill / Both feed the caption card (committed + tentative); live typing only never
+        // shows a caption; typing only ever queues committed words, never the tentative tail.
+        private static void LivePreviewModesRouteCaptionAndTyping()
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(TrayApp);
+            Type overlayType = typeof(Murmur.App.Ui.OverlayWindow);
+            MethodInfo apply = type.GetMethod("ApplyLivePreviewUpdate", fields);
+            foreach (LivePreviewMode mode in new[] { LivePreviewMode.CaptionPill, LivePreviewMode.TypeLive, LivePreviewMode.Both })
+            {
+                TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(type);
+                using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+                using (Timer typeTimer = new Timer())
+                {
+                    ((Murmur.App.Ui.OverlayState)overlayType.GetField("state", fields).GetValue(overlay))
+                        .Enter(Murmur.App.Ui.OverlayMode.Recording, DateTime.UtcNow);
+                    overlayType.GetField("workArea", fields).SetValue(overlay, new System.Drawing.Rectangle(0, 0, 1200, 900));
+                    type.GetField("_overlay", fields).SetValue(app, overlay);
+                    type.GetField("_takeId", fields).SetValue(app, 0); // any stray type tick bails before SendInput
+                    type.GetField("_liveActiveMode", fields).SetValue(app, mode);
+                    type.GetField("_liveTypingEligible", fields).SetValue(app, true);
+                    type.GetField("_liveScheduler", fields).SetValue(app, new Murmur.App.Local.LivePreviewScheduler(null, false));
+                    Queue<string> queue = new Queue<string>();
+                    type.GetField("_liveTypeQueue", fields).SetValue(app, queue);
+                    type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
+                    type.GetField("_liveTypeTimer", fields).SetValue(app, typeTimer);
+                    Murmur.App.Local.LiveAgreementUpdate update = new Murmur.App.Local.LiveAgreementUpdate();
+                    update.CommittedText = "hello world";
+                    update.NewlyCommittedText = "hello world";
+                    update.CommittedChanged = true;
+                    update.TentativeText = "maybe later";
+                    update.TentativeChanged = true;
+                    apply.Invoke(app, new object[] { update });
+                    typeTimer.Stop();
+
+                    object block = overlayType.GetField("liveBlock", fields).GetValue(overlay);
+                    bool shown = (bool)type.GetField("_liveShownCaption", fields).GetValue(app);
+                    bool wantsCaption = mode != LivePreviewMode.TypeLive;
+                    if ((block != null) != wantsCaption || shown != wantsCaption)
+                        throw new Exception(mode + ": caption card must be shown only when the caption is enabled");
+                    bool wantsTyping = mode != LivePreviewMode.CaptionPill;
+                    string typed = String.Join(" ", queue.ToArray());
+                    if (wantsTyping ? typed != "hello world" : queue.Count != 0)
+                        throw new Exception(mode + ": live typing queues confirmed words only (got \"" + typed + "\")");
+                    if (overlay.Visible) throw new Exception("overlay must stay hidden in wiring tests");
+                }
             }
         }
 
@@ -150,6 +204,52 @@ namespace Murmur.Tests.App
             callback.Invoke(app, new object[] { 2, 0L, 1000L, null });
             if ((bool)inFlightField.GetValue(app))
                 throw new Exception("active take's OnLivePreviewResult should clear _liveInFlight");
+        }
+
+        private static void PacedLiveTypingStopsAtKeyUp()
+        {
+            TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(TrayApp);
+            type.GetField("_takeId", fields).SetValue(app, 1);
+            type.GetField("_takeLocal", fields).SetValue(app, true);
+            type.GetField("_livePreviewTakeId", fields).SetValue(app, 1);
+            type.GetField("_liveTypingEligible", fields).SetValue(app, true);
+            type.GetField("_liveActiveMode", fields).SetValue(app, LivePreviewMode.TypeLive);
+            type.GetField("_liveTypeWordDelayMs", fields).SetValue(app, 100);
+            Queue<string> words = new Queue<string>(new[] { "abcdefg\U0001F600hi", "next", "leftover" });
+            StringBuilder recorded = new StringBuilder();
+            type.GetField("_liveTypeQueue", fields).SetValue(app, words);
+            type.GetField("_liveTypedBuilder", fields).SetValue(app, recorded);
+            List<string> input = new List<string>();
+            TrayApp.LiveInputSender fake = delegate(LiveTypingTarget target, int backspaces, string text,
+                bool allowPasswordCache, out bool partialInsert, out string error)
+            {
+                if (backspaces != 0 || !allowPasswordCache) throw new Exception("live runs must use the append-only input guard");
+                input.Add(text);
+                partialInsert = false;
+                error = null;
+                return LiveSendResult.Sent;
+            };
+
+            using (Timer timer = new Timer())
+            {
+                type.GetField("_liveTypeTimer", fields).SetValue(app, timer);
+                app.SendNextLiveTypeRun(fake);
+                if (input.Count != 1 || input[0] != "abcdefg" || words.Count != 3 || recorded.ToString() != input[0]
+                    || timer.Interval != LiveTypingPace.RunDelayMs)
+                    throw new Exception("the first run stops before a surrogate pair and records only sent text");
+                app.SendNextLiveTypeRun(fake);
+                if (input.Count != 2 || input[1] != "\U0001F600hi" || words.Count != 2 || timer.Interval != 100)
+                    throw new Exception("a completed word keeps its surrogate pair and switches to the word delay");
+                app.SendNextLiveTypeRun(fake);
+                if (input.Count != 3 || input[2] != " next")
+                    throw new Exception("the next word gets one separating space");
+                type.GetField("_stopping", fields).SetValue(app, true);
+                app.SendNextLiveTypeRun(fake);
+                if (input.Count != 3 || recorded.ToString() != "abcdefg\U0001F600hi next")
+                    throw new Exception("key-up cancels queued input and preserves the prefix for final reconciliation");
+            }
         }
 
         private static void IdleTimerStopsWhenIdle()

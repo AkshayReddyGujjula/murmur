@@ -644,9 +644,14 @@ public sealed class OverlayWindow : Form {
                                                   // ~132x36. Starting: three pulsing dots. Working: shimmer
                                                   // dots. Done: check + text (e.g. "Copied"), hides after 1.1 s.
                                                   // Error: red text, width fits text (max 420), hides after 3.5 s.
-    public void SetLivePreview(OverlayLivePreviewKind kind, string committed, string tentative); // offline live caption / typing-live pill
-    public void FreezeLivePreviewForFinal(string committed); // drops tentative text at key-up during Working
-    public void ShowLivePreviewFinal(string finalText);      // swaps once to final text in Done, then auto-hides
+    public void ShowResult(bool copied, string description, string finalCaption = null); // Done/Error; a Done with
+                                                  // finalCaption keeps the caption card showing the final text
+    public void SetLiveCaption(string committed, string tentative, int previewStrideMs); // Recording only: offline
+                                                  // live caption card under the stock pill ("" + "" drops it)
+    public void FreezeLiveCaptionForFinal(string committed); // key-up: Working dots; committed text stays in the
+                                                  // card, tentative tail dropped (null/empty: plain Working)
+    internal RectangleF PillRect(int width, double seconds); // surface-relative pill (stock geometry + glide)
+    internal RectangleF CardRect(RectangleF pill, int width); // caption card 8 px under the pill
 }
 public sealed class TrayItem {                    // menu model, built by Program.cs
     public string Text; public bool Checked; public bool Enabled = true; public bool IsSeparator; public bool IsHeader;
@@ -1010,7 +1015,9 @@ App module; the caller passes paths, a hardware key and settings in. Test group 
 real worker, `--fake-worker <mode>` runs the real worker loop with a scripted engine).
 `MURMUR_LIVE_ASR=1` adds a live run against `D:\murmur-dev` (override with
 `MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`; `MURMUR_LIVE_VALIDATE=1` also
-runs the Vulkan validation). The default runtime is
+runs the Vulkan validation). The real-time preview benchmark uses Nano on Vulkan.
+Set `MURMUR_LIVE_PREVIEW_ONLY=1` to limit the live run to that benchmark or
+`MURMUR_LIVE_PREVIEW_2B=1` to benchmark Cohere 2B. The default runtime is
 `D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan`.
 `RuntimeInstaller` installed it with a private DACL, because the worker refuses a runtime that
 other users can write.
@@ -1222,30 +1229,55 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   fallback to `TRANSCRIBE_TIMESTAMPS_NONE`, adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to
   the default private-byte cap when used). The worker coalesces pending `Preview` frames (keeping only
   the latest window) and always prioritizes `Transcribe`/`Diarize`/`Unload`/`Shutdown`. Sending
-  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview immediately at
-  key-up so the final transcription is not delayed.
-- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete GPU (Vulkan): 8 s window / 1.2 s stride;
-  iGPU (Vulkan, < 4 GiB VRAM): 6 s / 1.5 s; CPU with Nano/Parakeet/Other: 5 s / 2.0 s; Cohere 2B on CPU:
-  disabled. First preview at 2.5 s of audio; 1.0 s overlap. Auto-off on battery (default), Windows Battery
-  Saver (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. Enforces
-  duty ≤ 30% and RTF drift guardrails (> 1.5× for 3 updates backs off stride ×1.5 then shrinks window;
-  > 2.5× for 2 updates or budget exhaustion disables for the rest of the take). Power state is injectable
+  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview. At key-up,
+  a take cancellation token also prevents queued preview requests from reaching the worker.
+- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete Vulkan GPUs start at 1.1 s with a
+  5 s window, 550 ms stride, and 50 ms polling. Integrated Vulkan GPUs use a 6 s window and 1.5 s
+  stride. CPU with Nano, Parakeet, or Other uses a 5 s window and 2 s stride. These slower profiles
+  start at 2.5 s and poll every 250 ms. Cohere 2B on CPU has no live preview. Windowing keeps up to
+  1.3 s of committed audio for context on discrete Vulkan GPUs and 1 s on other profiles.
+  Auto-off on battery (default), Windows Battery Saver
+  (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. The next
+  decode waits long enough to keep the observed decode cost within 30% duty. After three low-cost
+  updates the stride can move back toward its normal cadence. RTF drift above 1.5× for three updates
+  raises the minimum stride by 50%. A 5 s stride cap triggers window reduction when further backoff
+  is needed. RTF drift above 2.5× for two updates or budget exhaustion disables preview for the
+  rest of the take. Power state is injectable
   (`IPowerStateProvider`) for offline testing.
-- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with a 300 ms
-  live-edge stability margin and seam deduplication. Standalone left-attaching punctuation tokens attach
+- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with
+  seam deduplication. The live-edge stability margin is 180 ms on discrete Vulkan GPUs and
+  300 ms on other profiles. Standalone left-attaching punctuation tokens attach
   to the preceding word in `PrepareWords`, and remaining punctuation-only tokens compare raw text so
   standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text
   is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
   prefix is force-committed so the window slides.
-- **Caption pill (`OverlayLivePreview.cs`).** Grows smoothly (exponential width/height spring, bottom-
-  or top-anchored inside a reusable layered surface) to show the last 1–2 lines alongside a compact
-  7-bar reactive waveform. Committed words render in full colour (`#F4F4F5`), tentative words dimmed
-  (~55%), and newly arrived words fade in smoothly (200 ms). At key-up tentative words drop, and on
-  final completion the pill swaps once to the final text and auto-hides, stopping the render timer
-  (zero idle cost).
+- **Voice pill.** In every live-preview mode (caption only, type live only, both) the pill is exactly
+  the Claude-mode recording pill: same `OverlayVisual` / `OverlayWindow` / `OverlayFramePresenter` /
+  `WaveHistory` code, same 132x~42 rect and pixels. Type live only never shows a caption.
+- **Caption card (`OverlayLivePreview.cs`, setting `Caption pill` or `Both`).** A separate rounded
+  dark card (pill colours, 12 px radius, 13/9 px padding, Segoe UI 14 px on 21 px lines) centred 8 px
+  under the pill, drawn on the same layered surface. Committed words in `Theme.Text`, the not-yet-
+  confirmed tentative tail in `Theme.Muted` after them. Width hugs the text from 144 px up to 360 px
+  (clamped to the work area), then wraps; at most 2 lines with the newest words visible (older
+  lines/words drop; one oversized token keeps its tail). Width/height ease (~60 ms exponential),
+  the card fades in/out over 120 ms. Word reveal: the first new word fades in immediately, further
+  words are spaced by up to 110 ms, each update fully revealed within half the decode stride or
+  360 ms, whichever is shorter. All sizes scale with the overlay HWND's per-monitor DPI.
+- **Placement.** The surface grows to reserve the 2-line card slot under the pill
+  (`LiveCaptionLayout.StackSize`) and keeps it until the overlay hides, so the pill never drops back
+  mid-take. Pill position "top": the pill stays put and the card hangs below. "Bottom": the surface
+  grows upward so the card stays inside the work area, and the pill glides up (220 ms) instead of
+  jumping. Horizontal position matches the Claude-mode pill pixel-for-pixel on any monitor (negative
+  coordinates included). Click-through, no-activate and topmost styles are unchanged.
+- **Key-up and result.** At key-up the pill shows Working dots and the card keeps the committed text
+  (tentative tail dropped). A successful delivery shows the Done notice in the pill (e.g. compact
+  check) with the final transcript in the card, then both fade out together and the render timer
+  stops (zero idle cost). Notices without a caption (e.g. "Copied - press Ctrl+V to paste") and errors
+  replace the card, which fades out.
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
-  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, paced (~12 ms
-  between words), typing complete UTF-16 surrogate pairs atomically (unpaired surrogates and control
+  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, with a
+  25–110 ms word delay shortened for larger updates. Long words use runs of up to eight UTF-16
+  code units with a 25 ms delay between runs. It types complete surrogate pairs atomically (unpaired surrogates and control
   characters stripped), never sending Enter or Tab. Reuses every `AutoPaste` guard including COM UIA
   password detection (fresh at take start and final reconciliation, cached 250 ms during live bursts,
   bounded to 150 ms so a hung UIA provider stops live typing and delivers via normal paste with existing
@@ -1279,8 +1311,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   live-typed takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter`
   command is skipped with a log line). Every non-empty live-typed take is recorded in `UsageStats` and
   `TranscriptHistory` / `_lastTranscript`.
-- **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` plus only the untyped
-  tentative words.
+- **Both.** Types committed words live (never the tentative tail) while the caption card shows the
+  full committed + tentative preview, exactly as in `Caption pill` mode.
 
 ## Meetings (Phase 7, `src/App/Meetings/`, namespace `Murmur.App.Meetings`)
 
