@@ -306,6 +306,9 @@ namespace Murmur.App
         private bool _takeRecording, _stopping, _unloadWhenReady, _disposed;
         private string _lastTakeFailure;
         private string _lastResultNotice;
+        private Stopwatch _takeWatch;      // press -> stop, for usage stats speaking time
+        private long _takeSpokenMs;
+        private UsageStats _stats;         // local aggregate totals; see UsageStats.cs
         private bool _accountPending, _accountLogin;
         // First-run guidance: open each account window automatically at most once per launch.
         private bool _background, _autoSignInTried, _autoSetupTried, _welcomePending;
@@ -347,6 +350,8 @@ namespace Murmur.App
             _log = new AppLog(Path.Combine(_dataDir, "murmur.log"));
             _settings = AppSettings.Load(_settingsPath);
             SyncClaudeSkillFile();
+            _stats = new UsageStats(Path.Combine(_dataDir, "stats.dat"));
+            _stats.Enabled = _settings.KeepStats;
             _textRulesPath = AppDataLocation.TextRulesPath;
             // TextRules/TextPipeline, TranscriptHistory (DPAPI) and LocalTranscriber are initialized
             // lazily on first use so the idle resident tray stays fast and avoids loading extra assemblies.
@@ -618,6 +623,12 @@ namespace Murmur.App
                     _log.Info("History cleared from settings.");
                     return true;
                 };
+                _messages.ResetStats = delegate
+                {
+                    if (_stats != null) _stats.Reset();
+                    _log.Info("Usage stats reset from settings.");
+                    return true;
+                };
             }
             catch (Exception error)
             {
@@ -673,6 +684,7 @@ namespace Murmur.App
             _textPipeline = null;
             _localConfigured = false;
             AppSettings fresh = AppSettings.Load(_settingsPath);
+            if (_stats != null) _stats.Enabled = fresh.KeepStats;
             Murmur.App.Settings.SettingsChange change = Murmur.App.Settings.SettingsDiff.Compare(_settings, fresh);
             if (change == Murmur.App.Settings.SettingsChange.None)
             {
@@ -924,6 +936,8 @@ namespace Murmur.App
                 }
                 // Murmur's own capture runs from the press, so a rescue copy has the whole take.
                 _rescueExpiresUtc = null;
+                _takeSpokenMs = 0;
+                _takeWatch = Stopwatch.StartNew();
                 _takeAudio.Begin(_takeId);
                 _mic.Start();
                 ScheduleIdleCheck();
@@ -943,10 +957,19 @@ namespace Murmur.App
             _stopping = true;
             _mic.Stop();
             _takeAudio.End();
+            StopTakeClock();
             _overlay.ShowMode(OverlayMode.Working, "");
             if (_overlayFailed) return;
             EnsureEngine().EndTake(_takeId);
             _log.Info("Take " + _takeId + " stopped by shortcut.");
+        }
+
+        private void StopTakeClock()
+        {
+            if (_takeWatch == null) return;
+            _takeWatch.Stop();
+            long elapsed = _takeWatch.ElapsedMilliseconds;
+            _takeSpokenMs = elapsed < 0 ? 0 : elapsed;
         }
 
         private void OnCancel()
@@ -969,6 +992,8 @@ namespace Murmur.App
             _takeId = 0;
             _takeRecording = false;
             _stopping = false;
+            _takeWatch = null;
+            _takeSpokenMs = 0;
             bool wasLocal = _takeLocal;
             _takeLocal = false;
             _takeRescued = false;
@@ -1082,6 +1107,11 @@ namespace Murmur.App
                 ScheduleIdleCheck();
                 return;
             }
+            long spokenMs = _takeSpokenMs;
+            if (spokenMs <= 0 && _takeWatch != null) spokenMs = _takeWatch.ElapsedMilliseconds;
+            if (_stats != null)
+                _stats.Record(DateTime.Now, UsageStats.CountWords(text), text.Length, spokenMs,
+                    _takeLocal ? StatsEngine.Local : StatsEngine.Claude);
             EndTakeUi(false);
             _resultNote = rescued ? " · transcribed locally" : null;
             if (rescued) NoteRescue();
@@ -1511,6 +1541,7 @@ namespace Murmur.App
             _stopping = true;
             _mic.Stop();
             _takeAudio.End();
+            StopTakeClock();
             _overlay.ShowMode(OverlayMode.Working, "");
             if (_overlayFailed) return;
             if (pcm == null)
@@ -2261,6 +2292,7 @@ namespace Murmur.App
             _hotkeys.Dispose();
             _mic.Dispose();
             _takeAudio.Discard();
+            if (_stats != null) _stats.Dispose();
             if (_meeting != null) { _meeting.Dispose(); _meeting = null; }
             if (_tray != null) _tray.Dispose(); // icon disappears immediately
             if (_local != null) _local.Dispose(); // stops the local worker; all its memory returns

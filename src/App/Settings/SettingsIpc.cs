@@ -16,6 +16,7 @@ namespace Murmur.App.Settings
         internal const string HistoryClear = "Murmur.HistoryClear";
         internal const string UpdateCheck = "Murmur.UpdateCheck";             // the tray checks and shows the result
         internal const string UpdateInstall = "Murmur.UpdateInstall";         // the tray installs the available update
+        internal const string StatsReset = "Murmur.StatsReset";
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this
         private const int SendTimeoutMs = 3000;
@@ -65,7 +66,7 @@ namespace Murmur.App.Settings
     // Owned by the tray, on its UI thread. Handlers run synchronously inside WndProc.
     internal sealed class TrayMessageWindow : NativeWindow, IDisposable
     {
-        private readonly uint _changed, _suspend, _resume, _delete, _clear, _updateCheck, _updateInstall, _setup;
+        private readonly uint _changed, _suspend, _resume, _delete, _clear, _updateCheck, _updateInstall, _setup, _statsReset;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
@@ -73,6 +74,7 @@ namespace Murmur.App.Settings
         public Func<bool> ClearHistory;
         public Action UpdateCheck, UpdateInstall;
         public Action<int, IntPtr> SetupRequest;   // Murmur.SetupRequest: action code, wizard window
+        public Func<bool> ResetStats;
 
         public TrayMessageWindow()
         {
@@ -84,6 +86,7 @@ namespace Murmur.App.Settings
             _updateCheck = SettingsIpc.Id(SettingsIpc.UpdateCheck);
             _updateInstall = SettingsIpc.Id(SettingsIpc.UpdateInstall);
             _setup = SettingsIpc.Id(Murmur.App.Setup.SetupIpc.SetupRequest);
+            _statsReset = SettingsIpc.Id(SettingsIpc.StatsReset);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -103,6 +106,7 @@ namespace Murmur.App.Settings
                 if (msg == _updateCheck) { if (UpdateCheck != null) UpdateCheck(); return; }
                 if (msg == _updateInstall) { if (UpdateInstall != null) UpdateInstall(); return; }
                 if (msg == _setup) { if (SetupRequest != null) SetupRequest(unchecked((int)m.WParam.ToInt64()), m.LParam); return; }
+                if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
             }
             base.WndProc(ref m);
         }

@@ -705,7 +705,8 @@ rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to 
 Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, installed list
 with size and delete, .gguf import with progress and cancel, disabled download button,
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
-right-click menu, with the text selected in the preview as the sounds-like spelling) · About (version
+right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
+average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
 from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections.
 
 **Vocabulary edits from dialogs.** Add word, Teach a word and History's Add to vocabulary go through
@@ -824,6 +825,23 @@ Install starts the existing installer without the tray's question (the click is 
 and first-time setup use `RequestAccount`. The wizard re-checks when it is activated again (at most every
 5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
 as if no tray runs (layout checks beside a real tray).
+
+## Usage stats (`src/App/Core/UsageStats.cs`, `src/App/Settings/StatsPane.cs`)
+
+Local aggregates only; no transcript text is ever written. `UsageStats.Record` runs on the
+delivery thread and only updates in-memory counters (microseconds) plus a debounced timer that
+writes `stats.dat` next to `settings.ini` after about 1.5 s; `Dispose`/`Flush` save immediately.
+The file is `MurmurStats 1`, an `A` all-time line and one `D yyyy-MM-dd` line per local day,
+written with a temp sibling and atomic replace. The newest 365 local days are kept; older daily
+buckets are trimmed on load/record, while all-time totals survive.
+
+`AppSettings.KeepStats` (default true) stops recording when off; `StatsTypingWpm` (default 40,
+clamp 10..200) drives the estimate. Settings > Stats is placed after History and reads the file
+read-only, tolerating a missing, busy or corrupt file. It shows words today/this week/all time,
+average words per minute, time saved versus typing (`words ÷ WPM − speaking time`), take count,
+Claude/Local share and a GDI 30-day bar chart using the shared colours and fonts. Reset asks the
+tray (`Murmur.StatsReset`) to clear and delete the file; without a tray it deletes the file
+itself. Turning the toggle off stops recording and offers to delete the saved stats.
 
 ## Local engine (`src/App/Local/`, namespace `Murmur.App.Local`)
 

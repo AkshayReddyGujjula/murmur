@@ -42,6 +42,34 @@ Namespace `Murmur.Handoff`, static `PromptHandoff`:
   non-overwriting Move. Remove only the exact staging file that this invocation
   created, including failures during write/flush. Never recursively delete fixtures.
 
+## Usage stats (`src/App/Core/UsageStats.cs`)
+
+Namespace `Murmur.App.Core`, public `UsageStats : IDisposable` and read-only
+`UsageStatsSnapshot`:
+
+- `void Record(DateTime localTime, int words, int characters, long durationMs,
+  StatsEngine engine)` and `void Record(int words, int characters, long durationMs,
+  StatsEngine engine)`: aggregate one delivered take in memory only (no transcript
+  text). `Enabled = false` stops recording. Callers may record at most microseconds;
+  a debounced background timer writes the file later, and `Flush()`/`Dispose()` are
+  the explicit save points.
+- `UsageStatsSnapshot Snapshot(DateTime localToday)` / `Snapshot()`: today, Monday-based
+  week and all-time totals plus the kept daily buckets and Monday `WeekStart`.
+- `static UsageStatsSnapshot Read(string path, DateTime localToday)`: read-only parse for
+  the separate settings process. Missing, busy or corrupt files read as empty; no throw.
+- `void Reset()`: clears in-memory totals and deletes the stats file.
+- per-day buckets cover the local day; the newest 365 local days are kept and older
+  buckets are trimmed automatically. All-time totals survive trimming.
+- `static int CountWords(string)`, `static double WordsPerMinute(long words,
+  long durationMs)` and `static long TimeSavedMs(long words, long speakingMs,
+  int typingWpm)`: pure helpers. Zero duration or zero typing speed returns 0.
+- file: `stats.dat` next to `settings.ini`, UTF-8, one small versioned line format
+  (`MurmurStats 1`, `A …` all-time, `D yyyy-MM-dd …` per day), written atomically
+  through a temp sibling. Aggregates only, never transcript text.
+- settings: `AppSettings.KeepStats` (default true) and `AppSettings.StatsTypingWpm`
+  (default 40, clamp 10..200). Settings > Stats reads the file directly and asks the
+  tray (`Murmur.StatsReset`) to delete it; without a tray it deletes the file itself.
+
 ## Parent-owned harness
 
 The coordinator owns `src/Probe/`, `scripts/`, root docs and build orchestration.
