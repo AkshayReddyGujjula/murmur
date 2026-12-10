@@ -63,12 +63,13 @@ namespace Murmur.App.Settings
     // Owned by the tray, on its UI thread. Handlers run synchronously inside WndProc.
     internal sealed class TrayMessageWindow : NativeWindow, IDisposable
     {
-        private readonly uint _changed, _suspend, _resume, _delete, _clear;
+        private readonly uint _changed, _suspend, _resume, _delete, _clear, _setup;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
+        public Action<int, IntPtr> SetupRequest;   // Murmur.SetupRequest: action code, wizard window
 
         public TrayMessageWindow()
         {
@@ -77,6 +78,7 @@ namespace Murmur.App.Settings
             _resume = SettingsIpc.Id(SettingsIpc.ResumeShortcuts);
             _delete = SettingsIpc.Id(SettingsIpc.HistoryDelete);
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
+            _setup = SettingsIpc.Id(Murmur.App.Setup.SetupIpc.SetupRequest);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -93,6 +95,7 @@ namespace Murmur.App.Settings
                 if (msg == _resume) { if (ResumeShortcuts != null) ResumeShortcuts(); return; }
                 if (msg == _delete) { m.Result = new IntPtr(DeleteHistory != null && DeleteHistory(m.LParam.ToInt64()) ? 1 : 0); return; }
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
+                if (msg == _setup) { if (SetupRequest != null) SetupRequest(unchecked((int)m.WParam.ToInt64()), m.LParam); return; }
             }
             base.WndProc(ref m);
         }

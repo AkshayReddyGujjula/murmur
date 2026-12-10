@@ -21,6 +21,14 @@ namespace Murmur.App.Settings
         internal static readonly Color Muted = Color.FromArgb(96, 96, 96);
         internal static readonly Color ErrorRed = Color.FromArgb(196, 43, 28);
         internal static readonly Color SavedGreen = Color.FromArgb(16, 124, 16);
+        // Also used by the setup wizard, so one theme change covers both windows.
+        internal static readonly Color Surface = Color.White;                      // window background
+        internal static readonly Color SurfaceAlt = Color.FromArgb(243, 243, 243); // raised areas, empty step marks
+        internal static readonly Color Line = Color.FromArgb(180, 180, 180);       // borders, empty meter track
+        internal static readonly Color Link = Color.FromArgb(0, 95, 184);
+        internal static readonly Color Warning = Color.FromArgb(157, 93, 0);       // advice, not an error
+        internal static readonly Color OnInk = Color.White;                        // text on an Ink fill
+        internal const float HeadingScale = 1.7f, SectionScale = 1.05f;
         private static readonly Color Sidebar = Color.FromArgb(243, 243, 243);
         private static readonly Color SidebarSelected = Color.FromArgb(228, 228, 228);
         private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "History", "About" };
@@ -139,18 +147,11 @@ namespace Murmur.App.Settings
         {
             _dpi = dpi;
             float scale = (float)dpi / _systemDpi;
-            string family;
-            float size;
-            using (Font system = SystemFonts.MessageBoxFont)
-            {
-                family = system.FontFamily.Name;
-                size = system.SizeInPoints;
-            }
             List<IDisposable> retired = new List<IDisposable>(_fonts);
             _fonts.Clear();
-            Font body = Track(new Font(family, size * scale));
-            HeadingFont = Track(new Font(family, size * 1.7f * scale, FontStyle.Bold));
-            SectionFont = Track(new Font(family, size * 1.05f * scale, FontStyle.Bold));
+            Font body = Track(CreateFont(scale, 1f, FontStyle.Regular));
+            HeadingFont = Track(CreateFont(scale, HeadingScale, FontStyle.Bold));
+            SectionFont = Track(CreateFont(scale, SectionScale, FontStyle.Bold));
             NoteFont = body;
             SuspendLayout();
             Font = body;
@@ -184,6 +185,13 @@ namespace Murmur.App.Settings
         }
 
         private Font Track(Font font) { _fonts.Add(font); return font; }
+
+        // The system message font, scaled by monitor DPI / system DPI and a relative size.
+        internal static Font CreateFont(float dpiScale, float relative, FontStyle style)
+        {
+            using (Font system = SystemFonts.MessageBoxFont)
+                return new Font(system.FontFamily.Name, system.SizeInPoints * relative * dpiScale, style);
+        }
 
         private void PlaceHeader()
         {

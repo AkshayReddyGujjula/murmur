@@ -38,7 +38,7 @@ namespace Murmur.App.Settings
                 {
                     if (!owned)
                     {
-                        FocusExisting();
+                        FocusExisting(WindowTitle);
                         return 0;
                     }
                     EnableDpiAwareness();
@@ -83,7 +83,7 @@ namespace Murmur.App.Settings
         // Per-monitor v2 for this process only; the tray keeps its system-aware setup. WinForms
         // does not rescale on its own without an app.config switch, so SettingsForm handles
         // WM_DPICHANGED itself.
-        private static void EnableDpiAwareness()
+        internal static void EnableDpiAwareness()
         {
             try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; }
             catch (EntryPointNotFoundException) { }
@@ -94,7 +94,8 @@ namespace Murmur.App.Settings
         }
 
         // The first instance may still be starting: look for its window for up to two seconds.
-        private static void FocusExisting()
+        // The setup wizard uses this too, with its own title.
+        internal static void FocusExisting(string windowTitle)
         {
             string name = Process.GetCurrentProcess().ProcessName;
             for (int attempt = 0; attempt < 20; attempt++)
@@ -105,7 +106,7 @@ namespace Murmur.App.Settings
                     if (!IsWindowVisible(window)) return true;
                     StringBuilder title = new StringBuilder(64);
                     GetWindowText(window, title, title.Capacity);
-                    if (title.ToString() != WindowTitle) return true;
+                    if (title.ToString() != windowTitle) return true;
                     uint pid;
                     GetWindowThreadProcessId(window, out pid);
                     try
