@@ -82,6 +82,8 @@ namespace Murmur.App.Core
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
+        public bool KeepStats = true;           // local usage totals only; default on
+        public int StatsTypingWpm = 40;         // clamp 10..200; estimate for time saved
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -297,6 +299,16 @@ namespace Murmur.App.Core
                             bool parsedConsent;
                             if (TryParseBool(value, out parsedConsent)) result.MeetingConsentAcknowledged = parsedConsent;
                         }
+                        else if (string.Equals(key, "KeepStats", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedStats;
+                            if (TryParseBool(value, out parsedStats)) result.KeepStats = parsedStats;
+                        }
+                        else if (string.Equals(key, "StatsTypingWpm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedWpm;
+                            if (int.TryParse(value, out parsedWpm)) result.StatsTypingWpm = parsedWpm;
+                        }
                     }
                     catch
                     {
@@ -308,6 +320,7 @@ namespace Murmur.App.Core
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
                 result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
                 result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
+                result.StatsTypingWpm = Clamp(result.StatsTypingWpm, 10, 200);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -325,6 +338,7 @@ namespace Murmur.App.Core
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
             LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
             MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
+            StatsTypingWpm = Clamp(StatsTypingWpm, 10, 200);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -361,6 +375,8 @@ namespace Murmur.App.Core
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
+            lines.Add("KeepStats=" + KeepStats.ToString());
+            lines.Add("StatsTypingWpm=" + StatsTypingWpm.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {

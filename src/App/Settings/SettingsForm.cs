@@ -23,12 +23,12 @@ namespace Murmur.App.Settings
         internal static readonly Color SavedGreen = Color.FromArgb(16, 124, 16);
         private static readonly Color Sidebar = Color.FromArgb(243, 243, 243);
         private static readonly Color SidebarSelected = Color.FromArgb(228, 228, 228);
-        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "History", "About" };
+        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "History", "Stats", "About" };
 
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
 
-        internal readonly string DataDirectory, SettingsPath, HistoryPath, TextRulesPath, ExecutablePath;
+        internal readonly string DataDirectory, SettingsPath, HistoryPath, TextRulesPath, StatsPath, ExecutablePath;
         internal AppSettings Current;
         internal bool Loading;
         private DateTime _settingsStamp;
@@ -52,6 +52,7 @@ namespace Murmur.App.Settings
             SettingsPath = Path.Combine(dataDirectory, "settings.ini");
             HistoryPath = Path.Combine(dataDirectory, "history.dat");
             TextRulesPath = AppDataLocation.TextRulesPath;
+            StatsPath = Path.Combine(dataDirectory, "stats.dat");
             ExecutablePath = Assembly.GetExecutingAssembly().Location;
             Current = AppSettings.Load(SettingsPath);
             _settingsStamp = Stamp(SettingsPath);
@@ -239,6 +240,7 @@ namespace Murmur.App.Settings
                 case "Models": return new ModelsPane(this);
                 case "Meetings": return new MeetingsPane(this);
                 case "History": return new HistoryPane(this);
+                case "Stats": return new StatsPane(this);
                 default: return new AboutPane(this);
             }
         }

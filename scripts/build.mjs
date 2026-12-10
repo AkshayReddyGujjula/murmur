@@ -40,6 +40,7 @@ const backend = ['src/Transport/OwnedTerminal.cs', 'src/Handoff/PromptHandoff.cs
 const appGroups = {
   Engine: () => [...sources('src/App/Engine'), ...backend],
   Core: () => sources('src/App/Core'),
+  Stats: () => sources('src/App/Core'),
   Delivery: () => sources('src/App/Core'),
   Input: () => sources('src/App/Core'),
   Models: () => sources('src/App/Models'),

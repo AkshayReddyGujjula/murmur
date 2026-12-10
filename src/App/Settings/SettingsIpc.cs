@@ -14,6 +14,7 @@ namespace Murmur.App.Settings
         internal const string ResumeShortcuts = "Murmur.ResumeShortcuts";
         internal const string HistoryDelete = "Murmur.HistoryDelete";         // lParam = entry time in UTC ticks
         internal const string HistoryClear = "Murmur.HistoryClear";
+        internal const string StatsReset = "Murmur.StatsReset";
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this
         private const int SendTimeoutMs = 3000;
@@ -63,12 +64,13 @@ namespace Murmur.App.Settings
     // Owned by the tray, on its UI thread. Handlers run synchronously inside WndProc.
     internal sealed class TrayMessageWindow : NativeWindow, IDisposable
     {
-        private readonly uint _changed, _suspend, _resume, _delete, _clear;
+        private readonly uint _changed, _suspend, _resume, _delete, _clear, _statsReset;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
+        public Func<bool> ResetStats;
 
         public TrayMessageWindow()
         {
@@ -77,6 +79,7 @@ namespace Murmur.App.Settings
             _resume = SettingsIpc.Id(SettingsIpc.ResumeShortcuts);
             _delete = SettingsIpc.Id(SettingsIpc.HistoryDelete);
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
+            _statsReset = SettingsIpc.Id(SettingsIpc.StatsReset);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -93,6 +96,7 @@ namespace Murmur.App.Settings
                 if (msg == _resume) { if (ResumeShortcuts != null) ResumeShortcuts(); return; }
                 if (msg == _delete) { m.Result = new IntPtr(DeleteHistory != null && DeleteHistory(m.LParam.ToInt64()) ? 1 : 0); return; }
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
+                if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
             }
             base.WndProc(ref m);
         }
