@@ -775,7 +775,16 @@ namespace Murmur.Tests.App
             Check(content.Contains("\nname: murmur-meetings\n"), "skill name in frontmatter");
             Check(content.Contains("\ndescription: "), "skill description in frontmatter");
             Check(ClaudeSkill.Description.Length > 80 && ClaudeSkill.Description.Length <= 1536, "skill description is present and within the listing cap");
-            Check(content.Contains("\nallowed-tools: Read Grep Glob\n"), "skill allowed-tools are bare read-only tools");
+            Check(content.Contains("\nallowed-tools: \"Read(//d/meetings/**)\"\n"), "skill pre-approves Read only under the meetings root");
+            Check(!content.Contains("Grep Glob") && !content.Contains("allowed-tools: Read\n"), "no unscoped tool grants");
+            Check(ClaudeSkill.ScopedReadRule(@"C:\Users\Alex\Documents\Murmur-Meetings_2.0") == "Read(//c/Users/Alex/Documents/Murmur-Meetings_2.0/**)",
+                "drive letter lowercased, separators converted, case of folders kept");
+            foreach (string unsafeRoot in new[] { @"D:\My Meetings", @"D:\", @"\\server\share\meetings", @"D:\a*b", @"D:\Finance (2024)",
+                @"D:\x\..\y", "D:\\caf\u00e9", @"D:\a#b", @"D:\a!b", @"D:\a[1]" })
+            {
+                Check(ClaudeSkill.ScopedReadRule(unsafeRoot) == null, "no rule for an unreliable path shape: " + unsafeRoot);
+                Check(!ClaudeSkill.BuildContent(unsafeRoot).Contains("allowed-tools"), "no allowed-tools for " + unsafeRoot);
+            }
             Check(content.Contains(ClaudeSkill.MarkerLine), "skill carries Murmur's marker line");
             Check(content.IndexOf("---\n" + ClaudeSkill.MarkerLine, StringComparison.Ordinal) > 0, "marker follows the closing frontmatter marker");
             Check(content.Contains("- Meetings root: D:\\meetings"), "meetings root written plainly");

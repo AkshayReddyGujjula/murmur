@@ -1525,8 +1525,13 @@ tests cannot disagree.
   in that process; the tray does the same on startup and whenever a settings reload carries the
   `Meetings` diff (`Program.SyncClaudeSkillFile`, failures logged, never transcript text).
 - **Content.** Frontmatter `name: murmur-meetings`, a `description` naming meetings/calls/what
-  was said or decided/action items/"the meeting on <date>", and bare `allowed-tools: Read Grep
-  Glob`. The body gives the absolute root, the `yyyy-MM-dd HHmm` folder naming, which files to
+  was said or decided/action items/"the meeting on <date>", and `allowed-tools` scoped to the
+  meetings root: `allowed-tools: "Read(//d/meetings/**)"` for `D:\meetings` (Claude Code's Windows
+  rule form: drive letter lowercased, `/` separators, `//` absolute). Grep and Glob cannot be
+  path-scoped (a `Grep(path)` rule is ignored), so they are not pre-approved and Claude asks. A root
+  whose rule could be misread (spaces, non-ASCII, gitignore specials such as `* ? [ ] ! # ( )`, a bare
+  drive, UNC) gets no `allowed-tools` line at all, so every read prompts instead of a wider grant
+  (`ClaudeSkill.ScopedReadRule`). The body gives the absolute root, the `yyyy-MM-dd HHmm` folder naming, which files to
   use (`meeting.md` to read, `transcript.jsonl` (`track`/`start_ms`/`end_ms`/`text`) to grep
   with timestamps, `manifest.json` for date/duration/`status`), date and topic search, You/Them
   quotes with `mm:ss` timestamps, and read-only limits (never modify anything, never open `.wav`,
@@ -1549,9 +1554,11 @@ What the current Claude Code docs say (checked 2026-12-10):
   directories too, except protected and network paths; someone who sets
   `permissions.blockReadsOutsideWorkingDirectories` can still refuse outside reads:
   <https://code.claude.com/docs/en/permissions>
-  So `Read Grep Glob` should let the skill read a meetings folder outside the session's project
-  without prompts in a default setup, but Murmur cannot promise that (deny/ask rules, managed
-  settings and the block-reads setting all override it). Read-only tools inside the working
+  A bare `Read Grep Glob` would therefore pre-approve reads anywhere on disk while the skill is
+  active, which is why Murmur writes only the path-scoped `Read(//<drive>/<path>/**)`. On Windows
+  "paths are normalized to POSIX form before matching. `C:\Users\alice` becomes `/c/Users/alice`",
+  and `Grep(docs/**)` rules don't constrain Grep (checked 2026-12-10). Deny/ask rules, managed
+  settings and the block-reads setting still override it. Read-only tools inside the working
   directories need no approval anyway.
 
 Test file: `tests/App/MeetingsTests.cs` (`CheckClaudeSkill`, group `Meetings`): content and
