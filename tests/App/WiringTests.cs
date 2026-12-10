@@ -22,6 +22,7 @@ namespace Murmur.Tests.App
                 CancelDelayedPaste();
                 StaleLivePreviewResultPreservesInFlight();
                 PacedLiveTypingStopsAtKeyUp();
+                LivePreviewModesRouteCaptionAndTyping();
                 PasteRules();
                 BareLineBreakDelivery();
                 IdleTimerStopsWhenIdle();
@@ -34,6 +35,55 @@ namespace Murmur.Tests.App
             {
                 Console.Error.WriteLine("FAIL: " + error);
                 return 1;
+            }
+        }
+
+        // Caption pill / Both feed the caption card (committed + tentative); live typing only never
+        // shows a caption; typing only ever queues committed words, never the tentative tail.
+        private static void LivePreviewModesRouteCaptionAndTyping()
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(TrayApp);
+            Type overlayType = typeof(Murmur.App.Ui.OverlayWindow);
+            MethodInfo apply = type.GetMethod("ApplyLivePreviewUpdate", fields);
+            foreach (LivePreviewMode mode in new[] { LivePreviewMode.CaptionPill, LivePreviewMode.TypeLive, LivePreviewMode.Both })
+            {
+                TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(type);
+                using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+                using (Timer typeTimer = new Timer())
+                {
+                    ((Murmur.App.Ui.OverlayState)overlayType.GetField("state", fields).GetValue(overlay))
+                        .Enter(Murmur.App.Ui.OverlayMode.Recording, DateTime.UtcNow);
+                    overlayType.GetField("workArea", fields).SetValue(overlay, new System.Drawing.Rectangle(0, 0, 1200, 900));
+                    type.GetField("_overlay", fields).SetValue(app, overlay);
+                    type.GetField("_takeId", fields).SetValue(app, 0); // any stray type tick bails before SendInput
+                    type.GetField("_liveActiveMode", fields).SetValue(app, mode);
+                    type.GetField("_liveTypingEligible", fields).SetValue(app, true);
+                    type.GetField("_liveScheduler", fields).SetValue(app, new Murmur.App.Local.LivePreviewScheduler(null, false));
+                    Queue<string> queue = new Queue<string>();
+                    type.GetField("_liveTypeQueue", fields).SetValue(app, queue);
+                    type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
+                    type.GetField("_liveTypeTimer", fields).SetValue(app, typeTimer);
+                    Murmur.App.Local.LiveAgreementUpdate update = new Murmur.App.Local.LiveAgreementUpdate();
+                    update.CommittedText = "hello world";
+                    update.NewlyCommittedText = "hello world";
+                    update.CommittedChanged = true;
+                    update.TentativeText = "maybe later";
+                    update.TentativeChanged = true;
+                    apply.Invoke(app, new object[] { update });
+                    typeTimer.Stop();
+
+                    object block = overlayType.GetField("liveBlock", fields).GetValue(overlay);
+                    bool shown = (bool)type.GetField("_liveShownCaption", fields).GetValue(app);
+                    bool wantsCaption = mode != LivePreviewMode.TypeLive;
+                    if ((block != null) != wantsCaption || shown != wantsCaption)
+                        throw new Exception(mode + ": caption card must be shown only when the caption is enabled");
+                    bool wantsTyping = mode != LivePreviewMode.CaptionPill;
+                    string typed = String.Join(" ", queue.ToArray());
+                    if (wantsTyping ? typed != "hello world" : queue.Count != 0)
+                        throw new Exception(mode + ": live typing queues confirmed words only (got \"" + typed + "\")");
+                    if (overlay.Visible) throw new Exception("overlay must stay hidden in wiring tests");
+                }
             }
         }
 

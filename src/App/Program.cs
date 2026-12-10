@@ -1176,7 +1176,7 @@ namespace Murmur.App
                 _stats.Record(DateTime.Now, UsageStats.CountWords(text), text.Length, spokenMs,
                     _takeLocal ? StatsEngine.Local : StatsEngine.Claude);
             if (TryDeliverLiveTypedTake(id, text, origin, rescued, pressEnter, hasLineBreakCommand)) return;
-            bool swapCaptionFinal = ShouldSwapCaptionPillToFinal(id);
+            string finalCaption = HasLiveCaptionForTake(id) ? text : null;
             EndTakeUi(false);
             _resultNote = rescued ? " · transcribed locally" : null;
             if (rescued) NoteRescue();
@@ -1186,9 +1186,7 @@ namespace Murmur.App
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try
             {
-                Deliver(text, origin, "take " + id, false, hasLineBreakCommand);
-                if (swapCaptionFinal && !_overlayFailed && _lastResultNotice == null)
-                    _overlay.ShowLivePreviewFinal(text);
+                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption);
             }
             finally
             {
@@ -1222,7 +1220,7 @@ namespace Murmur.App
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
         // origin: where the take started (TargetRestore), or null for the current window.
-        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false)
+        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false, string finalCaption = null)
         {
             CancelPendingPaste();
             string error;
@@ -1283,13 +1281,13 @@ namespace Murmur.App
                 // The sequence baseline is read after the write; the marker proves the
                 // clipboard still holds this write when the paste is sent.
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore);
+                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption);
                 else if (switchedCopy)
                 {
                     _lastResultNotice = "Copied - press Ctrl+V to paste";
                     _overlay.ShowResult(true, _lastResultNotice);
                 }
-                else _overlay.ShowResult(true, "Copied" + _resultNote);
+                else _overlay.ShowResult(true, "Copied" + _resultNote, finalCaption);
             }
             else
             {
@@ -1352,7 +1350,7 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -1397,7 +1395,7 @@ namespace Murmur.App
                 CancelPendingPaste();
                 if (progress == PasteProgress.Sent)
                 {
-                    _overlay.ShowResult(true, "Pasted" + _resultNote);
+                    _overlay.ShowResult(true, "Pasted" + _resultNote, finalCaption);
                     // Never into terminals: Enter there runs the pasted text as a command.
                     if (DeliveryRules.ShouldSendEnter(_settings.AutoPaste, explicitPaste, _settings.SendEnterAfterPaste, voiceEnter, decision.IsTerminal))
                         BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), explicitPaste, voiceEnter, decision.IsTerminal, previous);
@@ -1717,8 +1715,7 @@ namespace Murmur.App
             _mic.Stop();
             _takeAudio.End();
             StopTakeClock();
-            if (!String.IsNullOrEmpty(frozenCaption)) _overlay.FreezeLivePreviewForFinal(frozenCaption);
-            else _overlay.ShowMode(OverlayMode.Working, "");
+            _overlay.FreezeLiveCaptionForFinal(frozenCaption);
             if (_overlayFailed) return;
             if (pcm == null)
             {

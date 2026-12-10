@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -23,6 +22,8 @@ namespace Murmur.App.Ui
         private const int SwpNoActivate = 0x0010;
         private const int SwpShowWindow = 0x0040;
         private const int MonitorDefaultToNearest = 2;
+        private const double CaptionFadeSeconds = 0.12;
+        private const double PillGlideSeconds = 0.22;
 
         private readonly Timer timer;
         private readonly object sync = new object();
@@ -49,11 +50,20 @@ namespace Murmur.App.Ui
         private bool faulted;
         private bool disposed;
         private readonly LiveCaptionAnimator liveCaption = new LiveCaptionAnimator();
-        private readonly LivePillSizeSpring liveSize = new LivePillSizeSpring();
-        private OverlayLivePreviewKind liveKind;
         private LiveCaptionBlock liveBlock;
-        private bool liveSettledFinal;
-        private float liveScale = 1f;
+        private int liveVisibleWords;
+        private double liveCaptionAt;
+        private SizeF cardSize, cardTarget;     // eased caption card size; Empty while no card is drawn
+        private LiveCaptionBlock fadingBlock;   // last caption block, fading out after the caption was dropped
+        private long fadingSince;
+        private bool stackReserved;             // keeps the caption surface (and pill position) for the rest of the take
+        private float liftFrom;                 // pill glide: starts this many pixels lower and eases to the top slot
+        private long liftSince;
+        private IntPtr monitor;
+        private Rectangle workArea;
+        private float displayScale = 1f;
+        private int voiceCanvasHeight;
+        private bool placeAtTop, layoutDirty;
 
         public OverlayWindow() : this(null)
         {
@@ -83,7 +93,16 @@ namespace Murmur.App.Ui
         // stopped its animation and hidden itself when this fires; the host should log it.
         public event Action<string> Fault;
 
-        public bool PlaceAtTop { get; set; }
+        public bool PlaceAtTop
+        {
+            get { return placeAtTop; }
+            set
+            {
+                if (placeAtTop == value) return;
+                placeAtTop = value;
+                layoutDirty = true;
+            }
+        }
 
         public OverlayMode Mode
         {
@@ -146,13 +165,12 @@ namespace Murmur.App.Ui
             if (next == caption) return;
             caption = next;
             AccessibleName = "Meeting recording " + caption;
-            float scale = GetScale();
-            Size measured = Measure(OverlayMode.Meeting, caption, scale, EnsureDrawCache());
+            Size measured = Measure(OverlayMode.Meeting, caption, displayScale, EnsureDrawCache());
             if (Math.Abs(measured.Width - targetSize.Width) > 8f)
             {
                 fromSize = targetSize;
                 targetSize = measured;
-                ApplyBounds();
+                ApplyBounds(false);
             }
             Render(animation.Elapsed.TotalSeconds);
         }
@@ -162,181 +180,116 @@ namespace Murmur.App.Ui
             ShowModeCore(overlayMode, text, false);
         }
 
-        public void ShowResult(bool copied, string description)
+        public void ShowResult(bool copied, string description, string finalCaption = null)
         {
-            ShowModeCore(copied ? OverlayMode.Done : OverlayMode.Error, description, true);
+            ShowModeCore(copied ? OverlayMode.Done : OverlayMode.Error, description, true, copied ? finalCaption : null);
         }
 
-        // Updates the live preview content inside the active Recording pill without restarting the
-        // entrance animation. Width and height ease smoothly via LivePillSizeSpring and new words fade in.
-        public void SetLivePreview(OverlayLivePreviewKind kind, string committed, string tentative, int previewStrideMs = 0)
+        public void SetLiveCaption(string committed, string tentative, int previewStrideMs)
         {
             if (disposed || state.Mode != OverlayMode.Recording) return;
-            if (kind == OverlayLivePreviewKind.None)
-            {
-                ClearLivePreviewState();
-                return;
-            }
             double now = animation.Elapsed.TotalSeconds;
-            bool entering = liveKind == OverlayLivePreviewKind.None;
-            liveKind = kind;
-            liveSettledFinal = false;
-            liveScale = GetScale();
-            OverlayDrawCache cache = EnsureDrawCache();
-            if (kind == OverlayLivePreviewKind.TypingLive)
-                liveCaption.Reset();
+            liveCaption.Update(committed, tentative, now, previewStrideMs);
+            UpdateRecordingCaption(now);
+        }
+
+        public void FreezeLiveCaptionForFinal(string committed)
+        {
+            ShowModeCore(OverlayMode.Working, "", false, committed);
+        }
+
+        private void UpdateRecordingCaption(double seconds)
+        {
+            LiveCaptionBlock previous = liveBlock;
+            RebuildLiveLayout(seconds);
+            if ((liveBlock != null) == (previous != null)) return;
+            if (liveBlock == null) BeginCardFadeOut(previous);
             else
-                liveCaption.Update(kind == OverlayLivePreviewKind.TypingLiveTentative ? "" : committed, tentative, now, previewStrideMs);
-
-            RebuildLiveLayout(cache);
-            if (entering)
             {
-                SizeF startSize = targetSize.Width > 0
-                    ? OverlayMotion.Bounds(Width, Height, fromSize, targetSize, now, animate).Size
-                    : new SizeF(OverlayMotion.RecordingWidth * liveScale, OverlayMotion.Height * liveScale);
-                liveSize.Snap(startSize.Width, startSize.Height);
-                EnsureLiveCanvasBounds();
+                fadingBlock = null;
+                liveCaptionAt = seconds;
             }
-            Render(now);
+            ApplyBounds(true);
         }
 
-        // Drops tentative words at key-up and keeps committed text steady in Working mode while
-        // the final decode runs, so the pill does not shrink and re-expand before the final swap.
-        public void FreezeLivePreviewForFinal(string committed)
+        private void BeginCardFadeOut(LiveCaptionBlock block)
         {
-            if (disposed) return;
-            if (liveKind == OverlayLivePreviewKind.None || String.IsNullOrWhiteSpace(committed))
+            fadingBlock = animate ? block : null;
+            fadingSince = Stopwatch.GetTimestamp();
+            if (fadingBlock == null) cardSize = SizeF.Empty;
+        }
+
+        private static double SecondsSince(long timestamp)
+        {
+            return (Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency;
+        }
+
+        // Extra downward offset of the voice pill while it glides up into its slot above a new caption card.
+        private float CurrentLift()
+        {
+            if (liftFrom <= 0f) return 0f;
+            double t = SecondsSince(liftSince) / PillGlideSeconds;
+            if (t >= 1.0)
             {
-                ShowMode(OverlayMode.Working, "");
-                return;
+                liftFrom = 0f;
+                return 0f;
             }
-            liveScale = GetScale();
-            OverlayDrawCache cache = EnsureDrawCache();
-            previousMode = state.Mode;
-            state.Enter(OverlayMode.Working, DateTime.UtcNow);
-            caption = committed;
-            AccessibleName = committed;
-            compactResult = false;
-            liveKind = OverlayLivePreviewKind.Caption;
-            liveSettledFinal = false;
-            liveCaption.SetFinal(committed, animation.Elapsed.TotalSeconds);
-            RebuildLiveLayout(cache);
-            Render(animation.Elapsed.TotalSeconds);
-            if (state.Mode == OverlayMode.Hidden) return;
-            ShowNoActivate();
-            if (!timer.Enabled) timer.Start();
+            return liftFrom * (1f - OverlayMotion.Ease(t));
         }
 
-        // Swaps the caption pill once to the final transcript text in full colour, then auto-hides.
-        public void ShowLivePreviewFinal(string finalText)
+        private void RebuildLiveLayout(double seconds)
         {
-            if (disposed) return;
-            string text = (finalText ?? String.Empty).Trim();
-            if (text.Length == 0)
-            {
-                ShowResult(true, "Copied");
-                return;
-            }
-            liveScale = GetScale();
-            OverlayDrawCache cache = EnsureDrawCache();
-            float prevW = liveSize.CurrentWidth > 0 ? liveSize.CurrentWidth : targetSize.Width;
-            float prevH = liveSize.CurrentHeight > 0 ? liveSize.CurrentHeight : targetSize.Height;
-            previousMode = state.Mode;
-            state.Enter(OverlayMode.Done, DateTime.UtcNow);
-            caption = text;
-            AccessibleName = text;
-            compactResult = false;
-            liveKind = OverlayLivePreviewKind.Caption;
-            liveSettledFinal = true;
-            liveCaption.SetFinal(text, 0.0);
-            RebuildLiveLayout(cache);
-            if (prevW > 0 && prevH > 0) liveSize.Snap(prevW, prevH);
-            EnsureLiveCanvasBounds();
-            animation.Restart();
-            lastTick = 0;
-            if (timer.Interval != 15) timer.Interval = 15;
-            Render(0.0);
-            if (state.Mode == OverlayMode.Hidden) return;
-            ShowNoActivate();
-            if (!timer.Enabled) timer.Start();
-        }
-
-        public void ClearLivePreview()
-        {
-            ClearLivePreviewState();
-        }
-
-        private void ClearLivePreviewState()
-        {
-            liveKind = OverlayLivePreviewKind.None;
+            liveVisibleWords = liveCaption.VisibleWordCount(seconds);
             liveBlock = null;
-            liveSettledFinal = false;
-            liveCaption.Reset();
+            if (liveVisibleWords == 0) return;
+
+            float scale = displayScale;
+            Size voice = MeasureVoiceCanvas();
+            Size stack = LiveCaptionLayout.StackSize(voice, AvailableSize(), scale);
+            float lineHeight = LiveCaptionLayout.LineHeight * scale;
+            float cardRoom = stack.Height - voice.Height - (LiveCaptionLayout.Gap + 2f * LiveCaptionLayout.VerticalPadding) * scale;
+            int maxLines = Math.Min(LiveCaptionLayout.MaxLines, (int)Math.Floor(cardRoom / lineHeight));
+            float maxCardWidth = LiveCaptionLayout.MaxCardWidthFor(stack.Width, scale);
+            float maxTextWidth = maxCardWidth - 2f * LiveCaptionLayout.HorizontalPadding * scale;
+            OverlayDrawCache cache = EnsureDrawCache();
+            LiveCaptionBlock block = LiveCaptionLayout.Wrap(liveCaption.Tokens, liveVisibleWords,
+                delegate(string word) { return cache.MeasureLiveWordWidth(word, scale); },
+                Math.Max(3f * scale, cache.MeasureLiveWordWidth(" ", scale)), maxTextWidth, lineHeight, maxLines);
+            if (block.Lines.Count == 0) return;
+            liveBlock = block;
+            cardTarget = LiveCaptionLayout.CardSize(block, stack.Width, scale);
+            if (cardSize.IsEmpty || !animate) cardSize = cardTarget;
         }
 
-        private void RebuildLiveLayout(OverlayDrawCache cache)
-        {
-            Screen screen = Screen.FromPoint(Cursor.Position);
-            Rectangle area = screen.WorkingArea;
-            int margin = (int)Math.Round(22f * liveScale);
-            float maxAvail = Math.Max(OverlayMotion.RecordingWidth * liveScale, area.Width - margin * 2 - 4f * liveScale);
-            float capW = Math.Min(LiveCaptionLayout.MaxCaptionPillWidth * liveScale, maxAvail);
-            bool showTag = !liveSettledFinal && (liveKind == OverlayLivePreviewKind.TypingLive || liveKind == OverlayLivePreviewKind.TypingLiveTentative);
-            string tagText = liveCaption.HasText ? "TYPING LIVE ·" : "TYPING LIVE";
-            float tagW = showTag ? cache.MeasureLiveTagWidth(tagText, liveScale) : 0f;
-            float leftPad = (liveSettledFinal ? 36f : LiveCaptionLayout.TextLeftFromEdge) * liveScale;
-            float prefixW = liveKind == OverlayLivePreviewKind.TypingLiveTentative && liveCaption.HasText ? tagW + 6f * liveScale : 0f;
-            float maxTextW = Math.Max(40f * liveScale, capW - leftPad - LiveCaptionLayout.RightPad * liveScale - prefixW);
-            float spaceW = Math.Max(3f * liveScale, cache.MeasureLiveWordWidth(" ", liveScale));
-            float lineH = LiveCaptionLayout.LineHeightLogical * liveScale;
-            liveBlock = LiveCaptionLayout.Wrap(
-                liveCaption.Tokens,
-                delegate(string word) { return cache.MeasureLiveWordWidth(word, liveScale); },
-                spaceW,
-                maxTextW,
-                lineH,
-                2);
-            SizeF pill = LiveCaptionLayout.ComputePillSize(liveKind, liveBlock, tagW, liveScale, maxAvail);
-            if (liveSettledFinal && liveBlock.Lines.Count > 0)
-            {
-                float settledW = Math.Max(LiveCaptionLayout.MinCaptionPillWidth * liveScale,
-                    Math.Min(capW, leftPad + LiveCaptionLayout.RightPad * liveScale + liveBlock.ContentWidth));
-                float settledH = (liveBlock.Lines.Count >= 2 ? LiveCaptionLayout.TwoLineHeight : LiveCaptionLayout.SingleLineHeight) * liveScale;
-                pill = new SizeF(settledW, settledH);
-            }
-            liveSize.SetTarget(pill.Width, pill.Height);
-            targetSize = pill;
-        }
-
-        private void EnsureLiveCanvasBounds()
-        {
-            Screen screen = Screen.FromPoint(Cursor.Position);
-            Rectangle area = screen.WorkingArea;
-            int margin = (int)Math.Round(22f * liveScale);
-            int maxW = Math.Max(64, area.Width - margin * 2);
-            int neededW = Math.Min(maxW, (int)Math.Ceiling(LiveCaptionLayout.MaxCaptionPillWidth * liveScale + 8f * liveScale));
-            int neededH = (int)Math.Ceiling(LiveCaptionLayout.TwoLineHeight * liveScale + 6f * liveScale);
-            if (Width >= neededW && Height >= neededH) return;
-            Size size = new Size(Math.Max(Width, neededW), Math.Max(Height, neededH));
-            Rectangle bounds = OverlayLayout.Place(area, size, PlaceAtTop, margin);
-            SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
-        }
-
-        private void ShowModeCore(OverlayMode overlayMode, string text, bool compact)
+        private void ShowModeCore(OverlayMode overlayMode, string text, bool compact, string captionText = null)
         {
             if (disposed) return;
             bool wasShowing = state.IsShowing;
             SizeF current = targetSize.Width > 0
-                ? OverlayMotion.Bounds(Width, Height, fromSize, targetSize, animation.Elapsed.TotalSeconds, animate).Size : SizeF.Empty;
+                ? OverlayMotion.Bounds(Width, voiceCanvasHeight, fromSize, targetSize, animation.Elapsed.TotalSeconds, animate).Size : SizeF.Empty;
             previousMode = state.Mode;
             previousCaption = caption;
             previousCompact = compactResult;
-            ClearLivePreviewState();
+            LiveCaptionBlock previousBlock = liveBlock;
+            liveCaptionAt = liveBlock != null ? -CaptionFadeSeconds : 0.0;
+            if (String.IsNullOrWhiteSpace(captionText)) liveCaption.Reset();
+            else liveCaption.SetFinal(captionText, 0.0);
+            liveBlock = null;
+            liveVisibleWords = 0;
             state.Enter(overlayMode, DateTime.UtcNow);
-            caption = text == null ? String.Empty : text;
-            AccessibleName = caption;
+            caption = text ?? String.Empty;
+            AccessibleName = String.IsNullOrWhiteSpace(captionText) ? caption
+                : (caption.Length == 0 ? captionText : caption + ". " + captionText);
             compactResult = compact;
 
+            if (overlayMode == OverlayMode.Hidden || !wasShowing || overlayMode == OverlayMode.Meeting)
+            {
+                // A new appearance starts from the stock pill layout.
+                stackReserved = false;
+                fadingBlock = null;
+                cardSize = SizeF.Empty;
+                liftFrom = 0f;
+            }
             if (overlayMode == OverlayMode.Hidden)
             {
                 timer.Stop();
@@ -346,10 +299,19 @@ namespace Murmur.App.Ui
 
             bool enabled;
             animate = !SystemParametersInfo(0x1042, 0, out enabled, 0) || enabled; // SPI_GETCLIENTAREAANIMATION
-            float scale = GetScale();
-            int resultSize = (int)Math.Round(OverlayMotion.Height * scale);
-            targetSize = compact ? new Size(resultSize, resultSize) : Measure(overlayMode, caption, scale, EnsureDrawCache());
-            fromSize = wasShowing && current.Width > 0 ? current : new SizeF(targetSize.Width * 0.82f, targetSize.Height * 0.92f);
+            float previousScale = displayScale;
+            bool selectMonitor = !wasShowing || overlayMode == OverlayMode.Starting
+                || (overlayMode == OverlayMode.Recording && previousMode != OverlayMode.Starting && previousMode != OverlayMode.Recording)
+                || overlayMode == OverlayMode.Meeting;
+            RefreshDisplay(selectMonitor);
+            targetSize = MeasureVoice(overlayMode);
+            float ratio = displayScale / previousScale;
+            fromSize = wasShowing && current.Width > 0 ? new SizeF(current.Width * ratio, current.Height * ratio)
+                : new SizeF(targetSize.Width * 0.82f, targetSize.Height * 0.92f);
+            RebuildLiveLayout(0.0);
+            if (liveBlock != null) fadingBlock = null;
+            else if (previousBlock != null) BeginCardFadeOut(previousBlock);
+            else if (fadingBlock == null) cardSize = SizeF.Empty;
             animation.Restart(); lastTick = 0; nextWaveSample = 0;
             if (timer.Interval != 15) timer.Interval = 15;
 
@@ -375,7 +337,7 @@ namespace Murmur.App.Ui
                 }
             }
 
-            ApplyBounds();
+            ApplyBounds(wasShowing && !selectMonitor);
             Render(0.0);
             if (state.Mode == OverlayMode.Hidden) return; // Render failed and already concealed the window
             ShowNoActivate();
@@ -438,13 +400,14 @@ namespace Murmur.App.Ui
                     nextWaveSample = seconds + 1.0 / 45.0;
                 }
                 animatedWave.Step(samples, seconds - lastTick);
-                if (liveKind != OverlayLivePreviewKind.None)
-                    liveSize.Step(seconds - lastTick, animate);
+                if (liveCaption.VisibleWordCount(seconds) != liveVisibleWords)
+                    UpdateRecordingCaption(seconds);
             }
-            else if ((state.Mode == OverlayMode.Done && liveSettledFinal)
-                || (state.Mode == OverlayMode.Working && liveKind != OverlayLivePreviewKind.None))
+            if (liveBlock != null) cardSize = LiveCaptionLayout.Approach(cardSize, cardTarget, seconds - lastTick);
+            else if (fadingBlock != null && SecondsSince(fadingSince) >= CaptionFadeSeconds)
             {
-                liveSize.Step(seconds - lastTick, animate);
+                fadingBlock = null;
+                cardSize = SizeF.Empty;
             }
             else if (state.Mode == OverlayMode.Meeting)
             {
@@ -460,30 +423,75 @@ namespace Murmur.App.Ui
                 // Once the entrance spring settles, 30 fps keeps the long-running meeting pill light.
                 if (seconds >= 0.6 && timer.Interval != 33) timer.Interval = 33;
             }
+            if (layoutDirty)
+            {
+                float previousScale = displayScale;
+                RefreshDisplay(false);
+                if (displayScale != previousScale)
+                {
+                    float ratio = displayScale / previousScale;
+                    fromSize = new SizeF(fromSize.Width * ratio, fromSize.Height * ratio);
+                    targetSize = MeasureVoice(state.Mode);
+                }
+                RebuildLiveLayout(seconds);
+                ApplyBounds(false);
+            }
+
             lastTick = seconds;
             Render(seconds);
         }
 
-        private void ApplyBounds()
+        private Size MeasureVoice(OverlayMode mode)
         {
-            Screen screen = Screen.FromPoint(Cursor.Position);
-            float scale = GetScale();
-            Rectangle area = screen.WorkingArea;
-            int margin = (int)Math.Round(22f * scale); // 2px transparent animation inset retains the visible 24px margin
-            // Keep one reusable surface through the normal recording/loading/result
-            // sequence. Only the drawn silhouette morphs, not the native DIB size.
-            Size size = new Size((int)Math.Ceiling(Math.Max(OverlayMotion.RecordingWidth * scale, Math.Max(fromSize.Width, targetSize.Width)) + 4f * scale),
-                (int)Math.Ceiling(Math.Max(fromSize.Height, targetSize.Height) + 4f * scale));
-            int maximumWidth = area.Width - margin * 2;
-            if (maximumWidth > 64 && size.Width > maximumWidth) size.Width = maximumWidth;
-            Rectangle bounds = OverlayLayout.Place(area, size, PlaceAtTop, margin);
-            SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+            int resultSize = (int)Math.Round(OverlayMotion.Height * displayScale);
+            return compactResult ? new Size(resultSize, resultSize)
+                : Measure(mode, caption, displayScale, EnsureDrawCache());
+        }
+
+        private Size AvailableSize()
+        {
+            int margin = (int)Math.Round(22f * displayScale);
+            int width = workArea.Width - margin * 2;
+            return new Size(Math.Max(1, width > 64 ? width : workArea.Width), Math.Max(1, workArea.Height - margin));
+        }
+
+        private Size MeasureVoiceCanvas()
+        {
+            float inset = 4f * displayScale;
+            int width = (int)Math.Ceiling(Math.Max(OverlayMotion.RecordingWidth * displayScale, Math.Max(fromSize.Width, targetSize.Width)) + inset);
+            int height = (int)Math.Ceiling(Math.Max(fromSize.Height, targetSize.Height) + inset);
+            Size available = AvailableSize();
+            return new Size(Math.Min(width, available.Width), Math.Min(height, available.Height));
+        }
+
+        // The voice pill keeps the stock Claude-mode canvas at the top of the surface. With a caption,
+        // the surface grows to reserve the card slot below it: at the top of the screen it grows down;
+        // at the bottom it grows up so the card stays on-screen, and the pill glides up (glide = true)
+        // instead of jumping. The reservation lasts until the overlay hides, so the pill never drops back mid-take.
+        private void ApplyBounds(bool glide)
+        {
+            Size voice = MeasureVoiceCanvas();
+            voiceCanvasHeight = voice.Height;
+            if (liveBlock != null) stackReserved = true;
+            Size size = stackReserved ? LiveCaptionLayout.StackSize(voice, AvailableSize(), displayScale) : voice;
+            int margin = (int)Math.Round(22f * displayScale);
+            Rectangle bounds = OverlayLayout.Place(workArea, size, PlaceAtTop, margin);
+            Rectangle old = Bounds;
+            float lift = glide && animate && old.Height > 1 ? old.Top + CurrentLift() - bounds.Top : 0f;
+            liftFrom = lift > 0.5f ? Math.Min(lift, bounds.Height - voice.Height) : 0f;
+            liftSince = Stopwatch.GetTimestamp();
+            using (OverlayDpiContext.Enter())
+            {
+                if (old != bounds) SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+            }
+            layoutDirty = false;
         }
 
         private void Render(double seconds)
         {
             if (disposed || state.Mode == OverlayMode.Hidden) return;
-            RenderFrame(seconds, Handle, Width, Height);
+            using (OverlayDpiContext.Enter())
+                RenderFrame(seconds, Handle, Width, Height);
         }
 
         // Test seam: draws and presents at explicit dimensions without creating or showing a
@@ -561,22 +569,8 @@ namespace Murmur.App.Ui
                 OverlayVisual.Pill(graphics, new RectangleF(0, 0, width, height), 1f, false, cache);
                 return;
             }
-            if (liveKind != OverlayLivePreviewKind.None
-                && ((state.Mode == OverlayMode.Recording && (liveCaption.HasText || liveKind == OverlayLivePreviewKind.TypingLive || liveKind == OverlayLivePreviewKind.TypingLiveTentative))
-                    || (state.Mode == OverlayMode.Working && liveCaption.HasText)
-                    || (state.Mode == OverlayMode.Done && liveSettledFinal)))
-            {
-                double liveDuration = state.Mode == OverlayMode.Done ? OverlayState.DoneHideSeconds : Double.MaxValue;
-                float liveOpacity = OverlayMotion.EntranceOpacity(previousMode == OverlayMode.Hidden, seconds, animate)
-                    * (animate ? OverlayMotion.Ease((liveDuration - seconds) / 0.18) : 1f);
-                RectangleF livePill = LiveCaptionLayout.AnchorBounds(width, height, liveSize.CurrentWidth, liveSize.CurrentHeight, PlaceAtTop, liveScale);
-                float radius = LiveCaptionLayout.CornerRadius(livePill.Height, liveScale);
-                OverlayVisual.Pill(graphics, livePill, liveOpacity, false, cache, radius);
-                OverlayVisual.LivePreviewContent(graphics, livePill, radius, liveKind, liveBlock,
-                    animatedWave.Values, seconds, liveOpacity, animate, liveSettledFinal, liveScale, cache);
-                return;
-            }
-            RectangleF pill = OverlayMotion.Bounds(width, height, fromSize, targetSize, seconds, animate);
+            RectangleF pill = PillRect(width, seconds);
+            RectangleF anchor = pill;
             double duration = state.Mode == OverlayMode.Done ? OverlayState.DoneHideSeconds
                 : state.Mode == OverlayMode.Error ? OverlayState.ErrorHideSeconds : Double.MaxValue;
             float opacity = OverlayMotion.EntranceOpacity(previousMode == OverlayMode.Hidden, seconds, animate)
@@ -591,6 +585,31 @@ namespace Murmur.App.Ui
                     animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate, cache);
             OverlayVisual.Content(graphics, pill, state.Mode, compactResult, caption,
                 animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate, cache);
+
+            LiveCaptionBlock block = liveBlock ?? fadingBlock;
+            if (block != null && !cardSize.IsEmpty)
+            {
+                RectangleF card = CardRect(anchor, width);
+                float fade = liveBlock != null
+                    ? (animate ? OverlayMotion.Ease((seconds - liveCaptionAt) / CaptionFadeSeconds) : 1f)
+                    : 1f - OverlayMotion.Ease(SecondsSince(fadingSince) / CaptionFadeSeconds);
+                // A fading card may come from before a mode change restarted the clock: show its words settled.
+                double wordClock = liveBlock != null ? seconds : Double.MaxValue;
+                OverlayVisual.LiveCaptionCard(graphics, card, block, wordClock, opacity * fade, animate, displayScale, cache);
+            }
+        }
+
+        // Surface-relative voice pill: the stock Claude-mode geometry, plus any glide offset.
+        internal RectangleF PillRect(int width, double seconds)
+        {
+            RectangleF pill = OverlayMotion.Bounds(width, voiceCanvasHeight, fromSize, targetSize, seconds, animate);
+            pill.Offset(0f, CurrentLift());
+            return pill;
+        }
+
+        internal RectangleF CardRect(RectangleF pill, int width)
+        {
+            return LiveCaptionLayout.CardBounds(pill, cardSize, width, displayScale);
         }
 
         private static Size Measure(OverlayMode overlayMode, string text, float scale, OverlayDrawCache cache)
@@ -633,41 +652,50 @@ namespace Murmur.App.Ui
             }
         }
 
-        private static float GetScale()
+        private void RefreshDisplay(bool selectMonitor)
+        {
+            using (OverlayDpiContext.Enter())
+            {
+                IntPtr previous = monitor;
+                MonitorInfo info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+                if (selectMonitor || monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
+                {
+                    POINT cursor;
+                    GetCursorPos(out cursor);
+                    monitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
+                    workArea = GetMonitorInfo(monitor, ref info) ? info.WorkArea.Rectangle : Screen.FromPoint(Cursor.Position).WorkingArea;
+                }
+                else workArea = info.WorkArea.Rectangle;
+
+                if (!IsHandleCreated || previous != monitor)
+                {
+                    // Position the hidden or moving HWND before asking for its monitor DPI.
+                    Rectangle bounds = OverlayLayout.Place(workArea, Size, PlaceAtTop, 0);
+                    SetBounds(bounds.X, bounds.Y, Width, Height, BoundsSpecified.Location);
+                }
+                displayScale = WindowScale(Handle);
+            }
+        }
+
+        private static float WindowScale(IntPtr handle)
         {
             try
             {
-                POINT cursor;
-                if (GetCursorPos(out cursor))
-                {
-                    IntPtr monitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
-                    if (monitor != IntPtr.Zero)
-                    {
-                        uint dpiX;
-                        uint dpiY;
-                        if (GetDpiForMonitor(monitor, 0, out dpiX, out dpiY) == 0 && dpiX > 0)
-                            return ClampScale(dpiX / 96f);
-                    }
-                }
-            }
-            catch (DllNotFoundException)
-            {
+                uint dpi = GetDpiForWindow(handle);
+                if (dpi > 0) return ClampScale(dpi / 96f);
             }
             catch (EntryPointNotFoundException)
             {
             }
+            using (Graphics graphics = Graphics.FromHwnd(IntPtr.Zero))
+                return ClampScale(graphics.DpiX / 96f);
+        }
 
-            try
-            {
-                using (Graphics graphics = Graphics.FromHwnd(IntPtr.Zero))
-                {
-                    return ClampScale(graphics.DpiX / 96f);
-                }
-            }
-            catch (Exception)
-            {
-            }
-            return 1f;
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x02E0 || message.Msg == 0x007E || message.Msg == 0x001A)
+                layoutDirty = true; // WM_DPICHANGED, WM_DISPLAYCHANGE, WM_SETTINGCHANGE
+            base.WndProc(ref message);
         }
 
         private static float SmoothDot(float current, float target)
@@ -685,10 +713,13 @@ namespace Murmur.App.Ui
 
         private void ShowNoActivate()
         {
-            IntPtr handle = Handle;
-            ShowWindow(handle, SwShowNoActivate);
-            SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0,
-                SwpNoSize | SwpNoMove | SwpNoActivate | SwpShowWindow);
+            using (OverlayDpiContext.Enter())
+            {
+                IntPtr handle = Handle;
+                ShowWindow(handle, SwShowNoActivate);
+                SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0,
+                    SwpNoSize | SwpNoMove | SwpNoActivate | SwpShowWindow);
+            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -720,7 +751,55 @@ namespace Murmur.App.Ui
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
 
-        [DllImport("shcore.dll")]
-        private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left, Top, Right, Bottom;
+            public Rectangle Rectangle { get { return Rectangle.FromLTRB(Left, Top, Right, Bottom); } }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorInfo
+        {
+            public int Size;
+            public NativeRect Monitor;
+            public NativeRect WorkArea;
+            public int Flags;
+        }
+
+        // The overlay has its own per-monitor DPI HWND. Restore the tray thread's
+        // context before returning to settings or delivery code.
+        private struct OverlayDpiContext : IDisposable
+        {
+            private static bool supported = true;
+            private readonly IntPtr previous;
+
+            private OverlayDpiContext(IntPtr previous) { this.previous = previous; }
+
+            internal static OverlayDpiContext Enter()
+            {
+                if (!supported) return default(OverlayDpiContext);
+                try { return new OverlayDpiContext(SetThreadDpiAwarenessContext(new IntPtr(-4))); }
+                catch (EntryPointNotFoundException)
+                {
+                    supported = false;
+                    return default(OverlayDpiContext);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+            }
+
+            [DllImport("user32.dll")]
+            private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        }
     }
 }

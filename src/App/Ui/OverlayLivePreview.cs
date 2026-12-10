@@ -1,17 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 
 namespace Murmur.App.Ui
 {
-    public enum OverlayLivePreviewKind
-    {
-        None = 0,
-        Caption = 1,
-        TypingLive = 2,
-        TypingLiveTentative = 3
-    }
-
     public struct LiveWordToken
     {
         public readonly string Text;
@@ -58,18 +51,18 @@ namespace Murmur.App.Ui
         public bool TrimmedOlder;
     }
 
-    // Tracks word-level fade-in timestamps for the live caption pill so existing words stay steady
-    // while newly arrived words smoothly fade in and gently glide into place.
+    // Tracks word-level fade-in timestamps for the live caption so existing words stay steady
+    // while newly arrived words smoothly fade in and gently glide into place. Committed words
+    // draw in Theme.Text and the tentative tail in Theme.Muted (OverlayVisual.LiveCaptionCard).
     public sealed class LiveCaptionAnimator
     {
         public const double WordFadeSeconds = 0.20;
-        public const float CommittedAlpha = 1.0f;
-        public const float TentativeAlpha = 0.55f;
         public const int MaxRetainedWords = 48;
 
         private readonly List<LiveWordToken> tokens = new List<LiveWordToken>();
         private string lastCommitted = "";
         private string lastTentative = "";
+        private int firstRetainedWord;
 
         public IList<LiveWordToken> Tokens { get { return tokens; } }
         public bool HasText { get { return tokens.Count > 0; } }
@@ -79,6 +72,14 @@ namespace Murmur.App.Ui
             tokens.Clear();
             lastCommitted = "";
             lastTentative = "";
+            firstRetainedWord = 0;
+        }
+
+        public int VisibleWordCount(double nowSeconds)
+        {
+            int count = 0;
+            while (count < tokens.Count && tokens[count].AppearedAt <= nowSeconds) count++;
+            return count;
         }
 
         public void Update(string committed, string tentative, double nowSeconds, int previewStrideMs = 0)
@@ -106,7 +107,7 @@ namespace Murmur.App.Ui
 
             // Preserve original AppearedAt for matching prefix words so neither existing committed
             // words nor tentative words promoting to committed ever flicker or re-fade.
-            int offset = FindAlignmentOffset(tokens, next);
+            int offset = skip - firstRetainedWord;
             int newWords = next.Count;
             for (int i = 0; i < next.Count; i++)
             {
@@ -138,6 +139,7 @@ namespace Murmur.App.Ui
 
             tokens.Clear();
             tokens.AddRange(next);
+            firstRetainedWord = skip;
         }
 
         // Swaps once to the final transcript at the end of a take (all full opacity, no tentative span).
@@ -151,15 +153,14 @@ namespace Murmur.App.Ui
             }
         }
 
-        public static float WordOpacity(double appearedAt, double nowSeconds, bool tentative, bool animate)
+        public static float WordOpacity(double appearedAt, double nowSeconds, bool animate)
         {
-            float target = tentative ? TentativeAlpha : CommittedAlpha;
             if (nowSeconds < appearedAt) return 0f;
-            if (!animate) return target;
+            if (!animate) return 1f;
             double age = nowSeconds - appearedAt;
             if (age <= 0.0) return 0f;
-            if (age >= WordFadeSeconds) return target;
-            return target * OverlayMotion.Ease(age / WordFadeSeconds);
+            if (age >= WordFadeSeconds) return 1f;
+            return OverlayMotion.Ease(age / WordFadeSeconds);
         }
 
         public static float WordSlideOffset(double appearedAt, double nowSeconds, float scale, bool animate)
@@ -169,20 +170,6 @@ namespace Murmur.App.Ui
             if (age >= WordFadeSeconds) return 0f;
             float t = age <= 0.0 ? 0f : OverlayMotion.Ease(age / WordFadeSeconds);
             return (1f - t) * 3.0f * scale;
-        }
-
-        private static int FindAlignmentOffset(List<LiveWordToken> previous, List<LiveWordToken> next)
-        {
-            if (previous.Count == 0 || next.Count == 0) return 0;
-            // Fast path: index 0 matches (normal append before MaxRetainedWords cap).
-            if (String.Equals(previous[0].Text, next[0].Text, StringComparison.OrdinalIgnoreCase)) return 0;
-            // When the head was trimmed past MaxRetainedWords, find where next[0] sat in previous.
-            for (int shift = 1; shift < previous.Count; shift++)
-            {
-                if (String.Equals(previous[shift].Text, next[0].Text, StringComparison.OrdinalIgnoreCase))
-                    return shift;
-            }
-            return 0;
         }
 
         private static List<string> SplitWords(string text)
@@ -195,68 +182,20 @@ namespace Murmur.App.Ui
         }
     }
 
-    // Smooth exponential size easing for the live caption pill (no bounce/flash when text grows).
-    public sealed class LivePillSizeSpring
-    {
-        private const double Rate = 15.0; // ~95% settled in 200 ms
-
-        public float CurrentWidth { get; private set; }
-        public float CurrentHeight { get; private set; }
-        public float TargetWidth { get; private set; }
-        public float TargetHeight { get; private set; }
-
-        public void Snap(float width, float height)
-        {
-            CurrentWidth = TargetWidth = Math.Max(1f, width);
-            CurrentHeight = TargetHeight = Math.Max(1f, height);
-        }
-
-        public void SetTarget(float width, float height)
-        {
-            TargetWidth = Math.Max(1f, width);
-            TargetHeight = Math.Max(1f, height);
-            if (CurrentWidth <= 0f || CurrentHeight <= 0f)
-            {
-                CurrentWidth = TargetWidth;
-                CurrentHeight = TargetHeight;
-            }
-        }
-
-        public void Step(double dtSeconds, bool animate)
-        {
-            if (!animate)
-            {
-                CurrentWidth = TargetWidth;
-                CurrentHeight = TargetHeight;
-                return;
-            }
-            double dt = Math.Max(0.0, Math.Min(0.1, dtSeconds));
-            if (dt <= 0.0) return;
-            float factor = (float)(1.0 - Math.Exp(-Rate * dt));
-            CurrentWidth += (TargetWidth - CurrentWidth) * factor;
-            CurrentHeight += (TargetHeight - CurrentHeight) * factor;
-            if (Math.Abs(TargetWidth - CurrentWidth) < 0.25f) CurrentWidth = TargetWidth;
-            if (Math.Abs(TargetHeight - CurrentHeight) < 0.25f) CurrentHeight = TargetHeight;
-        }
-    }
-
-    // Pure layout maths for the 1- or 2-line caption pill and typing-live pill.
     public static class LiveCaptionLayout
     {
-        public const int MiniWaveBars = 7;
-        public const float MinCaptionPillWidth = 210f;
-        public const float MaxCaptionPillWidth = 500f;
-        public const float TypingLivePillWidth = 178f;
-        public const float SingleLineHeight = OverlayMotion.Height;
-        public const float TwoLineHeight = OverlayMotion.Height + 20f;
-        public const float MiniWaveLeftPad = 14f;
-        public const float MiniWaveSpan = 34f;
-        public const float TextLeftFromEdge = 68f; // dot + gap + 7 mini bars + gap
-        public const float RightPad = 16f;
-        public const float LineHeightLogical = 19f;
+        public const float MaxCardWidth = 360f;
+        public const float MinCardWidth = 144f;
+        public const float HorizontalPadding = 13f;
+        public const float VerticalPadding = 9f;
+        public const float LineHeight = 21f;
+        public const float Gap = 8f;
+        public const float CornerRadius = 12f;
+        public const int MaxLines = 2;
 
         public static LiveCaptionBlock Wrap(
             IList<LiveWordToken> tokens,
+            int visibleCount,
             Func<string, float> measureWord,
             float spaceWidth,
             float maxTextWidth,
@@ -269,10 +208,16 @@ namespace Murmur.App.Ui
 
             List<LiveCaptionLine> all = new List<LiveCaptionLine>();
             LiveCaptionLine current = new LiveCaptionLine();
-            for (int i = 0; i < tokens.Count; i++)
+            for (int i = 0; i < visibleCount && i < tokens.Count; i++)
             {
                 LiveWordToken tok = tokens[i];
-                float w = Math.Max(1f, measureWord(tok.Text));
+                string text = tok.Text;
+                float w = Math.Max(1f, measureWord(text));
+                if (w > maxTextWidth)
+                {
+                    text = FitWordTail(text, measureWord, maxTextWidth);
+                    w = Math.Min(maxTextWidth, Math.Max(1f, measureWord(text)));
+                }
                 float gap = current.Words.Count == 0 ? 0f : spaceWidth;
                 if (current.Words.Count > 0 && current.Width + gap + w > maxTextWidth)
                 {
@@ -281,7 +226,7 @@ namespace Murmur.App.Ui
                     gap = 0f;
                 }
                 float x = current.Width + gap;
-                current.Words.Add(new LiveWordPlacement(tok.Text, tok.Tentative, tok.AppearedAt, x, w));
+                current.Words.Add(new LiveWordPlacement(text, tok.Tentative, tok.AppearedAt, x, w));
                 current.Width = x + w;
             }
             if (current.Words.Count > 0) all.Add(current);
@@ -299,49 +244,57 @@ namespace Murmur.App.Ui
             return block;
         }
 
-        public static SizeF ComputePillSize(
-            OverlayLivePreviewKind kind,
-            LiveCaptionBlock block,
-            float badgeWidth,
-            float scale,
-            float maxAvailableWidth)
+        // Keep the end of a single oversized token and cut only between text elements.
+        private static string FitWordTail(string text, Func<string, float> measureWord, float width)
         {
-            float capWidth = Math.Min(MaxCaptionPillWidth * scale, Math.Max(OverlayMotion.RecordingWidth * scale, maxAvailableWidth));
-            if (kind == OverlayLivePreviewKind.None)
-                return new SizeF(OverlayMotion.RecordingWidth * scale, SingleLineHeight * scale);
-
-            bool hasWords = block != null && block.Lines.Count > 0;
-            if (kind == OverlayLivePreviewKind.TypingLive || (kind == OverlayLivePreviewKind.TypingLiveTentative && !hasWords))
+            int[] starts = StringInfo.ParseCombiningCharacters(text);
+            int first = 0;
+            int end = starts.Length;
+            while (first < end)
             {
-                float w = Math.Min(capWidth, Math.Max(TypingLivePillWidth * scale, (TextLeftFromEdge + RightPad) * scale + badgeWidth));
-                return new SizeF(w, SingleLineHeight * scale);
+                int mid = first + (end - first) / 2;
+                if (measureWord("\u2026" + text.Substring(starts[mid])) <= width) end = mid;
+                else first = mid + 1;
             }
-
-            if (!hasWords)
-                return new SizeF(OverlayMotion.RecordingWidth * scale, SingleLineHeight * scale);
-
-            float prefixWidth = kind == OverlayLivePreviewKind.TypingLiveTentative ? badgeWidth + 6f * scale : 0f;
-            float neededWidth = (TextLeftFromEdge + RightPad) * scale + prefixWidth + block.ContentWidth;
-            float pillWidth = Math.Max(MinCaptionPillWidth * scale, Math.Min(capWidth, neededWidth));
-            float pillHeight = (block.Lines.Count >= 2 ? TwoLineHeight : SingleLineHeight) * scale;
-            return new SizeF(pillWidth, pillHeight);
+            return first < starts.Length ? "\u2026" + text.Substring(starts[first]) : "\u2026";
         }
 
-        public static float CornerRadius(float pillHeight, float scale)
+        public static Size StackSize(Size voice, Size available, float scale)
         {
-            float half = pillHeight / 2f;
-            float maxRadius = 17f * scale;
-            return pillHeight > SingleLineHeight * scale + 2f * scale ? Math.Min(half, maxRadius) : half;
+            int width = Math.Max(voice.Width, Math.Min(available.Width, (int)Math.Ceiling((MaxCardWidth + 4f) * scale)));
+            // Keep the stock pill's horizontal pixel alignment on the larger surface.
+            width -= (width - voice.Width) % 2;
+            int extraHeight = (int)Math.Ceiling((Gap + 2f * VerticalPadding + MaxLines * LineHeight) * scale);
+            return new Size(width, Math.Min(available.Height, voice.Height + extraHeight));
         }
 
-        public static RectangleF AnchorBounds(int canvasWidth, int canvasHeight, float pillWidth, float pillHeight, bool placeAtTop, float scale)
+        // Widest card that fits the caption surface: grows with the text up to MaxCardWidth, then wraps.
+        public static float MaxCardWidthFor(int canvasWidth, float scale)
         {
-            float w = Math.Max(1f, Math.Min(canvasWidth, pillWidth));
-            float h = Math.Max(1f, Math.Min(canvasHeight, pillHeight));
-            float x = (canvasWidth - w) / 2f;
-            float pad = 2f * scale;
-            float y = placeAtTop ? pad : Math.Max(0f, canvasHeight - pad - h);
-            return new RectangleF(x, y, w, h);
+            return Math.Min(MaxCardWidth * scale, canvasWidth - 4f * scale);
+        }
+
+        public static SizeF CardSize(LiveCaptionBlock block, int canvasWidth, float scale)
+        {
+            float width = Math.Min(MaxCardWidthFor(canvasWidth, scale),
+                Math.Max(MinCardWidth * scale, block.ContentWidth + 2f * HorizontalPadding * scale));
+            return new SizeF(width, block.ContentHeight + 2f * VerticalPadding * scale);
+        }
+
+        // The card sits centred under the voice pill, separated by the gap.
+        public static RectangleF CardBounds(RectangleF pill, SizeF card, int canvasWidth, float scale)
+        {
+            return new RectangleF((canvasWidth - card.Width) / 2f, pill.Bottom + Gap * scale, card.Width, card.Height);
+        }
+
+        // Exponential approach used to ease the card's width and height as words arrive.
+        public static SizeF Approach(SizeF current, SizeF target, double elapsedSeconds)
+        {
+            float k = 1f - (float)Math.Exp(-Math.Max(0.0, elapsedSeconds) / 0.06);
+            SizeF next = new SizeF(current.Width + (target.Width - current.Width) * k,
+                current.Height + (target.Height - current.Height) * k);
+            if (Math.Abs(next.Width - target.Width) < 0.25f && Math.Abs(next.Height - target.Height) < 0.25f) return target;
+            return next;
         }
     }
 }
