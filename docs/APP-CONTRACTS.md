@@ -619,6 +619,8 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
+| `Murmur.UpdateCheck` | PostMessage | manual update check; the tray shows the result (see Updates) |
+| `Murmur.UpdateInstall` | PostMessage | install the update the last check found (the user confirmed in Settings), else check |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -662,8 +664,8 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 load as the default.
 
 The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
-Settings…, Install Claude Code (when missing), Account (sign in, first-time setup, restart
-Claude engine), Quit.
+Settings…, Update Murmur… (Install Murmur X… once a check found X), Install Claude Code (when
+missing), Account (sign in, first-time setup, restart Claude engine), Quit.
 
 ## Local engine (`src/App/Local/`, namespace `Murmur.App.Local`)
 
@@ -914,3 +916,85 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
   (open `meeting.md`, open folder, delete to Recycle Bin).
+
+## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
+
+Test file: `tests/App/UpdateTests.cs` (group `Update`). `UpdateWiring` (namespace `Murmur.App`, in the
+same folder) is the composition file Program.cs calls; `AboutPaneUpdates.cs` is the About pane's
+Updates section (`partial class AboutPane`). The module itself references no other App module.
+
+**Check.** `UpdateClient.Check` GETs `https://api.github.com/repos/AkshayReddyGujjula/murmur/releases/latest`
+(stable only: drafts and prereleases are excluded by GitHub and ignored again here). Requests carry only
+`User-Agent: Murmur/<version>`, `Accept` and `X-GitHub-Api-Version`: no token, cookies or Windows
+credentials. `StrictJson` parses the answer (RFC 8259, duplicate keys, trailing text, BOM, invalid UTF-8
+and depth > 32 rejected); the tray never loads System.Web.Extensions. `SemanticVersion` orders SemVer 2.0
+including prerelease identifiers; tags are `v<version>`. 404 (no stable release) is "up to date";
+offline, HTTP errors, rate limits (429, or 403 with `x-ratelimit-remaining: 0`) and bad JSON are a quiet
+`Failed` result that only goes to the log for automatic checks.
+
+**Schedule.** `UpdateScheduler` arms one one-shot WinForms timer: about 2 minutes after the tray starts,
+then 24 hours after the last check of any kind (manual checks push it back). Nothing polls while idle.
+If the check time can't be saved, an in-memory guard still limits automatic checks to one per 24 h. A
+check time in the future (clock moved back) is ignored. Automatic checks are off when update.ini says
+`AutoCheck=0` (the timer re-arms daily and does nothing), for development builds without a `VERSION`
+resource, for copies other than the installed one, and while the release key is the placeholder.
+
+**State.** `<data>\app\update.ini` (`UpdateState`): `AutoCheck` (default 1), `SkipVersion`,
+`LastCheckUtc`, `LastResult` ("Checking for updates…" while a check runs), `AvailableVersion`,
+`PendingVersion`. The tray and the settings window each re-read, change their keys and replace the file
+atomically. It is separate from settings.ini on purpose.
+
+**Prompt.** An automatic check that finds a newer version shows one tray balloon per version per run
+(none for the skipped version) and the menu item becomes "Install Murmur X…". A manual check (tray menu
+"Update Murmur…" or Settings) shows "Murmur X is available (you have Y). Install now?" with Install /
+Later / Skip this version and a Release notes link (the release `html_url`, only if it is a page under
+the repository's releases, else the releases page). "You're up to date" and check failures are shown
+only for manual checks. Nothing is installed without Install (or Settings' confirmed Install button).
+
+**Signed updates.** The release key is RSA-3072. `scripts/release-key.mjs` creates it once (default
+`D:\Murmur\release-key\murmur-release-private.pem`, or `MURMUR_RELEASE_KEY`; refuses to overwrite;
+`icacls` limits that file to the current user) and prints the modulus and exponent. They are pasted into
+`ReleaseKey.cs`, the only place the key lives; while it is the empty placeholder, installs fail closed
+("Updates are not configured in this build"). `scripts/package.mjs` writes `Murmur-update.json`
+(`{"product":"Murmur","version":"<ver>","file":"Murmur-Setup.exe","size":N,"sha256":"<hex>"}`) and
+`Murmur-update.json.sig` (base64 RSA PKCS#1 v1.5 SHA-256 over the exact manifest bytes), and fails without
+the key unless `--unsigned`. `UpdateClient.Prepare` fails closed on any problem:
+1. The release must list `Murmur-update.json`, `.sig` and `Murmur-Setup.exe`, each at exactly
+   `https://github.com/AkshayReddyGujjula/murmur/releases/download/<tag>/<name>`.
+2. Downloads are HTTPS only, without auto-redirect. Each redirect must go to HTTPS on the default port,
+   without user info, to github.com, objects.githubusercontent.com or release-assets.githubusercontent.com
+   (at most 5). Sizes are capped (manifest and signature 4 KB, the exe at its signed size, at most 32 MB).
+3. The signature must verify (`RSACryptoServiceProvider`, ≥ 3072-bit key, exponent 65537).
+4. product = `Murmur`; version = tag without `v`; version > running version (no downgrade or replay);
+   file = `Murmur-Setup.exe`; the listed asset size = the manifest size.
+5. The exe's size and SHA-256 must match, and `PeResources` (a bounds-checked PE32+/ECMA-335 metadata
+   reader; nothing is loaded or executed) must find the `Murmur.VERSION` resource equal to the version.
+It is saved as `%LOCALAPPDATA%\Murmur\updates\<version>\Murmur-Setup.exe` (via `.partial`; reparse
+points refused) and re-verified from disk.
+
+**Apply.** While a dictation take or a meeting recording is active, Install asks "Install Murmur X after it
+finishes?" and then retries every 5 seconds only while that wait is pending. Otherwise the tray saves
+`PendingVersion`, starts the verified exe with `--apply-update <trayPid> "<install>\Murmur.exe" <sha256>`
+and quits through `Application.ExitThread` (so the Claude child and the worker shut down). Main handles
+the switch first. `UpdateWiring.RunApply` refuses unless the target is exactly
+`%LOCALAPPDATA%\Murmur\Murmur.exe` and it runs from `<install>\updates\`. `UpdateApplier` waits up to 60 s
+for the old PID (on timeout it changes nothing), re-hashes itself, writes its bytes to `Murmur.next.exe`
+and `File.Replace`s it over `Murmur.exe` keeping `Murmur.previous.exe` (retrying briefly for scanners),
+re-hashes the result and starts the installed copy with `--background`. On any failure it restores the
+backup and restarts the old version. It writes only those two files and logs to the installed copy's
+`<data>\app\murmur.log`. The data folder is untouched, so installs by SelfInstall and by
+`scripts/install.mjs` (with data-location.txt) both work.
+
+**After an update.** At startup the tray compares `PendingVersion` with its own version: equal shows
+"Updated to Murmur X" once; different logs and shows that the update didn't finish. Two minutes later it
+deletes `updates\` (never following links) and, after a successful update, `Murmur.previous.exe`.
+
+**Installed copies only.** Only `%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself. Development and
+portable copies (anywhere else, e.g. beside data-location.txt or a data folder) can check, but Install
+says "Updates are only available for installed copies".
+
+**Publishing.** `scripts/publish-release.mjs` prints a dry run; `--yes` runs `gh release create v<VERSION>
+<six files> --target <HEAD> --generate-notes` (`--prerelease` when VERSION has a suffix, else `--latest`).
+It refuses a dirty tree, an existing tag (local or origin), a HEAD that is not on origin, files that don't
+match VERSION, and a signature that doesn't verify against `ReleaseKey.cs`. It never pushes branches.
+The orchestrator asks the user before running it with `--yes`.
