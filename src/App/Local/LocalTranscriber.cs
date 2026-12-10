@@ -71,6 +71,7 @@ namespace Murmur.App.Local
         private volatile FailedRuntime failedRuntime;
         private string aclWarnedPath;
         private long cancelEpoch;          // Cancel() bumps it; a call is cancelled when it changes after the call began
+        private volatile bool diarizing;   // a meeting speaker-labelling pass owns the worker; take Cancel() leaves it alone
         private bool disposed;
 
         public LocalTranscriber(Func<LocalHardwareFacts> factsProvider)
@@ -257,15 +258,19 @@ namespace Murmur.App.Local
                     return DiarizeResult.Failure(0, AsrError.NotInitialized, "The local engine was closed.");
                 LocalEngineConfig cfg = config;
                 loadedKey = null;
-                return Client(cfg).Diarize(modelPath, wavPath, cfg.MaxSystemRamPercent);
+                diarizing = true;
+                try { return Client(cfg).Diarize(modelPath, wavPath, cfg.MaxSystemRamPercent); }
+                finally { diarizing = false; }
             }
         }
 
+        // Cancels the dictation take (running or waiting for gate). A running speaker-labelling pass is
+        // not a take: Esc must not cancel it and silently drop the meeting's labels.
         public void Cancel()
         {
             Interlocked.Increment(ref cancelEpoch);
             AsrClient c = client;
-            if (c != null) c.Cancel();
+            if (c != null && !diarizing) c.Cancel();
         }
 
         // Stops the worker now; the next take starts it again.
@@ -279,7 +284,9 @@ namespace Murmur.App.Local
         public void Dispose()
         {
             lock (gate) disposed = true;
-            Cancel();
+            Interlocked.Increment(ref cancelEpoch);
+            AsrClient c = client;
+            if (c != null) c.Cancel();   // shutdown also stops a labelling pass
             Stop();
         }
 

@@ -18,14 +18,14 @@ namespace Murmur.App.Meetings
         };
 
         internal static string Apply(string folder, MeetingManifest manifest, bool echoDedup, bool preserveExistingEchoPolicy,
-            Func<string, IEnumerable<SpeakerTurn>> diarize)
+            Func<string, IEnumerable<SpeakerTurn>> diarize, Action<string> log = null)
         {
             if (MeetingPaths.IsReparsePoint(folder)) throw new IOException("The meeting folder is a link.");
             using (Acquire(folder))
             {
                 string stage = Path.Combine(folder, StageName);
                 Recover(folder, stage);
-                List<TranscriptSegment> raw = MeetingTranscriptStore.ReadSegments(CheckedPath(folder, MeetingPaths.TranscriptJsonlName), true);
+                List<TranscriptSegment> raw = MeetingTranscriptStore.ReadSegments(CheckedPath(folder, MeetingPaths.TranscriptJsonlName), true, log);
                 if (raw.Any(segment => DiarizationAssignment.SpeakerLabel(segment) != null)) return "Speaker labels are already saved.";
                 if (!raw.Any(DiarizationAssignment.IsThem)) return "This meeting has no transcribed system audio.";
 

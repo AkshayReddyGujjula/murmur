@@ -260,20 +260,26 @@ namespace Murmur.App.Files
 
             private double ReadDuration(IntPtr sourceReader)
             {
-                byte[] buffer = new byte[16]; // PROPVARIANT: vt(2) + padding(6) + value(8)
-                GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+                // A PROPVARIANT is 24 bytes on x64 (vt + 3 reserved WORDs + a 16-byte union), so the
+                // callee may write all 24 bytes; a smaller buffer is overrun.
+                IntPtr value = Marshal.AllocHGlobal(PropVariantBytes);
                 try
                 {
+                    for (int i = 0; i < PropVariantBytes; i++) Marshal.WriteByte(value, i, 0);
                     using (GuidPin key = new GuidPin(PdDuration))
                     {
-                        int hr = CallGetPresentationAttribute(sourceReader, MediaSourceStream, key.Ptr, pin.AddrOfPinnedObject());
+                        int hr = CallGetPresentationAttribute(sourceReader, MediaSourceStream, key.Ptr, value);
                         if (hr != 0) return 0;
                     }
-                    if (BitConverter.ToInt16(buffer, 0) != VtUi8) return 0;
-                    long hundredNs = BitConverter.ToInt64(buffer, 8);
+                    if (Marshal.ReadInt16(value, 0) != VtUi8) return 0;
+                    long hundredNs = Marshal.ReadInt64(value, 8);
                     return hundredNs > 0 ? hundredNs / 10000000.0 : 0;
                 }
-                finally { pin.Free(); }
+                finally
+                {
+                    PropVariantClear(value);
+                    Marshal.FreeHGlobal(value);
+                }
             }
 
             internal long DecodeAll(Action<short[], int, int> sink, Func<bool> isCancelled, Action<double> progressSeconds)
@@ -556,6 +562,12 @@ namespace Murmur.App.Files
         {
             return Function<UnlockFn>(obj, 4)(obj);
         }
+
+        // sizeof(PROPVARIANT) for this x64 build.
+        internal const int PropVariantBytes = 24;
+
+        [DllImport("ole32.dll", PreserveSig = true)]
+        private static extern int PropVariantClear(IntPtr value);
 
         [DllImport("mfplat.dll", PreserveSig = true)]
         private static extern int MFStartup(uint version, uint flags);

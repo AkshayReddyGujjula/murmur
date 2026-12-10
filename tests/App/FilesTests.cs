@@ -27,6 +27,7 @@ namespace Murmur.Tests.App
             Directory.CreateDirectory(scratch);
             try
             {
+                TestPropVariantBuffer();
                 TestDecoderFixtures();
                 TestChunkingBoundaries();
                 TestExportFormats();
@@ -103,6 +104,25 @@ namespace Murmur.Tests.App
         }
 
         private static string Quoted(string path) { return "\"" + path + "\""; }
+
+        // Mirror of the Windows PROPVARIANT layout: vt + 3 reserved WORDs, then a union whose
+        // largest members (DECIMAL / BLOB) are 16 bytes on x64.
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct PropVariantMirror
+        {
+            public ushort vt;
+            public ushort reserved1, reserved2, reserved3;
+            public IntPtr union1;
+            public IntPtr union2;
+        }
+
+        private static void TestPropVariantBuffer()
+        {
+            // Regression: the duration read once passed a 16-byte buffer, and the x64 callee wrote 24.
+            int size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(PropVariantMirror));
+            Check(IntPtr.Size == 8 && size == 24, "x64 PROPVARIANT is 24 bytes (got " + size + ")");
+            Check(MediaFoundationDecoder.PropVariantBytes >= size, "duration buffer holds a whole PROPVARIANT");
+        }
 
         private static void TestDecoderFixtures()
         {

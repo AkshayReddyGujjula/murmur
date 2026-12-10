@@ -46,6 +46,7 @@ namespace Murmur.Tests.App
                 TestHardwareFacts();
                 TestLocalTranscriber();
                 TestLocalTranscriberConcurrency();
+                TestTakeCancelSparesDiarization();
                 TestClientHappyPath();
                 TestClientPayloadRejects();
                 TestClientFallbackAndLocked();
@@ -965,6 +966,48 @@ namespace Murmur.Tests.App
             }
         }
 
+        // Regression: Esc (LocalTranscriber.Cancel) during a post-meeting labelling pass must not cancel it
+        // and silently drop the speaker labels; a take that was waiting still ends as cancelled.
+        private static void TestTakeCancelSparesDiarization()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                Touch(Path.Combine(models, "m", "fake-model.gguf"), 1024);
+                Touch(Path.Combine(models, "runtime", LocalRuntime.FolderName, "transcribe.dll"), 1);
+                string wav = Path.Combine(root, "system.wav");
+                Touch(wav, 32000);
+                LocalEngineConfig slow = new LocalEngineConfig();
+                slow.WorkerPath = self;
+                slow.WorkerArguments = new[] { "--fake-worker", "slow" };
+                slow.ModelsRoot = models;
+                slow.IdleMinutes = 1;
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(false, -1); }))
+                {
+                    local.Configure(slow);
+                    DiarizeResult labels = null;
+                    LocalOutcome take = null;
+                    Thread labelling = new Thread(delegate () { labels = local.Diarize(Path.Combine(root, "diarize.gguf"), wav); });
+                    labelling.Start();
+                    Stopwatch clock = Stopwatch.StartNew();
+                    while (!local.IsWorkerRunning && clock.ElapsedMilliseconds < 10000) Thread.Sleep(20);
+                    Thread.Sleep(500);   // the fake labelling run is in the worker
+                    Thread waiting = new Thread(delegate () { take = local.Transcribe(new float[16000], null); });
+                    waiting.Start();
+                    Thread.Sleep(200);
+                    local.Cancel();      // Esc on the waiting dictation take
+                    Check(labelling.Join(15000) && waiting.Join(15000), "labelling and the take finish");
+                    Check(labels.Ok && labels.Turns.Length == 1, "take cancel does not cancel speaker labelling: " + labels.Error + " " + labels.Message);
+                    Check(take.Error == AsrError.Cancelled, "the waiting take is still cancelled: " + take.Error);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
         // ---- Client against fake workers (real process boundary) ---------------------------------
 
         private static string fakeModel;
@@ -1717,8 +1760,20 @@ namespace Murmur.Tests.App
     }
 
     // A worker engine with scripted behaviour, run inside this exe at the real process boundary.
-    internal sealed class FakeEngine : IAsrEngine
+    internal sealed class FakeEngine : IAsrEngine, IAsrDiarizer
     {
+        // "slow": ~3 s of speaker labelling that stops early only when aborted.
+        public DiarizeResult Diarize(DiarizeRequest request, Func<bool> abort)
+        {
+            for (int i = 0; mode == "slow" && i < 60; i++)
+            {
+                if (abort()) return DiarizeResult.Failure(request.Id, AsrError.Cancelled, "fake: aborted");
+                Thread.Sleep(50);
+            }
+            return new DiarizeResult { Id = request.Id, AudioMs = 1000,
+                Turns = new[] { new DiarizeTurn { StartMs = 0, EndMs = 1000, SpeakerId = 1 } } };
+        }
+
         private readonly string mode;
         private readonly string marker;
         private bool vulkanAllowed;

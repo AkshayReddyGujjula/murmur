@@ -1266,6 +1266,13 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   serializes writers. A failed replacement rolls back the set, and startup recovers interrupted
   replacements using the pending marker. External readers may see files from different generations
   briefly during publication. Repeating a successful label action preserves the saved labels.
+  The post-meeting pass runs on the shared dictation worker (one model in RAM at a time, so the ASR and
+  diarization models are never loaded together). While a meeting that will label speakers is Finishing,
+  the dictation shortcut does not start a take and the overlay shows "Finishing the meeting…"; a take
+  already running can still be stopped. A take's Esc (`LocalTranscriber.Cancel`) never cancels a running
+  labelling pass; only shutdown does. Labelling reads `transcript.jsonl` strictly but tolerates exactly
+  one invalid LAST line (a crash mid-append, including a torn UTF-8 sequence): it is skipped and logged.
+  Any other invalid row fails the action.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
   in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
   last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset

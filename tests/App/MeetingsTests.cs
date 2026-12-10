@@ -1032,6 +1032,32 @@ namespace Murmur.Tests.App
                 List<TranscriptSegment> tornSegs = MeetingTranscriptStore.ReadSegments(torn);
                 Check(tornSegs.Count == 2 && tornSegs[0].Text == "first recovered" && tornSegs[1].Text == "second recovered",
                     "segments after a torn line are kept (" + tornSegs.Count + ")");
+
+                // 6) Regression: strict reads (speaker labelling) tolerate exactly one torn LAST line, and log it.
+                string tornTail = Path.Combine(dir, "torn-tail.jsonl");
+                MeetingTranscriptStore.AppendSegment(tornTail, new TranscriptSegment("Them", 0, 1000, "kept one"));
+                MeetingTranscriptStore.AppendSegment(tornTail, new TranscriptSegment("Them", 1000, 2000, "kept two"));
+                using (FileStream append = new FileStream(tornTail, FileMode.Append))
+                {
+                    byte[] cut = new byte[] { (byte)'{', (byte)'"', (byte)'t', (byte)'e', (byte)'x', (byte)'t', (byte)'"', (byte)':', (byte)'"', 0xE2, 0x82 };
+                    append.Write(cut, 0, cut.Length); // torn mid-row AND mid UTF-8 sequence
+                }
+                var tornLog = new List<string>();
+                List<TranscriptSegment> strictSegs = MeetingTranscriptStore.ReadSegments(tornTail, true, tornLog.Add);
+                Check(strictSegs.Count == 2 && strictSegs[1].Text == "kept two" && tornLog.Count == 1 && tornLog[0].Contains("row 3"),
+                    "strict read skips and logs one torn last line (" + strictSegs.Count + ", " + tornLog.Count + ")");
+                string tornMiddle = Path.Combine(dir, "torn-middle.jsonl");
+                File.WriteAllText(tornMiddle, "{\"track\":\"Th\n" + MeetingTranscriptStore.FormatLine(new TranscriptSegment("Them", 0, 1000, "after")) + "\n");
+                bool middleRejected = false;
+                try { MeetingTranscriptStore.ReadSegments(tornMiddle, true, null); }
+                catch (InvalidDataException) { middleRejected = true; }
+                Check(middleRejected, "strict read still rejects an invalid row that is not the last line");
+                string twoBad = Path.Combine(dir, "torn-two.jsonl");
+                File.WriteAllText(twoBad, MeetingTranscriptStore.FormatLine(new TranscriptSegment("Them", 0, 1000, "ok")) + "\nnot json\n{\"tra");
+                bool twoRejected = false;
+                try { MeetingTranscriptStore.ReadSegments(twoBad, true, null); }
+                catch (InvalidDataException) { twoRejected = true; }
+                Check(twoRejected, "strict read rejects two invalid trailing lines");
             }
             finally { DeleteDirSafe(dir); }
         }
