@@ -653,7 +653,7 @@ namespace Murmur.App
                     delegate { Application.ExitThread(); });
                 if (_messages != null)
                 {
-                    _messages.UpdateCheck = _updates.CheckNow;
+                    _messages.UpdateCheck = _updates.CheckRequested;
                     _messages.UpdateInstall = _updates.InstallRequested;
                 }
                 _updates.Start();

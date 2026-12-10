@@ -14,8 +14,8 @@ namespace Murmur.App.Settings
         internal const string ResumeShortcuts = "Murmur.ResumeShortcuts";
         internal const string HistoryDelete = "Murmur.HistoryDelete";         // lParam = entry time in UTC ticks
         internal const string HistoryClear = "Murmur.HistoryClear";
-        internal const string UpdateCheck = "Murmur.UpdateCheck";             // the tray checks and shows the result
-        internal const string UpdateInstall = "Murmur.UpdateInstall";         // the tray installs the available update
+        internal const string UpdateCheck = "Murmur.UpdateCheck";             // the tray checks (at most every 30 s) and shows the result
+        internal const string UpdateInstall = "Murmur.UpdateInstall";         // the tray shows its own Install / Later dialog; never installs by itself
         internal const string StatsReset = "Murmur.StatsReset";
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this

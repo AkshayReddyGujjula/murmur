@@ -14,11 +14,27 @@ namespace Murmur.App.Update
         public string Message;        // short, no personal data; for Failed it is the reason
     }
 
-    public sealed class PreparedUpdate
+    // A verified download, held open with FileShare.Read: while held, nobody can write, rename or
+    // delete it (or rename its folders), so the file that starts is the file that was verified.
+    public sealed class PreparedUpdate : IDisposable
     {
         public string Version;
         public string ExePath;
         public string Sha256;
+        internal UpdateManifest Manifest;
+        internal FileStream Handle;
+
+        // Checks the held file again just before it starts (e.g. after waiting for a dictation).
+        public void Reverify()
+        {
+            if (Handle == null || !UpdateClient.IsVerified(Handle, Manifest))
+                throw new UpdateRejectedException("The downloaded update changed after it was verified.");
+        }
+
+        public void Dispose()
+        {
+            if (Handle != null) { Handle.Dispose(); Handle = null; }
+        }
     }
 
     // Raised for any reason an update must not be installed. The message is shown to the user.
@@ -50,7 +66,8 @@ namespace Murmur.App.Update
             try
             {
                 ReleaseInfo release = ReleaseInfo.Parse(_fetcher.Get(LatestReleaseUrl, "application/vnd.github+json", MaxReleaseJsonBytes));
-                if (release.Draft || release.Prerelease || release.Version.CompareTo(current) <= 0)
+                // GitHub's prerelease flag is not signed: a prerelease version is never offered either.
+                if (release.Draft || release.Prerelease || release.Version.IsPrerelease || release.Version.CompareTo(current) <= 0)
                 {
                     result.Status = UpdateCheckStatus.UpToDate;
                     result.Message = "You're up to date.";
@@ -107,22 +124,87 @@ namespace Murmur.App.Update
             string folder = Path.Combine(updatesRoot, manifest.Version);
             RejectReparse(updatesRoot);
             Directory.CreateDirectory(folder);
+            RejectReparse(updatesRoot);
             RejectReparse(folder);
             string final = Path.Combine(folder, UpdateManifest.SetupName);
-            if (!(File.Exists(final) && Matches(File.ReadAllBytes(final), manifest)))
+            FileStream held = OpenVerified(final, manifest);
+            if (held == null)
             {
+                RejectReparse(final);
+                if (File.Exists(final)) File.Delete(final);   // an earlier, different or damaged download
                 byte[] exe = Download(setupAsset.Url, manifest.Size);
                 CheckFile(exe, manifest);
                 string partial = final + ".partial";
-                if (File.Exists(partial)) File.Delete(partial);
-                File.WriteAllBytes(partial, exe);
+                WriteFresh(partial, exe);
+                RejectReparse(final);
                 if (File.Exists(final)) File.Delete(final);
                 File.Move(partial, final);
+                // Re-read what is on disk, through the handle that stays open until it has started.
+                held = OpenVerified(final, manifest);
+                if (held == null)
+                {
+                    if (File.Exists(final)) File.Delete(final);
+                    throw new UpdateRejectedException("The saved update doesn't match its signed size and SHA-256.");
+                }
             }
-            // Re-read what is on disk: this is the file that will run.
-            try { CheckFile(File.ReadAllBytes(final), manifest); }
-            catch (UpdateRejectedException) { File.Delete(final); throw; }
-            return new PreparedUpdate { Version = manifest.Version, ExePath = final, Sha256 = manifest.Sha256 };
+            try
+            {
+                // --apply-update verifies the signature again itself and trusts nothing it is told.
+                WriteFresh(Path.Combine(folder, UpdateManifest.ManifestName), manifestBytes);
+                WriteFresh(Path.Combine(folder, UpdateManifest.SignatureName), signature);
+            }
+            catch (Exception) { held.Dispose(); throw; }
+            return new PreparedUpdate { Version = manifest.Version, ExePath = final, Sha256 = manifest.Sha256, Manifest = manifest, Handle = held };
+        }
+
+        // Opens `path` with FileShare.Read and verifies it from that handle (length, SHA-256 and the
+        // embedded version; reads are bounded by the signed size). Null when it is missing or isn't
+        // this update; otherwise the open handle.
+        private static FileStream OpenVerified(string path, UpdateManifest manifest)
+        {
+            if (!File.Exists(path)) return null;
+            RejectReparse(path);
+            FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            bool keep = false;
+            try
+            {
+                RejectReparse(path);   // the name can't be pointed elsewhere while the handle is open
+                keep = IsVerified(stream, manifest);
+                return keep ? stream : null;
+            }
+            finally
+            {
+                if (!keep) stream.Dispose();
+            }
+        }
+
+        internal static bool IsVerified(FileStream stream, UpdateManifest manifest)
+        {
+            if (stream.Length != manifest.Size || manifest.Size <= 0 || manifest.Size > UpdateManifest.MaxSetupBytes) return false;
+            byte[] exe = new byte[manifest.Size];
+            stream.Position = 0;
+            for (int total = 0; total < exe.Length; )
+            {
+                int read = stream.Read(exe, total, exe.Length - total);
+                if (read <= 0) return false;
+                total += read;
+            }
+            return Matches(exe, manifest) && String.Equals(EmbeddedVersion(exe), manifest.Version, StringComparison.Ordinal);
+        }
+
+        // Murmur.VERSION from an exe image, or null when it has none or isn't a valid image.
+        internal static string EmbeddedVersion(byte[] exe)
+        {
+            try { return PeResources.ReadVersion(exe); }
+            catch (InvalidDataException) { return null; }
+        }
+
+        private static void WriteFresh(string path, byte[] bytes)
+        {
+            RejectReparse(path);
+            if (File.Exists(path)) File.Delete(path);
+            using (FileStream file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                file.Write(bytes, 0, bytes.Length);
         }
 
         internal static void CheckManifest(UpdateManifest manifest, ReleaseInfo release, SemanticVersion current)
@@ -132,6 +214,8 @@ namespace Murmur.App.Update
             SemanticVersion version;
             if (!SemanticVersion.TryParse(manifest.Version, out version) || !String.Equals("v" + manifest.Version, release.Tag, StringComparison.Ordinal))
                 throw new UpdateRejectedException("The update's version doesn't match its release.");
+            if (version.IsPrerelease)
+                throw new UpdateRejectedException("The update is a prerelease; Murmur only installs stable releases.");
             if (version.CompareTo(current) <= 0)
                 throw new UpdateRejectedException("The update is not newer than this version.");
             if (!String.Equals(manifest.File, UpdateManifest.SetupName, StringComparison.Ordinal))
@@ -148,10 +232,7 @@ namespace Murmur.App.Update
         private static void CheckFile(byte[] exe, UpdateManifest manifest)
         {
             if (!Matches(exe, manifest)) throw new UpdateRejectedException("The downloaded update doesn't match its signed size and SHA-256.");
-            string embedded;
-            try { embedded = PeResources.ReadVersion(exe); }
-            catch (InvalidDataException) { embedded = null; }
-            if (!String.Equals(embedded, manifest.Version, StringComparison.Ordinal))
+            if (!String.Equals(EmbeddedVersion(exe), manifest.Version, StringComparison.Ordinal))
                 throw new UpdateRejectedException("The downloaded update is not Murmur " + manifest.Version + ".");
         }
 
@@ -164,10 +245,14 @@ namespace Murmur.App.Update
             catch (IOException) { throw new UpdateRejectedException("Couldn't download the update. Check your internet connection."); }
         }
 
+        internal static bool IsReparsePoint(string path)
+        {
+            return (File.Exists(path) || Directory.Exists(path)) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+
         private static void RejectReparse(string path)
         {
-            if (Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new UpdateRejectedException("The updates folder is a link; Murmur won't use it.");
+            if (IsReparsePoint(path)) throw new UpdateRejectedException("An update file or folder is a link; Murmur won't use it.");
         }
 
         public static string Sha256Hex(byte[] data)

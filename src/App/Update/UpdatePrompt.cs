@@ -54,52 +54,66 @@ namespace Murmur.App.Update
         {
             try
             {
-                using (Form dialog = new Form())
-                {
-                    dialog.Text = "Murmur";
-                    dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
-                    dialog.MaximizeBox = false; dialog.MinimizeBox = false;
-                    dialog.ShowInTaskbar = true;
-                    dialog.StartPosition = FormStartPosition.CenterScreen;
-                    dialog.TopMost = true;
-                    dialog.Font = SystemFonts.MessageBoxFont;
-                    dialog.AutoScaleMode = AutoScaleMode.Font;
-                    dialog.ClientSize = new Size(520, 190);
-                    Label message = new Label { Text = text, AutoSize = false };
-                    message.SetBounds(16, 16, 488, link == null ? 120 : 96);
-                    dialog.Controls.Add(message);
-                    if (link != null)
-                    {
-                        LinkLabel notes = new LinkLabel { Text = "Release notes", AutoSize = true };
-                        notes.Location = new Point(16, 118);
-                        notes.LinkClicked += delegate
-                        {
-                            try { using (Process.Start(new ProcessStartInfo(link) { UseShellExecute = true })) { } }
-                            catch (Exception) { }
-                        };
-                        dialog.Controls.Add(notes);
-                    }
-                    int result = buttons.Length > 1 ? 1 : 0;
-                    int right = 504;
-                    for (int i = buttons.Length - 1; i >= 0; i--)
-                    {
-                        int index = i;
-                        Button button = new Button { Text = buttons[i] };
-                        int width = Math.Max(96, TextRenderer.MeasureText(buttons[i], dialog.Font).Width + 28);
-                        button.SetBounds(right - width, 148, width, 30);
-                        right -= width + 8;
-                        button.Click += delegate { result = index; dialog.Close(); };
-                        dialog.Controls.Add(button);
-                        if (i == 0) dialog.AcceptButton = button;
-                    }
-                    dialog.ShowDialog();
-                    return result;
-                }
+                int[] result = new int[1];
+                using (Form dialog = Build(text, link, buttons, result)) dialog.ShowDialog();
+                return result[0];
             }
             catch (Exception)
             {
                 return buttons.Length > 1 ? 1 : 0;
             }
+        }
+
+        // The second button ("Later", "Not now") is the safe choice: it has the focus and answers
+        // both Enter and Esc, so a key pressed while typing elsewhere never installs. The first
+        // button (Install) needs a click, or Tab to it and Space/Enter.
+        internal static Form Build(string text, string link, string[] buttons, int[] result)
+        {
+            Form dialog = new Form();
+            dialog.Text = "Murmur";
+            dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dialog.MaximizeBox = false; dialog.MinimizeBox = false;
+            dialog.ShowInTaskbar = true;
+            dialog.StartPosition = FormStartPosition.CenterScreen;
+            dialog.TopMost = true;
+            dialog.Font = SystemFonts.MessageBoxFont;
+            dialog.AutoScaleMode = AutoScaleMode.Font;
+            dialog.ClientSize = new Size(520, 190);
+            Label message = new Label { Text = text, AutoSize = false };
+            message.SetBounds(16, 16, 488, link == null ? 120 : 96);
+            dialog.Controls.Add(message);
+            if (link != null)
+            {
+                LinkLabel notes = new LinkLabel { Text = "Release notes", AutoSize = true, TabStop = false };
+                notes.Location = new Point(16, 118);
+                notes.LinkClicked += delegate
+                {
+                    try { using (Process.Start(new ProcessStartInfo(link) { UseShellExecute = true })) { } }
+                    catch (Exception) { }
+                };
+                dialog.Controls.Add(notes);
+            }
+            int safe = buttons.Length > 1 ? 1 : 0;
+            result[0] = safe;
+            int right = 504;
+            for (int i = buttons.Length - 1; i >= 0; i--)
+            {
+                int index = i;
+                Button button = new Button { Text = buttons[i], UseMnemonic = false, TabIndex = i == safe ? 0 : 1 + i };
+                int width = Math.Max(96, TextRenderer.MeasureText(buttons[i], dialog.Font).Width + 28);
+                button.SetBounds(right - width, 148, width, 30);
+                right -= width + 8;
+                button.Click += delegate { result[0] = index; dialog.Close(); };
+                dialog.Controls.Add(button);
+                if (i == safe)
+                {
+                    dialog.AcceptButton = button;
+                    dialog.CancelButton = button;
+                    dialog.ActiveControl = button;
+                    dialog.Shown += delegate { button.Focus(); };
+                }
+            }
+            return dialog;
         }
     }
 }

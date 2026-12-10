@@ -196,15 +196,17 @@ namespace Murmur.App.Update
                 uint offset = pe.U32(row);
                 int nameIndex = (int)pe.Sized(row + 8, col[2]);
                 uint implementation = pe.Sized(row + 8 + col[2], col[3]);
-                if (nameIndex >= stringsSize) throw Bad();
+                if (nameIndex < 0 || nameIndex >= stringsSize) throw Bad();
                 string resourceName = pe.Utf8Z(strings + nameIndex, stringsSize - nameIndex);
                 if (!String.Equals(resourceName, name, StringComparison.Ordinal)) continue;
                 if (implementation != 0) throw Bad(); // must be embedded in this file
                 if (resourcesSize < 4 || offset > resourcesSize - 4) throw Bad();
-                int at = pe.Offset(resourcesRva + offset, 4);
+                ulong rva = (ulong)resourcesRva + offset;   // 64-bit: a 32-bit sum could wrap
+                if (rva > UInt32.MaxValue) throw Bad();
+                int at = pe.Offset((uint)rva, 4);
                 int length = pe.I32(at);
                 if (length < 0 || (long)offset + 4 + length > resourcesSize) throw Bad();
-                pe.Check(at + 4, length);
+                pe.Offset((uint)rva, 4L + length);         // length prefix and data in the same section
                 byte[] data = new byte[length];
                 Buffer.BlockCopy(pe.Bytes, at + 4, data, 0, length);
                 return data;
@@ -248,8 +250,9 @@ namespace Murmur.App.Update
             internal uint Sized(int at, int size) { return size == 2 ? (uint)U16(at) : U32(at); }
 
             // Maps an RVA to a file offset and checks that `length` bytes are inside the section.
-            internal int Offset(uint rva, int length)
+            internal int Offset(uint rva, long length)
             {
+                if (length < 0) throw Bad();
                 for (int s = 0; s < SectionCount; s++)
                 {
                     int header = Sections + s * 40;

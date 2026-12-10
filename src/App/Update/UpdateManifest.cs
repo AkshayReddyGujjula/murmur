@@ -21,7 +21,7 @@ namespace Murmur.App.Update
 
         public string Tag;
         public SemanticVersion Version;
-        public string HtmlUrl;      // always a page under ReleasesPage
+        public string HtmlUrl;      // ReleasesPage + "/tag/" + Tag; GitHub's html_url is not used
         public bool Draft, Prerelease;
         public List<ReleaseAsset> Assets = new List<ReleaseAsset>();
 
@@ -34,9 +34,8 @@ namespace Murmur.App.Update
                 throw new InvalidDataException("The release tag is not a version.");
             release.Draft = StrictJson.GetBool(root, "draft", false);
             release.Prerelease = StrictJson.GetBool(root, "prerelease", false);
-            string html = StrictJson.GetOptionalString(root, "html_url");
-            release.HtmlUrl = html != null && html.StartsWith(ReleasesPage + "/", StringComparison.Ordinal) && IsPlainUrl(html)
-                ? html : ReleasesPage;
+            // The tag is a validated version (digits, letters, '.', '-', '+'), so this is a plain URL.
+            release.HtmlUrl = ReleasesPage + "/tag/" + release.Tag;
             foreach (object item in StrictJson.GetArray(root, "assets"))
             {
                 Dictionary<string, object> asset = item as Dictionary<string, object>;
@@ -63,12 +62,6 @@ namespace Murmur.App.Update
         {
             return asset != null && String.Equals(asset.Url,
                 "https://github.com/" + Repository + "/releases/download/" + Tag + "/" + asset.Name, StringComparison.Ordinal);
-        }
-
-        private static bool IsPlainUrl(string url)
-        {
-            foreach (char c in url) if (c <= ' ' || c == '"' || c == '<' || c == '>' || c > '~') return false;
-            return true;
         }
     }
 
