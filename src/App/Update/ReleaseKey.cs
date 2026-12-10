@@ -11,7 +11,7 @@ namespace Murmur.App.Update
     // ======================================================================================
     internal static class ReleaseKey
     {
-        internal const string ModulusBase64 = "yWIqnwQdmNqgnoKE5HvUpsAix4GLjvQn9sitjTTuwyfBbUwW28yaasSCIC5/+hg27wBQPIldm8ArvCZJRhAblhjh8PSWw6SKm5BiGIUyEeOBNSls43qUjqolATKKebGX9sSHfYUf1nahd+B9rQvzxkg4dqDZMIDgGCJjNg4hfv3ajLwkAsI1fWh2/iRCt6JK3STatPQHLmCG0xEuawPN6ZBDqoZZwf4O9SIoqVzW85vF4PE6dvWX6CrUDj9ffgFPry8o63b66w11hUco7xklLYC209tGXK53gUcUtf+g/bfamqNyh17F7a5vXurQR7kdU5R4MsdOv6uz45Sdqnuc6Pfev/b4DS7MQHTv4oPb3rwTXNbPt1qHOKuSpFRI/zrgXnCOQA0Yfrhn+VDjJI8SPafVWB6Ch2h2knfu+vt/j8MBqVh8mQyZh/9Q0uySZCsOGzB/l4Emuh40pfWoV9qwFb4+Cr/Xf7JjuUQHuDi6fwBw5MRaR0zQJY+6TFPQfhlF";
+        internal const string ModulusBase64 = "o9T6GBebF/CGeLsShukmxGZHfb4d5tI2r6p3alNGbfLBV69KM4DkxF1TxIf7U+vIZRR3NLr09YQdX3np8O3sdKIGhaznB/23UlbujQDOuKk0e1DSSPI8ffEHtBBSv1M59jIvCpRgzl7u2WRwOO/6gEM7Ue+f2eMju2SXFrNscz4+dNW0yo2RD2rwonjv93h+hlBCWUP/H7302jbf9QqmqvXe/azULZn7pbpTeeW92MV70RDgvS7lDKUhnVFw3J/IA2XgEvqXB7JIMGJF3yXnlORSCmSqtT1B2lI3ruGNtZ5E+5VuAc5PU3YxsCmTEWG6B93G2n5iu9JJVYgqfLBO2kdrRactc6CPgR25/Jv4/JBafYqIMY290aBEu+eCp2C1NMklqQFcPIKk9mQ8agRHx5ojVDNITLyVO+AcDjP16lvJMOGnkDIq2cngfuCwb5mBcg/si4Sm+rzIg0E/oYokZUbtbunuISU17FP1+kZ4ewWjxCoqW/9eNiCCGBgIA0qp";
         internal const string ExponentBase64 = "AQAB";
 
         internal static bool IsConfigured
