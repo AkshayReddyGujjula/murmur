@@ -14,7 +14,7 @@ namespace Murmur.App.Settings
     // Local meeting recording settings and past meetings browser.
     internal sealed partial class MeetingsPane : SettingsPane
     {
-        private Label _folder, _shortcutError, _empty;
+        private Label _folder, _shortcutError, _empty, _detectNote;
         private RecorderBox _shortcut;
         private NumericUpDown _retention;
         private CheckBox _echoDedup, _detect;
@@ -87,7 +87,7 @@ namespace Murmur.App.Settings
                 app.Margin = new Padding(Host.Px(22), 0, 0, 0);
                 _detectApps.Add(app);
             }
-            Note("When one of these apps starts using your microphone, Murmur asks whether to record. It never records on its own. Browsers count only when a window shows a Meet, Teams, Zoom or Webex call.");
+            _detectNote = Note("When one of these apps starts using your microphone, Murmur asks whether to record. It never records on its own. Browsers count only when a window shows a Meet, Teams, Zoom or Webex call.");
             BuildSpeakerLabels();
 
             Section("Claude Code access");
@@ -114,7 +114,7 @@ namespace Murmur.App.Settings
             };
             _list.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             _list.Columns.Add("Date", Host.Px(135));
-            _list.Columns.Add("Duration", Host.Px(75), HorizontalAlignment.Right);
+            _list.Columns.Add("Duration", Host.Px(95));
             _list.Columns.Add("Status", Host.Px(90));
             _list.Columns.Add("Folder", Host.Px(220));
             _list.SelectedIndexChanged += delegate { UpdateListButtons(); };
@@ -167,6 +167,7 @@ namespace Murmur.App.Settings
         private void UpdateDetectionUi()
         {
             for (int i = 0; i < _detectApps.Count; i++) _detectApps[i].Enabled = _detect.Checked;
+            DimHint(_detectNote, _detect.Checked);
         }
 
         public override void OnExternalChange(bool settingsChanged)

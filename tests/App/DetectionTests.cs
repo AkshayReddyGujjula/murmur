@@ -489,6 +489,12 @@ namespace Murmur.Tests.App
 
         // ---- prompt ----
 
+        private static void CheckPromptColour(string field, Color expected, string name)
+        {
+            FieldInfo colour = typeof(MeetingPromptWindow).GetField(field, BindingFlags.Static | BindingFlags.NonPublic);
+            Check(colour != null && (Color)colour.GetValue(null) == expected, name);
+        }
+
         private static void CheckPromptTextAndWindowStyle()
         {
             MeetingPromptText zoom = MeetingPromptText.For(Match("zoom"));
@@ -500,6 +506,11 @@ namespace Murmur.Tests.App
             MeetingPromptText browser = MeetingPromptText.For(meet);
             Check(browser.Title == "Google Meet in Chrome is using your microphone." && browser.Buttons[2] == "Never for browser meetings", "browser prompt wording");
             Check(MeetingPromptWindow.AutoDismissMs == 15000, "auto-dismiss after 15 s");
+            CheckPromptColour("Surface", Color.FromArgb(0x0B, 0x0B, 0x0D), "prompt surface matches Theme.Window");
+            CheckPromptColour("SecondaryFill", Color.FromArgb(0x16, 0x16, 0x1A), "prompt secondary fill matches Theme.Card");
+            CheckPromptColour("Line", Color.FromArgb(0x3F, 0x3F, 0x48), "prompt border matches Theme.LineStrong");
+            CheckPromptColour("Hover", Color.FromArgb(0x1F, 0x1F, 0x26), "prompt hover matches Theme.Raised");
+            CheckPromptColour("Dim", Color.FromArgb(0x8B, 0x8B, 0x95), "prompt subtext matches Theme.Muted");
 
             using (MeetingPromptWindow window = new MeetingPromptWindow(Match("zoom")))
             {
