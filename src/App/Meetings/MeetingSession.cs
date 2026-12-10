@@ -270,9 +270,11 @@ namespace Murmur.App.Meetings
             if (eof)
             {
                 spillCount = 0;
-                spillReadOffset = 0;
                 CloseSpillWriterLocked();
                 TryDeleteSpill();
+                // If the delete failed (a scanner or indexer holding the file), new spills append
+                // after the consumed lines, so the next refill must start at the current end.
+                spillReadOffset = SpillLengthOrZero();
             }
         }
 
@@ -328,6 +330,16 @@ namespace Murmur.App.Meetings
         {
             try { if (File.Exists(spillPath)) File.Delete(spillPath); }
             catch (Exception) { }
+        }
+
+        private long SpillLengthOrZero()
+        {
+            try
+            {
+                FileInfo info = new FileInfo(spillPath);
+                return info.Exists ? info.Length : 0;
+            }
+            catch (Exception) { return 0; }
         }
     }
 
@@ -607,7 +619,9 @@ namespace Murmur.App.Meetings
             try
             {
                 MeetingChunkJob job;
-                while (queue.TryDequeue(out job, 500))
+                // Wait indefinitely: TryDequeue returns false only once Complete()/Dispose() has
+                // drained the queue (a timed wait would end the meeting during any quiet stretch).
+                while (queue.TryDequeue(out job, Timeout.Infinite))
                 {
                     ProcessChunkJob(job);
                 }

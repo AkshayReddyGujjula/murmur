@@ -1651,6 +1651,9 @@ namespace Murmur.App
                             local = _local;
                         }
                         local.Configure(BuildLocalConfig(settingsSnapshot, rules));
+                        // These launch-time settings may already be stale; make the next UI use
+                        // re-apply the current ones instead of trusting this configuration.
+                        lock (_localLock) _localConfigured = false;
                         LocalMeetingTranscriber adapter = new LocalMeetingTranscriber(local, null);
 
                         int recovered = 0;

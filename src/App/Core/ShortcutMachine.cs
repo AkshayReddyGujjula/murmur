@@ -89,7 +89,8 @@ namespace Murmur.App.Core
         public void Reconcile(Func<int, bool> isDown, int exceptVk)
         {
             if (_heldCount == 0) return;
-            for (int vk = 8; vk < 256; vk++)
+            // From 1: the held counters include low VKs such as VK_CANCEL (Ctrl+Break).
+            for (int vk = 1; vk < 256; vk++)
             {
                 if (!_held[vk] || vk == exceptVk || _swallowUp[vk] || isDown(vk)) continue;
                 SetHeld(vk, false);

@@ -802,8 +802,65 @@ namespace Murmur.Tests.App
                 Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.SrtName)), "transcript.srt created");
                 Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.VttName)), "transcript.vtt created");
                 Check(File.Exists(Path.Combine(savedFolder, MeetingPaths.TranscriptJsonlName)), "transcript.jsonl created");
+
+                // 3) Regression: a quiet start (no chunk within the first seconds) must keep recording.
+                MeetingOptions quietOpts = new MeetingOptions();
+                quietOpts.MeetingsDirectory = Path.Combine(dir, "quiet");
+                quietOpts.MicBackendFactory = delegate
+                {
+                    FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
+                    for (int i = 0; i < 20; i++) b.QueuePacket(0, 320);
+                    return b;
+                };
+                quietOpts.LoopbackBackendFactory = delegate { return new FakeStreamBackend("Fake Speakers", false); };
+                using (MeetingSession quiet = new MeetingSession(quietOpts, new FakeTranscriber()))
+                {
+                    quiet.Start();
+                    Thread.Sleep(1500);
+                    Check(quiet.State == MeetingSessionState.Recording, "quiet meeting still recording after 1.5 s (" + quiet.State + ")");
+                    Check(quiet.StopAndWait(10000), "quiet meeting stops cleanly");
+                    Check(quiet.State == MeetingSessionState.Finished, "quiet meeting finished after stop");
+                }
+
+                // 4) Regression: a spill file that can't be deleted (scanner holding it) must not replay or lose jobs.
+                string spill3 = Path.Combine(dir, "pending-held.jsonl");
+                using (DiskBackedChunkQueue q3 = new DiskBackedChunkQueue(spill3, 2))
+                {
+                    List<long> order = new List<long>();
+                    MeetingChunkJob got;
+                    for (int i = 0; i < 5; i++) q3.Enqueue(Job(dir, i));
+                    using (new FileStream(spill3, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        for (int k = 0; k < 5; k++) { Check(q3.TryDequeue(out got, 0), "held spill dequeue " + k); order.Add(got.CoreStartSample / 16000L); }
+                    }
+                    for (int i = 5; i < 9; i++) q3.Enqueue(Job(dir, i));
+                    q3.Complete();
+                    while (q3.TryDequeue(out got, 0)) order.Add(got.CoreStartSample / 16000L);
+                    Check(String.Join(",", order) == "0,1,2,3,4,5,6,7,8", "held spill keeps FIFO with no replay or loss (" + String.Join(",", order) + ")");
+                }
+
+                // 5) Regression: appending after a crash-truncated line starts a fresh line.
+                string torn = Path.Combine(dir, "torn.jsonl");
+                File.WriteAllText(torn, "{\"track\":\"You\",\"sta");
+                MeetingTranscriptStore.AppendSegment(torn, new TranscriptSegment("You", 1000, 2000, "first recovered"));
+                MeetingTranscriptStore.AppendSegment(torn, new TranscriptSegment("Them", 2000, 3000, "second recovered"));
+                List<TranscriptSegment> tornSegs = MeetingTranscriptStore.ReadSegments(torn);
+                Check(tornSegs.Count == 2 && tornSegs[0].Text == "first recovered" && tornSegs[1].Text == "second recovered",
+                    "segments after a torn line are kept (" + tornSegs.Count + ")");
             }
             finally { DeleteDirSafe(dir); }
+        }
+
+        private static MeetingChunkJob Job(string dir, int i)
+        {
+            MeetingChunkJob job = new MeetingChunkJob();
+            job.Track = "You";
+            job.WavPath = Path.Combine(dir, "mic.wav");
+            job.CoreStartSample = i * 16000L;
+            job.CoreEndSample = (i + 1) * 16000L;
+            job.ReadStartSample = job.CoreStartSample;
+            job.ReadSampleCount = 16000;
+            return job;
         }
     }
 }

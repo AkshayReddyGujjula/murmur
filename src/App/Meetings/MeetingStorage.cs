@@ -624,8 +624,17 @@ namespace Murmur.App.Meetings
             StringBuilder sb = new StringBuilder(160);
             AppendLine(sb, segment, true);
             byte[] bytes = Utf8NoBom.GetBytes(sb.ToString());
-            using (FileStream fs = new FileStream(jsonlPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (FileStream fs = new FileStream(jsonlPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
             {
+                // A crash can leave a partial (or zero-filled) last line; start a fresh line so the
+                // new segment is not glued onto it and lost.
+                long length = fs.Length;
+                if (length > 0)
+                {
+                    fs.Position = length - 1;
+                    if (fs.ReadByte() != '\n') fs.WriteByte((byte)'\n');
+                }
+                fs.Position = fs.Length;
                 fs.Write(bytes, 0, bytes.Length);
                 fs.Flush(false);
             }
