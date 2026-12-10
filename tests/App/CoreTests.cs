@@ -319,12 +319,12 @@ namespace Murmur.Tests.App
         private static void TestTextSnippetsAndCleanup()
         {
             TextRules rules = new TextRules();
-            const string expansion = "  Um, thanks,,  \r\nAlex!\n";
-            rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = expansion });
+            const string expansion = "  Um, thanks,,  \r\nAlex!\r\n";
+            rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "  Um, thanks,,  \nAlex!\n" });
             rules.Snippets.Add(new SnippetRule { Trigger = "disabled snippet", Text = "expand", Enabled = false });
             rules.Snippets.Add(new SnippetRule { Trigger = "empty snippet", Text = "" });
             TextPipeline pipeline = new TextPipeline(rules);
-            Check(pipeline.Apply("  MY SIGNATURE .?!  ") == expansion, "snippet preserves verbatim multiline output");
+            Check(pipeline.Apply("  MY SIGNATURE .?!  ") == expansion, "snippet output uses CRLF line endings");
             Check(pipeline.Apply("please add my signature.") == "please add my signature.", "snippet only matches a whole transcript");
             Check(pipeline.Apply("um, my signature") == expansion, "snippet matching also runs after speech cleanup");
             Check(pipeline.Apply("empty snippet") == "empty snippet", "empty snippet expansions are rejected");
@@ -535,8 +535,14 @@ namespace Murmur.Tests.App
 
         private static string Say(TextPipeline pipeline, string spoken)
         {
+            bool enter, lineBreak;
+            return pipeline.Apply(spoken, out enter, out lineBreak);
+        }
+
+        private static string Say(TextPipeline pipeline, string spoken, out bool lineBreakCommand)
+        {
             bool enter;
-            return pipeline.Apply(spoken, out enter);
+            return pipeline.Apply(spoken, out enter, out lineBreakCommand);
         }
 
         private static void TestVoiceCommands()
@@ -554,8 +560,28 @@ namespace Murmur.Tests.App
             Check(Say(p, "Add a new line.") == "Add a new line.", "a sentence ending in the phrase never triggers");
             Check(Say(p, "He said \"new line\" twice.") == "He said \"new line\" twice.", "quoted phrases never trigger");
             Check(Say(p, "Type 'new line.'") == "Type 'new line.'", "quoted clause never triggers");
-            Check(Say(p, "New line.") == nl, "a command alone gives the break");
+            bool lineBreakCommand;
+            Check(Say(p, "New line.", out lineBreakCommand) == nl && lineBreakCommand,
+                "a command alone gives the break and marks it deliverable");
+            Check(Say(p, "New paragraph.", out lineBreakCommand) == nl + nl && lineBreakCommand,
+                "a paragraph command alone marks a bare break deliverable");
+            Check(Say(p, "New line. New paragraph.", out lineBreakCommand) == nl + nl + nl && lineBreakCommand,
+                "a take of only break commands is deliverable");
+            Check(Say(p, "New paragraph. Scratch that.", out lineBreakCommand) == "" && lineBreakCommand,
+                "scratch that can still empty a break-only take");
+            Check(Say(p, "Um, uh.", out lineBreakCommand) == "" && !lineBreakCommand,
+                "fillers alone stay empty and are not a line-break command");
+            Check(Say(p, "New paragraph. Thanks", out lineBreakCommand) == nl + nl + "Thanks" && lineBreakCommand,
+                "normal text around a break is not command-only");
             Check(Say(p, "New paragraph. Hello, um, world.") == nl + nl + "Hello, world.", "leading break kept and the rest cleaned");
+            Check(Say(p, "New paragraph. thanks") == nl + nl + "Thanks", "paragraph break capitalises the next word");
+            Check(Say(p, "New line. thanks") == nl + "thanks", "new line keeps the engine's casing");
+            Check(Say(p, "New paragraph. git push") == nl + nl + "Git push", "a plain lowercase word is capitalised after a paragraph");
+            Check(Say(p, "New paragraph. src/app") == nl + nl + "src/app", "a path stays lowercase after a paragraph");
+            Check(Say(p, "New paragraph. npm_run") == nl + nl + "npm_run", "a code identifier stays lowercase after a paragraph");
+            Check(Say(p, "New paragraph. config.cs") == nl + nl + "config.cs", "a filename stays lowercase after a paragraph");
+            Check(Say(p, "New paragraph. New line. thanks") == nl + nl + nl + "thanks",
+                "a following new line keeps its own casing rule");
             Check(Say(p, "One. New line. New line. Two.") == "One." + nl + nl + "Two.", "two breaks in a row");
             Check(Say(p, "um I was going home. New line. the the next thing") == "I was going home." + nl + "the next thing",
                 "each line is cleaned up on its own");
@@ -587,8 +613,10 @@ namespace Murmur.Tests.App
             // Custom phrases: snippets that also work inside a dictation
             TextRules custom = new TextRules();
             custom.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "Thanks," + nl + "Alex", Anywhere = true });
+            custom.Snippets.Add(new SnippetRule { Trigger = "line feed", Text = "one\ntwo", Anywhere = true });
             custom.Snippets.Add(new SnippetRule { Trigger = "whole only", Text = "WHOLE" });
             TextPipeline c = new TextPipeline(custom);
+            Check(Say(c, "See you. Line feed.") == "See you. one" + nl + "two", "mid-dictation snippets also use CRLF");
             Check(Say(c, "See you soon. My signature.") == "See you soon. Thanks," + nl + "Alex", "custom phrase inside a dictation");
             Check(Say(c, "My signature") == "Thanks," + nl + "Alex", "custom phrase alone");
             Check(Say(c, "Add my signature here.") == "Add my signature here.", "custom phrase inside a sentence is text");

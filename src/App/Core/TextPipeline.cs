@@ -1338,7 +1338,8 @@ namespace Murmur.App.Core
             for (int i = 0; i < rules.Snippets.Count; i++)
             {
                 SnippetRule rule = rules.Snippets[i];
-                if (rule.Enabled && !snippets.ContainsKey(rule.Trigger)) snippets.Add(rule.Trigger, rule.Text);
+                if (rule.Enabled && !snippets.ContainsKey(rule.Trigger))
+                    snippets.Add(rule.Trigger, VoiceCommandSet.NormalizeLineEndings(rule.Text));
             }
 
             List<Phrase> soundsLike = new List<Phrase>();
@@ -1393,8 +1394,14 @@ namespace Murmur.App.Core
 
         public string Apply(string transcript)
         {
-            bool pressEnter;
-            return Apply(transcript, out pressEnter);
+            bool pressEnter, hasLineBreakCommand;
+            return Apply(transcript, out pressEnter, out hasLineBreakCommand);
+        }
+
+        public string Apply(string transcript, out bool pressEnter)
+        {
+            bool hasLineBreakCommand;
+            return Apply(transcript, out pressEnter, out hasLineBreakCommand);
         }
 
         // Voice commands run first, on the raw take: a whole-take snippet still wins, and a take
@@ -1402,22 +1409,58 @@ namespace Murmur.App.Core
         // between commands is then cleaned up on its own (fillers, corrections, vocabulary,
         // punctuation, technical formatting), so line breaks never merge or trim across lines.
         // pressEnter: the take ended with a "press Enter" command.
-        public string Apply(string transcript, out bool pressEnter)
+        // hasLineBreakCommand: the take held a new-line/new-paragraph command; when the result is
+        // only that break it is still delivered outside terminals.
+        public string Apply(string transcript, out bool pressEnter, out bool hasLineBreakCommand)
         {
             pressEnter = false;
+            hasLineBreakCommand = false;
             if (verbatim || string.IsNullOrEmpty(transcript)) return transcript;
             string snippet;
-            if (snippets.Count != 0 && snippets.TryGetValue(TrimTrigger(transcript), out snippet)) return snippet;
-            List<VoiceCommandSet.Piece> pieces = commands.IsEmpty ? null : commands.Split(transcript, out pressEnter);
+            if (snippets.Count != 0 && snippets.TryGetValue(TrimTrigger(transcript), out snippet))
+                return VoiceCommandSet.NormalizeLineEndings(snippet);
+            List<VoiceCommandSet.Piece> pieces = commands.IsEmpty ? null : commands.Split(transcript, out pressEnter, out hasLineBreakCommand);
             if (pieces == null) return ApplyCleanup(transcript, true);
             List<string> parts = new List<string>(pieces.Count);
             List<bool> literal = new List<bool>(pieces.Count);
+            bool capitalizeNext = false;
             for (int i = 0; i < pieces.Count; i++)
             {
-                parts.Add(pieces[i].Literal ? pieces[i].Text : ApplyCleanup(pieces[i].Text, false));
-                literal.Add(pieces[i].Literal);
+                if (pieces[i].Literal)
+                {
+                    parts.Add(pieces[i].Text);
+                    literal.Add(true);
+                    capitalizeNext = String.Equals(pieces[i].Text, VoiceCommandSet.LineBreak + VoiceCommandSet.LineBreak, StringComparison.Ordinal);
+                    continue;
+                }
+                string cleaned = ApplyCleanup(pieces[i].Text, false);
+                if (capitalizeNext) cleaned = CapitalizeFirstWord(cleaned);
+                capitalizeNext = false;
+                parts.Add(cleaned);
+                literal.Add(false);
             }
-            return VoiceCommandSet.Join(parts, literal);
+            return VoiceCommandSet.NormalizeLineEndings(VoiceCommandSet.Join(parts, literal));
+        }
+
+        // After a paragraph break, capitalise the first word unless it looks like code, a path or
+        // a command (contains / \ . _ or =). Words after a plain new-line command keep the
+        // engine's casing.
+        private static string CapitalizeFirstWord(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return text;
+            int i = 0;
+            while (i < text.Length && !char.IsLetterOrDigit(text[i])) i++;
+            if (i == text.Length || !char.IsLower(text[i])) return text;
+            int end = i;
+            while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
+            for (int j = i; j < end; j++)
+            {
+                char c = text[j];
+                if (c == '/' || c == '\\' || c == '.' || c == '_' || c == '=') return text;
+            }
+            char[] chars = text.ToCharArray();
+            chars[i] = char.ToUpperInvariant(chars[i]);
+            return new string(chars);
         }
 
         private string ApplyCleanup(string transcript, bool wholeTake)

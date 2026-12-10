@@ -198,6 +198,8 @@ public sealed class TextPipeline {
     public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, snippets and voice commands
     public string Apply(string transcript);       // pure, thread-safe
     public string Apply(string transcript, out bool pressEnter); // pressEnter: the take ended with a press-Enter command
+    public string Apply(string transcript, out bool pressEnter, out bool hasLineBreakCommand);
+                                                  // hasLineBreakCommand: the take held a new-line/new-paragraph command
 }
 public sealed class HistoryEntry { public DateTime TimeUtc; public string Text; }
 public sealed class TranscriptHistory {
@@ -318,7 +320,10 @@ replace that session's clipboard. Neither test mode sends input.
   (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.
   Terminals never get Enter: it would run the pasted text as a command.
 - **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
-  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue.
+  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue. A take
+  that is only a new-line/new-paragraph command is not empty: the bare break is delivered through the
+  normal paste path outside terminals. Terminals flatten newlines, so there the same take is "No text"
+  and never an Enter.
 - **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
   clipboard-only state with the chord to press, or the password or clipboard-changed state. The
   pre-copy password refusal also raises a tray notification when the overlay is unavailable.
@@ -377,14 +382,22 @@ punctuation or fillers follows; elsewhere it is ordinary text. Enabled snippets 
 phrases with the same clause rule and insert their text as is. Built-in phrases win over snippet triggers.
 A take without commands takes exactly the old path. With commands, each stretch of text between them is
 cleaned up on its own (fillers, corrections, vocabulary, Tidy, technical formatting) and joined: breaks
-join tightly, other neighbours get one space. Leading and trailing breaks are kept; a take that is only
-breaks counts as empty ("No text"). Terminals flatten the breaks like any newline. Meetings disable every
-command (`MeetingTextRules`). Old files without `VoiceCommands` load the defaults, and their snippets have
-`Anywhere = false`. Each command can be turned off or given up to 16 phrases (empty = never triggers).
+join tightly, other neighbours get one space. Leading and trailing breaks are kept. A take that is only
+new-line/new-paragraph commands delivers the bare break outside terminals; terminals flatten it like any
+newline and show "No text" rather than an Enter. After a new paragraph the first letter of the next word
+is capitalised. After a new line the engine's casing is kept. A token containing `/`, `\`, `.`, `_` or
+`=` (paths, filenames, code and commands such as `src/app`, `config.cs`, `npm_run`, `KEY=value`) is never
+capitalised. Meetings disable every command (`MeetingTextRules`). Old files without `VoiceCommands` load
+the defaults, and their snippets have `Anywhere = false`. Each command can be turned off or given up to
+16 phrases (empty = never triggers). "send" remains a default Press Enter trigger; clearing the Say cell
+or unticking On in Text > Voice commands removes it.
 
 An enabled snippet expands on a case-insensitive whole-utterance match, either on the original
 take or after speech cleanup. Leading and trailing whitespace and trailing punctuation are ignored.
-Snippet output is returned as configured. Entries with empty or whitespace-only output are dropped.
+Snippet output is returned as configured, except that line endings are normalised to CRLF (snippets
+are stored with LF). Voice commands already insert CRLF, so delivered text uses CRLF consistently in
+non-terminal targets; terminals flatten every break. Entries with empty or whitespace-only output are
+dropped.
 
 `FormatTechnicalText` defaults to `true` in `text-rules.json`. It joins `localhost` and a standalone
 digit sequence with a colon. It joins a single lowercase email name containing letters, digits,
@@ -1267,18 +1280,21 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   is the same refusal, pointed at Settings > Models/Engine. The pane also stops its worker
   (`LocalTranscriber.Stop`) when its queue finishes.
 - **Output (`FileExporter`).** `.txt` (`[HH:MM:SS] text` lines), `.md`, `.srt` and `.vtt` with
-  cue timestamps, written next to the source file or into a chosen folder. Existing transcripts
-  are never overwritten: the stem gains ` (2)`, ` (3)`, ... shared across formats. Writing is
-  atomic (temp sibling + replace). Time formatting/escaping reuse `MeetingExporter`; file
+  cue timestamps, written next to the source file or into a chosen folder. The default outputs are
+  `.txt` and `.md`; `.srt` and `.vtt` remain options (`--format all` writes all four). Existing
+  transcripts are never overwritten: the stem gains ` (2)`, ` (3)`, ... shared across formats.
+  Writing is atomic (temp sibling + replace). Time formatting/escaping reuse `MeetingExporter`; file
   transcripts carry no You/Them speaker labels.
 - **CLI.** `Murmur.exe --transcribe <file> [--out <folder>] [--format txt|md|srt|vtt|all]`
-  (also `--format=txt,srt`, comma lists). Prints progress to stdout; Ctrl+C cancels. Exit codes:
+  (also `--format=txt,srt`, comma lists). Omitting `--format` writes `.txt` and `.md`. Prints
+  progress to stdout; Ctrl+C cancels. Exit codes:
   0 ok/help, 1 usage, 2 input not found, 3 decode failed, 4 engine not ready (incl. the RAM
   pre-check), 5 transcription failed, 6 cancelled, 7 output write failed. `StartupArguments`
   gains `TranscribeSwitch`/`IsTranscribe` (bare `--transcribe` is a usage error, never the tray).
 - **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
-  select), a queue processed one file at a time, output-format checkboxes, next-to-source or a
-  chosen folder, progress bar with ETA, Cancel, and Open result. With no model/runtime it shows
+  select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
+  default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result
+  (opens the `.md`, falling back to `.txt`). With no model/runtime it shows
   why and a **Go to Models…** button. The tray menu item "Transcribe a file…" launches
   `Murmur.exe --settings-files`, which opens Settings directly on the Files pane
   (`SettingsProgram.RunPane("Files")`). Pane colours/fonts come only from the shared

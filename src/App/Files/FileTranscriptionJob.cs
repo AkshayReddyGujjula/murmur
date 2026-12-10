@@ -19,6 +19,7 @@ namespace Murmur.App.Files
         Markdown = 2,
         Srt = 4,
         Vtt = 8,
+        Default = Txt | Markdown,
         All = Txt | Markdown | Srt | Vtt
     }
 
@@ -110,7 +111,7 @@ namespace Murmur.App.Files
     {
         public string SourcePath;
         public string OutputDirectory;                 // null = next to the source file
-        public FileOutputFormats Formats = FileOutputFormats.All;
+        public FileOutputFormats Formats = FileOutputFormats.Default;
         public string ScratchDirectory;                // null = FileTranscriptionEngine.ResolveScratchDirectory()
         public Func<string, string> PostProcessText;   // the faithful meeting pipeline, supplied by the caller
         public string[] Vocabulary;

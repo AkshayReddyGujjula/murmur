@@ -268,8 +268,10 @@ namespace Murmur.Tests.App
         {
             FileTranscriptionCliOptions options;
             Check(FileTranscriptionCli.TryParse(new[] { "--transcribe", "a.wav" }, out options)
-                && options.InputPath == "a.wav" && options.Formats == FileOutputFormats.All && !options.Help,
-                "cli basic parse");
+                && options.InputPath == "a.wav" && options.Formats == (FileOutputFormats.Txt | FileOutputFormats.Markdown) && !options.Help,
+                "cli default output is txt and md");
+            Check(FileTranscriptionCli.TryParse(new[] { "--transcribe", "a.wav", "--format", "all" }, out options)
+                && options.Formats == FileOutputFormats.All, "cli --format all keeps every format available");
             Check(FileTranscriptionCli.TryParse(new[] { "--transcribe", "a.wav", "--out", "out", "--format", "txt,srt" }, out options)
                 && options.OutputDirectory == "out" && options.Formats == (FileOutputFormats.Txt | FileOutputFormats.Srt),
                 "cli --out/--format list");
@@ -294,6 +296,17 @@ namespace Murmur.Tests.App
                 delegate { return new FakeTranscriber(); }, null, null, stdout, stderr);
             Check(code == FileTranscriptionCli.ExitOk, "cli success exit 0 (stderr: " + stderr + ")");
             Check(stdout.ToString().Contains("Done."), "cli prints completion to stdout");
+
+            string defaultDir = Path.Combine(scratch, "cli-default");
+            Directory.CreateDirectory(defaultDir);
+            code = FileTranscriptionCli.Run(new[] { "--transcribe", wav, "--out", defaultDir },
+                delegate { return new FakeTranscriber(); }, null, null, new StringWriter(), new StringWriter());
+            Check(code == FileTranscriptionCli.ExitOk
+                && File.Exists(Path.Combine(defaultDir, "cli.txt"))
+                && File.Exists(Path.Combine(defaultDir, "cli.md"))
+                && !File.Exists(Path.Combine(defaultDir, "cli.srt"))
+                && !File.Exists(Path.Combine(defaultDir, "cli.vtt")),
+                "cli without --format writes only txt and md");
 
             code = FileTranscriptionCli.Run(new[] { "--transcribe", Path.Combine(scratch, "missing.wav") },
                 delegate { return new FakeTranscriber(); }, null, null, new StringWriter(), new StringWriter());
