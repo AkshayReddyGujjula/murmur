@@ -626,7 +626,7 @@ namespace Murmur.Tests.App
             if (!Directory.Exists(source) || !File.Exists(Path.Combine(source, "transcribe.dll"))) return;
 
             string tempRoot = Directory.Exists(@"D:\murmur-dev") ? @"D:\murmur-dev\tmp" : Path.GetTempPath();
-            string copyDir = Path.Combine(tempRoot, "runtime-test");
+            string copyDir = Path.Combine(tempRoot, "runtime-test-" + Guid.NewGuid().ToString("N"));   // unique: parallel test runs share tempRoot
             if (Directory.Exists(copyDir)) Directory.Delete(copyDir, true);
             CreatePrivateDirectory(copyDir);   // the worker refuses a runtime other users can write
             string modelsDir = Path.Combine(tempRoot, "runtime-test-models-" + Guid.NewGuid().ToString("N"));
