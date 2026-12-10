@@ -32,6 +32,7 @@ namespace Murmur.App.Local
                 {
                     if (IsLink(directory) || Path.GetFileName(directory).StartsWith(".", StringComparison.Ordinal)) continue;
                     string[] files = Directory.GetFiles(directory, "*.gguf", SearchOption.TopDirectoryOnly);
+                    if (files.Length == 1 && DiarizationModelPin.IsFileName(Path.GetFileName(files[0]))) continue;
                     if (files.Length != 1 || IsLink(files[0])) continue;
                     LocalModelInfo model = new LocalModelInfo();
                     model.FilePath = files[0];

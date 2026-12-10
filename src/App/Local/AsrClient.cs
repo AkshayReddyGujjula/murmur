@@ -34,7 +34,7 @@ namespace Murmur.App.Local
     }
 
     // Owns the --asr-worker process. Every public call returns a structured result and never throws.
-    public sealed class AsrClient : IDisposable
+    public sealed partial class AsrClient : IDisposable
     {
         private readonly AsrClientOptions options;
         private readonly object requestLock = new object();
@@ -496,7 +496,7 @@ namespace Murmur.App.Local
                     return rejected;
                 }
                 if (replyType == MessageType.ShutdownReply || reply.Type == MessageType.StatusReply
-                    || (replyType == MessageType.TranscribeReply && reply.Type == MessageType.PreviewReply)
+                    || ((replyType == MessageType.TranscribeReply || replyType == MessageType.DiarizeReply) && reply.Type == MessageType.PreviewReply)
                     || (replyType == MessageType.PreviewReply && reply.Type == MessageType.TranscribeReply)) continue;
                 message = "Unexpected reply type.";
                 return AsrError.Protocol;

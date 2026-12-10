@@ -212,7 +212,7 @@ namespace Murmur.App.Core
     {
         DeliverNormally,
         RefusePassword,
-        FocusLostClipboardOnly,
+        FocusLostDeliverRemainder,
         ExactMatch,
         TailPatch,
         PasteRemainder,
@@ -274,15 +274,17 @@ namespace Murmur.App.Core
                     plan.OverlayMessage = "Typed";
                     return plan;
                 }
-                plan.Action = ReconcileAction.FocusLostClipboardOnly;
                 if (backspaces == 0)
                 {
-                    string rest = remainder.TrimStart();
-                    plan.ClipboardText = rest.Length > 0 ? rest : final;
-                    plan.OverlayMessage = "Focus changed - rest copied";
+                    // Hand the untyped remainder to the normal Deliver(text, origin, ...) path,
+                    // which decides per PasteInto whether to switch back, paste where the user is, or copy only.
+                    plan.Action = ReconcileAction.FocusLostDeliverRemainder;
+                    plan.PasteText = remainder;
+                    plan.OverlayMessage = "Focus changed - delivering rest";
                 }
                 else
                 {
+                    plan.Action = ReconcileAction.DivergedClipboardOnly;
                     plan.ClipboardText = final;
                     plan.OverlayMessage = "Focus changed - final text copied";
                 }
@@ -462,6 +464,11 @@ namespace Murmur.App.Core
         {
             IntPtr hwnd = GetForegroundWindow();
             IntPtr focus = AutoPaste.FocusOf(hwnd);
+            return InspectTarget(hwnd, focus, out reason);
+        }
+
+        public static LiveTypingTarget InspectTarget(IntPtr hwnd, IntPtr focus, out string reason)
+        {
             PasteDecision decision = AutoPaste.Decide(AutoPaste.Inspect(hwnd));
             if (!LiveTypingGuard.CheckStart(hwnd, focus, decision, out reason)) return null;
             return new LiveTypingTarget(hwnd, focus, decision);

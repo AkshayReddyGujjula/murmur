@@ -1,0 +1,693 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using Murmur.App.Core;
+using Murmur.App.Local;
+using Murmur.App.Meetings;
+using Murmur.App.Models;
+
+namespace Murmur.App.Files
+{
+    [Flags]
+    public enum FileOutputFormats
+    {
+        None = 0,
+        Txt = 1,
+        Markdown = 2,
+        Srt = 4,
+        Vtt = 8,
+        Default = Txt | Markdown,
+        All = Txt | Markdown | Srt | Vtt
+    }
+
+    public static class FileOutputFormatNames
+    {
+        public static string ExtensionFor(FileOutputFormats format)
+        {
+            if (format == FileOutputFormats.Txt) return ".txt";
+            if (format == FileOutputFormats.Markdown) return ".md";
+            if (format == FileOutputFormats.Srt) return ".srt";
+            if (format == FileOutputFormats.Vtt) return ".vtt";
+            return null;
+        }
+
+        public static bool TryParse(string text, out FileOutputFormats formats)
+        {
+            formats = FileOutputFormats.None;
+            if (String.IsNullOrWhiteSpace(text)) return false;
+            string[] parts = text.Split(new char[] { ',', '|', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim().ToLowerInvariant();
+                if (part == "all") formats = FileOutputFormats.All;
+                else if (part == "txt" || part == "text") formats |= FileOutputFormats.Txt;
+                else if (part == "md" || part == "markdown") formats |= FileOutputFormats.Markdown;
+                else if (part == "srt") formats |= FileOutputFormats.Srt;
+                else if (part == "vtt") formats |= FileOutputFormats.Vtt;
+                else return false;
+            }
+            return formats != FileOutputFormats.None;
+        }
+    }
+
+    // One chunk outcome from the offline engine, in the shape the file job consumes.
+    public sealed class FileTranscribeOutcome
+    {
+        public bool Ok;
+        public bool Cancelled;
+        public string Text = "";
+        public string Message = "";
+        public string ModelId = "";
+        public double RunMs;
+    }
+
+    // The offline transcription seam. Production uses LocalFileTranscriber (the configured local
+    // model through LocalTranscriber/AsrClient); tests use a fake. This feature never uses Claude.
+    public interface IFileTranscriber
+    {
+        bool IsReady(out string reason);
+        FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary);
+        void Cancel();
+    }
+
+    public sealed class LocalFileTranscriber : IFileTranscriber
+    {
+        private readonly LocalTranscriber local;
+
+        public LocalFileTranscriber(LocalTranscriber local)
+        {
+            if (local == null) throw new ArgumentNullException("local");
+            this.local = local;
+        }
+
+        public bool IsReady(out string reason) { return local.IsReady(out reason); }
+
+        public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        {
+            LocalOutcome outcome = local.Transcribe(pcm16k, vocabulary);
+            FileTranscribeOutcome mapped = new FileTranscribeOutcome();
+            if (outcome == null)
+            {
+                mapped.Message = "The local engine returned no result.";
+                return mapped;
+            }
+            mapped.Ok = outcome.Ok;
+            mapped.Cancelled = outcome.Error == AsrError.Cancelled;
+            mapped.Text = outcome.Text ?? "";
+            mapped.Message = outcome.Message ?? "";
+            mapped.ModelId = outcome.ModelId ?? "";
+            mapped.RunMs = outcome.RunMs;
+            return mapped;
+        }
+
+        public void Cancel() { local.Cancel(); }
+    }
+
+    public sealed class FileTranscriptionOptions
+    {
+        public string SourcePath;
+        public string OutputDirectory;                 // null = next to the source file
+        public FileOutputFormats Formats = FileOutputFormats.Default;
+        public string ScratchDirectory;                // null = FileTranscriptionEngine.ResolveScratchDirectory()
+        public Func<string, string> PostProcessText;   // the faithful meeting pipeline, supplied by the caller
+        public string[] Vocabulary;
+    }
+
+    public sealed class FileTranscriptionProgress
+    {
+        public string Stage = "";       // "Decoding" | "Transcribing" | "Writing"
+        public double Fraction;         // 0..1 overall (decode is weighted 25%)
+        public TimeSpan? Eta;
+        public int ChunksDone;
+        public int ChunksTotal;
+    }
+
+    public enum FileTranscriptionStatus
+    {
+        Ok,
+        Cancelled,
+        InputNotFound,
+        DecodeFailed,
+        EngineNotReady,
+        EngineFailed,
+        OutputFailed
+    }
+
+    public sealed class FileTranscriptionResult
+    {
+        public FileTranscriptionStatus Status;
+        public string Error = "";
+        public List<string> OutputPaths = new List<string>();
+        public List<TranscriptSegment> Segments = new List<TranscriptSegment>();
+        public string ModelId = "";
+        public double AudioSeconds;
+        public double ElapsedSeconds;
+        public double RunSeconds;      // engine run time only, summed over chunks
+        public int ChunkCount;
+
+        public bool Ok { get { return Status == FileTranscriptionStatus.Ok; } }
+        public double Rtf { get { return AudioSeconds > 0 ? RunSeconds / AudioSeconds : 0; } }
+    }
+
+    // Decodes one media file to a scratch 16 kHz WAV (streaming, never whole-file in RAM), cuts it
+    // with the meeting chunker (quiet points, <=30 s), transcribes each chunk with the offline
+    // engine, applies the faithful meeting text rules via the caller's post-processor, and writes
+    // .txt/.md/.srt/.vtt next to the source (or into a chosen folder). Run blocks; Cancel() is
+    // thread-safe and stops between chunks (and inside the engine run in flight).
+    public sealed class FileTranscriptionJob
+    {
+        private volatile bool cancelled;
+        private IFileTranscriber transcriber;
+
+        public void Cancel()
+        {
+            cancelled = true;
+            IFileTranscriber current = transcriber;
+            if (current != null)
+            {
+                try { current.Cancel(); } catch (Exception) { }
+            }
+        }
+
+        public FileTranscriptionResult Run(IFileTranscriber engine, FileTranscriptionOptions options, Action<FileTranscriptionProgress> progress)
+        {
+            transcriber = engine;
+            FileTranscriptionResult result = new FileTranscriptionResult();
+            Stopwatch clock = Stopwatch.StartNew();
+            try
+            {
+                if (engine == null) return Fail(result, FileTranscriptionStatus.EngineNotReady, "The local transcription engine is not available.", clock);
+                if (options == null || String.IsNullOrEmpty(options.SourcePath))
+                    return Fail(result, FileTranscriptionStatus.InputNotFound, "No input file was given.", clock);
+                if (options.Formats == FileOutputFormats.None)
+                    return Fail(result, FileTranscriptionStatus.OutputFailed, "No output format was selected.", clock);
+
+                string source = Path.GetFullPath(options.SourcePath);
+                if (!File.Exists(source))
+                    return Fail(result, FileTranscriptionStatus.InputNotFound, "File not found: " + source, clock);
+
+                string readyWhy;
+                if (!engine.IsReady(out readyWhy))
+                    return Fail(result, FileTranscriptionStatus.EngineNotReady,
+                        String.IsNullOrEmpty(readyWhy) ? "No local speech model is ready. Add one in Settings > Models." : readyWhy, clock);
+
+                string outputDirectory = String.IsNullOrEmpty(options.OutputDirectory)
+                    ? Path.GetDirectoryName(source)
+                    : Path.GetFullPath(options.OutputDirectory);
+                try { Directory.CreateDirectory(outputDirectory); }
+                catch (Exception error)
+                {
+                    return Fail(result, FileTranscriptionStatus.OutputFailed, "Couldn't create the output folder '" + outputDirectory + "': " + error.Message, clock);
+                }
+
+                string scratchDirectory = String.IsNullOrEmpty(options.ScratchDirectory)
+                    ? FileTranscriptionEngine.ResolveScratchDirectory()
+                    : options.ScratchDirectory;
+                string scratchWav = null;
+                try
+                {
+                    Directory.CreateDirectory(scratchDirectory);
+                    scratchWav = Path.Combine(scratchDirectory, "murmur-file-" + Guid.NewGuid().ToString("N") + ".wav");
+
+                    DecodedAudioInfo probeInfo = MediaFoundationDecoder.Probe(source);
+                    double durationSeconds = probeInfo.DurationSeconds;
+
+                    List<MeetingChunkSpec> specs = new List<MeetingChunkSpec>();
+                    MeetingChunker chunker = new MeetingChunker("You");
+                    long totalSamples = 0;
+                    long lastReportTicks = 0;
+                    using (CrashSafeWavWriter writer = new CrashSafeWavWriter(scratchWav))
+                    {
+                        DecodedAudioInfo info;
+                        MediaFoundationDecoder.DecodeTo16kS16(source, delegate(short[] buf, int offset, int count)
+                        {
+                            if (cancelled) throw new OperationCanceledException();
+                            writer.Write(buf, offset, count);
+                            List<MeetingChunkSpec> emitted = chunker.Feed(buf, offset, count);
+                            if (emitted != null) specs.AddRange(emitted);
+                            totalSamples += count;
+                        }, delegate { return cancelled; }, delegate(double decodedSeconds)
+                        {
+                            long now = DateTime.UtcNow.Ticks;
+                            if (now - lastReportTicks < TimeSpan.TicksPerMillisecond * 200) return;
+                            lastReportTicks = now;
+                            double fraction = durationSeconds > 0
+                                ? Math.Min(1.0, decodedSeconds / durationSeconds) * 0.25
+                                : 0;
+                            Report(progress, "Decoding", fraction, null, 0, 0);
+                        }, out info);
+                        if (info.DurationSeconds > 0) durationSeconds = info.DurationSeconds;
+                        MeetingChunkSpec tail = chunker.Flush();
+                        if (tail != null) specs.Add(tail);
+                        writer.FlushData();
+                    }
+
+                    if (cancelled)
+                    {
+                        try { engine.Cancel(); } catch (Exception) { }
+                        return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
+                    }
+                    if (totalSamples <= 0)
+                        return Fail(result, FileTranscriptionStatus.DecodeFailed,
+                            "Murmur found no audio in '" + Path.GetFileName(source) + "'.", clock);
+                    result.AudioSeconds = totalSamples / (double)CrashSafeWavWriter.SampleRate;
+                    if (specs.Count == 0) specs = TileSpecs(totalSamples);
+
+                    Report(progress, "Transcribing", 0.25, null, 0, specs.Count);
+                    string previousText = "";
+                    double runMs = 0;
+                    for (int i = 0; i < specs.Count; i++)
+                    {
+                        if (cancelled)
+                        {
+                            try { engine.Cancel(); } catch (Exception) { }
+                            return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
+                        }
+                        MeetingChunkSpec spec = specs[i];
+                        float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
+                        if (pcm.Length == 0) continue;
+                        FileTranscribeOutcome outcome = engine.Transcribe(pcm, options.Vocabulary);
+                        runMs += outcome == null ? 0 : outcome.RunMs;
+                        if (outcome == null || !outcome.Ok)
+                        {
+                            if (cancelled || (outcome != null && outcome.Cancelled))
+                            {
+                                return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
+                            }
+                            string message = outcome == null ? "The local engine returned no result." : outcome.Message;
+                            return Fail(result, FileTranscriptionStatus.EngineFailed,
+                                "Local transcription failed on chunk " + (i + 1) + " of " + specs.Count + ": " + message, clock);
+                        }
+                        if (!String.IsNullOrEmpty(outcome.ModelId)) result.ModelId = outcome.ModelId;
+                        string text = (outcome.Text ?? "").Trim();
+                        if (text.Length > 0 && options.PostProcessText != null)
+                        {
+                            try { text = (options.PostProcessText(text) ?? "").Trim(); }
+                            catch (Exception) { /* keep the raw chunk text */ }
+                        }
+                        if (text.Length > 0 && spec.ContiguousWithPrevious && previousText.Length > 0)
+                            text = MeetingExporter.TrimOverlapPrefix(previousText, text);
+                        if (text.Length > 0)
+                        {
+                            previousText = text;
+                            result.Segments.Add(new TranscriptSegment("You", spec.StartMs, spec.EndMs, text));
+                        }
+                        double fraction = 0.25 + 0.75 * (totalSamples > 0 ? (double)spec.CoreEndSample / totalSamples : 0);
+                        Report(progress, "Transcribing", fraction, Eta(clock, fraction), i + 1, specs.Count);
+                    }
+                    result.RunSeconds = runMs / 1000.0;
+                    result.ChunkCount = specs.Count;
+
+                    Report(progress, "Writing", 1.0, null, specs.Count, specs.Count);
+                    long durationMs = (long)Math.Round(result.AudioSeconds * 1000.0);
+                    string baseName = Path.GetFileNameWithoutExtension(source);
+                    try
+                    {
+                        result.OutputPaths = FileExporter.WriteAll(outputDirectory, baseName, result.Segments, durationMs, result.ModelId, options.Formats);
+                    }
+                    catch (Exception error)
+                    {
+                        return Fail(result, FileTranscriptionStatus.OutputFailed,
+                            "Couldn't write the transcript in '" + outputDirectory + "': " + error.Message, clock);
+                    }
+                    result.Status = FileTranscriptionStatus.Ok;
+                    result.ElapsedSeconds = clock.Elapsed.TotalSeconds;
+                    return result;
+                }
+                catch (OperationCanceledException)
+                {
+                    return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
+                }
+                catch (MediaDecodeException error)
+                {
+                    return Fail(result, FileTranscriptionStatus.DecodeFailed, error.Message, clock);
+                }
+                catch (IOException error)
+                {
+                    return Fail(result, FileTranscriptionStatus.OutputFailed, error.Message, clock);
+                }
+                catch (UnauthorizedAccessException error)
+                {
+                    return Fail(result, FileTranscriptionStatus.OutputFailed, error.Message, clock);
+                }
+                finally
+                {
+                    if (!String.IsNullOrEmpty(scratchWav))
+                    {
+                        try { if (File.Exists(scratchWav)) File.Delete(scratchWav); } catch (Exception) { }
+                    }
+                }
+            }
+            finally
+            {
+                transcriber = null;
+            }
+        }
+
+        private static List<MeetingChunkSpec> TileSpecs(long totalSamples)
+        {
+            // The VAD chunker heard no speech (e.g. very quiet audio). Tile the file at <=25 s so
+            // the user's explicit request still reaches the engine; empty audio returns no text.
+            List<MeetingChunkSpec> specs = new List<MeetingChunkSpec>();
+            const long chunk = 25L * CrashSafeWavWriter.SampleRate;
+            const long pad = 4000;
+            for (long start = 0; start < totalSamples; start += chunk)
+            {
+                long end = Math.Min(totalSamples, start + chunk);
+                MeetingChunkSpec spec = new MeetingChunkSpec();
+                spec.Track = "You";
+                spec.CoreStartSample = start;
+                spec.CoreEndSample = end;
+                spec.ReadStartSample = Math.Max(0, start - pad);
+                spec.ReadSampleCount = (int)(Math.Min(totalSamples, end + pad) - spec.ReadStartSample);
+                spec.ContiguousWithPrevious = false;
+                specs.Add(spec);
+            }
+            return specs;
+        }
+
+        private static TimeSpan? Eta(Stopwatch clock, double fraction)
+        {
+            if (fraction <= 0.25 || fraction >= 1.0) return null;
+            double elapsed = clock.Elapsed.TotalSeconds;
+            double remaining = elapsed * (1.0 - fraction) / fraction;
+            return TimeSpan.FromSeconds(remaining);
+        }
+
+        private static void Report(Action<FileTranscriptionProgress> progress, string stage, double fraction, TimeSpan? eta, int done, int total)
+        {
+            if (progress == null) return;
+            FileTranscriptionProgress value = new FileTranscriptionProgress();
+            value.Stage = stage;
+            value.Fraction = Math.Max(0, Math.Min(1, fraction));
+            value.Eta = eta;
+            value.ChunksDone = done;
+            value.ChunksTotal = total;
+            try { progress(value); } catch (Exception) { }
+        }
+
+        private static FileTranscriptionResult Fail(FileTranscriptionResult result, FileTranscriptionStatus status, string message, Stopwatch clock)
+        {
+            result.Status = status;
+            result.Error = message ?? "";
+            result.ElapsedSeconds = clock.Elapsed.TotalSeconds;
+            return result;
+        }
+    }
+
+    // Renders the same shapes as the meeting exports (.txt/.md/.srt/.vtt with timestamps), minus
+    // the You/Them speaker labels: a transcribed file has one unnamed speaker. Time formatting and
+    // escaping reuse MeetingExporter.
+    public static class FileExporter
+    {
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        public static List<string> WriteAll(string folder, string baseName, IList<TranscriptSegment> segments, long durationMs, string modelId, FileOutputFormats formats)
+        {
+            string stem = UniqueStem(folder, baseName, formats);
+            List<string> paths = new List<string>();
+            FileOutputFormats[] order = { FileOutputFormats.Txt, FileOutputFormats.Markdown, FileOutputFormats.Srt, FileOutputFormats.Vtt };
+            for (int i = 0; i < order.Length; i++)
+            {
+                if ((formats & order[i]) == 0) continue;
+                string path = Path.Combine(folder, stem + FileOutputFormatNames.ExtensionFor(order[i]));
+                string content;
+                if (order[i] == FileOutputFormats.Txt) content = RenderTxt(segments);
+                else if (order[i] == FileOutputFormats.Markdown) content = RenderMarkdown(baseName, stem, segments, durationMs, modelId);
+                else if (order[i] == FileOutputFormats.Srt) content = RenderSrt(segments);
+                else content = RenderVtt(segments);
+                WriteAtomic(path, content);
+                paths.Add(path);
+            }
+            return paths;
+        }
+
+        private static string UniqueStem(string folder, string baseName, FileOutputFormats formats)
+        {
+            string stem = String.IsNullOrEmpty(baseName) ? "transcript" : baseName;
+            for (int n = 2; ; n++)
+            {
+                string candidate = n == 2 && !SelectedExists(folder, stem, formats) ? stem : stem + " (" + n.ToString(CultureInfo.InvariantCulture) + ")";
+                if (!SelectedExists(folder, candidate, formats)) return candidate;
+                if (n > 1000) return stem + " (" + Guid.NewGuid().ToString("N").Substring(0, 6) + ")";
+            }
+        }
+
+        private static bool SelectedExists(string folder, string stem, FileOutputFormats formats)
+        {
+            FileOutputFormats[] all = { FileOutputFormats.Txt, FileOutputFormats.Markdown, FileOutputFormats.Srt, FileOutputFormats.Vtt };
+            for (int i = 0; i < all.Length; i++)
+            {
+                if ((formats & all[i]) == 0) continue;
+                if (File.Exists(Path.Combine(folder, stem + FileOutputFormatNames.ExtensionFor(all[i])))) return true;
+            }
+            return false;
+        }
+
+        public static string RenderTxt(IList<TranscriptSegment> segments)
+        {
+            StringBuilder sb = new StringBuilder();
+            bool any = AppendTxtSegments(sb, segments);
+            if (!any) sb.AppendLine("(No speech was transcribed.)");
+            return sb.ToString();
+        }
+
+        private static bool AppendTxtSegments(StringBuilder sb, IList<TranscriptSegment> segments)
+        {
+            bool any = false;
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    TranscriptSegment seg = segments[i];
+                    if (seg == null || String.IsNullOrWhiteSpace(seg.Text)) continue;
+                    sb.Append('[').Append(MeetingExporter.FormatHms(seg.StartMs)).Append("] ");
+                    sb.Append(Collapse(seg.Text));
+                    sb.AppendLine();
+                    any = true;
+                }
+            }
+            return any;
+        }
+
+        public static string RenderMarkdown(string title, string stem, IList<TranscriptSegment> segments, long durationMs, string modelId)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("# ").AppendLine(EscapeMarkdown(String.IsNullOrEmpty(title) ? stem : title));
+            sb.AppendLine();
+            sb.Append("- **Duration:** ").AppendLine(MeetingExporter.FormatHms(durationMs));
+            if (!String.IsNullOrEmpty(modelId)) sb.Append("- **Model:** ").AppendLine(EscapeMarkdown(modelId));
+            sb.AppendLine();
+            sb.AppendLine("## Transcript");
+            sb.AppendLine();
+            bool any = false;
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    TranscriptSegment seg = segments[i];
+                    if (seg == null || String.IsNullOrWhiteSpace(seg.Text)) continue;
+                    sb.Append("**").Append(MeetingExporter.FormatHms(seg.StartMs)).Append("** \u2014 ");
+                    sb.Append(EscapeMarkdown(Collapse(seg.Text)));
+                    sb.AppendLine();
+                    sb.AppendLine();
+                    any = true;
+                }
+            }
+            if (!any) sb.AppendLine("_No speech was transcribed._");
+            return sb.ToString();
+        }
+
+        public static string RenderSrt(IList<TranscriptSegment> segments)
+        {
+            StringBuilder sb = new StringBuilder();
+            int index = 1;
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    TranscriptSegment seg = segments[i];
+                    if (seg == null || String.IsNullOrWhiteSpace(seg.Text)) continue;
+                    long startMs = Math.Max(0, seg.StartMs);
+                    long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
+                    sb.Append(index).AppendLine();
+                    sb.Append(MeetingExporter.FormatSrtTime(startMs)).Append(" --> ").AppendLine(MeetingExporter.FormatSrtTime(endMs));
+                    sb.Append(MeetingExporter.EscapeSrt(Collapse(seg.Text))).AppendLine();
+                    sb.AppendLine();
+                    index++;
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static string RenderVtt(IList<TranscriptSegment> segments)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("WEBVTT");
+            sb.AppendLine();
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    TranscriptSegment seg = segments[i];
+                    if (seg == null || String.IsNullOrWhiteSpace(seg.Text)) continue;
+                    long startMs = Math.Max(0, seg.StartMs);
+                    long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
+                    sb.Append(MeetingExporter.FormatVttTime(startMs)).Append(" --> ").AppendLine(MeetingExporter.FormatVttTime(endMs));
+                    sb.Append(MeetingExporter.EscapeVtt(Collapse(seg.Text))).AppendLine();
+                    sb.AppendLine();
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string Collapse(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return "";
+            StringBuilder sb = new StringBuilder(text.Length);
+            bool inWs = false;
+            string trimmed = text.Trim();
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
+                {
+                    if (!inWs) { sb.Append(' '); inWs = true; }
+                }
+                else { sb.Append(c); inWs = false; }
+            }
+            return sb.ToString();
+        }
+
+        private static string EscapeMarkdown(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return "";
+            return text.Replace("\\", "\\\\").Replace("*", "\\*").Replace("_", "\\_")
+                .Replace("`", "\\`").Replace("[", "\\[").Replace("]", "\\]")
+                .Replace("<", "\\<").Replace(">", "\\>");
+        }
+
+        private static void WriteAtomic(string path, string content)
+        {
+            string directory = Path.GetDirectoryName(path);
+            if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (FileStream fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 16384))
+                using (StreamWriter writer = new StreamWriter(fs, Utf8NoBom, 16384))
+                {
+                    writer.Write(content ?? "");
+                    writer.Flush();
+                    fs.Flush(true);
+                }
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+            }
+        }
+    }
+
+    // Shared wiring for the CLI and the Settings pane: build the local-engine config from the
+    // user's settings, pre-check RAM with the worker's own MemoryGate before loading a (possibly
+    // 2B) model, and load the faithful meeting text rules.
+    public static class FileTranscriptionEngine
+    {
+        // The worker's Load gate uses 90% by default; file transcription uses the same ceiling so
+        // the pre-check and the worker agree, and a second model (tray + files) can't both load
+        // when RAM is already tight.
+        public const byte MaxSystemRamPercent = 90;
+
+        public static LocalEngineConfig BuildConfig(AppSettings settings, TextRules rules, string workerPath)
+        {
+            if (settings == null) settings = new AppSettings();
+            LocalEngineConfig config = new LocalEngineConfig();
+            config.WorkerPath = workerPath;
+            config.ModelsRoot = String.IsNullOrEmpty(settings.ModelsDirectory)
+                ? ModelPaths.DefaultRoot(AppDataLocation.Root)
+                : settings.ModelsDirectory;
+            config.RuntimeDirectory = settings.RuntimeDirectory;
+            config.ModelId = settings.LocalModelId;
+            config.Backend = settings.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan
+                : settings.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
+            config.Style = settings.LocalStyle == LocalStyleMode.Verbatim || (rules != null && rules.Verbatim)
+                ? AsrStyle.Verbatim : AsrStyle.Clean;
+            config.IdleMinutes = settings.LocalIdleMinutes;
+            config.MaxSystemRamPercent = MaxSystemRamPercent;
+            return config;
+        }
+
+        public static bool CheckMemory(LocalEngineConfig config, LocalHardwareFacts facts, out string message, out string modelId)
+        {
+            message = null;
+            modelId = null;
+            if (config == null) { message = "The local engine is not configured."; return false; }
+            if (LocalRuntime.Resolve(config.RuntimeDirectory, config.ModelsRoot) == null)
+            {
+                message = "Local engine runtime not found - see Settings > Engine.";
+                return false;
+            }
+            IList<LocalModelInfo> installed = LocalModels.Scan(config.ModelsRoot);
+            if (installed.Count == 0)
+            {
+                message = "No local model installed. Add one in Settings > Models.";
+                return false;
+            }
+            if (facts == null) facts = LocalHardwareFacts.Unknown();
+            BenchStore bench = null;
+            try { bench = new BenchStore(config.ModelsRoot); }
+            catch (Exception) { bench = null; }
+            string key = facts.Key;
+            LocalPlan plan = LocalModelResolver.Resolve(installed, config.ModelId, config.Backend, facts, delegate(string id)
+            {
+                BenchRecord record = bench == null ? null : bench.Get(key, id, AsrBackend.Vulkan);
+                return record != null && record.Status == "bad";
+            });
+            if (plan == null) { message = "No usable local model is installed."; return false; }
+            modelId = plan.Model.Id;
+            long required = MemoryGate.EstimateLoadBytes(plan.Model.SizeBytes, plan.Backend);
+            int percent = config.MaxSystemRamPercent <= 0 ? MemoryGate.DefaultMaxSystemPercent : config.MaxSystemRamPercent;
+            MemoryGateResult gate = LocalMemory.CheckSystem(required, percent);
+            if (!gate.Allowed)
+            {
+                message = "Not enough free RAM to load the local model '" + plan.Model.Id + "' safely ("
+                    + gate.Message + "). Close other apps, free some memory, then try again.";
+                return false;
+            }
+            return true;
+        }
+
+        public static TextPipeline CreateFaithfulPipeline(TextRules rules)
+        {
+            return MeetingTextRules.CreateSafePipeline(rules);
+        }
+
+        public static string[] VocabularyTerms(TextRules rules)
+        {
+            List<string> terms = new List<string>();
+            if (rules != null && rules.Vocabulary != null)
+            {
+                foreach (VocabularyRule rule in rules.Vocabulary)
+                {
+                    if (rule != null && rule.Enabled && !String.IsNullOrWhiteSpace(rule.Term) && terms.Count < 1024)
+                        terms.Add(rule.Term.Trim());
+                }
+            }
+            return terms.ToArray();
+        }
+
+        public static string ResolveScratchDirectory()
+        {
+            string configured = Environment.GetEnvironmentVariable("MURMUR_FILES_SCRATCH");
+            if (!String.IsNullOrWhiteSpace(configured)) return configured.Trim();
+            return Path.Combine(Path.GetTempPath(), "murmur-files");
+        }
+    }
+}

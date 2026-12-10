@@ -940,12 +940,12 @@ namespace Murmur.App.Setup
 
             Section("When a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.Choices.AutoPaste = on; Host.SaveChoices(false); Host.RefreshCurrent(); });
-            _into = Combo("Paste destination", new string[] { "Window focused when transcription finishes", "Window where dictation started" }, delegate(int index)
+            _into = Combo("If I switch windows while Murmur is finishing", PasteDestinations.Labels, delegate(int index)
             {
-                Host.Choices.PasteInto = index == 1 ? PasteDestination.OriginalWindow : PasteDestination.CurrentWindow;
+                Host.Choices.PasteInto = PasteDestinations.At(index);
                 Host.SaveChoices(false);
             });
-            Row("Paste into", _into);
+            Row("If I switch windows", _into);
             _pasteNote = Note("");
             Note("Murmur always copies the transcript too. Password fields are never pasted into.");
         }
@@ -967,7 +967,7 @@ namespace Murmur.App.Setup
             Loading(delegate
             {
                 _auto.Checked = c.AutoPaste;
-                int into = c.PasteInto == PasteDestination.OriginalWindow ? 1 : 0;
+                int into = PasteDestinations.IndexOf(c.PasteInto);
                 if (_into.SelectedIndex != into) _into.SelectedIndex = into;
             });
             _into.Enabled = c.AutoPaste;

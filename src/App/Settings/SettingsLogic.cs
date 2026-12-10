@@ -19,7 +19,7 @@ namespace Murmur.App.Settings
         Paste = 32,         // auto paste or destination: cancel a pending paste
         Models = 64,        // models folder: reconfigure the local engine
         Local = 128,        // transcriber or local engine options: reconfigure, apply Claude lifetime
-        Meetings = 256      // meetings directory, retention, echo dedup
+        Meetings = 256      // meetings directory, retention, echo dedup, meeting detection
     }
 
     internal static class SettingsDiff
@@ -47,7 +47,10 @@ namespace Murmur.App.Settings
                 change |= SettingsChange.Local;
             if (!String.Equals(before.MeetingsDirectory, after.MeetingsDirectory, StringComparison.OrdinalIgnoreCase)
                 || before.MeetingAudioRetentionDays != after.MeetingAudioRetentionDays
-                || before.MeetingEchoDedup != after.MeetingEchoDedup)
+                || before.MeetingEchoDedup != after.MeetingEchoDedup
+                || before.MeetingDetection != after.MeetingDetection
+                || !String.Equals(before.MeetingDetectionOffApps, after.MeetingDetectionOffApps, StringComparison.Ordinal)
+                || before.MeetingSpeakerLabels != after.MeetingSpeakerLabels)
                 change |= SettingsChange.Meetings;
             return change;
         }

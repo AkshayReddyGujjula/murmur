@@ -39,7 +39,7 @@ namespace Murmur.App.Local
         }
     }
 
-    internal sealed class AsrWorker
+    internal sealed partial class AsrWorker
     {
         private const double MaxChunkSeconds = AudioChunker.DefaultMaxSeconds;
         private const uint DefaultIdleExitSeconds = 1800;
@@ -160,6 +160,9 @@ namespace Murmur.App.Local
                     break;
                 case MessageType.Transcribe:
                     Reply(Transcribe(TranscribeRequest.Decode(frame)).Encode());
+                    break;
+                case MessageType.Diarize:
+                    Reply(Diarize(DiarizeRequest.Decode(frame)).Encode());
                     break;
                 case MessageType.Preview:
                     Reply(Preview(PreviewRequest.Decode(frame)).Encode());
@@ -473,8 +476,9 @@ namespace Murmur.App.Local
                     }
                     else
                     {
-                        if (frame.Type == MessageType.Transcribe || frame.Type == MessageType.Unload
-                            || frame.Type == MessageType.Load || frame.Type == MessageType.Shutdown)
+                        if (frame.Type == MessageType.Transcribe || frame.Type == MessageType.Diarize
+                            || frame.Type == MessageType.Unload || frame.Type == MessageType.Load
+                            || frame.Type == MessageType.Shutdown)
                         {
                             // Final transcription or lifecycle change preempts any in-flight or queued preview.
                             lock (cancelled) { if (hasCurrentPreview) cancelled.Add(currentPreviewId); }

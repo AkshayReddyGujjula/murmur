@@ -503,6 +503,8 @@ namespace Murmur.App.Local
                 }
                 problem = VerifyAbiSizes();
                 if (problem != null) { error = AsrError.AbiMismatch; return problem; }
+                problem = DiarizeNative.VerifyExports(transcribeHandle);
+                if (problem != null) { error = AsrError.AbiMismatch; return problem; }
                 if (log != null)
                 {
                     logPin = log;   // pinned for the process lifetime: native threads may log at any time

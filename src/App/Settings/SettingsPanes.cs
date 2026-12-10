@@ -471,7 +471,7 @@ namespace Murmur.App.Settings
 
     internal sealed class PastePane : SettingsPane
     {
-        private CheckBox _auto, _enter, _private, _restore;
+        private CheckBox _auto, _enter, _private, _restore, _return, _minimized;
         private ComboBox _into;
 
         public PastePane(SettingsForm host) : base(host) { }
@@ -481,9 +481,12 @@ namespace Murmur.App.Settings
             Section("After a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoPaste = on; }); Enable(); });
             Note("Pastes the transcript into the target app when possible. Password fields are never pasted into.");
-            _into = Combo("Paste destination", new string[] { "Window focused when transcription finishes", "Window where dictation started" },
-                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = index == 1 ? PasteDestination.OriginalWindow : PasteDestination.CurrentWindow; }); });
-            Row("Paste into", _into);
+            _into = Combo("If I switch windows while Murmur is finishing", PasteDestinations.Labels,
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = PasteDestinations.At(index); }); Enable(); });
+            Row("If I switch windows", _into);
+            Note("While Murmur is finishing a take. Murmur only switches back to a window that is still open and responding.");
+            _return = Check("Return me to the window I was in", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.ReturnToPreviousWindow = on; }); });
+            _minimized = Check("Also switch back to a minimized window", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreMinimizedTarget = on; }); });
             _enter = Check("Press Enter after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.SendEnterAfterPaste = on; }); });
             Note("Sends the message straight away in chat apps and terminals.");
             _restore = Check("Restore my clipboard after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreClipboardAfterPaste = on; }); });
@@ -497,13 +500,18 @@ namespace Murmur.App.Settings
         {
             _into.Enabled = _auto.Checked;
             _enter.Enabled = _auto.Checked;
+            bool original = _auto.Checked && _into.SelectedIndex == PasteDestinations.IndexOf(PasteDestination.OriginalWindow);
+            _return.Enabled = original;
+            _minimized.Enabled = original;
         }
 
         public override void Reload()
         {
             AppSettings s = Host.Current;
             _auto.Checked = s.AutoPaste;
-            Select(_into, s.PasteInto == PasteDestination.OriginalWindow ? 1 : 0);
+            Select(_into, PasteDestinations.IndexOf(s.PasteInto));
+            _return.Checked = s.ReturnToPreviousWindow;
+            _minimized.Checked = s.RestoreMinimizedTarget;
             _enter.Checked = s.SendEnterAfterPaste;
             _private.Checked = s.PrivateClipboard;
             _restore.Checked = s.RestoreClipboardAfterPaste;

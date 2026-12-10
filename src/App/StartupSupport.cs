@@ -39,6 +39,24 @@ namespace Murmur.App
             return args != null && args.Length == 1 && args[0] == SetupSwitch;
         }
 
+        // Offline file transcription CLI: `Murmur.exe --transcribe <file> [--out <folder>]
+        // [--format txt|md|srt|vtt|all]`. Handled in Main before the tray/single-instance logic;
+        // FileTranscriptionCli parses and validates the rest.
+        internal const string TranscribeSwitch = "--transcribe";
+
+        public static bool IsTranscribe(string[] args)
+        {
+            return args != null && args.Length >= 1 && args[0] == TranscribeSwitch;
+        }
+
+        // Settings window opened directly on a pane (tray menu "Transcribe a file…").
+        internal const string SettingsFilesSwitch = "--settings-files";
+
+        public static bool IsSettingsFiles(string[] args)
+        {
+            return args != null && args.Length == 1 && args[0] == SettingsFilesSwitch;
+        }
+
         // Prints a hardware summary to stdout and exits. The settings window runs it as a child so
         // the drivers the probe loads (WMI, Vulkan, NVIDIA) never stay in a long-lived process.
         internal const string HardwareSummarySwitch = "--hardware-summary";

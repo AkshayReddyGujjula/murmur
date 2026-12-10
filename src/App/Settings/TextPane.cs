@@ -74,7 +74,8 @@ namespace Murmur.App.Settings
             Note("Say a command as its own sentence (or between commas) and Murmur acts on it instead of typing it. " +
                  "For example, \"Thanks for the update. New paragraph. See you Monday.\" puts a blank line between the sentences, " +
                  "while \"I need a new line of code\" is typed as said. \"Scratch that\" removes your previous sentence. " +
-                 "\"Press Enter\" works only as the last thing you say, after an automatic paste, and never in terminals.");
+                 "\"Press Enter\" works only as the last thing you say, after an automatic paste, and never in terminals. " +
+                 "Clear a Say cell or untick On to remove a trigger (for example send).");
             _commands = Grid("Voice commands", new string[] { "Command", "Say (separate with ;)" });
             _commands.Dock = DockStyle.None;
             _commands.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;

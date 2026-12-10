@@ -111,9 +111,29 @@ namespace Murmur.App.Core
             if (rules.Snippets != null)
             {
                 foreach (SnippetRule snippet in rules.Snippets)
-                    if (snippet != null && snippet.Enabled && snippet.Anywhere) set.Add(snippet.Trigger, new Entry(Action.Insert, snippet.Text));
+                    if (snippet != null && snippet.Enabled && snippet.Anywhere)
+                        set.Add(snippet.Trigger, new Entry(Action.Insert, NormalizeLineEndings(snippet.Text)));
             }
             return set.IsEmpty ? Empty : set;
+        }
+
+        // Delivered text uses CRLF everywhere; snippets are stored with LF.
+        internal static string NormalizeLineEndings(string text)
+        {
+            if (String.IsNullOrEmpty(text) || (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)) return text;
+            StringBuilder result = new StringBuilder(text.Length + 8);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\r')
+                {
+                    result.Append("\r\n");
+                    if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                }
+                else if (c == '\n') result.Append("\r\n");
+                else result.Append(c);
+            }
+            return result.ToString();
         }
 
         private void Add(string phrase, Entry entry)
@@ -185,9 +205,10 @@ namespace Murmur.App.Core
         // Splits text at commands. Returns null when there is no command (the caller then
         // processes the text as before). Text pieces still need clean-up; literal pieces
         // (line breaks, snippet text) are output as is.
-        internal List<Piece> Split(string text, out bool pressEnter)
+        internal List<Piece> Split(string text, out bool pressEnter, out bool hasLineBreakCommand)
         {
             pressEnter = false;
+            hasLineBreakCommand = false;
             if (IsEmpty || String.IsNullOrEmpty(text)) return null;
             List<Piece> pieces = null;
             StringBuilder current = null;
@@ -211,8 +232,14 @@ namespace Murmur.App.Core
                     Flush(pieces, current);
                     switch (entry.Action)
                     {
-                        case Action.NewLine: pieces.Add(new Piece(LineBreak, true)); break;
-                        case Action.NewParagraph: pieces.Add(new Piece(LineBreak + LineBreak, true)); break;
+                        case Action.NewLine:
+                            pieces.Add(new Piece(LineBreak, true));
+                            hasLineBreakCommand = true;
+                            break;
+                        case Action.NewParagraph:
+                            pieces.Add(new Piece(LineBreak + LineBreak, true));
+                            hasLineBreakCommand = true;
+                            break;
                         case Action.Insert: pieces.Add(new Piece(entry.Text, true)); break;
                         case Action.PressEnter: pressEnter = true; break;
                         default: if (Scratch(pieces, current)) capitalizeFrom = current.Length; break;

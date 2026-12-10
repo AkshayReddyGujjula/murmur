@@ -11,12 +11,13 @@ using Murmur.App.Meetings;
 namespace Murmur.App.Settings
 {
     // Local meeting recording settings and past meetings browser.
-    internal sealed class MeetingsPane : SettingsPane
+    internal sealed partial class MeetingsPane : SettingsPane
     {
         private Label _folder, _shortcutError, _empty;
         private RecorderBox _shortcut;
         private NumericUpDown _retention;
-        private CheckBox _echoDedup;
+        private CheckBox _echoDedup, _detect;
+        private readonly List<CheckBox> _detectApps = new List<CheckBox>();
         private Button _claudeAllow, _claudeRemove;
         private Label _claudeStatus, _claudePath, _claudeAuto, _claudeHelp, _claudeError;
         private ListView _list;
@@ -68,6 +69,26 @@ namespace Murmur.App.Settings
             });
             Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows a visible recording indicator whenever a meeting is active.");
 
+            BuildCaptureSection();
+            Section("Meeting detection");
+            _detect = Check("Ask to record when a meeting starts", delegate(bool on)
+            {
+                Host.UpdateSettings(delegate(AppSettings s) { s.MeetingDetection = on; });
+                UpdateDetectionUi();
+            });
+            for (int i = 0; i < MeetingApps.Known.Length; i++)
+            {
+                string key = MeetingApps.Known[i].Key;
+                CheckBox app = Check(MeetingApps.Known[i].DisplayName, delegate(bool on)
+                {
+                    Host.UpdateSettings(delegate(AppSettings s) { s.MeetingDetectionOffApps = MeetingApps.WithApp(s.MeetingDetectionOffApps, key, on); });
+                });
+                app.Margin = new Padding(Host.Px(22), 0, 0, 0);
+                _detectApps.Add(app);
+            }
+            Note("When one of these apps starts using your microphone, Murmur asks whether to record. It never records on its own. Browsers count only when a window shows a Meet, Teams, Zoom or Webex call.");
+            BuildSpeakerLabels();
+
             Section("Claude Code access");
             _claudeAllow = MakeButton("Allow Claude to access meetings", delegate { AllowClaude(); });
             Add(_claudeAllow);
@@ -113,8 +134,16 @@ namespace Murmur.App.Settings
             actions.Controls.Add(_openTranscript);
             actions.Controls.Add(_openFolder);
             actions.Controls.Add(MakeButton("Refresh", delegate { RefreshMeetings(); }));
+            _labelSpeakers = MakeButton("Label speakers", delegate { LabelSelectedSpeakers(); });
+            actions.Controls.Add(_labelSpeakers);
             actions.Controls.Add(_delete);
             Add(actions);
+            VisibleChanged += delegate
+            {
+                if (!Visible) return;
+                ReloadSpeakerLabels();
+                UpdateListButtons();
+            };
         }
 
         public override void Reload()
@@ -125,8 +154,18 @@ namespace Murmur.App.Settings
             _shortcutError.Visible = false;
             SetNumber(_retention, s.MeetingAudioRetentionDays);
             _echoDedup.Checked = s.MeetingEchoDedup;
+            ReloadCapture();
+            _detect.Checked = s.MeetingDetection;
+            for (int i = 0; i < _detectApps.Count; i++)
+                _detectApps[i].Checked = MeetingApps.IsAppOn(s.MeetingDetectionOffApps, MeetingApps.Known[i].Key);
+            UpdateDetectionUi();
             UpdateClaudeAccessUi();
             RefreshMeetings();
+        }
+
+        private void UpdateDetectionUi()
+        {
+            for (int i = 0; i < _detectApps.Count; i++) _detectApps[i].Enabled = _detect.Checked;
         }
 
         public override void OnExternalChange(bool settingsChanged)
@@ -252,6 +291,7 @@ namespace Murmur.App.Settings
 
         private void RefreshMeetings()
         {
+            ReloadSpeakerLabels();
             _list.BeginUpdate();
             _list.Items.Clear();
             string dir = MeetingPaths.ResolveDirectory(Host.Current.MeetingsDirectory);
@@ -285,7 +325,8 @@ namespace Murmur.App.Settings
             MeetingSummary s = Selected();
             _openTranscript.Enabled = s != null && s.HasMarkdown;
             _openFolder.Enabled = s != null;
-            _delete.Enabled = s != null && !string.Equals(s.Manifest.Status, MeetingManifest.StatusRecording, StringComparison.OrdinalIgnoreCase);
+            _delete.Enabled = !_labelingSpeakers && s != null && !string.Equals(s.Manifest.Status, MeetingManifest.StatusRecording, StringComparison.OrdinalIgnoreCase);
+            _labelSpeakers.Enabled = !_labelingSpeakers && _speakerState != MeetingSpeakerLabelState.DownloadRequired && MeetingDiarization.CanLabel(s);
         }
 
         private void OpenSelectedTranscript()
@@ -318,6 +359,7 @@ namespace Murmur.App.Settings
 
         private void DeleteSelected()
         {
+            if (_labelingSpeakers) return;
             MeetingSummary s = Selected();
             if (s == null) return;
             if (string.Equals(s.Manifest.Status, MeetingManifest.StatusRecording, StringComparison.OrdinalIgnoreCase))
@@ -334,7 +376,17 @@ namespace Murmur.App.Settings
             {
                 return;
             }
-            if (RecycleBin.SendToRecycleBin(s.FolderPath))
+            bool recycled;
+            try
+            {
+                using (DiarizationRewrite.Acquire(s.FolderPath)) recycled = RecycleBin.SendToRecycleBin(s.FolderPath);
+            }
+            catch (IOException error)
+            {
+                Host.ShowError(error.Message);
+                return;
+            }
+            if (recycled)
             {
                 Host.ShowSaved("Deleted");
                 RefreshMeetings();

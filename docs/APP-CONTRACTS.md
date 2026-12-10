@@ -144,6 +144,9 @@ public sealed class AppSettings {
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
+    public PasteDestination PasteInto = OriginalWindow;  // OriginalWindow | CurrentWindow | CopyOnly; saved values kept
+    public bool ReturnToPreviousWindow = true;  // Settings > Paste > Return me to the window I was in
+    public bool RestoreMinimizedTarget = false; // Settings > Paste > Also switch back to a minimized window
     public bool EscapeCancels = true;
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
     public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
@@ -158,6 +161,7 @@ public sealed class AppSettings {
     public string MeetingsDirectory = null;     // absolute folder; null = %USERPROFILE%\Documents\Murmur Meetings
     public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
     public bool MeetingEchoDedup = true;        // text-level speaker bleed filter for You vs Them
+    public bool MeetingSpeakerLabels = false;  // optional post-meeting labels for Them
     public bool MeetingConsentAcknowledged = false; // one-time consent dialog before first recording
     public bool SetupCompleted = false;         // first-run setup finished; existing INI without the key: true
     public int SetupPrompts = 0;                // automatic setup offers so far; clamp 0..9
@@ -199,6 +203,8 @@ public sealed class TextPipeline {
     public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, snippets and voice commands
     public string Apply(string transcript);       // pure, thread-safe
     public string Apply(string transcript, out bool pressEnter); // pressEnter: the take ended with a press-Enter command
+    public string Apply(string transcript, out bool pressEnter, out bool hasLineBreakCommand);
+                                                  // hasLineBreakCommand: the take held a new-line/new-paragraph command
 }
 public sealed class HistoryEntry { public DateTime TimeUtc; public string Text; }
 public sealed class TranscriptHistory {
@@ -238,6 +244,20 @@ public static class Autostart {                    // HKCU\Software\Microsoft\Wi
     public static bool IsEnabled(); public static void Set(bool enabled, string exePath);
     public static string CommandFor(string exePath); // pure: quoted path plus --background
 }
+public sealed class TakeTarget { IntPtr Window; uint ProcessId; long ProcessStart; IntPtr Focus; } // remembered at take start
+public enum TargetChoice { Paste, Restore, CopyOnly }
+public interface IWindowApi { Foreground, Exists, ProcessOf, ProcessStart, FocusOf, IsHung, IsMinimized, Unminimize, Activate, Wait }
+public static class TargetRestore {                // src/App/Core/TargetRestore.cs
+    public static readonly IWindowApi Native;      // Win32; tests inject a fake desktop
+    public static TakeTarget Capture(IWindowApi api, IntPtr window);   // never throws, unknowns stay 0
+    public static TargetChoice Choose(PasteDestination d, TakeTarget origin, IntPtr foreground, out IntPtr window); // pure; origin null = Paste last
+    public static bool Validate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error);   // read-only
+    public static bool TryActivate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error); // Validate + bounded activation
+    public static bool TrySwitchBack(IWindowApi api, TakeTarget t, bool allowMinimized, PasteChord chord,
+        Func<IntPtr, PasteDecision> decide, out bool password, out string error);  // TryActivate + guards again
+    public static bool TryReturn(IWindowApi api, TakeTarget previous, IntPtr restored, out string error);
+}
+public static class PasteDestinations { Labels; At(int); IndexOf(PasteDestination); } // Settings/setup choice order
 public enum PasteChord { CtrlV, CtrlShiftV, ShiftInsert }
 public enum PasteRoute { Inject, ClipboardOnlyElevated, ClipboardOnlyUnknown, RefusePassword }
 public static class AutoPaste {                    // SendInput, only when user enabled
@@ -277,6 +297,33 @@ replace that session's clipboard. Neither test mode sends input.
   The take still goes to Recent. UI Automation `IsPassword` (browsers, WPF, UWP) is not queried: it needs
   extra assemblies and cross-process UIA calls. The check is repeated just before injection. With auto
   paste off the destination is unknown and the transcript is always copied.
+- **If I switch windows while Murmur is finishing** (`PasteInto`, Settings > Paste and setup). At take
+  start Murmur remembers the foreground window, its process ID and process start time, and the focused
+  control (`GetGUIThreadInfo`); the caret is not recorded. At delivery, if the foreground is still that
+  window, delivery is unchanged. Otherwise: *Paste where I started* (`OriginalWindow`, the default for
+  new installs and files without the key) switches back; *Paste where I am now* (`CurrentWindow`) pastes
+  into the current window as before; *Just copy* (`CopyOnly`) copies with "Copied - press Ctrl+V to paste".
+  Saved values are kept, so older files that wrote `CurrentWindow` keep pasting where the user is now.
+  Paste last always targets the current window.
+- **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
+  process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
+  answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless
+  `RestoreMinimizedTarget` is on (then `ShowWindow(SW_RESTORE)`). The pre-copy password, integrity and
+  terminal decisions are made for the start window. After copying, Murmur attaches its thread's input to
+  the current foreground thread (skipped when that thread is hung) and to the start window's thread, calls
+  `SetForegroundWindow`, `BringWindowToTop` and `SetFocus` on the remembered control, detaches, and checks
+  that the window is in front with that control focused. Up to 3 attempts, 20 ms apart. Then `Inspect`
+  and `Decide` run again: a password focus, a non-Inject route or a different chord means no paste. The
+  usual guarded paste follows (same foreground, clipboard sequence and marker, password re-check, held
+  keys, terminal chord, no Enter in terminals). Any failure, including Windows' foreground lock, leaves
+  the transcript copied with the existing "Copied - press <chord> to paste" (or password) message and
+  never pastes into another window. Elevated and unknown-integrity start windows stay copy-only and are
+  not switched to.
+- **Return me to the window I was in** (`ReturnToPreviousWindow`, on by default). After a switch back,
+  whether or not the paste was sent, Murmur waits 500 ms (the paste and any Enter are routed to the start
+  window by then) and activates the previous foreground window and its focused control, but only while
+  no take or paste is pending, the start window is still in front, and the previous window exists, is not
+  hung and is not minimized.
 - **Elevated targets.** The target's token integrity (`PROCESS_QUERY_LIMITED_INFORMATION`, `TOKEN_QUERY`,
   `TokenIntegrityLevel`) is compared with Murmur's. A higher target is clipboard-only: "Copied - this app
   runs as administrator; press Ctrl+V". If the target window is known but either level cannot be read
@@ -319,7 +366,10 @@ replace that session's clipboard. Neither test mode sends input.
   (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.
   Terminals never get Enter: it would run the pasted text as a command.
 - **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
-  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue.
+  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue. A take
+  that is only a new-line/new-paragraph command is not empty: the bare break is delivered through the
+  normal paste path outside terminals. Terminals flatten newlines, so there the same take is "No text"
+  and never an Enter.
 - **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
   clipboard-only state with the chord to press, or the password or clipboard-changed state. The
   pre-copy password refusal also raises a tray notification when the overlay is unavailable.
@@ -378,14 +428,22 @@ punctuation or fillers follows; elsewhere it is ordinary text. Enabled snippets 
 phrases with the same clause rule and insert their text as is. Built-in phrases win over snippet triggers.
 A take without commands takes exactly the old path. With commands, each stretch of text between them is
 cleaned up on its own (fillers, corrections, vocabulary, Tidy, technical formatting) and joined: breaks
-join tightly, other neighbours get one space. Leading and trailing breaks are kept; a take that is only
-breaks counts as empty ("No text"). Terminals flatten the breaks like any newline. Meetings disable every
-command (`MeetingTextRules`). Old files without `VoiceCommands` load the defaults, and their snippets have
-`Anywhere = false`. Each command can be turned off or given up to 16 phrases (empty = never triggers).
+join tightly, other neighbours get one space. Leading and trailing breaks are kept. A take that is only
+new-line/new-paragraph commands delivers the bare break outside terminals; terminals flatten it like any
+newline and show "No text" rather than an Enter. After a new paragraph the first letter of the next word
+is capitalised. After a new line the engine's casing is kept. A token containing `/`, `\`, `.`, `_` or
+`=` (paths, filenames, code and commands such as `src/app`, `config.cs`, `npm_run`, `KEY=value`) is never
+capitalised. Meetings disable every command (`MeetingTextRules`). Old files without `VoiceCommands` load
+the defaults, and their snippets have `Anywhere = false`. Each command can be turned off or given up to
+16 phrases (empty = never triggers). "send" remains a default Press Enter trigger; clearing the Say cell
+or unticking On in Text > Voice commands removes it.
 
 An enabled snippet expands on a case-insensitive whole-utterance match, either on the original
 take or after speech cleanup. Leading and trailing whitespace and trailing punctuation are ignored.
-Snippet output is returned as configured. Entries with empty or whitespace-only output are dropped.
+Snippet output is returned as configured, except that line endings are normalised to CRLF (snippets
+are stored with LF). Voice commands already insert CRLF, so delivered text uses CRLF consistently in
+non-terminal targets; terminals flatten every break. Entries with empty or whitespace-only output are
+dropped.
 
 `FormatTechnicalText` defaults to `true` in `text-rules.json`. It joins `localhost` and a standalone
 digit sequence with a colon. It joins a single lowercase email name containing letters, digits,
@@ -589,10 +647,19 @@ public sealed class TrayIcon : IDisposable {
 ## Model store (`src/App/Models/`)
 
 `ModelStore` takes a caller-selected root. `ModelCatalog.Load` uses the embedded
-catalogue or a complete replacement at `<root>\models.json`. The embedded
-catalogue includes five GGUFs and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan
-bundle. All entries pin HTTPS URLs, file sizes and SHA-256 hashes. Embedded GGUF
-IDs match their filenames without the extension, as used by the local resolver.
+catalogue or a replacement at `<root>\models.json` that keeps the embedded speaker labeling pin.
+The embedded catalogue includes five ASR GGUFs, an optional diarization GGUF,
+and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan bundle. All entries pin
+HTTPS URLs, file sizes and SHA-256 hashes. Embedded ASR GGUF IDs match their
+filenames without the extension, as used by the local resolver.
+
+`Nemotron-3-Diarization-Q8_0.gguf` (108,664,384 bytes) comes from the
+[Nemotron-3-Diarization GGUF repository](https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf)
+under [OpenMDW-1.1](https://openmdw.ai/license/1-1/).
+Its SHA-256 is `8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028`.
+The Models and Meetings panes share the resumable downloader. The downloader creates a private
+Windows DACL for the model folder and publishes the verified payload with the standard completion
+marker. The speaker labeling model has no ASR recommendation or activation.
 
 `ModelDownloader.Download` runs on the caller's thread and reports per-file
 progress. It retries interrupted downloads from the original URL and retains
@@ -710,7 +777,8 @@ rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to 
 Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, installed list
 with size and delete, .gguf import with progress and cancel, disabled download button,
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
-right-click menu, with the text selected in the preview as the sounds-like spelling) · About (version
+right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
+average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
 from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections.
 
 **Vocabulary edits from dialogs.** Add word, Teach a word and History's Add to vocabulary go through
@@ -830,6 +898,23 @@ and first-time setup use `RequestAccount`. The wizard re-checks when it is activ
 5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
 as if no tray runs (layout checks beside a real tray).
 
+## Usage stats (`src/App/Core/UsageStats.cs`, `src/App/Settings/StatsPane.cs`)
+
+Local aggregates only; no transcript text is ever written. `UsageStats.Record` runs on the
+delivery thread and only updates in-memory counters (microseconds) plus a debounced timer that
+writes `stats.dat` next to `settings.ini` after about 1.5 s; `Dispose`/`Flush` save immediately.
+The file is `MurmurStats 1`, an `A` all-time line and one `D yyyy-MM-dd` line per local day,
+written with a temp sibling and atomic replace. The newest 365 local days are kept; older daily
+buckets are trimmed on load/record, while all-time totals survive.
+
+`AppSettings.KeepStats` (default true) stops recording when off; `StatsTypingWpm` (default 40,
+clamp 10..200) drives the estimate. Settings > Stats is placed after History and reads the file
+read-only, tolerating a missing, busy or corrupt file. It shows words today/this week/all time,
+average words per minute, time saved versus typing (`words ÷ WPM − speaking time`), take count,
+Claude/Local share and a GDI 30-day bar chart using the shared colours and fonts. Reset asks the
+tray (`Murmur.StatsReset`) to clear and delete the file; without a tray it deletes the file
+itself. Turning the toggle off stops recording and offers to delete the saved stats.
+
 ## Local engine (`src/App/Local/`, namespace `Murmur.App.Local`)
 
 Offline speech recognition on transcribe.cpp **0.6.0** (pinned: `contract.json` version
@@ -876,7 +961,8 @@ and the worker keeps serving.
 | 0x05 Unload | empty | 0x85 `i32 error, str msg` |
 | 0x06 Status | empty (answered on the reader thread, even while busy) | 0x86 `i32 error, str msg, u8 state(0 empty, 1 loaded, 2 busy), str model, str backend, u64 private, u64 workingSet, u64 peakPrivate, i64 idleMs, i32 pid` |
 | 0x07 Shutdown | empty | 0x87 `i32 error, str msg`, then exit 0 |
-| 0x08 Preview | `u64 id, u64 revision, i64 windowStartMs, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 30 s), bytes pcm, str[] vocabulary(<= 1024)` | 0x88 `u64 id, u64 revision, i64 windowStartMs, i32 error, str msg, str text, bool aborted, f64 runMs, f64 encodeMs, f64 audioMs, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
+| 0x08 Diarize | `u64 id, str modelPath, str systemWavPath, u8 maxSystemRamPercent` | 0x88 `u64 id, i32 error, str msg, i64 audioMs, f64 runMs, u32 n, (i64 startMs, i64 endMs, i32 speakerId) x n` |
+| 0x09 Preview | `u64 id, u64 revision, i64 windowStartMs, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 30 s), bytes pcm, str[] vocabulary(<= 1024)` | 0x89 `u64 id, u64 revision, i64 windowStartMs, i32 error, str msg, str text, bool aborted, f64 runMs, f64 encodeMs, f64 audioMs, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
 | — | any request before Hello, unknown type, bad payload | 0x8F `i32 error, str msg` |
 
 Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
@@ -926,7 +1012,15 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   Cohere's internal chunker); each chunk is fed with 0.25 s of padding on both sides. Text is
   joined dropping up to 3 leading words of the next chunk that repeat the previous tail;
   word timestamps are kept by midpoint inside each chunk's own core range.
-- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Unload in order.
+- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Diarize/Unload in order.
+- **Speaker labeling:** Hello checks for the pinned DLL's DIARIZE exports. Diarize unloads any
+  ASR model and uses CPU with the existing RAM gate (90% maximum projected physical use) and private
+  memory watchdog. It verifies the built-in model size and SHA-256 under a read lock before native
+  load, checks the file and folder for untrusted write access, and rejects links. The worker reads the
+  canonical finalized s16 `system.wav` in 30 s blocks into one native session using the default
+  offline preset (30.4 s lookahead). It frees the model and session before replying. Cancel uses the
+  request ID and the native abort callback. The client timeout is the load budget plus three times
+  the WAV duration. The next speech transcription reloads its ASR model.
 - **Repetition guard:** a 3+-word n-gram repeated ≥ 4 times in a row marks the reply `suspect`
   and cuts the chunk text after the first copy.
 - **Memory guard:** private bytes are sampled every 200 ms. Over the limit, the native abort
@@ -1036,12 +1130,14 @@ controller; Program wires them.
 Offline mode only (Claude mode has no interim text; Settings > Engine states this explicitly under
 **Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`).
 
-- **Rolling-window two-session decode.** Uses the same loaded model instance with a lazily created
-  second `transcribe_session` (`previewSession`) and its own abort callback (`RunPreview`, `TRANSCRIBE_TIMESTAMPS_WORD`,
-  adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to the default private-byte cap when used).
-  The worker coalesces pending `Preview` frames (keeping only the latest window) and always prioritizes
-  `Transcribe`/`Unload`/`Shutdown`. Sending `Cancel(previewId)` or a final `Transcribe` aborts any
-  in-flight preview immediately at key-up so the final transcription is not delayed.
+- **Rolling-window two-session decode (`0x09 Preview` / `0x89 PreviewReply`).** Uses the same loaded
+  model instance with a lazily created second `transcribe_session` (`previewSession`) and its own abort
+  callback (`RunPreview`, `TRANSCRIBE_TIMESTAMPS_WORD` with the shared `TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS`
+  fallback to `TRANSCRIBE_TIMESTAMPS_NONE`, adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to
+  the default private-byte cap when used). The worker coalesces pending `Preview` frames (keeping only
+  the latest window) and always prioritizes `Transcribe`/`Diarize`/`Unload`/`Shutdown`. Sending
+  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview immediately at
+  key-up so the final transcription is not delayed.
 - **Cadence & guardrails (`LivePreviewScheduler`).** Discrete GPU (Vulkan): 8 s window / 1.2 s stride;
   iGPU (Vulkan, < 4 GiB VRAM): 6 s / 1.5 s; CPU with Nano/Parakeet/Other: 5 s / 2.0 s; Cohere 2B on CPU:
   disabled. First preview at 2.5 s of audio; 1.0 s overlap. Auto-off on battery (default), Windows Battery
@@ -1063,8 +1159,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, paced (~12 ms
   between words), never sending Enter or Tab. Reuses every `AutoPaste` guard: refuses terminals,
   password fields, elevated targets, and unknown-integrity targets; search and omnibox boxes are allowed.
-  Requires the exact same foreground window and focused control as at take start; on any focus change,
-  live typing stops immediately and remaining/final text is delivered clipboard-only.
+  Types only into the start `TakeTarget` window and focused control; on any focus change, live typing
+  stops immediately and hands any untyped remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)`
+  path so `TargetRestore.Choose` decides whether to switch back and paste, paste where the user is now,
+  or copy only.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
   `Anywhere` snippets, and self-corrections run only in the final `TextPipeline` pass. Live typing holds
   back a trailing word that starts a multi-word command (e.g. `"scratch"`, `"new"`, `"press"`) by one
@@ -1072,10 +1170,15 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   cue appears in committed or tentative text, letting the final pass reconcile cleanly.
 - **Reconciliation (`LiveTypingReconciler`).** Compares `typedText` vs post-pipeline `finalText`:
   exact match leaves the clipboard untouched; single-line divergence with a tail ≤ 24 chars is fixed
-  atomically with `VK_BACK` + `KEYEVENTF_UNICODE`; pure append > 64 chars or containing line breaks
-  delivers the remainder through the normal paste path (respecting `ClipboardRestore`); divergence > 24
-  chars or focus loss falls back to clipboard-only with a clear overlay message. Full `finalText` always
-  saves to `TranscriptHistory` / `_lastTranscript` so Paste-last and clipboard restore keep working.
+  atomically with `VK_BACK` + `KEYEVENTF_UNICODE` while focus stayed on `origin`; pure append > 64 chars
+  or containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands
+  the remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)` path (respecting
+  `TargetRestore`, `ClipboardRestore`, and `_voiceEnter` via `BeginEnterAfterPaste`); divergence > 24
+  chars or diverged focus loss falls back to clipboard-only with a clear overlay message. Pure live-typed
+  takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter` command is
+  skipped with a log line). Every live-typed take is recorded in `UsageStats` (`_stats.Record`) and full
+  `finalText` always saves to `TranscriptHistory` / `_lastTranscript` so Paste-last and clipboard restore
+  keep working.
 - **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` plus only the untyped
   tentative words.
 
@@ -1100,6 +1203,19 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `text`). On finish, `MeetingExporter` writes `meeting.md` (`**You** · HH:MM:SS — text`),
   `transcript.srt` (`HH:MM:SS,mmm --> HH:MM:SS,mmm`, `You: …`), and `transcript.vtt`
   (`WEBVTT`, `HH:MM:SS.mmm --> HH:MM:SS.mmm`, `<v You>…`).
+- **Speaker labels.** With the optional model installed and `MeetingSpeakerLabels` enabled at recording
+  start, the post-pass labels only the `Them` track after the original transcript and exports are
+  saved. It chooses the retained turn with greatest overlap and numbers speakers by total speech
+  time, dropping speakers with less than 10 s. Numbered labels are anonymous within a meeting.
+  Alignable ASR word timestamps are stored as `word_spans` tuples of absolute start and end milliseconds
+  and the UTF-16 text offset, allowing a segment to split when the assigned speaker changes. Without
+  aligned word spans, each segment receives one assignment. Unmatched rows keep the channel label.
+  Labeled JSONL rows retain `track: "Them"` and gain `speaker: "Them 1"` (up to `Them 8`).
+  Markdown, SRT and VTT display the label, and the prior echo filter runs against the unsplit segments.
+  Each output is staged beside a flushed backup and then atomically replaced. A per-meeting mutex
+  serializes writers. A failed replacement rolls back the set, and startup recovers interrupted
+  replacements using the pending marker. External readers may see files from different generations
+  briefly during publication. Repeating a successful label action preserves the saved labels.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
   in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
   last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset
@@ -1120,14 +1236,92 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 - **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
   the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
   opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged.
+- **Record only one app** (test group `AppLoopback`, `tests/App/AppLoopbackTests.cs`). Settings
+  `MeetingCaptureAppOnly` (default false = all system audio) and `MeetingCaptureApp` (bare exe file name,
+  remembered even while off). When on, `TrayApp.ConfigureMeetingCapture` (`src/App/MeetingCaptureWiring.cs`)
+  runs `AppCapturePlanner.Plan` (Windows build from `RtlGetVersion`: < 19041 `BuildTooOld`, 19041..20347
+  experimental, >= 20348 supported; `AppNotRunning` when no process has that exe). `BuildTooOld` and
+  `AppNotRunning` ask "Record all system audio" / "Cancel"; otherwise `MeetingOptions.LoopbackBackendFactory`
+  = `AppCaptureController.CreateBackend`, which returns `ProcessLoopbackBackend` (`src/App/Audio/
+  ProcessLoopbackCapture.cs`): `ActivateAudioInterfaceAsync("VAD\Process_Loopback", IID_IAudioClient)` with a
+  `VT_BLOB` `PROPVARIANT` (24 bytes x64; blob size at 8, pointer at 16) over `AUDIOCLIENT_ACTIVATION_PARAMS`
+  (12 bytes; type 1, `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`), an agile (`IAgileObject`)
+  completion handler kept alive (parked forever on a 5 s timeout), activation and capture on the stream's
+  MTA thread; fixed 44.1 kHz/16-bit/stereo PCM with `LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM |
+  SRC_DEFAULT_QUALITY`, 1 s buffer, its own event handle, drained by the normal 15 ms loopback poll and fed
+  through the same aligner, resampler, WAV writer, chunker and echo dedup. Every open re-resolves the target
+  by exe (`ProcessTree.FindRootForExe`: topmost same-exe ancestor; prefers the tree owning an audio session,
+  then the largest tree), so a restarted app is re-attached and a bare PID is never trusted. The backend
+  waits on a `SYNCHRONIZE` process handle; on exit it fails the read so the track records a gap and retries
+  (4 s backoff) with "<App> is not running" and one tray notice. It never widens to system audio by itself:
+  only `SwitchToSystem()` after the user accepts a prompt does, and the live backend then invalidates so the
+  stream reopens on the default render endpoint. The prompt is offered once when activation fails 3 times in
+  a row, or when `SilentCaptureWatchdog` sees >= 20 s of all-zero packets while the target tree's render
+  session meter (`IAudioMeterInformation` peak >= 0.001) was audible on >= 2 probes (probes every 3 s, only
+  during a zero streak). New Teams (`ms-teams.exe`) is labelled experimental. Browsers capture all tabs.
+  `manifest.json` gains `"capture_source": {"mode": "system"|"app", "app": "<exe>", "name": "<display>",
+  "switched_to_system_ms": null|<ms>}` (missing = system). The Meetings pane section "Record audio from"
+  (`MeetingsPane.Capture.cs`) lists `AudioSessionApps.ListChoices`: apps with render sessions on every
+  active output endpoint mapped to their root exe (WebView2 children attributed to their host; Murmur's
+  own tree, `claude.exe`, `audiodg`/`svchost`/system sounds excluded), then Zoom, Teams, Teams classic,
+  Webex, Slack, Discord, Chrome, Edge, Firefox, then the saved exe. No icons. Below build 19041 the choice
+  is disabled with a note.
 - **Crash recovery & retention.** On startup, `MeetingRecovery` scans for `status="recording"` manifests,
   repairs WAV headers from file length (`CrashSafeWavWriter.RepairHeader`), transcribes any remaining tail
   in 1 s streaming reads, renders md/srt/vtt, and marks `status="interrupted"`. `MeetingRetention` deletes
   only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
-  shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
-  (open `meeting.md`, open folder, delete to Recycle Bin).
+  shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
+  (open `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
+  download, progress and a toggle available after installation. **Label speakers** applies the same
+  post-pass to a finished or recovered meeting that still has its system WAV and transcript.
+
+The live diarization test uses `MURMUR_LIVE_ASR=1` with `MURMUR_DIARIZE_WAV` pointing to a
+two-speaker 16 kHz mono PCM fixture named `system.wav`. Set `MURMUR_DIARIZE_MODEL` to override the
+private test model path. Use public-domain speech clips with more than 10 s of speech per speaker.
+
+### Meeting detection prompt (`src/App/Meetings/Detection/`, namespace `Murmur.App.Meetings`)
+
+Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT=1` adds a live check). Asks
+"Record this meeting?" when a meeting app starts using the microphone. **It never records by itself.**
+
+- **Setting.** `MeetingDetection` (default **off**) = Settings > Meetings "Ask to record when a meeting starts".
+  `MeetingDetectionOffApps` = comma list of app keys the user turned off (default empty: every known app counts,
+  and apps added later start on). Keys: `zoom`, `teams`, `webex`, `slack`, `discord`, `browser`. Both are in
+  `SettingsChange.Meetings`; the tray starts/stops `MeetingDetector` on change and reads app choices live.
+- **Signals (event-driven, no polling).** One dedicated MTA thread (`MeetingDetector`) blocks in `WaitAny` on
+  the sources' handles. Primary: `AudioSessionWatcher` — `IAudioSessionManager2.RegisterSessionNotification` on
+  every active capture endpoint (enumerated once after registering), `IAudioSessionEvents` per session
+  (`OnStateChanged` Active/Inactive/Expired, `OnSessionDisconnected`), `IMMNotificationClient` to re-sync
+  endpoints. Session owner PID from `IAudioSessionControl2`; system-sounds and PID 0 sessions are skipped.
+  COM callbacks only enqueue + signal; COM work runs on the detector thread. Secondary: `ConsentStoreWatcher`
+  — `RegNotifyChangeKeyValue` (subtree, name + last-set, re-armed per change) on HKCU `...ConsentStore\microphone`,
+  `LastUsedTimeStop == 0` entries of known apps (read-only; entries already in use at start are a baseline,
+  not a trigger; unreliable on Windows 11 26200+, so never the only trigger). The microphone is never opened.
+- **Classification (`MeetingClassifier`).** Strict allowlist (`MeetingApps.Known`): `zoom.exe`; `ms-teams.exe`,
+  `teams.exe`; Webex exes; `slack.exe`; `discord.exe`; browsers `chrome.exe`, `msedge.exe`, `firefox.exe`. The
+  owner PID's ancestry (Toolhelp snapshot taken only on a candidate, cycle- and PID-reuse-guarded by creation
+  time) resolves helpers (e.g. `msedgewebview2.exe` under `ms-teams.exe`). Ignored: Murmur's own PID and all
+  descendants (ASR worker, `claude.exe` child), `claude.exe` anywhere, `svchost.exe`, `audiodg.exe`, exited
+  processes. Browsers count only when one of the browser's visible top-level window titles shows a call
+  (`Meet - …`, `… Meeting … | Microsoft Teams`, `Zoom Meeting`, `Webex Meeting`, Slack `Huddle`); landing pages
+  and chats do not. Titles are matched in memory only: never logged, stored or shown.
+- **State machine (`DetectionCoordinator`, no timer of its own).** Active → debounce 2 s → classify → prompt
+  if the app is on, Murmur is not recording a meeting or dictation, the app has no prompted session still
+  active, and the app's 2-minute cooldown (starts when its last prompted session ends) has passed. One prompt
+  per active spell of a session; a second session or a ConsentStore duplicate of the same app does not prompt.
+  Suppressed spells (busy/cooldown) are not prompted later. Browser without a call title: re-check every 3 s
+  while that session stays active, for at most 60 s. `NextDueMs()` is `Infinite` whenever nothing is pending,
+  so an idle detector has zero wakeups (measured: 0.0 ms CPU over 30 s).
+- **Prompt (`MeetingPromptWindow`).** Small black toast above the tray (bottom-right of the work area):
+  "Zoom is using your microphone. / Record this meeting?" `[Record] [Not now] [Never for Zoom]`. Never takes
+  focus (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, `MA_NOACTIVATE`, `ShowWithoutActivation`),
+  auto-dismisses after 15 s (its one-shot timer exists only while visible). Record runs the normal
+  `StartMeeting` flow (local-model check and the one-time consent dialog still apply). Never adds the app to
+  `MeetingDetectionOffApps`. Starting a meeting closes an open prompt.
+- **Lifecycle.** `Start()` spawns the thread; `Dispose()` stops it (bounded join) and every source unregisters
+  its COM/registry callbacks and releases its objects on the detector thread (`LiveRegistrations` → 0).
 
 ## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 
@@ -1264,3 +1458,65 @@ What the current Claude Code docs say (checked 2026-12-10):
 Test file: `tests/App/MeetingsTests.cs` (`CheckClaudeSkill`, group `Meetings`): content and
 frontmatter, path handling, write/sync/remove, foreign-file protection, and the
 `MeetingsDirectory` settings round-trip the skill is built from.
+
+## File transcription (`src/App/Files/`, namespace `Murmur.App.Files`)
+
+Test file: `tests/App/FilesTests.cs` (group `Files`). Offline only: the configured local model
+through `LocalTranscriber`/`AsrClient`; this feature never uses Claude. No ffmpeg is bundled -
+decoding is Windows Media Foundation, built into Windows 10/11.
+
+- **Decoder (`MediaFoundationDecoder`).** `IMFSourceReader` via manual COM vtable calls on a
+  dedicated MTA thread (no RCW interfaces). It first asks the reader's converters for float32
+  mono 16 kHz (`SetCurrentMediaType` with `MFAudioFormat_Float`); when that is refused it reads
+  the native decoded PCM type (PCM 8/16/24/32 or float32, any channel count) and downmixes +
+  resamples with `PcmResampler`. Samples stream to the caller in small blocks - a long file is
+  never loaded whole. `Probe` reports duration (`MF_PD_DURATION`, 100 ns units) and native format
+  without decoding. Unsupported/damaged/DRM files raise `MediaDecodeException` with a user-facing
+  message (no-audio-stream and unsupported-format HRESULTs are named; the raw HRESULT is appended).
+  Verified formats: wav, mp3, m4a/AAC, flac, mp4 audio (video ignored); mkv/webm/wma decode
+  wherever Windows has the codecs.
+- **Job (`FileTranscriptionJob`).** Streams the decode into a scratch 16 kHz WAV
+  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory()` =
+  `MURMUR_FILES_SCRATCH` or `%TEMP%\murmur-files`, deleted when the run ends) while feeding
+  `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
+  speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
+  Each chunk is read back from the WAV by sample offset and transcribed one at a time through
+  `IFileTranscriber` (`LocalFileTranscriber` adapts `LocalTranscriber`); chunk text gets the
+  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on,
+  snippets/fillers/self-corrections off) via the caller's post-processor, and contiguous chunks
+  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). Progress is reported
+  as `FileTranscriptionProgress` (stage, overall fraction with decode weighted 25%, ETA, chunk
+  counts) on the job thread. `Cancel()` is thread-safe: it stops the decode, cancels the engine
+  run in flight, and abandons the job before any output is written.
+- **Memory.** At most one file transcription runs at a time. Before loading a model, the CLI and
+  the pane call `FileTranscriptionEngine.CheckMemory`: it resolves the same plan as
+  `LocalTranscriber` (`LocalModelResolver` + bench.json), estimates the load with
+  `MemoryGate.EstimateLoadBytes`, and refuses with a clear message when the projected system RAM
+  exceeds 90% (`LocalMemory.CheckSystem`) - the same ceiling the worker enforces at Load, so the
+  tray worker and a file worker cannot both load a 2B model on a tight machine. No model/runtime
+  is the same refusal, pointed at Settings > Models/Engine. The pane also stops its worker
+  (`LocalTranscriber.Stop`) when its queue finishes.
+- **Output (`FileExporter`).** `.txt` (`[HH:MM:SS] text` lines), `.md`, `.srt` and `.vtt` with
+  cue timestamps, written next to the source file or into a chosen folder. The default outputs are
+  `.txt` and `.md`; `.srt` and `.vtt` remain options (`--format all` writes all four). Existing
+  transcripts are never overwritten: the stem gains ` (2)`, ` (3)`, ... shared across formats.
+  Writing is atomic (temp sibling + replace). Time formatting/escaping reuse `MeetingExporter`; file
+  transcripts carry no You/Them speaker labels.
+- **CLI.** `Murmur.exe --transcribe <file> [--out <folder>] [--format txt|md|srt|vtt|all]`
+  (also `--format=txt,srt`, comma lists). Omitting `--format` writes `.txt` and `.md`. Prints
+  progress to stdout; Ctrl+C cancels. Exit codes:
+  0 ok/help, 1 usage, 2 input not found, 3 decode failed, 4 engine not ready (incl. the RAM
+  pre-check), 5 transcription failed, 6 cancelled, 7 output write failed. `StartupArguments`
+  gains `TranscribeSwitch`/`IsTranscribe` (bare `--transcribe` is a usage error, never the tray).
+- **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
+  select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
+  default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result
+  (opens the `.md`, falling back to `.txt`). With no model/runtime it shows
+  why and a **Go to Models…** button. The tray menu item "Transcribe a file…" launches
+  `Murmur.exe --settings-files`, which opens Settings directly on the Files pane
+  (`SettingsProgram.RunPane("Files")`). Pane colours/fonts come only from the shared
+  `SettingsForm` statics.
+- **Live test.** Gates on `MURMUR_LIVE_ASR=1` like `LocalTests`: private runtime + models under
+  `D:\murmur-dev` by default (`MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`
+  overrides; the default wav is a LibriSpeech test asset, never a user recording), run through
+  the real job + `LocalTranscriber`, asserting segments, all four outputs and a sane RTF.

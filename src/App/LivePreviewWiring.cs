@@ -69,7 +69,9 @@ namespace Murmur.App
                 catch (Exception) { }
                 _liveCommandGuard = new LiveTypingCommandGuard(_textRules);
                 string targetReason;
-                _liveTarget = UnicodeTextInjector.CaptureAndCheck(out targetReason);
+                _liveTarget = _takeTarget != null
+                    ? UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out targetReason)
+                    : UnicodeTextInjector.CaptureAndCheck(out targetReason);
                 _liveTypingEligible = _liveTarget != null;
                 if (!_liveTypingEligible)
                 {
@@ -359,9 +361,9 @@ namespace Murmur.App
             ClearLiveTakeState();
         }
 
-        // Returns true if live typing handled final delivery (exact match, tail patch, paste remainder,
-        // or clipboard fallback). Returns false when nothing was typed live so Deliver() runs normally.
-        private bool TryDeliverLiveTypedTake(int id, string finalText, IntPtr pasteWindow, bool rescued)
+        // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
+        // remainder, or clipboard fallback). Returns false when nothing was typed live so Deliver() runs normally.
+        private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool rescued, bool pressEnter, bool hasLineBreakCommand)
         {
             if (id != _livePreviewTakeId || _liveTypedBuilder.Length == 0)
                 return false;
@@ -399,6 +401,7 @@ namespace Murmur.App
                 else if (plan.Action == ReconcileAction.ExactMatch)
                 {
                     _log.Info("Live typing exact match (" + finalText.Length + " chars).");
+                    if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     _lastResultNotice = null;
                     _overlay.ShowResult(true, plan.OverlayMessage + note);
                 }
@@ -409,8 +412,17 @@ namespace Murmur.App
                     if (UnicodeTextInjector.TrySendGuarded(target, plan.Backspaces, plan.TypeText, out patchFocusLost, out patchError))
                     {
                         _log.Info("Live typing tail reconciled (" + plan.Backspaces + " bs, +" + plan.TypeText.Length + " chars).");
+                        if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                         _lastResultNotice = null;
                         _overlay.ShowResult(true, plan.OverlayMessage + note);
+                    }
+                    else if (patchFocusLost && plan.Backspaces == 0)
+                    {
+                        _log.Info("Live typing focus changed during final append; handing remainder to Deliver.");
+                        _resultNote = note.Length > 0 ? note : null;
+                        _voiceEnter = pressEnter;
+                        try { Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand); }
+                        finally { _voiceEnter = false; }
                     }
                     else
                     {
@@ -418,15 +430,27 @@ namespace Murmur.App
                         CopyFallbackWithoutRestore(finalText, patchFocusLost ? "Focus changed - final text copied" : "Final text copied - Ctrl+Z to replace");
                     }
                 }
+                else if (plan.Action == ReconcileAction.FocusLostDeliverRemainder)
+                {
+                    // Focus moved mid-take: hand the untyped remainder to the normal Deliver(origin) path
+                    // so TargetRestore.Choose decides whether to switch back, paste where the user is, or copy only.
+                    _log.Info("Live typing stopped on focus change; delivering remainder (" + plan.PasteText.Length + " chars) via Deliver.");
+                    _resultNote = note.Length > 0 ? note : null;
+                    _voiceEnter = pressEnter;
+                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", false, hasLineBreakCommand); }
+                    finally { _voiceEnter = false; }
+                }
                 else if (plan.Action == ReconcileAction.PasteRemainder)
                 {
                     _log.Info("Live typing pasting remainder (" + plan.PasteText.Length + " chars).");
                     _resultNote = note.Length > 0 ? note : null;
-                    Deliver(plan.PasteText, target != null ? target.WindowHandle : pasteWindow, "take " + id + " remainder", true);
+                    _voiceEnter = pressEnter;
+                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", true, hasLineBreakCommand); }
+                    finally { _voiceEnter = false; }
                 }
                 else
                 {
-                    // FocusLostClipboardOnly or DivergedClipboardOnly
+                    // DivergedClipboardOnly
                     _log.Info("Live typing reconciliation clipboard fallback (" + plan.Action + ").");
                     CopyFallbackWithoutRestore(plan.ClipboardText, plan.OverlayMessage + note);
                 }

@@ -44,10 +44,14 @@ namespace Murmur.Tests.App
                 TestEnterAllowed();
                 TestStalledDelivery();
                 TestRulesReader(baseDir);
+                Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload keeps last good rules.");
+                TestTargetRestore();
+                TestPasteIntoSettings(baseDir);
+                Console.WriteLine("PASS: paste into the original window: restore, guards, return, copy-only fallbacks, settings.");
                 TestLiveTypingGuardsAndFocusStop();
                 TestLiveTypingReconciliation();
                 TestLiveTypingCommandGuardAndUnicode();
-                Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload, live typing guards, focus-change stop and reconciliation.");
+                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation and command guard.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
                     TestLiveClipboard(baseDir);
@@ -625,6 +629,191 @@ namespace Murmur.Tests.App
             Check(own >= 0x1000 && own <= 0x4000, "own integrity level is readable (" + own.ToString("X") + ")");
         }
 
+        // ---- Paste into the original window (TargetRestore) ----
+
+        // A fake desktop: windows with a process instance, focus, hung and
+        // minimized flags. Activate obeys the foreground lock / focus switches
+        // the test configures, and every call is logged in order.
+        private sealed class FakeWindows : IWindowApi
+        {
+            public sealed class Win { public uint Pid; public long Start; public IntPtr Focus; public bool Hung, Minimized; }
+            public readonly Dictionary<IntPtr, Win> Windows = new Dictionary<IntPtr, Win>();
+            public readonly Dictionary<uint, long> Starts = new Dictionary<uint, long>();
+            public readonly List<string> Log = new List<string>();
+            public IntPtr Front;
+            public bool LockForeground;   // SetForegroundWindow refused
+            public bool FocusFails;       // SetFocus refused
+            public int Activations;
+
+            public Win Add(IntPtr window, uint pid, long start, IntPtr focus)
+            {
+                Win w = new Win { Pid = pid, Start = start, Focus = focus };
+                Windows[window] = w;
+                Starts[pid] = start;
+                return w;
+            }
+            public IntPtr Foreground() { return Front; }
+            public bool Exists(IntPtr window) { return Windows.ContainsKey(window); }
+            public uint ProcessOf(IntPtr window) { Win w; return Windows.TryGetValue(window, out w) ? w.Pid : 0; }
+            public long ProcessStart(uint pid) { long s; return Starts.TryGetValue(pid, out s) ? s : 0; }
+            public IntPtr FocusOf(IntPtr window) { Win w; return Windows.TryGetValue(window, out w) ? w.Focus : IntPtr.Zero; }
+            public bool IsHung(IntPtr window) { return Windows[window].Hung; }
+            public bool IsMinimized(IntPtr window) { return Windows[window].Minimized; }
+            public void Unminimize(IntPtr window) { Windows[window].Minimized = false; Log.Add("unminimize " + window.ToInt64()); }
+            public void Activate(IntPtr window, IntPtr focus)
+            {
+                Activations++;
+                Log.Add("activate " + window.ToInt64());
+                if (LockForeground) return;
+                Front = window;
+                if (!FocusFails && focus != IntPtr.Zero) Windows[window].Focus = focus;
+            }
+            public void Wait(int milliseconds) { }
+        }
+
+        private static readonly IntPtr Editor = new IntPtr(0x100), EditorBox = new IntPtr(0x101), Browser = new IntPtr(0x200), BrowserBox = new IntPtr(0x201);
+
+        private static FakeWindows Desktop()
+        {
+            FakeWindows api = new FakeWindows();
+            api.Add(Editor, 10, 1000, EditorBox);
+            api.Add(Browser, 20, 2000, BrowserBox);
+            api.Front = Editor;
+            return api;
+        }
+
+        private static PasteDecision Inject(IntPtr window)
+        {
+            return AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000 });
+        }
+
+        private static void TestTargetRestore()
+        {
+            FakeWindows api = Desktop();
+            TakeTarget origin = TargetRestore.Capture(api, Editor);
+            Check(origin.Window == Editor && origin.ProcessId == 10 && origin.ProcessStart == 1000 && origin.Focus == EditorBox, "take start remembers window, process instance and focus");
+            Check(TargetRestore.Capture(api, IntPtr.Zero).ProcessId == 0, "no foreground at take start captures nothing");
+
+            // Target unchanged: a normal paste, no window switching.
+            IntPtr window;
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Editor, out window) == TargetChoice.Paste && window == Editor, "unchanged target pastes normally");
+            string error;
+            bool pasted = AutoPaste.TrySendToTarget(new AutoPasteTarget(window, 7), api.Foreground, delegate { return 7u; }, delegate { return false; },
+                delegate(out string e) { e = null; api.Log.Add("paste"); return true; }, out error);
+            Check(pasted && api.Activations == 0, "unchanged target paste never activates a window");
+
+            // Choices for the other settings, and Paste last.
+            Check(TargetRestore.Choose(PasteDestination.CurrentWindow, origin, Browser, out window) == TargetChoice.Paste && window == Browser, "paste where I am now");
+            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Browser, out window) == TargetChoice.CopyOnly, "just copy when switched");
+            Check(TargetRestore.Choose(PasteDestination.CopyOnly, origin, Editor, out window) == TargetChoice.Paste && window == Editor, "just copy still pastes when not switched");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, null, Browser, out window) == TargetChoice.Paste && window == Browser, "paste last always targets the current window");
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, TargetRestore.Capture(api, IntPtr.Zero), Browser, out window) == TargetChoice.CopyOnly && window == IntPtr.Zero, "unknown start window copies only");
+
+            // Target changed: restore, paste, then return.
+            api = Desktop();
+            origin = TargetRestore.Capture(api, Editor);
+            api.Front = Browser;
+            Check(TargetRestore.Choose(PasteDestination.OriginalWindow, origin, Browser, out window) == TargetChoice.Restore && window == Editor, "switched target restores");
+            TakeTarget previous = TargetRestore.Capture(api, Browser);
+            bool password;
+            Check(TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error), "switch back succeeds: " + error);
+            Check(api.Front == Editor && api.FocusOf(Editor) == EditorBox, "original window and control in front");
+            pasted = AutoPaste.TrySendToTarget(new AutoPasteTarget(Editor, 7), api.Foreground, delegate { return 7u; }, delegate { return false; },
+                delegate(out string e) { e = null; api.Log.Add("paste"); return true; }, out error);
+            Check(pasted, "paste into restored window");
+            Check(TargetRestore.TryReturn(api, previous, Editor, out error), "return succeeds: " + error);
+            Check(api.Front == Browser && string.Join(",", api.Log.ToArray()) == "activate 256,paste,activate 512", "restore, paste, then return in order");
+
+            // No return once the user has moved on, or to a closed window.
+            api = Desktop();
+            previous = TargetRestore.Capture(api, Browser);
+            api.Front = Browser;
+            Check(!TargetRestore.TryReturn(api, previous, Editor, out error) && api.Activations == 0, "no return after the user moved on");
+            api.Front = Editor;
+            api.Windows.Remove(Browser);
+            Check(!TargetRestore.TryReturn(api, previous, Editor, out error) && api.Activations == 0, "no return to a closed window");
+
+            // Closed, hung, restarted (HWND reused) and minimized targets copy only.
+            api = Desktop();
+            origin = TargetRestore.Capture(api, Editor);
+            api.Front = Browser;
+            api.Windows.Remove(Editor);
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error) && api.Activations == 0, "closed target copies only");
+            api.Add(Editor, 11, 1500, EditorBox); // same HWND value, new process
+            Check(!TargetRestore.Validate(api, origin, false, out error), "HWND reused by another process copies only");
+            api.Add(Editor, 10, 3000, EditorBox); // same PID reused, new process instance
+            Check(!TargetRestore.Validate(api, origin, false, out error) && error.Contains("restarted"), "restarted process copies only");
+            api.Add(Editor, 10, 1000, EditorBox).Hung = true;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error) && api.Activations == 0, "hung target copies only");
+            api.Windows[Editor].Hung = false;
+            api.Windows[Editor].Minimized = true;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error) && api.Activations == 0, "minimized target copies only by default");
+            Check(TargetRestore.TrySwitchBack(api, origin, true, PasteChord.CtrlV, Inject, out password, out error) && api.Log[0] == "unminimize 256", "minimized target restored when allowed");
+
+            // Elevated, password and terminal guards run again against the restored window.
+            api = Desktop();
+            origin = TargetRestore.Capture(api, Editor);
+            api.Front = Browser;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV,
+                delegate(IntPtr w) { return AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, TargetIntegrity = 0x3000, OwnIntegrity = 0x2000 }); },
+                out password, out error) && !password, "elevated restored target copies only");
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV,
+                delegate(IntPtr w) { return AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = true }); },
+                out password, out error) && password, "password control in restored target refused");
+            PasteDecision terminal = AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, ProcessName = "WindowsTerminal.exe", ClassName = "CASCADIA_HOSTING_WINDOW_CLASS", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000 });
+            Check(terminal.Route == PasteRoute.Inject && terminal.IsTerminal && terminal.Chord == PasteChord.CtrlShiftV, "terminal target decided");
+            Check(TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlShiftV, delegate(IntPtr w) { return terminal; }, out password, out error), "restored terminal keeps its terminal chord");
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, delegate(IntPtr w) { return terminal; }, out password, out error), "chord mismatch after restore copies only");
+
+            // Foreground lock or focus failure copies only, after a bounded retry.
+            api = Desktop();
+            origin = TargetRestore.Capture(api, Editor);
+            api.Front = Browser;
+            api.LockForeground = true;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error)
+                && api.Activations == TargetRestore.ActivateAttempts && api.Front == Browser, "foreground lock copies only");
+            api = Desktop();
+            origin = TargetRestore.Capture(api, Editor);
+            api.Front = Browser;
+            api.Windows[Editor].Focus = new IntPtr(0x102); // the app moved focus to another control
+            api.FocusFails = true;
+            Check(!TargetRestore.TrySwitchBack(api, origin, false, PasteChord.CtrlV, Inject, out password, out error) && error.Contains("focused"), "focus restore failure copies only");
+            // The guarded paste also refuses when the restored window lost the foreground.
+            Check(!AutoPaste.TrySendToTarget(new AutoPasteTarget(Editor, 7), delegate { return Browser; }, delegate { return 7u; }, delegate { return false; },
+                delegate(out string e) { e = null; return true; }, out error), "never pastes into the wrong window");
+        }
+
+        private static void TestPasteIntoSettings(string baseDir)
+        {
+            AppSettings defaults = new AppSettings();
+            Check(defaults.PasteInto == PasteDestination.OriginalWindow && defaults.ReturnToPreviousWindow && !defaults.RestoreMinimizedTarget, "paste-into defaults");
+            string path = Path.Combine(baseDir, "paste-into.ini");
+            AppSettings settings = new AppSettings();
+            settings.PasteInto = PasteDestination.CopyOnly;
+            settings.ReturnToPreviousWindow = false;
+            settings.RestoreMinimizedTarget = true;
+            settings.Save(path);
+            AppSettings loaded = AppSettings.Load(path);
+            Check(loaded.PasteInto == PasteDestination.CopyOnly && !loaded.ReturnToPreviousWindow && loaded.RestoreMinimizedTarget, "paste-into settings roundtrip");
+            File.WriteAllText(path, "AutoPaste=True\nPasteInto=CurrentWindow\n", new UTF8Encoding(false));
+            loaded = AppSettings.Load(path);
+            Check(loaded.PasteInto == PasteDestination.OriginalWindow && loaded.ReturnToPreviousWindow && !loaded.RestoreMinimizedTarget, "older file moves once to paste where I started");
+            // After a 0.2 save the user's explicit "paste where I am now" is kept.
+            AppSettings chosen = new AppSettings();
+            chosen.PasteInto = PasteDestination.CurrentWindow;
+            chosen.Save(path);
+            Check(AppSettings.Load(path).PasteInto == PasteDestination.CurrentWindow, "explicit current-window choice survives after the migration");
+            File.WriteAllText(path, "PasteInto=OriginalWindow\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(path).PasteInto == PasteDestination.OriginalWindow, "older file keeps original window");
+            File.WriteAllText(path, "AutoPaste=True\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(path).PasteInto == PasteDestination.OriginalWindow, "missing key uses paste where I started");
+            File.WriteAllText(path, "PasteInto=Elsewhere\nReturnToPreviousWindow=maybe\n", new UTF8Encoding(false));
+            loaded = AppSettings.Load(path);
+            Check(loaded.PasteInto == PasteDestination.OriginalWindow && loaded.ReturnToPreviousWindow, "invalid values use defaults");
+            for (int i = 0; i < PasteDestinations.Labels.Length; i++) Check(PasteDestinations.IndexOf(PasteDestinations.At(i)) == i, "choice index roundtrip " + i);
+            Check(PasteDestinations.At(0) == PasteDestination.OriginalWindow && PasteDestinations.Labels[0] == "Paste where I started", "first choice is the default");
+        }
+
         private static void TestEnterAllowed()
         {
             IntPtr edit = new IntPtr(101), other = new IntPtr(102);
@@ -800,13 +989,13 @@ namespace Murmur.Tests.App
             ReconcilePlan multiLine = LiveTypingReconciler.Plan("first line", "first line\r\nsecond line", false, true, false);
             Check(multiLine.Action == ReconcileAction.PasteRemainder && multiLine.PasteText == "\r\nsecond line", "multiline append uses paste path");
 
-            // Focus lost when final extends typed -> clipboard-only with the remaining text.
+            // Focus lost when final extends typed -> hand remainder to normal Deliver path (TargetRestore decides).
             ReconcilePlan lostExt = LiveTypingReconciler.Plan("best hiking", "best hiking trails near tahoe", true, false, false);
-            Check(lostExt.Action == ReconcileAction.FocusLostClipboardOnly && lostExt.ClipboardText == "trails near tahoe" && lostExt.OverlayMessage.Contains("Focus changed"), "focus lost copies remainder");
+            Check(lostExt.Action == ReconcileAction.FocusLostDeliverRemainder && lostExt.PasteText == " trails near tahoe", "focus lost hands remainder to Deliver");
 
             // Focus lost when final diverged -> clipboard-only with full final text.
             ReconcilePlan lostDiv = LiveTypingReconciler.Plan("hello world", "goodbye world", true, false, false);
-            Check(lostDiv.Action == ReconcileAction.FocusLostClipboardOnly && lostDiv.ClipboardText == "goodbye world", "focus lost with divergence copies full final");
+            Check(lostDiv.Action == ReconcileAction.DivergedClipboardOnly && lostDiv.ClipboardText == "goodbye world", "focus lost with divergence copies full final");
 
             // Target became password field -> RefusePassword.
             ReconcilePlan pwd = LiveTypingReconciler.Plan("hello", "hello world", false, false, true);

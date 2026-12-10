@@ -18,6 +18,7 @@ namespace Murmur.Tests.App
                 RejectLateTranscript(0, 0, "invalid take");
                 CancelDelayedPaste();
                 PasteRules();
+                BareLineBreakDelivery();
                 IdleTimerStopsWhenIdle();
                 MeetingsIgnoreVoiceCommands();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes.");
@@ -62,6 +63,20 @@ namespace Murmur.Tests.App
             if (!DeliveryRules.ShouldPaste(true, true)) throw new Exception("paste-last pastes with auto paste on");
             if (DeliveryRules.ShouldPaste(false, false)) throw new Exception("a take must not paste with auto paste off");
             if (!DeliveryRules.ShouldPaste(true, false)) throw new Exception("a take pastes with auto paste on");
+        }
+
+        private static void BareLineBreakDelivery()
+        {
+            const string paragraph = "\r\n\r\n";
+            if (!DeliveryRules.HasDeliverableText(paragraph, true))
+                throw new Exception("a bare paragraph break must be delivered to a normal target");
+            string flattened = Murmur.App.Core.AutoPaste.FlattenForTerminal(paragraph);
+            if (flattened.Length != 0 || DeliveryRules.HasDeliverableText(flattened, true))
+                throw new Exception("a terminal must treat a bare paragraph break as No text");
+            if (DeliveryRules.HasDeliverableText("", false) || DeliveryRules.HasDeliverableText("  ", false))
+                throw new Exception("whitespace without a line-break command stays No text");
+            if (!DeliveryRules.HasDeliverableText("hello", false))
+                throw new Exception("ordinary text stays deliverable");
         }
 
         private static void CancelDelayedPaste()

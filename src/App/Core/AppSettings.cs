@@ -29,7 +29,8 @@ namespace Murmur.App.Core
     public enum PasteDestination
     {
         CurrentWindow,
-        OriginalWindow
+        OriginalWindow,   // switch back to the start window when the user moved on (TargetRestore)
+        CopyOnly          // the user moved on: copy only
     }
 
     // Auto: Claude first, local engine when Claude is unavailable or a take fails.
@@ -76,7 +77,9 @@ namespace Murmur.App.Core
         public bool KeepHistory = true;
         public int HistoryLimit = 25;
         public bool AutoPaste = false;
-        public PasteDestination PasteInto = PasteDestination.CurrentWindow;
+        public PasteDestination PasteInto = PasteDestination.OriginalWindow;   // files keep their saved value
+        public bool ReturnToPreviousWindow = true;    // after pasting into a restored start window
+        public bool RestoreMinimizedTarget = false;   // un-minimize a minimized start window
         public bool EscapeCancels = true;
         public bool PrivateClipboard = true;
         public bool RestoreClipboardAfterPaste = true;
@@ -92,9 +95,16 @@ namespace Murmur.App.Core
         public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
+        public bool MeetingSpeakerLabels;       // post-process Them when the optional model is installed
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
+        public bool MeetingCaptureAppOnly = false; // false = all system audio for the Them track
+        public string MeetingCaptureApp = "";      // exe file name, e.g. Zoom.exe; kept while AppOnly is off
+        public bool MeetingDetection = false;   // ask "Record this meeting?" when a meeting app opens the mic (never records by itself)
+        public string MeetingDetectionOffApps = ""; // comma list of meeting app keys the user turned off ("" = all known apps count)
         public bool SetupCompleted = false;     // first-run setup finished; existing files without the key: true
         public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
+        public bool KeepStats = true;           // local usage totals only; default on
+        public int StatsTypingWpm = 40;         // clamp 10..200; estimate for time saved
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -126,6 +136,7 @@ namespace Murmur.App.Core
                 result.ShortcutMode = ShortcutMode.Toggle;
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
                 ShortcutBinding dictation = null;
+                bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i];
@@ -242,6 +253,21 @@ namespace Murmur.App.Core
                             PasteDestination parsed = (PasteDestination)Enum.Parse(typeof(PasteDestination), value, true);
                             if (Enum.IsDefined(typeof(PasteDestination), parsed)) result.PasteInto = parsed;
                         }
+                        else if (string.Equals(key, "PasteTargetChosen", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedChosen;
+                            if (TryParseBool(value, out parsedChosen)) pasteTargetChosen = parsedChosen;
+                        }
+                        else if (string.Equals(key, "ReturnToPreviousWindow", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedReturn;
+                            if (TryParseBool(value, out parsedReturn)) result.ReturnToPreviousWindow = parsedReturn;
+                        }
+                        else if (string.Equals(key, "RestoreMinimizedTarget", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedMinimized;
+                            if (TryParseBool(value, out parsedMinimized)) result.RestoreMinimizedTarget = parsedMinimized;
+                        }
                         else if (string.Equals(key, "EscapeCancels", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedEscape;
@@ -311,6 +337,11 @@ namespace Murmur.App.Core
                             int parsedRetention;
                             if (int.TryParse(value, out parsedRetention)) result.MeetingAudioRetentionDays = parsedRetention;
                         }
+                        else if (string.Equals(key, "MeetingSpeakerLabels", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool enabled;
+                            if (TryParseBool(value, out enabled)) result.MeetingSpeakerLabels = enabled;
+                        }
                         else if (string.Equals(key, "MeetingEchoDedup", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedDedup;
@@ -320,6 +351,24 @@ namespace Murmur.App.Core
                         {
                             bool parsedConsent;
                             if (TryParseBool(value, out parsedConsent)) result.MeetingConsentAcknowledged = parsedConsent;
+                        }
+                        else if (string.Equals(key, "MeetingCaptureAppOnly", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedAppOnly;
+                            if (TryParseBool(value, out parsedAppOnly)) result.MeetingCaptureAppOnly = parsedAppOnly;
+                        }
+                        else if (string.Equals(key, "MeetingCaptureApp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.MeetingCaptureApp = CleanExeName(value);
+                        }
+                        else if (string.Equals(key, "MeetingDetection", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedDetection;
+                            if (TryParseBool(value, out parsedDetection)) result.MeetingDetection = parsedDetection;
+                        }
+                        else if (string.Equals(key, "MeetingDetectionOffApps", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.MeetingDetectionOffApps = CleanKeyList(value);
                         }
                         else if (string.Equals(key, "SetupCompleted", StringComparison.OrdinalIgnoreCase))
                         {
@@ -331,10 +380,28 @@ namespace Murmur.App.Core
                             int parsedPrompts;
                             if (int.TryParse(value, out parsedPrompts)) result.SetupPrompts = parsedPrompts;
                         }
+                        else if (string.Equals(key, "KeepStats", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedStats;
+                            if (TryParseBool(value, out parsedStats)) result.KeepStats = parsedStats;
+                        }
+                        else if (string.Equals(key, "StatsTypingWpm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedWpm;
+                            if (int.TryParse(value, out parsedWpm)) result.StatsTypingWpm = parsedWpm;
+                        }
                     }
                     catch
                     {
                     }
+                }
+                // One-time move to the 0.2 default: older Murmur always saved PasteInto=CurrentWindow, so a
+                // file without the 0.2 marker moves to "paste where I started". Once saved with the marker,
+                // the user's explicit choice (including CurrentWindow) is kept.
+                if (!pasteTargetChosen && result.PasteInto == PasteDestination.CurrentWindow)
+                {
+                    result.PasteInto = PasteDestination.OriginalWindow;
+                    result.ReturnToPreviousWindow = true;
                 }
                 // DictationShortcut wins over the legacy Hotkey key wherever either appears.
                 if (dictation != null) result.DictationShortcut = dictation;
@@ -343,6 +410,7 @@ namespace Murmur.App.Core
                 result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
                 result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
                 result.SetupPrompts = Clamp(result.SetupPrompts, 0, 9);
+                result.StatsTypingWpm = Clamp(result.StatsTypingWpm, 10, 200);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -361,6 +429,7 @@ namespace Murmur.App.Core
             LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
             MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
             SetupPrompts = Clamp(SetupPrompts, 0, 9);
+            StatsTypingWpm = Clamp(StatsTypingWpm, 10, 200);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -379,6 +448,9 @@ namespace Murmur.App.Core
             lines.Add("HistoryLimit=" + HistoryLimit.ToString());
             lines.Add("AutoPaste=" + AutoPaste.ToString());
             lines.Add("PasteInto=" + PasteInto.ToString());
+            lines.Add("PasteTargetChosen=True");
+            lines.Add("ReturnToPreviousWindow=" + ReturnToPreviousWindow.ToString());
+            lines.Add("RestoreMinimizedTarget=" + RestoreMinimizedTarget.ToString());
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
             lines.Add("PrivateClipboard=" + PrivateClipboard.ToString());
             lines.Add("RestoreClipboardAfterPaste=" + RestoreClipboardAfterPaste.ToString());
@@ -398,9 +470,18 @@ namespace Murmur.App.Core
             lines.Add("MeetingsDirectory=" + (MeetingsDirectory ?? ""));
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
+            lines.Add("MeetingSpeakerLabels=" + MeetingSpeakerLabels.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
+            MeetingCaptureApp = CleanExeName(MeetingCaptureApp);
+            lines.Add("MeetingCaptureAppOnly=" + MeetingCaptureAppOnly.ToString());
+            lines.Add("MeetingCaptureApp=" + MeetingCaptureApp);
+            lines.Add("MeetingDetection=" + MeetingDetection.ToString());
+            MeetingDetectionOffApps = CleanKeyList(MeetingDetectionOffApps);
+            lines.Add("MeetingDetectionOffApps=" + MeetingDetectionOffApps);
             lines.Add("SetupCompleted=" + SetupCompleted.ToString());
             lines.Add("SetupPrompts=" + SetupPrompts.ToString());
+            lines.Add("KeepStats=" + KeepStats.ToString());
+            lines.Add("StatsTypingWpm=" + StatsTypingWpm.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -473,6 +554,15 @@ namespace Murmur.App.Core
             catch (ArgumentException) { return null; }
         }
 
+        // A bare executable file name (Zoom.exe), or "" when absent or invalid.
+        private static string CleanExeName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string trimmed = value.Trim();
+            if (trimmed.Length <= 4 || trimmed.Length > 260 || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return "";
+            return trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : "";
+        }
+
         // A model id is a file name without extension; anything else means "recommended".
         private static string CleanModelId(string value)
         {
@@ -493,6 +583,22 @@ namespace Murmur.App.Core
                 return max;
             }
             return value;
+        }
+
+        // Lower-case comma list of simple keys ([a-z0-9-]); anything else is dropped.
+        private static string CleanKeyList(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            List<string> keys = new List<string>();
+            foreach (string part in value.Split(new char[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string key = part.Trim().ToLowerInvariant();
+                bool simple = key.Length > 0 && key.Length <= 32;
+                for (int i = 0; simple && i < key.Length; i++)
+                    simple = (key[i] >= 'a' && key[i] <= 'z') || (key[i] >= '0' && key[i] <= '9') || key[i] == '-';
+                if (simple && !keys.Contains(key)) keys.Add(key);
+            }
+            return string.Join(",", keys.ToArray());
         }
 
         private static bool TryParseBool(string value, out bool result)

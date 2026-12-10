@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using Murmur.App;
 using Murmur.App.Core;
+using Murmur.App.Files;
 using Murmur.App.Hardware;
 using Murmur.App.Local;
 using Murmur.App.Models;
@@ -30,6 +31,7 @@ namespace Murmur.Tests.App
                 CheckArguments();
                 CheckModelsDirectory();
                 CheckModelDownloads();
+                CheckMeetingSpeakerModelStates();
                 CheckRecorder();
                 CheckValidation();
                 CheckVocabularyCsv();
@@ -39,6 +41,7 @@ namespace Murmur.Tests.App
                 CheckLocalSettings();
                 CheckHardwareMapping();
                 CheckTeachWord();
+                CheckFilesDefaults();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -47,6 +50,52 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void CheckMeetingSpeakerModelStates()
+        {
+            string temp = Path.Combine(Path.GetTempPath(), "murmur-speaker-settings-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var settings = new AppSettings { ModelsDirectory = temp };
+                Check(!settings.MeetingSpeakerLabels && MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.DownloadRequired,
+                    "speaker labels default off and require the extra model");
+                var store = new ModelStore(temp);
+                var entry = EmbeddedModelCatalog.CreateDiarization();
+                string folder = store.ModelDirectory(entry.Id);
+                RuntimeInstaller.CreatePrivateDirectory(folder, "speaker labeling model folder");
+                var file = entry.Files.Single();
+                string path = Path.Combine(folder, file.FileName);
+                using (var mock = File.Create(path)) mock.SetLength(file.SizeBytes);
+                Check(MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.DownloadRequired,
+                    "unfinished download cannot enable labels");
+                ModelStore.WriteMarker(folder, new InstallRecord { id = entry.Id, kind = entry.Kind, displayName = entry.DisplayName,
+                    family = entry.Family, runtime = entry.Runtime, catalogVersion = 2,
+                    files = new[] { new InstalledFile { fileName = file.FileName, sizeBytes = file.SizeBytes, sha256 = file.Sha256 } } });
+                Check(MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.Installed, "verified marker unlocks the toggle without enabling it");
+                Check(LocalModels.Scan(temp).Count == 0, "diarization GGUF is excluded from ASR model selection");
+                settings.MeetingSpeakerLabels = true;
+                string ini = Path.Combine(temp, "settings.ini");
+                settings.Save(ini);
+                AppSettings saved = AppSettings.Load(ini);
+                Check(saved.MeetingSpeakerLabels && MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.Enabled,
+                    "explicit enablement persists");
+                File.Delete(path);
+                Check(MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.DownloadRequired, "removing the model disables effective speaker labeling");
+            }
+            finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        private static void CheckFilesDefaults()
+        {
+            Check(FilesPane.DefaultFormats == (FileOutputFormats.Txt | FileOutputFormats.Markdown),
+                "file pane defaults to txt and md outputs");
+            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.md", "a.srt" }) == "a.md",
+                "open result prefers the markdown transcript");
+            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.srt" }) == "a.txt",
+                "open result falls back to txt");
+            Check(VoiceCommandRule.DefaultPhrases(VoiceCommand.PressEnter).Contains("send"),
+                "send stays a default press-enter trigger");
         }
 
         private static void CheckTeachWord()
@@ -293,7 +342,8 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.KeepHistory = false; }, SettingsChange.KeepHistory, "keep history");
             Diff(delegate(AppSettings s) { s.HistoryLimit = 10; }, SettingsChange.HistoryLimit, "history limit");
             Diff(delegate(AppSettings s) { s.AutoPaste = true; }, SettingsChange.Paste, "auto paste");
-            Diff(delegate(AppSettings s) { s.PasteInto = PasteDestination.OriginalWindow; }, SettingsChange.Paste, "paste destination");
+            Diff(delegate(AppSettings s) { s.PasteInto = PasteDestination.CurrentWindow; }, SettingsChange.Paste, "paste destination");
+            Diff(delegate(AppSettings s) { s.ReturnToPreviousWindow = false; s.RestoreMinimizedTarget = true; }, SettingsChange.None, "switch-back options are read live");
             Diff(delegate(AppSettings s) { s.PrivateClipboard = false; }, SettingsChange.None, "private clipboard is read live");
             Diff(delegate(AppSettings s) { s.SendEnterAfterPaste = true; }, SettingsChange.None, "enter after paste is read live");
             Diff(delegate(AppSettings s) { s.ModelsDirectory = @"D:\models"; }, SettingsChange.Models, "models folder");

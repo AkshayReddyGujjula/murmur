@@ -76,11 +76,6 @@ namespace Murmur.App.Core
         // keyboard hook can ignore Murmur's own input.
         public const int InjectedTag = 0x4D524D52;
 
-        public static AutoPasteTarget SelectTarget(PasteDestination destination, IntPtr originalWindow, AutoPasteTarget current)
-        {
-            return destination == PasteDestination.OriginalWindow
-                ? new AutoPasteTarget(originalWindow, current.ClipboardSequence, current.ClipboardMarker) : current;
-        }
         private const uint INPUT_KEYBOARD = 1;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const ushort VK_CONTROL = 0x11;
