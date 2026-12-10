@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using Murmur.App.Audio;
@@ -30,6 +31,7 @@ namespace Murmur.Tests.App
                 CheckManifestRoundTrip();
                 CheckChunkerBoundaries();
                 CheckJsonlAndExportRendering();
+                CheckSpeakerAssignmentAndRewrite();
                 CheckEchoDeduplication();
                 CheckRecoveryFlowWithTruncatedWav();
                 CheckRetentionSelectionAndApply();
@@ -51,6 +53,86 @@ namespace Murmur.Tests.App
             string dir = Path.Combine(Path.GetTempPath(), "murmur-meetings-" + tag + "-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             return dir;
+        }
+
+        private static void CheckSpeakerAssignmentAndRewrite()
+        {
+            var turns = new[]
+            {
+                new SpeakerTurn { Id = 6, StartMs = 0, EndMs = 12000 },
+                new SpeakerTurn { Id = 3, StartMs = 11000, EndMs = 27000 },
+                new SpeakerTurn { Id = 3, StartMs = 15000, EndMs = 30000 },
+                new SpeakerTurn { Id = 1, StartMs = 30000, EndMs = 38000 },
+                new SpeakerTurn { Id = 1, StartMs = 34000, EndMs = 39000 }
+            };
+            var assignment = new DiarizationAssignment(turns);
+            Check(assignment.BestLabel(0, 10000) == "Them 2", "first speaker renumbered by total speech");
+            Check(assignment.BestLabel(10000, 12000) == "Them 2" && assignment.BestLabel(11000, 12000) == "Them 1",
+                "greatest overlap wins with a stable rank tie-break");
+            Check(assignment.BestLabel(31000, 37000) == null, "cluster under ten seconds of distinct audio dropped");
+            Check(assignment.BestLabel(0, 27000) == "Them 1", "whole ASR segment uses maximum overlap");
+
+            var remote = new TranscriptSegment("Them", 9000, 15000, "Earlier, later!");
+            remote.Words = DiarizationAssignment.AlignWords(remote, new[]
+            {
+                new TranscriptWord { StartMs = 25, EndMs = 70, Text = "padding" },
+                new TranscriptWord { StartMs = 300, EndMs = 1700, Text = "earlier" },
+                new TranscriptWord { StartMs = 3300, EndMs = 5250, Text = "later" }
+            }, 9000);
+            Check(remote.Words != null && remote.Words[1].StartMs == 12300, "word times include original WAV offset");
+            var mic = new TranscriptSegment("You", 2000, 6000, "Local voice here") { Speaker = "Them 1" };
+            var raw = new[] { remote, mic, new TranscriptSegment("Them", 20000, 25000, "Segment without word timestamps.") };
+            var resolved = assignment.Apply(raw);
+            Check(resolved.Count == 4 && resolved[0].Speaker == "Them 2" && resolved[0].Text == "Earlier,"
+                && resolved[0].EndMs == 12300 && resolved[1].StartMs == 12300 && resolved[1].Speaker == "Them 1"
+                && resolved[1].Text == "later!" && Object.ReferenceEquals(resolved[2], mic), "split at a word boundary and leave You intact");
+
+            string folder = NewTempDir("speaker-labels");
+            string[] names = { MeetingPaths.MarkdownName, MeetingPaths.SrtName, MeetingPaths.VttName, MeetingPaths.TranscriptJsonlName };
+            string[] paths = names.Select(name => Path.Combine(folder, name)).ToArray();
+            try
+            {
+                var manifest = new MeetingManifest { Status = MeetingManifest.StatusFinished, DurationMs = 40000 };
+                foreach (TranscriptSegment row in raw) MeetingTranscriptStore.AppendSegment(paths[3], row);
+                MeetingExporter.WriteAll(folder, manifest, raw, false);
+                string[] original = paths.Select(path => File.ReadAllText(path)).ToArray();
+
+                using (var lockJsonl = new FileStream(paths[3], FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    bool failed = false;
+                    try { DiarizationRewrite.Apply(folder, manifest, false, false, wav => turns); }
+                    catch (IOException) { failed = true; }
+                    Check(failed && paths.Select(path => File.ReadAllText(path)).SequenceEqual(original),
+                        "locked JSONL fails after export replacement and restores all four originals");
+                }
+
+                // A crash after the first replacement leaves all original bytes in the journal.
+                string stage = Path.Combine(folder, ".speaker-labels");
+                Directory.CreateDirectory(stage);
+                for (int i = 0; i < names.Length; i++) File.Copy(paths[i], Path.Combine(stage, names[i] + ".old"));
+                File.WriteAllText(Path.Combine(stage, "pending"), "rollback");
+                File.WriteAllText(paths[0], "Partial rewrite");
+                DiarizationRewrite.RecoverPending(Path.GetDirectoryName(folder), null);
+                Check(!Directory.Exists(stage) && paths.Select(path => File.ReadAllText(path)).SequenceEqual(original), "crash rollback");
+
+                string status = DiarizationRewrite.Apply(folder, manifest, false, false, wav =>
+                {
+                    Check(wav == Path.Combine(folder, MeetingPaths.SystemWavName), "only the system recording reaches the diarizer");
+                    return turns;
+                });
+                string[] updated = paths.Select(path => File.ReadAllText(path)).ToArray();
+                Check(status == "Speaker labels saved." && updated[0].Contains("**Them 2:**") && updated[0].Contains("**You**"),
+                    "Markdown speaker labels");
+                Check(updated[1].Contains("Them 1: later!") && updated[1].Contains("You: Local voice here"), "SRT speaker labels");
+                Check(updated[2].Contains("<v Them 2>Them 2: Earlier,") && updated[2].Contains("<v You>Local voice here"), "VTT speaker labels");
+                List<TranscriptSegment> loaded = MeetingTranscriptStore.ReadSegments(paths[3]);
+                Check(loaded.Count == 4 && loaded[0].Track == "Them" && loaded[0].Speaker == "Them 2"
+                    && loaded[1].Speaker == "Them 1" && loaded[2].Track == "You" && loaded[2].Speaker == null
+                    && loaded[3].Speaker == "Them 1", "JSONL retains channels and persists only remote labels");
+                DiarizationRewrite.Apply(folder, manifest, false, false, wav => { throw new Exception("already labeled"); });
+                Check(paths.Select(path => File.ReadAllText(path)).SequenceEqual(updated), "successful retry is byte-for-byte idempotent");
+            }
+            finally { DeleteDirSafe(folder); }
         }
 
         private static void DeleteDirSafe(string dir)

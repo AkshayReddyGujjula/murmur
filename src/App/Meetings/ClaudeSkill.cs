@@ -57,7 +57,7 @@ namespace Murmur.App.Meetings
             sb.AppendLine("## Which files to use");
             sb.AppendLine();
             sb.AppendLine("- `meeting.md` - read this first for a whole meeting. Each line names the speaker and a time of day, followed by the text.");
-            sb.AppendLine("- `transcript.jsonl` - one JSON object per line: `{\"track\":\"You|Them\",\"start_ms\":1234,\"end_ms\":5678,\"text\":\"...\"}`. Use this when timestamps matter or when searching.");
+            sb.AppendLine("- `transcript.jsonl` - one JSON object per line: `{\"track\":\"You|Them\",\"start_ms\":1234,\"end_ms\":5678,\"text\":\"...\"}`. A labeled Them row also has `speaker` (for example, `Them 1`). Use this when timestamps matter or when searching.");
             sb.AppendLine("- `manifest.json` - the meeting date (`start_utc`, `end_utc`), `duration_ms`, and `status`. Check `status` before trusting that a meeting is complete.");
             sb.AppendLine("- `transcript.srt` and `transcript.vtt` - readable alternatives with the same words.");
             sb.AppendLine();
@@ -68,7 +68,7 @@ namespace Murmur.App.Meetings
             sb.AppendLine();
             sb.AppendLine("## Answering questions");
             sb.AppendLine();
-            sb.AppendLine("- Quote speakers as You or Them. The `track` field in `transcript.jsonl` is the speaker.");
+            sb.AppendLine("- When quoting a speaker, use `speaker` when present and `track` (You or Them) otherwise. Numbered labels are anonymous and scoped to one meeting.");
             sb.AppendLine("- Give a timestamp for quotes and key claims. Convert `start_ms` to `mm:ss` from the meeting start, or `hh:mm:ss` past an hour.");
             sb.AppendLine("- If the transcripts do not answer the question, say so. Do not guess what was said or decided.");
             sb.AppendLine();

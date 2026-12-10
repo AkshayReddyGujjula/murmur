@@ -74,7 +74,13 @@ namespace Murmur.App.Models
             string root = ModelPaths.NormalizeRoot(storeRoot);
             string path = Path.Combine(root, "models.json");
             ModelPaths.CheckPath(path);
-            return File.Exists(path) ? Parse(ReadJson(path)) : EmbeddedModelCatalog.Create();
+            if (!File.Exists(path)) return EmbeddedModelCatalog.Create();
+            ModelCatalog catalog = Parse(ReadJson(path));
+            var entries = new List<ModelEntry>(catalog.Entries);
+            entries.RemoveAll(entry => entry.Kind == DiarizationModelPin.Kind);
+            entries.Add(EmbeddedModelCatalog.CreateDiarization());
+            catalog.Entries = entries.ToArray();
+            return catalog;
         }
 
         public static ModelCatalog Parse(string json)
@@ -100,9 +106,17 @@ namespace Murmur.App.Models
             if (entry == null || !IsSafeId(entry.Id) || entry.Id.StartsWith("custom-", StringComparison.OrdinalIgnoreCase)
                 || String.IsNullOrWhiteSpace(entry.DisplayName) || entry.DisplayName.Length > 4096
                 || String.IsNullOrWhiteSpace(entry.Family) || entry.Family.Length > 4096
-                || (entry.Kind != null && entry.Kind != "model" && entry.Kind != "runtime")
+                || (entry.Kind != null && entry.Kind != "model" && entry.Kind != "runtime" && entry.Kind != DiarizationModelPin.Kind)
                 || entry.Runtime != "transcribe-cpp" || entry.Files == null || entry.Files.Length > MaxFiles)
                 throw new InvalidDataException("Invalid model catalog entry.");
+
+            bool diarization = entry.Kind == DiarizationModelPin.Kind;
+            if (diarization != String.Equals(entry.Id, DiarizationModelPin.Id, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The speaker labeling model ID is reserved.");
+            if (diarization && (entry.Placeholder || entry.Files.Length != 1 || entry.Files[0] == null
+                || !DiarizationModelPin.IsFileName(entry.Files[0].FileName) || entry.Files[0].Url != DiarizationModelPin.Source
+                || entry.Files[0].Sha256 != DiarizationModelPin.Sha256 || entry.Files[0].SizeBytes != DiarizationModelPin.SizeBytes))
+                throw new InvalidDataException("The speaker labeling model does not match the built-in pin.");
 
             if (entry.Placeholder)
             {

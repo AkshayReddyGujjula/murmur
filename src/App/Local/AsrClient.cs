@@ -34,7 +34,7 @@ namespace Murmur.App.Local
     }
 
     // Owns the --asr-worker process. Every public call returns a structured result and never throws.
-    public sealed class AsrClient : IDisposable
+    public sealed partial class AsrClient : IDisposable
     {
         private readonly AsrClientOptions options;
         private readonly object requestLock = new object();

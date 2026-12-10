@@ -85,6 +85,7 @@ namespace Murmur.App.Core
         public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
+        public bool MeetingSpeakerLabels;       // post-process Them when the optional model is installed
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
         public bool MeetingCaptureAppOnly = false; // false = all system audio for the Them track
         public string MeetingCaptureApp = "";      // exe file name, e.g. Zoom.exe; kept while AppOnly is off
@@ -321,6 +322,11 @@ namespace Murmur.App.Core
                             int parsedRetention;
                             if (int.TryParse(value, out parsedRetention)) result.MeetingAudioRetentionDays = parsedRetention;
                         }
+                        else if (string.Equals(key, "MeetingSpeakerLabels", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool enabled;
+                            if (TryParseBool(value, out enabled)) result.MeetingSpeakerLabels = enabled;
+                        }
                         else if (string.Equals(key, "MeetingEchoDedup", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedDedup;
@@ -448,6 +454,7 @@ namespace Murmur.App.Core
             lines.Add("MeetingsDirectory=" + (MeetingsDirectory ?? ""));
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
+            lines.Add("MeetingSpeakerLabels=" + MeetingSpeakerLabels.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
             MeetingCaptureApp = CleanExeName(MeetingCaptureApp);
             lines.Add("MeetingCaptureAppOnly=" + MeetingCaptureAppOnly.ToString());

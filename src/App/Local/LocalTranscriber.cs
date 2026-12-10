@@ -42,6 +42,7 @@ namespace Murmur.App.Local
         public double AudioSeconds;
         public bool Suspect;
         public bool RetriedOnCpu;
+        public AsrWord[] Words = new AsrWord[0];
     }
 
     // The tray's local engine: resolves the model, owns the AsrClient (and so the worker
@@ -141,6 +142,11 @@ namespace Murmur.App.Local
 
         public void Prewarm()
         {
+            Prewarm(AsrTimestamps.None);
+        }
+
+        internal void Prewarm(AsrTimestamps timestamps)
+        {
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -152,7 +158,7 @@ namespace Murmur.App.Local
                         LocalPlan plan;
                         string message;
                         if (!Plan(c, out plan, out message)) return;
-                        EnsureLoaded(c, plan, plan.Backend);
+                        EnsureLoaded(c, plan, plan.Backend, timestamps);
                     }
                 }
                 catch (Exception error) { Log("Local prewarm failed: " + error.GetType().Name); }
@@ -162,6 +168,11 @@ namespace Murmur.App.Local
         // A Cancel() issued after this call began cancels it (whether it is running or still
         // waiting for gate); a later call never clears that cancel.
         public LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        {
+            return Transcribe(pcm16k, vocabulary, AsrTimestamps.None);
+        }
+
+        internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps)
         {
             long epoch = Interlocked.Read(ref cancelEpoch);
             lock (gate)
@@ -178,7 +189,7 @@ namespace Murmur.App.Local
                 bool hasSound = TranscriberPolicy.HasSound(pcm16k);
 
                 AsrBackend backend = plan.Backend;
-                RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch);
+                RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch, timestamps);
                 if (backend == AsrBackend.Vulkan && !Cancelled(epoch))
                 {
                     bool backendFailed = (!outcome.Ok && (outcome.Error == AsrError.RunFailed || outcome.Error == AsrError.BackendUnavailable
@@ -193,7 +204,7 @@ namespace Murmur.App.Local
                             LocalOutcome retry = new LocalOutcome();
                             retry.AudioSeconds = outcome.AudioSeconds;
                             retry.ModelId = plan.Model.Id;
-                            RunOnce(c, plan, AsrBackend.Cpu, pcm16k, vocabulary, retry, epoch);
+                            RunOnce(c, plan, AsrBackend.Cpu, pcm16k, vocabulary, retry, epoch, timestamps);
                             retry.RetriedOnCpu = true;
                             outcome = retry;
                         }
@@ -201,6 +212,18 @@ namespace Murmur.App.Local
                     else if (outcome.Ok) Succeeded(c, plan.Model.Id);
                 }
                 return outcome;
+            }
+        }
+
+        internal DiarizeResult Diarize(string modelPath, string wavPath)
+        {
+            lock (gate)
+            {
+                if (disposed || config == null)
+                    return DiarizeResult.Failure(0, AsrError.NotInitialized, "The local engine was closed.");
+                LocalEngineConfig cfg = config;
+                loadedKey = null;
+                return Client(cfg).Diarize(modelPath, wavPath, cfg.MaxSystemRamPercent);
             }
         }
 
@@ -242,7 +265,7 @@ namespace Murmur.App.Local
                     float[] tone = new float[TranscribeRequest.SampleRate];
                     for (int i = 0; i < tone.Length; i++) tone[i] = (float)(0.1 * Math.Sin(2 * Math.PI * 440 * i / TranscribeRequest.SampleRate));
                     outcome.ModelId = plan.Model.Id;
-                    local.RunOnce(c, plan, plan.Backend, tone, null, outcome, Interlocked.Read(ref local.cancelEpoch));
+                    local.RunOnce(c, plan, plan.Backend, tone, null, outcome, Interlocked.Read(ref local.cancelEpoch), AsrTimestamps.None);
                 }
                 return outcome;
             }
@@ -306,17 +329,17 @@ namespace Murmur.App.Local
             return client;
         }
 
-        private AsrLoadResult EnsureLoaded(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend)
+        private AsrLoadResult EnsureLoaded(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend, AsrTimestamps timestamps)
         {
             AsrClient c = Client(cfg);
             AsrLoadRequest request = new AsrLoadRequest();
             request.ModelPath = plan.Model.FilePath;
             request.Backend = backend;
             request.Style = cfg.Style;
-            request.Timestamps = AsrTimestamps.None;
+            request.Timestamps = timestamps;
             request.MaxSystemRamPercent = cfg.MaxSystemRamPercent;
             request.AllowCpuFallback = true;
-            string key = request.ModelPath + "|" + backend + "|" + request.Style;
+            string key = request.ModelPath + "|" + backend + "|" + request.Style + "|" + timestamps;
             if (loadedKey == key && c.IsRunning && lastLoad != null && lastLoad.Ok) return lastLoad;
             AsrLoadResult result = c.Load(request);
             lastLoad = result;
@@ -338,15 +361,17 @@ namespace Murmur.App.Local
             return result;
         }
 
-        private void RunOnce(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend, float[] pcm, string[] vocabulary, LocalOutcome outcome, long epoch)
+        private void RunOnce(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend, float[] pcm, string[] vocabulary,
+            LocalOutcome outcome, long epoch, AsrTimestamps timestamps)
         {
             outcome.Backend = BenchStore.Name(backend);
-            AsrLoadResult load = EnsureLoaded(cfg, plan, backend);
+            AsrLoadResult load = EnsureLoaded(cfg, plan, backend, timestamps);
             outcome.LoadMs = load.LoadMs;
             if (!load.Ok) { Fail(outcome, load.Error, load.Message); return; }
             outcome.Backend = load.BackendUsed ?? outcome.Backend;   // "cpu" after a Vulkan fallback counts as a strike in Transcribe
             if (pcm == null || pcm.Length == 0) { Fail(outcome, AsrError.BadAudio, "No audio was recorded."); return; }
             StringBuilder text = new StringBuilder();
+            List<AsrWord> words = timestamps == AsrTimestamps.Word ? new List<AsrWord>() : null;
             for (int offset = 0; offset < pcm.Length; offset += TranscribeRequest.MaxSamples)
             {
                 if (Cancelled(epoch)) { Fail(outcome, AsrError.Cancelled, "Cancelled."); return; }
@@ -364,10 +389,17 @@ namespace Murmur.App.Local
                 if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
                 string part = (result.Text ?? "").Trim();
                 if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
+                if (words != null)
+                {
+                    long offsetMs = (long)offset * 1000 / TranscribeRequest.SampleRate;
+                    foreach (AsrWord word in result.Words)
+                        words.Add(new AsrWord { StartMs = word.StartMs + offsetMs, EndMs = word.EndMs + offsetMs, Text = word.Text });
+                }
             }
             outcome.Ok = true;
             outcome.Error = AsrError.Ok;
             outcome.Text = text.ToString();
+            if (words != null) outcome.Words = words.ToArray();
         }
 
         private void Strike(LocalEngineConfig c, string modelId, string reason)

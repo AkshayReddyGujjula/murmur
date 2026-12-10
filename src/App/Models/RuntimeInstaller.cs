@@ -102,7 +102,7 @@ namespace Murmur.App.Models
             catch (UnauthorizedAccessException) { }
         }
 
-        internal static void CreatePrivateDirectory(string path)
+        internal static void CreatePrivateDirectory(string path, string description = "runtime folder")
         {
             ModelPaths.CheckPath(path);
             SecurityIdentifier user;
@@ -112,7 +112,7 @@ namespace Murmur.App.Models
                 user, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
             };
-            if (user == null) throw new IOException("Could not determine the runtime folder owner.");
+            if (user == null) throw new IOException("Could not determine the " + description + " owner.");
             const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
             var security = new DirectorySecurity();
             security.SetOwner(user);
@@ -125,15 +125,15 @@ namespace Murmur.App.Models
             ModelPaths.CheckPath(path);
             DirectorySecurity actual = Directory.GetAccessControl(path, AccessControlSections.Access | AccessControlSections.Owner);
             if (!actual.AreAccessRulesProtected || !principals.Contains((SecurityIdentifier)actual.GetOwner(typeof(SecurityIdentifier))))
-                throw new IOException("The runtime folder must have a private Windows ACL: " + path);
+                throw new IOException("The " + description + " must have a private Windows ACL: " + path);
             foreach (FileSystemAccessRule rule in actual.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             {
                 if (rule.IsInherited || rule.AccessControlType != AccessControlType.Allow || rule.FileSystemRights != FileSystemRights.FullControl
                     || rule.InheritanceFlags != inherit || rule.PropagationFlags != PropagationFlags.None
                     || !principals.Remove((SecurityIdentifier)rule.IdentityReference))
-                    throw new IOException("The runtime folder has unexpected access rules: " + path);
+                    throw new IOException("The " + description + " has unexpected access rules: " + path);
             }
-            if (principals.Count != 0) throw new IOException("The runtime folder is missing required access rules: " + path);
+            if (principals.Count != 0) throw new IOException("The " + description + " is missing required access rules: " + path);
         }
     }
 }

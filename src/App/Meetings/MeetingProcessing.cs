@@ -653,8 +653,10 @@ namespace Murmur.App.Meetings
                 {
                     TranscriptSegment seg = segments[i];
                     if (seg == null || string.IsNullOrWhiteSpace(seg.Text)) continue;
-                    string speaker = NormalizeSpeaker(seg.Track);
-                    sb.Append("**").Append(speaker).Append("** \u00B7 ");
+                    string label = DiarizationAssignment.SpeakerLabel(seg);
+                    sb.Append("**").Append(label ?? NormalizeSpeaker(seg.Track));
+                    if (label != null) sb.Append(':');
+                    sb.Append("** \u00B7 ");
                     AppendHms(sb, seg.StartMs);
                     sb.Append(" \u2014 ");
                     AppendCollapsedEscapedMarkdown(sb, seg.Text);
@@ -678,7 +680,7 @@ namespace Murmur.App.Meetings
                     if (seg == null || string.IsNullOrWhiteSpace(seg.Text)) continue;
                     long startMs = seg.StartMs < 0 ? 0 : seg.StartMs;
                     long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
-                    string speaker = NormalizeSpeaker(seg.Track);
+                    string speaker = DiarizationAssignment.SpeakerLabel(seg) ?? NormalizeSpeaker(seg.Track);
                     sb.Append(index).AppendLine();
                     AppendSrtTime(sb, startMs);
                     sb.Append(" --> ");
@@ -708,12 +710,14 @@ namespace Murmur.App.Meetings
                     if (seg == null || string.IsNullOrWhiteSpace(seg.Text)) continue;
                     long startMs = seg.StartMs < 0 ? 0 : seg.StartMs;
                     long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
-                    string speaker = NormalizeSpeaker(seg.Track);
+                    string label = DiarizationAssignment.SpeakerLabel(seg);
+                    string speaker = label ?? NormalizeSpeaker(seg.Track);
                     AppendVttTime(sb, startMs);
                     sb.Append(" --> ");
                     AppendVttTime(sb, endMs);
                     sb.AppendLine();
                     sb.Append("<v ").Append(speaker).Append('>');
+                    if (label != null) sb.Append(label).Append(": ");
                     AppendCollapsedEscapedVtt(sb, seg.Text);
                     sb.AppendLine();
                     sb.AppendLine();

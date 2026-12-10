@@ -55,6 +55,7 @@ namespace Murmur.App.Local
         internal const byte Unload = 0x05;
         internal const byte Status = 0x06;
         internal const byte Shutdown = 0x07;
+        internal const byte Diarize = 0x08;
 
         internal const byte HelloReply = 0x81;
         internal const byte LoadReply = 0x82;
@@ -62,6 +63,7 @@ namespace Murmur.App.Local
         internal const byte UnloadReply = 0x85;
         internal const byte StatusReply = 0x86;
         internal const byte ShutdownReply = 0x87;
+        internal const byte DiarizeReply = 0x88;
         internal const byte ErrorReply = 0x8F;
     }
 

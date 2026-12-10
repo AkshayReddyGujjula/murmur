@@ -34,7 +34,10 @@ namespace Murmur.App.Settings
             internal string Id, Root, ConfiguredRuntime, RuntimeOverride;
         }
 
-        public ModelsPane(SettingsForm host) : base(host) { }
+        public ModelsPane(SettingsForm host) : base(host)
+        {
+            VisibleChanged += delegate { if (Visible && _folder != null) Reload(); };
+        }
 
         internal static string StoreRoot(AppSettings settings)
         {
@@ -306,6 +309,16 @@ namespace Murmur.App.Settings
             if (catalog == null) return;
             AppSettings settings = Host.Current;
             string root = StoreRoot(settings);
+            if (requested != null && requested.Kind == DiarizationModelPin.Kind)
+            {
+                RunOperation("Downloading Nemotron-3 Diarization…", "Speaker labeling model verified and installed.", true,
+                    delegate(CancellationToken token)
+                    {
+                        MeetingDiarization.Download(root, ReportDownload, token);
+                        return null;
+                    }, "Download cancelled. Start it again to resume.");
+                return;
+            }
             string modelsDirectory = settings.ModelsDirectory;
             string configuredRuntime = settings.RuntimeDirectory;
             string executable = Host.ExecutablePath;
@@ -478,7 +491,7 @@ namespace Murmur.App.Settings
             foreach (ModelEntry entry in catalog.Entries)
             {
                 ModelRecommendationMetadata meta = entry.Recommendation;
-                if (!IsDownloadable(entry) || meta == null) continue;
+                if (!IsDownloadable(entry) || entry.Kind == DiarizationModelPin.Kind || meta == null) continue;
                 entries.Add(entry.Id, entry);
                 if (meta.Tier == "quality" && vram >= LocalModelResolver.Min2BVramMiB)
                     candidates.Add(Candidate(entry, SpeechBackend.Vulkan));
