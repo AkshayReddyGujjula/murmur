@@ -292,7 +292,7 @@ namespace Murmur.App.Setup
             if (!Host.ClaudeAsked) Host.RequestClaudeStatus();
         }
 
-        public override void OnLeave() { }
+        public override void OnLeave() { _installPoll.Stop(); }
 
         public override void RefreshView()
         {
@@ -362,6 +362,7 @@ namespace Murmur.App.Setup
             _name = MakeLabel("Finding your microphone…", SettingsForm.Ink);
             _name.Font = Host.SectionFont;
             Row("Microphone", _name);
+            _name.Padding = new Padding(0, Host.Px(5), 0, 0);   // level with the caption
             _bluetooth = MakeLabel("", SettingsForm.Warning);
             Add(_bluetooth);
             Section("Say something…");
@@ -382,7 +383,7 @@ namespace Murmur.App.Setup
             if (!Host.MicNameRead) _name.Text = "Finding your microphone…";
             else if (Host.MicMissing) _name.Text = "No microphone found";
             else _name.Text = String.IsNullOrEmpty(Host.MicName) ? "Default microphone" : Host.MicName;
-            Warn(_bluetooth, MicDevice.IsBluetoothHandsFree(Host.MicName)
+            Warn(_bluetooth, Host.MicHandsFree
                 ? "This is a Bluetooth headset in hands-free mode: it sounds muffled and is transcribed less accurately. A wired or USB microphone, or your PC's built-in one, works better."
                 : null);
             if (Host.MicMissing) Show(_status, StepResult.Problem, "No microphone found. Plug one in, or pick one in Windows sound settings, then click Test again.");
@@ -397,8 +398,6 @@ namespace Murmur.App.Setup
         private Label _need, _recommend, _folder, _space, _suggest, _status, _result;
         private Button _change, _useSuggest, _download, _cancel;
         private LevelBar _bar;
-        private ModelCatalog _catalog;
-        private ModelEntry _entry;
 
         public ModelStep(SetupForm host) : base(host) { }
         public override string Title { get { return "Offline speech model"; } }
@@ -510,8 +509,8 @@ namespace Murmur.App.Setup
                 catch (Exception error) { text = "Couldn't check this PC: " + error.Message; }
                 Host.PostUi(delegate
                 {
-                    _catalog = catalog;
-                    _entry = entry;
+                    m.Catalog = catalog;
+                    m.Entry = entry;
                     m.Recommendation = text;
                     m.DownloadBytes = bytes;
                     m.RecommendationReady = entry != null;
@@ -556,8 +555,8 @@ namespace Murmur.App.Setup
             CancellationToken token = m.Cancel.Token;
             string root = Root(), modelsDirectory = Host.Choices.ModelsDirectory, runtimeSetting = Host.Choices.RuntimeDirectory;
             string exe = Host.ExecutablePath, data = Host.DataDirectory;
-            ModelCatalog catalog = _catalog;
-            ModelEntry entry = _entry;
+            ModelCatalog catalog = m.Catalog;
+            ModelEntry entry = m.Entry;
             Host.RefreshCurrent();
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -922,7 +921,7 @@ namespace Murmur.App.Setup
             _steps = Body("");
             _box = new TextBox
             {
-                Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = Host.BodyFont,
+                Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = Host.BodyFont,
                 BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, AccessibleName = "Test box",
                 Size = new Size(Host.Px(520), Host.BodyFont.Height * 4 + Host.Px(12))
             };

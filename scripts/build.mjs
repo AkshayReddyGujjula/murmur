@@ -51,6 +51,7 @@ const appGroups = {
   Startup: () => [...sources('src/App'), ...backend],
   Wiring: () => [...sources('src/App'), ...backend],
   Settings: () => [...sources('src/App'), ...backend],
+  Setup: () => [...sources('src/App'), ...backend],
 };
 const temporary = process.env.MURMUR_TEST_TEMP || join(root, '.test-output', 'tmp');
 const testEnvironment = { ...process.env, TEMP: temporary, TMP: temporary };

@@ -158,6 +158,8 @@ public sealed class AppSettings {
     public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
     public bool MeetingEchoDedup = true;        // text-level speaker bleed filter for You vs Them
     public bool MeetingConsentAcknowledged = false; // one-time consent dialog before first recording
+    public bool SetupCompleted = false;         // first-run setup finished; existing INI without the key: true
+    public int SetupPrompts = 0;                // automatic setup offers so far; clamp 0..9
     public static AppSettings Load(string path);   // missing file uses new defaults; existing files use legacy fallbacks
     public void Save(string path);                 // key=value lines, atomic (temp + replace)
 }
@@ -619,6 +621,7 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
+| `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window belongs to a process with the tray's image name |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -634,7 +637,7 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, overlay position, keep history + limit, clear history, logs
+**Panes.** General (autostart, Run setup again…, overlay position, keep history + limit, clear history, logs
 folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
@@ -662,8 +665,92 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 load as the default.
 
 The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
-Settings…, Install Claude Code (when missing), Account (sign in, first-time setup, restart
+Settings…, Run setup…, Install Claude Code (when missing), Account (sign in, first-time setup, restart
 Claude engine), Quit.
+
+## First-run setup (`src/App/Setup/`, namespace `Murmur.App.Setup`)
+
+Test file: `tests/App/SetupTests.cs` (group `Setup`). Like Settings, this folder composes other modules
+(Core, Audio, Models, Local, Meetings, Settings); no other module references it except Program's tray,
+whose setup half lives in `Setup/TraySetup.cs` (`partial class TrayApp`).
+
+**Process.** `Murmur.exe --setup` (exact, case-sensitive, alone) opens the "Murmur Setup" window in its
+own short-lived process, branched in Main beside `--settings`: no tray mutex, self-install or Claude.
+Single instance per session (`Local\Murmur.Setup.<user SID>`; a second launch focuses the window).
+Per-monitor v2 DPI and `WM_DPICHANGED` handling as in Settings; every page rebuilds from the form's
+state. The window is clamped to the monitor's work area and pages scroll. Colours and fonts come only
+from `SettingsForm` members (`Ink`, `Muted`, `ErrorRed`, `SavedGreen`, `Surface`, `SurfaceAlt`, `Line`,
+`Link`, `Warning`, `OnInk`, `CreateFont`), set on every control; buttons, check boxes and combos are
+flat, and the step strip, level meter and progress bar are owner-drawn, so a theme change is one place.
+
+**When it opens.** The tray reads two facts in its constructor, before it writes anything: whether
+settings.ini existed and whether `murmur.log` existed in the data folder. `FirstRun.Decide`:
+- settings say `SetupCompleted` → nothing. `AppSettings.Load` of a file without the key gives `True`
+  (also for an unreadable file), so existing users are never sent through setup; the next save writes it.
+- no settings.ini but a log → `MarkCompleted` (someone used Murmur on defaults): the tray saves
+  `SetupCompleted=True`.
+- otherwise, while `SetupPrompts < 2` → `Offer`: the tray increments and saves `SetupPrompts`, then starts
+  `--setup`. A new install therefore gets setup on its first start and, if closed early, once more on the
+  next start; after that only the tray menu ("Run setup…") and Settings > General ("Run setup again…").
+- While an offered wizard is open the tray skips its own first-run dialogs (Install Claude Code
+  question, sign-in welcome, launch balloon and pill); `GuideAccountStep` only notifies.
+Background (autostart) starts follow the same rule. Closing the wizard early leaves the tray on defaults.
+
+**Pages** (Back/Next; every page can be skipped; Next is disabled only on Meetings while recording is
+switched on without the consent tick):
+1. Welcome: what Murmur does, and privacy (audio goes to Claude only when Claude transcribes; local mode
+   and meetings stay on the PC).
+2. Transcriber: Auto (default) / Claude only / Local only, with the Engine pane's notes. Claude Code
+   installed (✓ when `%USERPROFILE%\.local\bin\claude.exe` exists) and signed in (✓ only when the tray's
+   `claude auth status` reports `"loggedIn": true` with exit 0). Install, Sign in, first-time setup and
+   Check again ask the tray. When Claude is not ready, Auto/Claude only show advice and "Use Local only".
+   Without a running tray the page says so and offers "Start Murmur" (it starts the tray exe).
+3. Microphone: the Windows default capture endpoint's name (read on an MTA thread, no stream). A
+   Bluetooth hands-free endpoint (enumerator `BTHHFENUM`, or a Hands-Free/HFP/AG Audio name) gets a
+   quality warning. A `MicLevelMeter` runs only while this page is shown; nothing is recorded or kept.
+   ✓ when `SpeechDetector` sees meter level ≥ 0.35 (about -39 dBFS) for 300 ms in total (ticks count at
+   most 100 ms). Links to `ms-settings:sound` and `ms-settings:privacy-microphone`.
+4. Offline model: `ModelsPane.Recommend` with the `--hardware-facts` child, plus the download size
+   (model, and the runtime when no verified private runtime exists). Models folder with Change… and free
+   space; when its drive has < 10 GB free, `DriveAdvice` suggests `<roomiest fixed drive>\Murmur\models`
+   if that drive has ≥ 10 GB and more room. "Download now" runs `ModelsPane.InstallModel` (the same
+   pipeline as Settings > Models: verified runtime, then the model, SHA-256 checked) with progress and
+   Cancel (resumable). Success selects the model like **Use this model** and saves at once. ✓ when the
+   store lists an installed model (marker and sizes) and `ModelsPane.RuntimeFailure` passes for the
+   resolved runtime.
+5. Shortcuts: dictation (`RecorderBox`), mode (Hybrid default), paste last; `ShortcutValidation.Check`
+   against the meeting shortcut. "Press it now": a focusable box feeds its key messages (sided with
+   `KeyTranslate`) to a `ShortcutMachine` with the chosen config; ✓ on `Start` (dictation) and
+   `PasteLast`. While this page is shown and the window has focus the wizard posts `SuspendShortcuts`
+   (renewed every 30 s and right after a recorder box resumes them) and `ResumeShortcuts` otherwise.
+6. Meetings (optional): switch, folder (default `Documents\Murmur Meetings`) with Change… and Use
+   default, free space, `SyncFolders.Detect` warning (env `OneDrive`, `OneDriveConsumer`,
+   `OneDriveCommercial`; `%USERPROFILE%\OneDrive*`, `\Dropbox`, `\Google Drive`, `\iCloudDrive`; Dropbox
+   `info.json` paths; a drive whose top folder is `My Drive` or `Shared drives`). `FolderCheck.TryWritable`
+   creates and deletes a test file, and removes folders it created. The tray's consent text with a
+   required tick (sets `MeetingConsentAcknowledged`), and the meeting shortcut.
+7. Try it: saves the choices first so the tray uses them; a multi-line box; ✓ when text arrives in one
+   change of at least two characters (auto paste or Ctrl+V; typing adds one at a time). Auto paste and
+   Paste into are saved as they change.
+8. Finish: Start with Windows (default on for a first run, else the current state), a ✓/✗ summary with
+   Fix links to the page, Open Settings, Done.
+
+**Saving.** `SetupChoices` holds the wizard's fields and a baseline; `ApplyTo` writes only fields that
+differ from the baseline over a freshly loaded settings.ini (so tray menu or Settings changes made
+meanwhile survive), `AppSettings.Save` writes atomically, the baseline moves, and `Murmur.SettingsChanged`
+is posted. Saves happen on entering Try it, for its paste options, after a model download, and on Done
+(which also sets `SetupCompleted=True` and calls `Autostart.Set`). Skipping meetings never withdraws an
+earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsDiff` ignores them).
+
+**Tray requests.** `Murmur.SetupRequest` (wParam: 1 check Claude, 2 install Claude Code, 3 sign in,
+4 first-time setup; lParam: the wizard's top-level window). The tray answers checks by posting
+`Murmur.SetupClaudeStatus` (wParam `ClaudeStatus`: 0 Unknown, 1 NotInstalled, 2 SignedOut, 3 SignedIn,
+4 Busy (account window open), 5 Installing) to that window after `claude auth status` on a pool thread
+(the same `QueryClaudeAuth` that `CheckSignIn` uses; signed out also blocks Claude in `ClaudeHealth`).
+Install starts the existing installer without the tray's question (the click is the consent); sign-in
+and first-time setup use `RequestAccount`. The wizard re-checks when it is activated again (at most every
+5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
+as if no tray runs (layout checks beside a real tray).
 
 ## Local engine (`src/App/Local/`, namespace `Murmur.App.Local`)
 

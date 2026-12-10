@@ -81,7 +81,7 @@ namespace Murmur.App.Setup
         internal ClaudeStatus Claude = ClaudeStatus.Unknown;
         internal bool ClaudeChecking, ClaudeAsked, NoTray;
         internal string MicName, MicError;
-        internal bool MicMissing, MicVerified, MicNameRead;
+        internal bool MicMissing, MicVerified, MicNameRead, MicHandsFree;
         internal float MicLevel;
         internal readonly SpeechDetector Speech = new SpeechDetector();
         internal bool DictationTested, PasteLastTested;
@@ -213,8 +213,11 @@ namespace Murmur.App.Setup
             _hint.Font = BodyFont;
             _back.Font = _next.Font = BodyFont;
             _back.Padding = _next.Padding = new Padding(Px(14), Px(4), Px(14), Px(4));
-            ClientSize = new Size(Px(720), Px(600));
-            MinimumSize = SizeFromClientSize(new Size(Px(600), Px(500)));
+            // Pages scroll, so a small or highly scaled screen gets a window that fits its work area.
+            Rectangle work = Screen.FromPoint(Location).WorkingArea;
+            Size wanted = SizeFromClientSize(new Size(Px(720), Px(580)));
+            Size = new Size(Math.Min(wanted.Width, work.Width - Px(16)), Math.Min(wanted.Height, work.Height - Px(16)));
+            MinimumSize = new Size(Math.Min(SizeFromClientSize(new Size(Px(560), Px(440))).Width, Size.Width), Math.Min(SizeFromClientSize(new Size(Px(560), Px(440))).Height, Size.Height));
             _content.Padding = new Padding(Px(32), Px(4), Px(24), Px(8));
             PlaceHeader();
             PlaceFooter();
@@ -239,6 +242,7 @@ namespace Murmur.App.Setup
 
         private void PlaceHeader()
         {
+            if (BodyFont == null) return;   // docking lays out before the fonts exist
             int left = Px(32);
             _strip.SetBounds(left, Px(20), Math.Max(Px(200), _header.ClientSize.Width - left - Px(24)), BodyFont.Height + Px(14));
             _strip.Font = BodyFont;
@@ -250,6 +254,7 @@ namespace Murmur.App.Setup
 
         private void PlaceFooter()
         {
+            if (BodyFont == null) return;
             int pad = Px(14);
             _footer.Height = Math.Max(_next.Height, _hint.Height) + pad * 2;
             _next.Location = new Point(_footer.ClientSize.Width - Px(24) - _next.Width, pad);
@@ -290,6 +295,7 @@ namespace Murmur.App.Setup
             ResumeLayout(true);
             _steps[index].OnEnter();
             _steps[index].RefreshView();
+            _next.Enabled = _steps[index].CanContinue;
             UpdateShortcutSuspension();
             UpdateMeter();
         }
@@ -329,8 +335,9 @@ namespace Murmur.App.Setup
         {
             base.OnActivated(e);
             UpdateShortcutSuspension();
-            // Back from Claude's sign-in window or the installer: look again.
-            if (_current == Transcriber && ClaudeAsked && !ClaudeChecking) RequestClaudeStatus();
+            // Back from Claude's sign-in window or the installer: look again (at most every 5 s).
+            if (_current == Transcriber && ClaudeAsked && !ClaudeChecking && unchecked(Environment.TickCount - _claudeAskedTick) > 5000)
+                RequestClaudeStatus();
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -358,8 +365,10 @@ namespace Murmur.App.Setup
         internal void RequestClaudeStatus() { AskTray(SetupIpc.CheckClaude); }
 
         // Install / sign in / first-time setup / check. The reply arrives as ClaudeStatusReply.
+        private int _claudeAskedTick;
         internal void AskTray(int action)
         {
+            _claudeAskedTick = Environment.TickCount;
             NoTray = !PostTray(SetupIpc.SetupRequest, new IntPtr(action), Handle);
             ClaudeAsked = true;
             ClaudeChecking = !NoTray;
@@ -467,9 +476,9 @@ namespace Murmur.App.Setup
         {
             ThreadPool.QueueUserWorkItem(delegate
             {
-                bool missing;
-                string name = MicDevice.DefaultCaptureName(out missing);
-                PostUi(delegate { MicName = name; MicMissing = missing; MicNameRead = true; RefreshCurrent(); });
+                bool missing, handsFree;
+                string name = MicDevice.DefaultCapture(out missing, out handsFree);
+                PostUi(delegate { MicName = name; MicMissing = missing; MicHandsFree = handsFree; MicNameRead = true; RefreshCurrent(); });
             });
         }
 
@@ -586,6 +595,8 @@ namespace Murmur.App.Setup
         public long FreeBytes = -1;
         public long DownloadBytes = -1;     // model (+ runtime when missing); -1 until known
         public int Version;                 // bumps when the folder changes, so stale checks are ignored
+        public Murmur.App.Models.ModelCatalog Catalog;   // the recommendation, kept for the download
+        public Murmur.App.Models.ModelEntry Entry;
     }
 
     // The thin progress marks above the title: one per step, done steps filled.
