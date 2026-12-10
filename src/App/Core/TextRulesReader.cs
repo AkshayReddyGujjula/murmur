@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 
 namespace Murmur.App.Core
 {
@@ -10,7 +11,7 @@ namespace Murmur.App.Core
     // keep the last good rules and retry on the next take.
     public static class TextRulesReader
     {
-        private const int MaxFileBytes = 16 * 1024 * 1024;
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static TextRulesReadStatus Read(string path, AppLog log, out TextRules rules)
         {
@@ -22,8 +23,9 @@ namespace Murmur.App.Core
                 // open does not stop the read.
                 using (FileStream file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    if (file.Length > MaxFileBytes) return Invalid(log, out rules);
-                    bytes = new byte[file.Length];
+                    long length = file.Length;
+                    if (length > TextRules.MaxFileBytes) return Invalid(log, out rules);
+                    bytes = new byte[length];
                     int read = 0;
                     while (read < bytes.Length)
                     {
@@ -31,7 +33,7 @@ namespace Murmur.App.Core
                         if (n <= 0) break;
                         read += n;
                     }
-                    if (read != bytes.Length) return TextRulesReadStatus.Busy;
+                    if (read != bytes.Length || file.Length != length) return TextRulesReadStatus.Busy;
                 }
             }
             catch (FileNotFoundException) { rules = new TextRules(); return TextRulesReadStatus.Missing; }
@@ -39,28 +41,19 @@ namespace Murmur.App.Core
             catch (IOException) { return TextRulesReadStatus.Busy; }
             catch (UnauthorizedAccessException) { return TextRulesReadStatus.Busy; }
 
-            // TextRules owns the parser; it reads by path, so parse a private
-            // snapshot next to the file (same folder, same access).
-            string snapshot = path + ".read-" + Guid.NewGuid().ToString("N") + ".tmp";
-            bool parsed;
-            TextRules loaded;
             try
             {
-                File.WriteAllBytes(snapshot, bytes);
-                parsed = TextRules.TryLoad(snapshot, null, out loaded);
+                using (var snapshot = new MemoryStream(bytes, false))
+                using (var reader = new StreamReader(snapshot, Utf8))
+                {
+                    string error;
+                    if (TextRules.TryParse(reader.ReadToEnd(), out rules, out error)) return TextRulesReadStatus.Loaded;
+                }
             }
-            catch (IOException) { return TextRulesReadStatus.Busy; }
-            catch (UnauthorizedAccessException) { return TextRulesReadStatus.Busy; }
-            finally
-            {
-                try { File.Delete(snapshot); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            if (parsed) { rules = loaded; return TextRulesReadStatus.Loaded; }
+            catch (DecoderFallbackException) { }
             // Half-written JSON while another process still holds the file for
             // writing is a save in progress, not a broken file.
-            if (IsBeingWritten(path)) return TextRulesReadStatus.Busy;
+            if (IsBeingWritten(path)) { rules = null; return TextRulesReadStatus.Busy; }
             return Invalid(log, out rules);
         }
 

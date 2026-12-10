@@ -51,6 +51,25 @@ namespace Murmur.App.Models
         // Called synchronously on the downloader's thread. Subscribers should return promptly.
         public event Action<ModelDownloadProgress> Progress;
 
+        internal void CheckSpace(ModelEntry entry, long otherBytes)
+        {
+            ModelPaths.CheckPath(store.Root);
+            Directory.CreateDirectory(store.Root);
+            string directory = store.ModelDirectory(entry.Id);
+            long remaining = 0;
+            foreach (ModelFile file in entry.Files)
+            {
+                string final = Path.Combine(directory, file.FileName);
+                string partial = final + ".partial";
+                ModelPaths.CheckLeaf(final);
+                ModelPaths.CheckLeaf(partial);
+                if (File.Exists(final) && new FileInfo(final).Length == file.SizeBytes) continue;
+                long existing = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+                remaining += file.SizeBytes - (existing <= file.SizeBytes ? existing : 0);
+            }
+            ModelPaths.RequireFreeSpace(store.Root, remaining + otherBytes, remaining > 0 ? entry.SizeBytes : 0);
+        }
+
         public InstalledModel Download(ModelEntry entry, int catalogVersion, CancellationToken cancellation = default(CancellationToken))
         {
             if (catalogVersion < 1) throw new ArgumentOutOfRangeException("catalogVersion");

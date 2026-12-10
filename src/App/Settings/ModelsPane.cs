@@ -3,25 +3,36 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Hardware;
+using Murmur.App.Local;
 using Murmur.App.Models;
 
 namespace Murmur.App.Settings
 {
-    // Model store management and a hardware summary. Imports and the hardware probe run on
-    // background threads; nothing here loads a model.
     internal sealed class ModelsPane : SettingsPane
     {
-        private Label _folder, _usage, _status, _hardware;
+        private Label _folder, _usage, _status, _hardware, _recommendation;
         private ListView _list;
-        private Button _delete, _import, _change;
+        private Button _delete, _import, _change, _recommended, _browse, _cancelButton, _use;
+        private FlowLayoutPanel _downloads;
         private ProgressBar _progress;
+        private ModelCatalog _catalog;
+        private ModelActivation _activation;
+        private int _reloadVersion;
         private bool _busy, _probeStarted;
         private CancellationTokenSource _cancel;
+
+        private sealed class ModelActivation
+        {
+            internal string Id, Root, ConfiguredRuntime, RuntimeOverride;
+        }
 
         public ModelsPane(SettingsForm host) : base(host) { }
 
@@ -48,7 +59,7 @@ namespace Murmur.App.Settings
             _list.Columns.Add("Name", Host.Px(300));
             _list.Columns.Add("Size", Host.Px(90), HorizontalAlignment.Right);
             _list.Columns.Add("Installed", Host.Px(120));
-            _list.SelectedIndexChanged += delegate { _delete.Enabled = !_busy && _list.SelectedItems.Count > 0; };
+            _list.SelectedIndexChanged += delegate { UpdateButtons(); };
             Add(_list);
             _usage = NoteLabel("");
             Add(_usage);
@@ -59,26 +70,76 @@ namespace Murmur.App.Settings
             actions.Controls.Add(_import);
             actions.Controls.Add(_delete);
             Add(actions);
-            _progress = new ProgressBar { Width = Host.Px(320), Height = Host.Px(14), Visible = false, Maximum = 1000, AccessibleName = "Import progress" };
-            Add(_progress);
-            _status = ErrorLabel();
-
             Section("Recommended model");
-            Button download = MakeButton("Download recommended model", delegate { });
-            download.Enabled = false;
-            Add(download);
-            Note("Available after the engine update.");
+            _recommendation = Note("Murmur checks your PC to choose a model when you start the download.");
+            _recommended = MakeButton("Download recommended model", delegate { Download(null); });
+            _browse = MakeButton("Download…", delegate { _downloads.Visible = !_downloads.Visible; });
+            _browse.AccessibleName = "Browse downloadable models";
+            Row(null, _recommended, _browse);
+            _progress = new ProgressBar { Width = Host.Px(320), Height = Host.Px(14), Visible = false, Maximum = 1000, AccessibleName = "Model operation progress" };
+            Add(_progress);
+            _status = Note("");
+            _status.Visible = false;
+            _cancelButton = MakeButton("Cancel", delegate
+            {
+                if (_cancel != null) _cancel.Cancel();
+                _cancelButton.Enabled = false;
+            });
+            _use = MakeButton("Use this model", delegate { UseDownloadedModel(); });
+            Row(null, _cancelButton, _use);
+            _downloads = new FlowLayoutPanel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
+                WrapContents = false, Dock = DockStyle.Fill, Visible = false
+            };
+            Add(_downloads);
 
             Section("This PC");
             _hardware = new Label { AutoSize = true, MaximumSize = new Size(Host.Px(560), 0), ForeColor = SettingsForm.Ink, Text = "Checking hardware…", AccessibleName = "Hardware summary" };
             Add(_hardware);
+            UpdateButtons();
         }
 
-        public override void Reload()
+        public override async void Reload()
         {
-            _folder.Text = StoreRoot(Host.Current);
-            RefreshList();
             if (!_probeStarted) StartProbe();
+            if (_busy) return;
+            string root = StoreRoot(Host.Current);
+            if (!SamePath(root, _folder.Text))
+            {
+                _list.Items.Clear();
+                ShowCatalogue(null);
+                UpdateButtons();
+            }
+            _folder.Text = root;
+            if (_activation != null && !SamePath(root, _activation.Root)) _activation = null;
+            int version = ++_reloadVersion;
+            try
+            {
+                var snapshot = await Task.Run(delegate
+                {
+                    var store = new ModelStore(root);
+                    IList<InstalledModel> models = store.ListInstalled();
+                    long usage = store.GetDiskUsage();
+                    ModelCatalog catalog = null;
+                    string error = null;
+                    try { catalog = store.LoadCatalog(); }
+                    catch (Exception failure) { error = "Couldn't read the download catalogue: " + failure.Message; }
+                    return new { Models = models, Usage = usage, Catalog = catalog, Error = error };
+                });
+                if (IsDisposed || version != _reloadVersion) return;
+                ShowInstalled(snapshot.Models, snapshot.Usage);
+                ShowCatalogue(snapshot.Catalog);
+                if (snapshot.Error != null) SetStatus(snapshot.Error, true);
+            }
+            catch (Exception error)
+            {
+                if (IsDisposed || version != _reloadVersion) return;
+                _list.Items.Clear();
+                _usage.Text = "Couldn't read the models folder: " + error.Message;
+                ShowCatalogue(null);
+            }
+            UpdateButtons();
         }
 
         public override void OnExternalChange(bool settingsChanged)
@@ -86,44 +147,89 @@ namespace Murmur.App.Settings
             if (settingsChanged && !_busy) Reload();
         }
 
-        private ModelStore Store()
+        private void ShowInstalled(IList<InstalledModel> models, long bytes)
         {
-            return new ModelStore(StoreRoot(Host.Current));
-        }
-
-        private void RefreshList()
-        {
-            _list.Items.Clear();
+            string selected = _list.SelectedItems.Count == 0 ? null : (string)_list.SelectedItems[0].Tag;
+            _list.BeginUpdate();
             try
             {
-                ModelStore store = Store();
-                foreach (InstalledModel model in store.ListInstalled())
+                _list.Items.Clear();
+                foreach (InstalledModel model in models)
                 {
-                    ListViewItem item = new ListViewItem(new string[] { model.DisplayName ?? model.Id, FormatSize(model.SizeBytes), model.InstalledUtc.ToLocalTime().ToString("d", CultureInfo.CurrentCulture) });
+                    if (model.Kind == "runtime") continue;
+                    var item = new ListViewItem(new[]
+                    {
+                        model.DisplayName ?? model.Id, FormatSize(model.SizeBytes),
+                        model.InstalledUtc.ToLocalTime().ToString("d", CultureInfo.CurrentCulture)
+                    });
                     item.Tag = model.Id;
                     _list.Items.Add(item);
+                    item.Selected = String.Equals(selected, model.Id, StringComparison.OrdinalIgnoreCase);
                 }
-                _usage.Text = _list.Items.Count == 0 ? "No models installed yet." : "Using " + FormatSize(store.GetDiskUsage()) + " on disk.";
             }
-            catch (Exception error) { _usage.Text = "Couldn't read the models folder: " + error.Message; }
-            _delete.Enabled = !_busy && _list.SelectedItems.Count > 0;
+            finally { _list.EndUpdate(); }
+            _usage.Text = _list.Items.Count == 0 && bytes == 0 ? "No models installed yet." : "Using " + FormatSize(bytes) + " on disk.";
         }
 
-        private void ChangeFolder()
+        private void ShowCatalogue(ModelCatalog catalog)
         {
+            _catalog = catalog;
+            while (_downloads.Controls.Count != 0) _downloads.Controls[0].Dispose();
+            if (catalog == null) return;
+            foreach (ModelEntry entry in catalog.Entries)
+            {
+                if (!IsDownloadable(entry)) continue;
+                var row = Flow();
+                string text = DownloadLabel(entry);
+                var name = new Label
+                {
+                    Text = text, Width = Host.Px(355), Height = Font.Height * 2 + Host.Px(5),
+                    ForeColor = SettingsForm.Ink, TextAlign = ContentAlignment.MiddleLeft
+                };
+                Button download = MakeButton("Download", delegate { Download(entry); });
+                download.AccessibleName = "Download " + entry.DisplayName;
+                var license = new LinkLabel
+                {
+                    Text = "License", AutoSize = true, AccessibleName = "License for " + entry.DisplayName,
+                    Margin = new Padding(Host.Px(4), Host.Px(7), 0, 0)
+                };
+                license.LinkClicked += delegate { Host.OpenUrl(entry.LicenseUrl); };
+                row.Controls.AddRange(new Control[] { name, download, license });
+                _downloads.Controls.Add(row);
+            }
+        }
+
+        private void UpdateButtons()
+        {
+            if (_use == null) return;
+            _change.Enabled = _import.Enabled = !_busy;
+            _delete.Enabled = !_busy && _list.SelectedItems.Count != 0;
+            _recommended.Enabled = _browse.Enabled = !_busy && _catalog != null && _downloads.Controls.Count != 0;
+            _downloads.Enabled = !_busy;
+            _cancelButton.Visible = _busy && _cancel != null;
+            _use.Visible = !_busy && _activation != null;
+        }
+
+        private async void ChangeFolder()
+        {
+            string selected;
             using (FolderBrowserDialog dialog = new FolderBrowserDialog { Description = "Choose where Murmur keeps speech models.", ShowNewFolderButton = true, SelectedPath = StoreRoot(Host.Current) })
             {
                 if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
-                string path;
-                try
-                {
-                    path = new ModelStore(dialog.SelectedPath).Root; // validates: normal path, no reparse points
-                }
-                catch (Exception error) { Host.ShowError("That folder can't hold models: " + error.Message); return; }
-                string chosen = path;
-                Host.UpdateSettings(delegate(AppSettings s) { s.ModelsDirectory = chosen; });
-                Reload();
+                selected = dialog.SelectedPath;
             }
+            _busy = true;
+            UpdateButtons();
+            try
+            {
+                string chosen = await Task.Run(delegate { return new ModelStore(selected).Root; });
+                if (!IsDisposed) Host.UpdateSettings(delegate(AppSettings s) { s.ModelsDirectory = chosen; });
+            }
+            catch (Exception error) { if (!IsDisposed) Host.ShowError("That folder can't hold models: " + error.Message); }
+            finally { _busy = false; }
+            if (IsDisposed) return;
+            UpdateButtons();
+            Reload();
         }
 
         private void Delete()
@@ -131,70 +237,274 @@ namespace Murmur.App.Settings
             if (_list.SelectedItems.Count == 0) return;
             string id = (string)_list.SelectedItems[0].Tag;
             if (MessageBox.Show(FindForm(), "Delete " + _list.SelectedItems[0].Text + " from disk?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            try { Store().DeleteModel(id); }
-            catch (Exception error) { Host.ShowError("Couldn't delete the model: " + error.Message); }
-            RefreshList();
+            string root = StoreRoot(Host.Current);
+            RunOperation("Deleting model…", "Deleted the model.", false, delegate
+            {
+                new ModelStore(root).DeleteModel(id);
+                return null;
+            });
         }
 
         private void Import()
         {
-            if (_busy)
-            {
-                if (_cancel != null) _cancel.Cancel();
-                return;
-            }
             string source;
             using (OpenFileDialog open = new OpenFileDialog { Filter = "GGUF models (*.gguf)|*.gguf", Title = "Import a speech model" })
             {
                 if (open.ShowDialog(FindForm()) != DialogResult.OK) return;
                 source = open.FileName;
             }
-            ModelStore store;
-            try { store = Store(); }
-            catch (Exception error) { Host.ShowError("The models folder can't be used: " + error.Message); return; }
-            _busy = true;
-            _cancel = new CancellationTokenSource();
-            CancellationToken token = _cancel.Token;
-            _import.Text = "Cancel import";
-            _change.Enabled = false;
-            _delete.Enabled = false;
-            _progress.Value = 0;
-            _progress.Visible = true;
-            _status.Visible = false;
-            int lastPermille = -1;
-            Thread worker = new Thread(delegate()
+            string root = StoreRoot(Host.Current);
+            RunOperation("Importing model…", "Imported the model.", true, delegate(CancellationToken token)
             {
-                string failure = null;
-                try
+                int last = -1;
+                new ModelStore(root).ImportGguf(source, false, delegate(long done, long total)
                 {
-                    store.ImportGguf(source, false, delegate(long done, long total)
-                    {
-                        int permille = total <= 0 ? 0 : (int)Math.Min(1000, done * 1000 / total);
-                        if (permille == Interlocked.Exchange(ref lastPermille, permille)) return;
-                        Post(delegate { if (!IsDisposed) _progress.Value = permille; });
-                    }, token);
-                }
-                catch (OperationCanceledException) { failure = "Import cancelled."; }
-                catch (Exception error) { failure = "Couldn't import the model: " + error.Message; }
-                Post(delegate { FinishImport(failure); });
+                    int permille = Permille(done, total);
+                    if (permille == last) return;
+                    last = permille;
+                    Post(delegate { _progress.Value = permille; });
+                }, token);
+                return null;
             });
-            worker.IsBackground = true;
-            worker.Name = "Murmur model import";
-            worker.Start();
         }
 
-        private void FinishImport(string failure)
+        private async void RunOperation(string starting, string finished, bool cancellable,
+            Func<CancellationToken, ModelActivation> work, string cancelled = "Cancelled.")
         {
+            if (_busy) return;
+            _busy = true;
+            _reloadVersion++;
+            _activation = null;
+            _cancel = cancellable ? new CancellationTokenSource() : null;
+            CancellationToken token = _cancel == null ? CancellationToken.None : _cancel.Token;
+            _cancelButton.Enabled = true;
+            _progress.Value = 0;
+            _progress.Visible = cancellable;
+            SetStatus(starting, false);
+            UpdateButtons();
+            try
+            {
+                _activation = await Task.Run(delegate { return work(token); });
+                if (!IsDisposed) SetStatus(finished, false);
+            }
+            catch (OperationCanceledException) { if (!IsDisposed) SetStatus(cancelled, false); }
+            catch (Exception error) { if (!IsDisposed) SetStatus(error.Message, true); }
+            finally
+            {
+                if (_cancel != null) { _cancel.Dispose(); _cancel = null; }
+                _busy = false;
+            }
             if (IsDisposed) return;
-            _busy = false;
-            if (_cancel != null) { _cancel.Dispose(); _cancel = null; }
-            _import.Text = "Import model file (.gguf)…";
-            _change.Enabled = true;
             _progress.Visible = false;
-            _status.Text = failure ?? "";
-            _status.Visible = failure != null;
-            if (failure == null) Host.ShowSaved();
-            RefreshList();
+            UpdateButtons();
+            Reload();
+        }
+
+        private void Download(ModelEntry requested)
+        {
+            ModelCatalog catalog = _catalog;
+            if (catalog == null) return;
+            AppSettings settings = Host.Current;
+            string root = StoreRoot(settings);
+            string modelsDirectory = settings.ModelsDirectory;
+            string configuredRuntime = settings.RuntimeDirectory;
+            string executable = Host.ExecutablePath;
+            string workingDirectory = Host.DataDirectory;
+            RunOperation(requested == null ? "Checking which model fits this PC…" : "Checking space for " + requested.DisplayName + "…",
+                "Model verified and installed. Select Use this model to set it as your local model.", true,
+                delegate(CancellationToken token)
+                {
+                    ModelEntry entry = requested;
+                    string reason = null;
+                    if (entry == null)
+                    {
+                        LocalHardwareFacts facts = HardwareFactsMapping.ProbeChild(executable, workingDirectory);
+                        token.ThrowIfCancellationRequested();
+                        entry = Recommend(catalog, facts, WindowsHardware.Memory(), out reason);
+                        if (entry == null)
+                            throw new InvalidOperationException(reason + " You can choose a model from Download…");
+                    }
+
+                    ModelEntry chosen = entry;
+                    if (requested == null)
+                    {
+                        string label = DownloadLabel(chosen).Replace(Environment.NewLine, " · ");
+                        Post(delegate { _recommendation.Text = label + Environment.NewLine + reason; });
+                    }
+                    var downloader = new ModelDownloader(new ModelStore(root));
+                    token.ThrowIfCancellationRequested();
+                    string resolved = LocalRuntime.Resolve(configuredRuntime, root);
+                    string runtimeOverride = null;
+                    if (!HasVerifiedRuntime(resolved))
+                    {
+                        string destination = LocalRuntime.InstallFolder(modelsDirectory,
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                        string fullPath, error;
+                        if (!RuntimeSecurity.TryNormalizeLocalPath(destination, out fullPath, out error))
+                            throw new IOException("Can't install the speech runtime. " + error);
+
+                        ModelCatalog embedded = EmbeddedModelCatalog.Create();
+                        ModelEntry runtime = embedded.Entries.First(item => item.Id == EmbeddedModelCatalog.RuntimeId);
+                        bool sharesDrive = SamePath(Path.GetPathRoot(root), Path.GetPathRoot(fullPath));
+                        downloader.CheckSpace(chosen, sharesDrive ? runtime.SizeBytes + RuntimeArchive.MaxExtractedBytes : 0);
+                        Post(delegate { SetStatus("Preparing the speech runtime (" + FormatSize(runtime.SizeBytes) + ")…", false); });
+                        string installed = RuntimeInstaller.Install(fullPath, runtime, embedded.Version,
+                            RuntimeSecurity.PinnedReleaseTarballSha256, VerifyRuntime, ReportDownload, token);
+                        if (!SamePath(LocalRuntime.Resolve(configuredRuntime, root), installed)) runtimeOverride = fullPath;
+                    }
+                    else downloader.CheckSpace(chosen, 0);
+
+                    Post(delegate
+                    {
+                        _progress.Value = 0;
+                        SetStatus("Downloading or verifying " + chosen.DisplayName + "…", false);
+                    });
+                    downloader.Progress += ReportDownload;
+                    InstalledModel model = downloader.Download(chosen, catalog.Version, token);
+                    return new ModelActivation { Id = model.Id, Root = root, ConfiguredRuntime = configuredRuntime, RuntimeOverride = runtimeOverride };
+                }, "Download cancelled. Start it again to resume.");
+        }
+
+        private void UseDownloadedModel()
+        {
+            ModelActivation selected = _activation;
+            if (selected == null) return;
+            bool saved = Host.UpdateSettings(delegate(AppSettings s)
+            {
+                if (!SamePath(StoreRoot(s), selected.Root) || !SamePath(s.RuntimeDirectory, selected.ConfiguredRuntime))
+                    throw new InvalidOperationException("The models or runtime folder changed. Select the model again using the current folders.");
+                s.LocalModelId = selected.Id;
+                if (selected.RuntimeOverride != null) s.RuntimeDirectory = selected.RuntimeOverride;
+            });
+            if (!saved) return;
+            _activation = null;
+            SetStatus("Using " + selected.Id + " for local transcription.", false);
+            UpdateButtons();
+        }
+
+        private static bool HasVerifiedRuntime(string directory)
+        {
+            if (directory == null) return false;
+            VerifiedRuntimeLock verified;
+            string failure = RuntimeSecurity.VerifyAndLock(directory, out verified);
+            if (verified != null) verified.Dispose();
+            return failure == null;
+        }
+
+        private static void VerifyRuntime(string directory)
+        {
+            VerifiedRuntimeLock verified;
+            string failure = RuntimeSecurity.VerifyAndLock(directory, out verified);
+            if (verified != null) verified.Dispose();
+            if (failure != null) throw new InvalidDataException(failure);
+        }
+
+        private void ReportDownload(ModelDownloadProgress progress)
+        {
+            string speed = progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond) + "/s" : "";
+            string action = progress.Bytes >= progress.TotalBytes
+                ? (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Verifying or installing the speech runtime…" : "Verifying the model…")
+                : (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Speech runtime" : "Model")
+                    + " · " + FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + speed;
+            Post(delegate
+            {
+                _progress.Value = Permille(progress.Bytes, progress.TotalBytes);
+                SetStatus(action, false);
+            });
+        }
+
+        private void SetStatus(string message, bool error)
+        {
+            _status.ForeColor = error ? SettingsForm.ErrorRed : SettingsForm.Muted;
+            _status.Text = message;
+            _status.Visible = true;
+        }
+
+        private static int Permille(long done, long total)
+        {
+            return total <= 0 ? 0 : (int)Math.Min(1000, done * 1000 / total);
+        }
+
+        private static bool SamePath(string a, string b)
+        {
+            return String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string DownloadLabel(ModelEntry model)
+        {
+            return model.DisplayName + Environment.NewLine + FormatSize(model.SizeBytes) + " · " + model.License;
+        }
+
+        private static bool IsDownloadable(ModelEntry entry)
+        {
+            return entry.Kind != "runtime" && !entry.Placeholder && entry.Files.Length == 1
+                && String.Equals(entry.Files[0].FileName, entry.Id + ".gguf", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static ModelEntry Recommend(ModelCatalog catalog, LocalHardwareFacts facts, RamProfile ram, out string reason)
+        {
+            var profile = new HardwareProfile { Ram = ram };
+            long vram = facts.Known && facts.VulkanUsable ? Math.Max(0, facts.FreeVramMiB) : 0;
+            if (vram >= LocalModelResolver.MinSmallVramMiB)
+            {
+                profile.Backends.VulkanUsable = true;
+                profile.Gpus.Add(new GpuProfile
+                {
+                    Name = "Vulkan GPU", VulkanUsable = true, FreeVideoMiB = vram,
+                    // The hardware facts already apply the dedicated VRAM reserve.
+                    DedicatedVideoMiB = vram + (vram + 8) / 9
+                });
+            }
+            bool lowMemory = ram.TotalMiB > 0 && ram.TotalMiB < 8192;
+            ModelRecommendationMetadata nano = EmbeddedModelCatalog.Create().Entries
+                .Select(entry => entry.Recommendation).First(meta => meta != null && meta.Tier == "balanced");
+            var candidates = new List<ModelCandidate>();
+            var entries = new Dictionary<string, ModelEntry>(StringComparer.Ordinal);
+            foreach (ModelEntry entry in catalog.Entries)
+            {
+                ModelRecommendationMetadata meta = entry.Recommendation;
+                if (!IsDownloadable(entry) || meta == null) continue;
+                entries.Add(entry.Id, entry);
+                if (meta.Tier == "quality" && vram >= LocalModelResolver.Min2BVramMiB)
+                    candidates.Add(Candidate(entry, SpeechBackend.Vulkan));
+                if (meta.Tier == "balanced" && !lowMemory)
+                {
+                    candidates.Add(Candidate(entry, SpeechBackend.Cpu));
+                    if (profile.Backends.VulkanUsable) candidates.Add(Candidate(entry, SpeechBackend.Vulkan));
+                }
+                if (meta.Tier == "low-memory") candidates.Add(Candidate(entry, SpeechBackend.Cpu, nano));
+            }
+            RecommendationResult ranked = ModelRecommender.Rank(profile, candidates);
+            foreach (string tier in new[] { "quality", "balanced", "low-memory" })
+            {
+                ModelRecommendation best = ranked.Ranked.FirstOrDefault(item => entries[item.ModelId].Recommendation.Tier == tier);
+                if (best == null) continue;
+                if (tier == "quality") reason = "Vulkan has at least 4 GB of VRAM budget for the highest-accuracy model.";
+                else if (tier == "low-memory") reason = "Smaller Nano model to fit the available system memory.";
+                else if (best.Backend == SpeechBackend.Vulkan) reason = "Fast Nano model for the available Vulkan memory.";
+                else reason = "Fast Nano model for CPU transcription.";
+                return entries[best.ModelId];
+            }
+            reason = "No catalogue recommendation fits the hardware and currently available RAM.";
+            return null;
+        }
+
+        private static ModelCandidate Candidate(ModelEntry entry, SpeechBackend backend, ModelRecommendationMetadata estimate = null)
+        {
+            ModelRecommendationMetadata meta = entry.Recommendation;
+            bool vulkan = backend == SpeechBackend.Vulkan;
+            ModelRecommendationMetadata anchors = estimate ?? meta;
+            var candidate = new ModelCandidate
+            {
+                ModelId = entry.Id, Backend = backend, AccuracyScore = 1 - (meta.CleanWordErrorRate ?? anchors.CleanWordErrorRate ?? 1),
+                RamMb = vulkan ? meta.VulkanRamMiB : meta.CpuRamMiB,
+                VramMb = vulkan ? meta.VulkanVramMiB : 0,
+                SizeMb = (entry.SizeBytes + (1L << 20) - 1) >> 20
+            };
+            // Use the Nano Q8 measurements as ranking estimates for the unmeasured Nano Q4.
+            int? timing = vulkan ? meta.WarmVulkan10SecondsMs : meta.WarmCpu10SecondsMs ?? anchors.WarmCpu10SecondsMs;
+            if (timing.HasValue) candidate.RtfAnchors[vulkan ? RtfClass.VulkanDiscrete : RtfClass.Cpu] = timing.Value / 10000.0;
+            return candidate;
         }
 
         private void StartProbe()

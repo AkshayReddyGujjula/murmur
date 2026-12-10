@@ -34,7 +34,7 @@ namespace Murmur.App.Core
         internal const int MaxAliases = 16;
         internal const int MaxPhraseLength = 200;
         internal const int MaxSnippetLength = 4000;
-        private const int MaxFileBytes = 16 * 1024 * 1024;
+        internal const int MaxFileBytes = 16 * 1024 * 1024;
         private const int MaxJsonDepth = 16;
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly string[] EmptyAliases = new string[0];
@@ -70,10 +70,10 @@ namespace Murmur.App.Core
                 using (StreamReader reader = new StreamReader(file, Utf8))
                 {
                     if (file.Length > MaxFileBytes) throw new InvalidDataException();
-                    string contents = reader.ReadToEnd();
-                    TextRules loaded = JsonReader.Parse(contents);
-                    if (loaded == null) throw new InvalidDataException();
-                    rules = loaded.Bounded();
+                    string error;
+                    if (TryParse(reader.ReadToEnd(), out rules, out error)) return true;
+                    if (log != null) log.Error(error, null);
+                    return false;
                 }
             }
             catch (FileNotFoundException) { }
@@ -84,6 +84,24 @@ namespace Murmur.App.Core
                 return false;
             }
             return true;
+        }
+
+        public static bool TryParse(string json, out TextRules rules, out string error)
+        {
+            try
+            {
+                TextRules loaded = JsonReader.Parse(json);
+                if (loaded == null) throw new InvalidDataException();
+                rules = loaded.Bounded();
+                error = null;
+                return true;
+            }
+            catch (InvalidDataException)
+            {
+                rules = new TextRules();
+                error = "Word rules are not valid JSON.";
+                return false;
+            }
         }
 
         public void Save(string path)

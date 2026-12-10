@@ -91,6 +91,12 @@ namespace Murmur.App.Local
                 : Path.Combine(Path.Combine(Path.Combine(localAppData, "Murmur"), "runtime"), FolderName);
         }
 
+        // modelsDirectory is the explicit settings value, not the resolved model store.
+        public static string InstallFolder(string modelsDirectory, string localAppData)
+        {
+            return DefaultFolder(modelsDirectory) ?? AppDataFolder(localAppData);
+        }
+
         public static string Resolve(string configured, string modelsRoot)
         {
             string localAppData = null;

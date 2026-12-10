@@ -39,22 +39,23 @@ namespace Murmur.App.Models
         public string Notes { get; set; }
         public string[] RecommendedFlags { get; set; }
         public bool Placeholder { get; set; }
+        public ModelRecommendationMetadata Recommendation { get; set; }
+    }
+
+    public sealed class ModelRecommendationMetadata
+    {
+        public string Tier { get; set; }
+        public int? AccuracyRank { get; set; }
+        public double? CleanWordErrorRate { get; set; }
+        public int? WarmCpu10SecondsMs { get; set; }
+        public int? WarmVulkan10SecondsMs { get; set; }
+        public int CpuRamMiB { get; set; }
+        public int VulkanRamMiB { get; set; }
+        public int VulkanVramMiB { get; set; }
     }
 
     public sealed class ModelCatalog
     {
-        private const string DefaultJson = @"{
-  ""version"": 1,
-  ""entries"": [{
-    ""id"": ""transcribe-model-placeholder"", ""kind"": ""model"", ""placeholder"": true,
-    ""displayName"": ""Transcribe.cpp model (pending selection)"", ""family"": ""pending"",
-    ""runtime"": ""transcribe-cpp"", ""languages"": [""en""], ""license"": null,
-    ""licenseUrl"": null, ""sizeBytes"": 0, ""files"": [],
-    ""capabilities"": { ""styleClean"": false, ""vocabulary"": false, ""streaming"": false, ""wordTimestamps"": false },
-    ""notes"": ""Download metadata will be published after Spike 1b."", ""recommendedFlags"": []
-  }]
-}";
-
         private const int MaxJsonBytes = 1024 * 1024;
         internal const int MaxFiles = 64;
         internal const long MaxFileBytes = 64L * 1024 * 1024 * 1024;
@@ -73,12 +74,16 @@ namespace Murmur.App.Models
             string root = ModelPaths.NormalizeRoot(storeRoot);
             string path = Path.Combine(root, "models.json");
             ModelPaths.CheckPath(path);
-            return Parse(File.Exists(path) ? ReadJson(path) : DefaultJson);
+            return File.Exists(path) ? Parse(ReadJson(path)) : EmbeddedModelCatalog.Create();
         }
 
         public static ModelCatalog Parse(string json)
         {
-            ModelCatalog catalog = Deserialize<ModelCatalog>(json);
+            return Validate(Deserialize<ModelCatalog>(json));
+        }
+
+        internal static ModelCatalog Validate(ModelCatalog catalog)
+        {
             if (catalog == null || catalog.Version < 1 || catalog.Entries == null || catalog.Entries.Length > 512)
                 throw new InvalidDataException("Invalid model catalog version or entries.");
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -92,7 +97,7 @@ namespace Murmur.App.Models
 
         internal static void ValidateEntry(ModelEntry entry, bool allowLoopbackHttpForTests)
         {
-            if (entry == null || !IsSafeId(entry.Id) || entry.Id.StartsWith("custom-", StringComparison.Ordinal)
+            if (entry == null || !IsSafeId(entry.Id) || entry.Id.StartsWith("custom-", StringComparison.OrdinalIgnoreCase)
                 || String.IsNullOrWhiteSpace(entry.DisplayName) || entry.DisplayName.Length > 4096
                 || String.IsNullOrWhiteSpace(entry.Family) || entry.Family.Length > 4096
                 || (entry.Kind != null && entry.Kind != "model" && entry.Kind != "runtime")
@@ -142,7 +147,8 @@ namespace Murmur.App.Models
             for (int i = 1; i < id.Length; i++)
             {
                 char c = id[i];
-                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '-' || c == '.' || c == '_')) return false;
             }
             return IsSafeFileName(id);
         }

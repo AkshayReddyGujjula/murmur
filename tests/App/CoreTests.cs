@@ -37,6 +37,7 @@ namespace Murmur.Tests.App
                 TestTextSelfCorrections();
                 TestTechnicalTextFormatting();
                 TestTextRulesPersistence(baseDir);
+                TestParseTextRules();
                 TestTextPipelineEquivalence();
                 TestTextEvaluation();
                 Console.WriteLine("PASS: text rules, transcript cleanup, fuzzy vocabulary and bounded JSON persistence.");
@@ -58,6 +59,18 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void TestParseTextRules()
+        {
+            TextRules rules;
+            string error;
+            Check(TextRules.TryParse("{\"Verbatim\":true,\"Replacements\":[{\"From\":\"murmur\",\"To\":\"Murmur\"}]}",
+                out rules, out error) && error == null && rules.Verbatim && rules.Replacements.Count == 1,
+                "parse text rules directly from JSON");
+            Check(!TextRules.TryParse("{\"Verbatim\":true", out rules, out error) && !rules.Verbatim && !String.IsNullOrEmpty(error),
+                "direct parser returns defaults and a diagnostic for malformed JSON");
+            Check(!TextRules.TryParse("null", out rules, out error) && rules != null, "null JSON does not replace rules");
         }
 
         private static void TestSettings(string baseDir)

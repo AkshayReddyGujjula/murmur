@@ -532,15 +532,37 @@ public sealed class TrayIcon : IDisposable {
 ## Model store (`src/App/Models/`)
 
 `ModelStore` takes a caller-selected root. `ModelCatalog.Load` uses the embedded
-catalog or a complete replacement at `<root>\models.json`. The embedded entry
-is a placeholder pending Spike 1b. Model and runtime entries pin HTTPS URLs,
-file sizes and SHA-256 hashes.
+catalogue or a complete replacement at `<root>\models.json`. The embedded
+catalogue includes five GGUFs and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan
+bundle. All entries pin HTTPS URLs, file sizes and SHA-256 hashes. Embedded GGUF
+IDs match their filenames without the extension, as used by the local resolver.
 
 `ModelDownloader.Download` runs on the caller's thread and reports per-file
 progress. It retries interrupted downloads from the original URL and retains
 `.partial` files on cancellation or a stall. Files are published after SHA-256
 verification, and `<root>\<id>\.complete` appears after every file verifies.
 `ListInstalled` checks the marker and file sizes, with optional full re-hashing.
+
+Download actions in Settings run on a background thread. The recommended
+action checks Vulkan and VRAM in the hardware facts child. It ranks the eligible
+models against current system memory and prefers Cohere 2B on Vulkan with at
+least 4 GiB of VRAM budget, then Nano Q8, then Nano Q4 on memory-constrained
+machines. Selecting **Use this model** saves the GGUF ID and notifies the tray.
+
+Settings verifies an existing runtime before reusing it. For a new install, it
+uses `%LOCALAPPDATA%\Murmur\runtime\transcribe-cpp-0.6.0` by default or
+`<configured models root>\runtime\transcribe-cpp-0.6.0` when a Models folder
+is explicitly set. The resolver still checks an explicit runtime path first,
+then the resolved models root, then LocalAppData. If an older runtime path
+shadows the new install, **Use this model** also selects the verified runtime.
+
+The installer always uses the embedded runtime pin. The runtime and staging
+folders are created with protected Windows DACLs granting full control to the
+current user, SYSTEM, and Administrators. The bounded ustar/PAX reader rejects
+links, special files, and unsafe paths. The installer verifies the archive and
+checks all DLLs and the contract against `RuntimeSecurity` pins, then renames
+the staged version directory into place on the same volume. Cancelled runtime
+downloads can resume from their cached partial archive.
 
 Imports work offline. GGUF import reads little-endian v2 or v3 metadata and
 copies the file by default. An opted-in hardlink shares changes with the

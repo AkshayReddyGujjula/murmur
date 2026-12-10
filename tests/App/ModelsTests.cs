@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using Murmur.App.Models;
@@ -26,6 +29,8 @@ namespace Murmur.Tests.App
             try
             {
                 CheckCatalog(temp);
+                CheckRuntimeArchive(temp);
+                CheckPrivateRuntimeDirectory(temp);
                 CheckGgufAndStore(temp);
                 CheckDownload(temp);
                 CheckInterruptedRedirect(temp);
@@ -48,8 +53,26 @@ namespace Murmur.Tests.App
         {
             var store = new ModelStore(Path.Combine(temp, "catalog"));
             ModelCatalog defaults = store.LoadCatalog();
-            Check(defaults.Version == 1 && defaults.Entries.Length == 1 && defaults.Entries[0].Placeholder, "default placeholder");
-            Throws<InvalidOperationException>(() => new ModelDownloader(store).Download(defaults.Entries[0], 1), "placeholder cannot download");
+            string[] expected =
+            {
+                "transcribe-cpp-0.6.0-win-x64-cpu-vulkan", "cohere-transcribe-2.0-Q8_0", "cohere-transcribe-2.0-nano-Q8_0",
+                "cohere-transcribe-2.0-nano-Q4_K_M", "parakeet-unified-en-0.6b-Q8_0", "parakeet-tdt-0.6b-v2-Q8_0"
+            };
+            Check(defaults.Version == 2 && defaults.Entries.Select(e => e.Id).SequenceEqual(expected), "built-in runtime and GGUF IDs");
+            foreach (ModelEntry entry in defaults.Entries)
+            {
+                ModelFile file = entry.Files.Single();
+                Check(!entry.Placeholder && new Uri(file.Url).Scheme == "https" && new Uri(entry.LicenseUrl).Scheme == "https"
+                    && ModelCatalog.IsHash(file.Sha256) && file.SizeBytes == entry.SizeBytes && ModelCatalog.IsSafeId(entry.Id),
+                    "verified catalogue metadata shape for " + entry.Id);
+                if (entry.Kind == "model")
+                    Check(Path.GetFileNameWithoutExtension(file.FileName) == entry.Id && entry.Recommendation != null
+                        && entry.Capabilities != null && entry.Languages.Contains("en"), "downloaded model ID matches the GGUF filename");
+            }
+            Check(defaults.Entries[0].SizeBytes == 18044508 && defaults.Entries[3].SizeBytes == 334728224,
+                "runtime and Q4 published sizes");
+            Check(defaults.Entries[3].Recommendation.AccuracyRank == null && defaults.Entries[3].Recommendation.WarmCpu10SecondsMs == null,
+                "unmeasured Q4 does not advertise benchmark results");
             string json = @"{""version"":2,""entries"":[{""id"":""transcribe-runtime"",""kind"":""runtime"",
                 ""displayName"":""Runtime"",""family"":""transcribe"",""runtime"":""transcribe-cpp"",
                 ""languages"":[],""license"":""MIT"",""licenseUrl"":""https://example.org/LICENSE"",
@@ -72,6 +95,110 @@ namespace Murmur.Tests.App
                 "production downloader rejects loopback HTTP");
             Throws<InvalidDataException>(() => new ModelDownloader(store, 500, true).Download(Entry("http://example.org/"), 2),
                 "test mode rejects non-loopback HTTP");
+        }
+
+        private static void CheckRuntimeArchive(string temp)
+        {
+            string stage = Path.Combine(temp, "archive");
+            Directory.CreateDirectory(stage);
+            byte[] pax = PaxRecord("path=platform/pax.txt");
+            byte[] archive = MakeTarGz(tar =>
+            {
+                WriteTar(tar, "platform/", '5', 0);
+                WriteTar(tar, "data.txt", '0', 2, Encoding.UTF8.GetBytes("ok"), "platform/licenses");
+                WriteTar(tar, "PaxHeader", 'x', pax.Length, pax);
+                WriteTar(tar, "fallback.txt", '0', 3, Encoding.UTF8.GetBytes("pax"));
+            });
+            Extract(archive, stage);
+            Check(File.ReadAllText(Path.Combine(stage, "platform", "licenses", "data.txt")) == "ok", "ustar file, directory, and prefix");
+            Check(File.ReadAllText(Path.Combine(stage, "platform", "pax.txt")) == "pax", "PAX local path override");
+
+            foreach (string path in new[] { "../outside.dll", "sub/../../outside.dll", "/abs", @"C:\absolute", "sub/safe:stream", "sub/NUL.dll", "sub//empty" })
+                Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => WriteTar(tar, path, '0', 0)), stage), "unsafe tar path " + path);
+            Check(!File.Exists(Path.Combine(temp, "outside.dll")), "tar did not escape the staging directory");
+            foreach (char type in new[] { '1', '2', '3', '4', '6', 'S' })
+                Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => WriteTar(tar, "special", type, 0)), stage), "tar rejected special entry " + type);
+            Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => WriteTar(tar, "big", '0', RuntimeArchive.MaxExtractedBytes + 1)), stage),
+                "oversized runtime file");
+            Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => WriteTar(tar, "short", '0', 1024), false), stage), "truncated file data");
+            Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => tar.WriteByte(1), false), stage), "truncated header");
+            Throws<InvalidDataException>(() => Extract(MakeTarGz(tar => tar.Write(new byte[512], 0, 512), false), stage), "truncated end marker");
+            byte[] redirect = PaxRecord("path=../outside.dll");
+            Throws<InvalidDataException>(() => Extract(MakeTarGz(tar =>
+            {
+                WriteTar(tar, "PaxHeader", 'x', redirect.Length, redirect);
+                WriteTar(tar, "inside.dll", '0', 0);
+            }), stage), "PAX traversal override");
+        }
+
+        private static byte[] MakeTarGz(Action<Stream> entries, bool end = true)
+        {
+            using (var bytes = new MemoryStream())
+            {
+                using (var gzip = new GZipStream(bytes, CompressionMode.Compress, true))
+                {
+                    entries(gzip);
+                    if (end) gzip.Write(new byte[1024], 0, 1024);
+                }
+                return bytes.ToArray();
+            }
+        }
+
+        private static void WriteTar(Stream tar, string name, char type, long size, byte[] data = null, string prefix = "")
+        {
+            var header = new byte[512];
+            Encoding.ASCII.GetBytes(name).CopyTo(header, 0);
+            Encoding.ASCII.GetBytes(Convert.ToString(size, 8).PadLeft(11, '0')).CopyTo(header, 124);
+            for (int i = 148; i < 156; i++) header[i] = (byte)' ';
+            header[156] = (byte)type;
+            Encoding.ASCII.GetBytes("ustar\0" + "00").CopyTo(header, 257);
+            Encoding.ASCII.GetBytes(prefix).CopyTo(header, 345);
+            int checksum = header.Sum(b => (int)b);
+            Encoding.ASCII.GetBytes(Convert.ToString(checksum, 8).PadLeft(6, '0') + "\0 ").CopyTo(header, 148);
+            tar.Write(header, 0, header.Length);
+            if (data == null) return;
+            tar.Write(data, 0, data.Length);
+            int padding = (512 - data.Length % 512) % 512;
+            tar.Write(new byte[padding], 0, padding);
+        }
+
+        private static byte[] PaxRecord(string content)
+        {
+            int length = Encoding.UTF8.GetByteCount(content) + 2;
+            int digits = length.ToString(CultureInfo.InvariantCulture).Length;
+            while ((length + digits).ToString(CultureInfo.InvariantCulture).Length != digits) digits++;
+            return Encoding.UTF8.GetBytes((length + digits).ToString(CultureInfo.InvariantCulture) + " " + content + "\n");
+        }
+
+        private static void Extract(byte[] archive, string stage)
+        {
+            using (var input = new MemoryStream(archive))
+                RuntimeArchive.Extract(input, stage, CancellationToken.None);
+        }
+
+        private static void CheckPrivateRuntimeDirectory(string temp)
+        {
+            string path = Path.Combine(temp, "private-runtime");
+            RuntimeInstaller.CreatePrivateDirectory(path);
+            RuntimeInstaller.CreatePrivateDirectory(path);
+            DirectorySecurity security = Directory.GetAccessControl(path);
+            Check(security.AreAccessRulesProtected, "runtime DACL is protected from parent inheritance");
+            var expected = new HashSet<SecurityIdentifier>
+            {
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+            };
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) expected.Add(identity.User);
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                Check(expected.Remove((SecurityIdentifier)rule.IdentityReference) && !rule.IsInherited
+                    && rule.AccessControlType == AccessControlType.Allow && rule.FileSystemRights == FileSystemRights.FullControl
+                    && rule.InheritanceFlags == (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit), "only explicit trusted runtime principals");
+            Check(expected.Count == 0, "all expected principals have access");
+            string library = Path.Combine(path, "synthetic.dll");
+            File.WriteAllText(library, "ACL probe");
+            FileSecurity dll = File.GetAccessControl(library);
+            Check(dll.GetAccessRules(true, true, typeof(SecurityIdentifier)).Count == security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Count,
+                "extracted files inherit the private directory's principals");
         }
 
         private static void CheckGgufAndStore(string temp)

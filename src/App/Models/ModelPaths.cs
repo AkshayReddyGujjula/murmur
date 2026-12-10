@@ -52,8 +52,10 @@ namespace Murmur.App.Models
             ulong available, capacity, free;
             if (!GetDiskFreeSpaceEx(root, out available, out capacity, out free))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not check free space for the model store.");
-            if (available < (ulong)(bytes + (Math.Max(bytes, plannedBytes) + 9) / 10))
-                throw new IOException("There is not enough free space in the model store for this operation and 10% headroom.");
+            long required = bytes + (Math.Max(bytes, plannedBytes) + 9) / 10;
+            if (available < (ulong)required)
+                throw new IOException(String.Format("Not enough free space on {0}. This operation needs {1:N0} MiB including 10% headroom. {2:N0} MiB is available.",
+                    Path.GetPathRoot(root), Math.Ceiling(required / 1048576.0), available / 1048576));
         }
 
         internal static bool TryHardLink(string destination, string source)

@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Murmur.App;
 using Murmur.App.Core;
+using Murmur.App.Hardware;
+using Murmur.App.Local;
 using Murmur.App.Models;
 using Murmur.App.Settings;
 
@@ -26,6 +29,7 @@ namespace Murmur.Tests.App
             {
                 CheckArguments();
                 CheckModelsDirectory();
+                CheckModelDownloads();
                 CheckRecorder();
                 CheckValidation();
                 CheckVocabularyCsv();
@@ -42,6 +46,56 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void CheckModelDownloads()
+        {
+            ModelCatalog catalog = EmbeddedModelCatalog.Create();
+            var ram = new RamProfile { TotalMiB = 16384, AvailableMiB = 10000 };
+            var facts = new LocalHardwareFacts { Known = true, VulkanUsable = true, FreeVramMiB = 4096 };
+            string reason;
+            ModelEntry model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            Check(model.Id == "cohere-transcribe-2.0-Q8_0" && reason.Contains("4 GB"), "4 GiB of free Vulkan VRAM selects Cohere 2B");
+            Check(ModelsPane.DownloadLabel(model).Contains(model.DisplayName) && ModelsPane.DownloadLabel(model).Contains("Apache-2.0")
+                && ModelsPane.DownloadLabel(model).Contains(ModelsPane.FormatSize(model.SizeBytes)), "download label shows name, size, and license");
+            facts.FreeVramMiB = 4095;
+            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            Check(model.Id == "cohere-transcribe-2.0-nano-Q8_0" && reason.Contains("Vulkan"), "less free VRAM selects Nano with Vulkan");
+            facts.VulkanUsable = false;
+            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            Check(model.Id == "cohere-transcribe-2.0-nano-Q8_0" && reason.Contains("CPU"), "CPU-only with sufficient RAM selects Nano Q8");
+            ram.TotalMiB = 6144;
+            ram.AvailableMiB = 3000;
+            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            Check(model.Id == "cohere-transcribe-2.0-nano-Q4_K_M" && reason.Contains("memory"), "low physical RAM selects Nano Q4");
+            ram.TotalMiB = 16384;
+            ram.AvailableMiB = 2780;
+            Check(ModelsPane.Recommend(catalog, facts, ram, out reason).Id == "cohere-transcribe-2.0-nano-Q4_K_M", "low available RAM falls back to Nano Q4");
+            ram.AvailableMiB = 2000;
+            Check(ModelsPane.Recommend(catalog, facts, ram, out reason) == null && reason.Length != 0, "no recommendation when system memory cannot fit a model");
+
+            string root = Path.Combine(Path.GetTempPath(), "murmur-catalog-ids-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                foreach (ModelEntry entry in catalog.Entries.Where(entry => entry.Kind == "model"))
+                {
+                    string directory = Path.Combine(root, entry.Id);
+                    Directory.CreateDirectory(directory);
+                    File.WriteAllBytes(Path.Combine(directory, entry.Files[0].FileName), new byte[] { 1 });
+                }
+                IList<LocalModelInfo> models = LocalModels.Scan(root);
+                foreach (ModelEntry entry in catalog.Entries.Where(entry => entry.Kind == "model"))
+                    Check(LocalModelResolver.Resolve(models, entry.Id, null, facts, null).Model.Id == entry.Id,
+                        "downloaded ID is selectable in the local engine: " + entry.Id);
+            }
+            finally { Directory.Delete(root, true); }
+            Check(LocalRuntime.InstallFolder(null, @"C:\Users\Test\AppData\Local")
+                == @"C:\Users\Test\AppData\Local\Murmur\runtime\transcribe-cpp-0.6.0", "implicit runtime uses LocalAppData");
+            Check(LocalRuntime.InstallFolder(@"D:\models", @"C:\Users\Test\AppData\Local")
+                == @"D:\models\runtime\transcribe-cpp-0.6.0", "explicit models root owns the default runtime location");
+            Check(catalog.Entries.Single(entry => entry.Kind == "runtime").Files.Single().Sha256 == RuntimeSecurity.PinnedReleaseTarballSha256,
+                "catalogue and runtime security pin the same archive");
         }
 
         private static void CheckArguments()
