@@ -34,6 +34,7 @@ namespace Murmur.Tests.App
                 TestCliParsingAndExits();
                 TestJobWithFakeTranscriber();
                 TestCancel();
+                TestScratchLocationAndSweep();
                 TestFaithfulRules();
                 TestMemoryGateOffline();
                 Console.WriteLine("PASS: media decoding, chunking, export formats, CLI parsing/exits, cancel, faithful rules, memory gate.");
@@ -494,6 +495,63 @@ namespace Murmur.Tests.App
             preCancelled.Cancel();
             FileTranscriptionResult early = preCancelled.Run(new FakeTranscriber(), options, null);
             Check(early.Status == FileTranscriptionStatus.Cancelled, "pre-cancelled job reports Cancelled");
+        }
+
+        // Regression: the decoded scratch WAV no longer lands in %TEMP% (C:); it goes to a hidden
+        // ".murmur-tmp" next to the output and is removed afterwards; crash leftovers are swept.
+        private static void TestScratchLocationAndSweep()
+        {
+            string previous = Environment.GetEnvironmentVariable("MURMUR_FILES_SCRATCH");
+            Environment.SetEnvironmentVariable("MURMUR_FILES_SCRATCH", null);
+            try
+            {
+                string dir = Path.Combine(scratch, "scratch-location");
+                string output = Path.Combine(dir, "out");
+                Directory.CreateDirectory(output);
+                string wav = Path.Combine(dir, "source.wav");
+                using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav)) WriteSeconds(writer, 3, true);
+                string expected = Path.Combine(output, FileTranscriptionEngine.ScratchFolderName);
+                Check(FileTranscriptionEngine.ResolveScratchDirectory(output) == expected, "default scratch is next to the output");
+
+                string seenScratch = null;
+                bool hidden = false;
+                FakeTranscriber fake = new FakeTranscriber();
+                fake.OnTranscribe = delegate
+                {
+                    if (!Directory.Exists(expected)) return;
+                    string[] files = Directory.GetFiles(expected, "murmur-file-*.wav");
+                    if (files.Length == 1) seenScratch = files[0];
+                    hidden = (new DirectoryInfo(expected).Attributes & FileAttributes.Hidden) != 0;
+                };
+                FileTranscriptionJob job = new FileTranscriptionJob();
+                FileTranscriptionOptions options = new FileTranscriptionOptions();
+                options.SourcePath = wav;
+                options.OutputDirectory = output;
+                options.Formats = FileOutputFormats.All;
+                FileTranscriptionResult result = job.Run(fake, options, null);
+                Check(result.Ok, "job with default scratch succeeds: " + result.Error);
+                Check(seenScratch != null && hidden, "scratch WAV was in the hidden .murmur-tmp folder during the run");
+                Check(!Directory.Exists(expected), "the .murmur-tmp folder is removed when the run ends");
+
+                // Sweep: only murmur-file-*.wav older than an hour goes; fresh runs and other files stay.
+                string leftovers = Path.Combine(dir, "leftovers", FileTranscriptionEngine.ScratchFolderName);
+                Directory.CreateDirectory(leftovers);
+                string stale = Path.Combine(leftovers, "murmur-file-stale.wav");
+                string fresh = Path.Combine(leftovers, "murmur-file-fresh.wav");
+                string other = Path.Combine(leftovers, "keep-me.wav");
+                File.WriteAllText(stale, "x"); File.WriteAllText(fresh, "x"); File.WriteAllText(other, "x");
+                File.SetLastWriteTimeUtc(stale, DateTime.UtcNow.AddHours(-2));
+                File.SetLastWriteTimeUtc(other, DateTime.UtcNow.AddHours(-2));
+                Check(FileTranscriptionEngine.SweepStaleScratch(leftovers) == 1, "one stale scratch file swept");
+                Check(!File.Exists(stale) && File.Exists(fresh) && File.Exists(other), "sweep keeps fresh and foreign files");
+                File.Delete(fresh); File.Delete(other);
+                File.WriteAllText(stale, "x");
+                File.SetLastWriteTimeUtc(stale, DateTime.UtcNow.AddHours(-2));
+                FileTranscriptionEngine.SweepStaleScratch(leftovers);
+                Check(!Directory.Exists(leftovers), "an emptied .murmur-tmp folder is removed by the sweep");
+                Check(FileTranscriptionEngine.SweepStaleScratch(Path.Combine(dir, "missing")) == 0, "missing folder is a no-op");
+            }
+            finally { Environment.SetEnvironmentVariable("MURMUR_FILES_SCRATCH", previous); }
         }
 
         private static void TestFaithfulRules()

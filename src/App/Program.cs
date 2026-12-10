@@ -482,6 +482,7 @@ namespace Murmur.App
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             ScheduleIdleCheck();
             StartMeetingMaintenance();
+            ThreadPool.QueueUserWorkItem(delegate { Murmur.App.Files.FileTranscriptionEngine.SweepStaleScratch(Murmur.App.Files.FileTranscriptionEngine.LegacyScratchDirectory()); });
             ApplyMeetingDetection();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.

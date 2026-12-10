@@ -1575,8 +1575,11 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   Verified formats: wav, mp3, m4a/AAC, flac, mp4 audio (video ignored); mkv/webm/wma decode
   wherever Windows has the codecs.
 - **Job (`FileTranscriptionJob`).** Streams the decode into a scratch 16 kHz WAV
-  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory()` =
-  `MURMUR_FILES_SCRATCH` or `%TEMP%\murmur-files`, deleted when the run ends) while feeding
+  (`CrashSafeWavWriter`, under `FileTranscriptionEngine.ResolveScratchDirectory(output)` =
+  `MURMUR_FILES_SCRATCH` or a hidden `.murmur-tmp` folder in the output folder, so it is on the output
+  drive rather than `%TEMP%` on C:; the WAV and the emptied folder are deleted when the run ends). Each
+  run first sweeps `murmur-file-*.wav` older than 1 hour from its scratch folder and from the legacy
+  `%TEMP%\murmur-files`; tray startup sweeps the legacy folder too (crash/kill leftovers) while feeding
   `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
   speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
   Each chunk is read back from the WAV by sample offset and transcribed one at a time through
