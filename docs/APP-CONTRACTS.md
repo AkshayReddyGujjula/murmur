@@ -669,6 +669,8 @@ public static class Theme {
     public static void ApplyDarkTitleBar(IntPtr window); // DWMWA 20 (fallback 19) + Win11 35/36
     public static void EnableProcessDarkMode();   // uxtheme preferred app mode (guarded)
     public static ToolStripProfessionalRenderer MenuRenderer { get; }
+    public static bool ShowConfirm(IWin32Window owner, string text, string yes, string no); // themed MessageBox replacement
+    public static void ShowAlert(IWin32Window owner, string text);                          // themed single-OK dialog
 }
 ```
 
@@ -677,12 +679,20 @@ scaled by the window DPI ratio; headings/sections scale proportionally (`Heading
 `SectionScale` in SettingsForm). Layouts are AutoSize/scroll-based, so nothing clips
 at 100% or 150% DPI. Stock buttons are restyled flat-dark (the wizard's already-flat
 primary/secondary pair keeps its colours); scrollable controls get
-`SetWindowTheme(hwnd, "DarkMode_Explorer", null)` once they have a handle.
-Windows `MessageBox` cannot be recoloured directly: the settings/setup processes and
-the tray enable the guarded process dark mode, which darkens it on Windows 10 1903+
-and Windows 11; on older Windows it stays a standard system dialog.
+`SetWindowTheme(hwnd, "DarkMode_Explorer", null)` once they have a handle, and stock
+`ProgressBar`s are repainted smooth in theme colours (Raised track, Text fill) because
+the native chunky fill and light track ignore control colours. Controls added after a
+pane or dialog is built are styled as they arrive (`ControlAdded` hook), so Reload-time
+rows and dynamic sections need no extra call.
+Windows `MessageBox` renders light even with the process dark mode, so Settings and
+Setup no longer use it: confirmations and alerts go through Theme's measured
+`ShowConfirm`/`ShowAlert` dialogs (button widths and label height are measured from the
+text, so nothing clips). The settings/setup processes and the tray still enable the
+guarded process dark mode for menus and common controls. The OS file/folder pickers are
+the system's own dialogs and follow the Windows theme.
 `StartupFailure`'s own dialogs mirror this palette with local literals because the
-Files test group compiles that file without the Ui sources.
+Files test group compiles that file without the Ui sources; its two-button `Ask` sizes
+its buttons and label the same measured way.
 
 ## Model store (`src/App/Models/`)
 

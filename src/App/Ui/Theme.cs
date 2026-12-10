@@ -42,6 +42,8 @@ namespace Murmur.App.Ui
         private static readonly List<ListHeaderPainter> ListPainters = new List<ListHeaderPainter>();
         private static readonly List<ScrollbarPainter> ScrollbarPainters = new List<ScrollbarPainter>();
         private static readonly HashSet<Control> ScrollbarWatched = new HashSet<Control>();
+        private static readonly List<ProgressPainter> ProgressPainters = new List<ProgressPainter>();
+        private static readonly HashSet<Control> ProgressWatched = new HashSet<Control>();
         private static bool processDark;
 
         [DllImport("dwmapi.dll")]
@@ -133,6 +135,83 @@ namespace Murmur.App.Ui
             foreach (Control child in root.Controls) StyleTree(child);
         }
 
+        // Themed replacements for MessageBox (which renders light on current Windows
+        // even with the process dark mode): a fixed dark dialog in the UpdatePrompt
+        // pattern, with button widths and label height measured from the text so
+        // long button labels and multi-paragraph messages are never clipped.
+        internal static bool ShowConfirm(IWin32Window owner, string text, string yes, string no)
+        {
+            return ShowDialog(owner, text, new string[] { yes, no }) == 0;
+        }
+
+        internal static void ShowAlert(IWin32Window owner, string text)
+        {
+            ShowDialog(owner, text, new string[] { "OK" });
+        }
+
+        private static int ShowDialog(IWin32Window owner, string text, string[] buttons)
+        {
+            int fallback = buttons.Length > 1 ? 1 : 0;
+            try
+            {
+                using (Form dialog = new Form())
+                {
+                    dialog.Text = "Murmur";
+                    dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                    dialog.MaximizeBox = false; dialog.MinimizeBox = false;
+                    dialog.ShowInTaskbar = owner == null;
+                    dialog.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
+                    Font dialogFont = CreateFont(1f, 1f, FontStyle.Regular);
+                    dialog.Font = dialogFont;
+                    dialog.Disposed += delegate { dialogFont.Dispose(); };
+                    dialog.BackColor = Window;
+                    dialog.ForeColor = Text;
+                    dialog.AutoScaleMode = AutoScaleMode.Font;
+
+                    int[] widths = new int[buttons.Length];
+                    int total = 0;
+                    for (int i = 0; i < buttons.Length; i++)
+                    {
+                        widths[i] = Math.Max(96, TextRenderer.MeasureText(buttons[i], dialogFont).Width + 28);
+                        total += widths[i] + (i > 0 ? 8 : 0);
+                    }
+                    int clientWidth = Math.Max(520, total + 32);
+                    int labelWidth = clientWidth - 32;
+                    int labelHeight = TextRenderer.MeasureText(text ?? "", dialogFont,
+                        new Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+                    labelHeight = Math.Max(dialogFont.Height, Math.Min(labelHeight, 280));
+                    int buttonsY = 16 + labelHeight + 14;
+                    dialog.ClientSize = new Size(clientWidth, buttonsY + 30 + 16);
+
+                    Label message = new Label { Text = text, AutoSize = false };
+                    message.SetBounds(16, 16, labelWidth, labelHeight);
+                    dialog.Controls.Add(message);
+
+                    int result = fallback;
+                    int right = clientWidth - 16;
+                    for (int i = buttons.Length - 1; i >= 0; i--)
+                    {
+                        int index = i;
+                        Button button = new Button { Text = buttons[i] };
+                        button.SetBounds(right - widths[i], buttonsY, widths[i], 30);
+                        right -= widths[i] + 8;
+                        button.Click += delegate { result = index; dialog.Close(); };
+                        dialog.Controls.Add(button);
+                        if (i == 0) dialog.AcceptButton = button;
+                        else if (i == buttons.Length - 1) dialog.CancelButton = button;
+                    }
+                    StyleForm(dialog);
+                    if (owner != null) dialog.ShowDialog(owner);
+                    else dialog.ShowDialog();
+                    return result;
+                }
+            }
+            catch (Exception)
+            {
+                return fallback;
+            }
+        }
+
         private static void Hook(Control control)
         {
             if (!Hooked.Add(control)) return;
@@ -172,6 +251,16 @@ namespace Murmur.App.Ui
             ScrollbarPainters.Add(painter);
             control.HandleCreated += delegate { painter.Attach(); };
             control.Disposed += delegate { painter.Detach(); ScrollbarPainters.Remove(painter); ScrollbarWatched.Remove(control); };
+            if (control.IsHandleCreated) painter.Attach();
+        }
+
+        private static void WatchProgress(Control control)
+        {
+            if (!ProgressWatched.Add(control)) return;
+            ProgressPainter painter = new ProgressPainter(control as ProgressBar);
+            ProgressPainters.Add(painter);
+            control.HandleCreated += delegate { painter.Attach(); };
+            control.Disposed += delegate { painter.Detach(); ProgressPainters.Remove(painter); ProgressWatched.Remove(control); };
             if (control.IsHandleCreated) painter.Attach();
         }
 
@@ -241,6 +330,16 @@ namespace Murmur.App.Ui
             {
                 number.BackColor = Card;
                 number.ForeColor = Text;
+                return;
+            }
+
+            ProgressBar progress = control as ProgressBar;
+            if (progress != null)
+            {
+                // The stock bar paints a chunky accent fill on a light track even with
+                // DarkMode_Explorer; repaint it smooth in theme colours (track Raised,
+                // fill Text, border Line) like the setup wizard's LevelBar.
+                WatchProgress(progress);
                 return;
             }
 
@@ -852,6 +951,74 @@ namespace Murmur.App.Ui
                 if (width >= headerWidth || headerHeight <= 0) return;
                 using (SolidBrush brush = new SolidBrush(Raised))
                     graphics.FillRectangle(brush, new Rectangle(width, 0, headerWidth - width, headerHeight));
+            }
+        }
+
+        // Repaints a stock ProgressBar's chunky themed blocks as one smooth theme
+        // fill (the setup wizard's LevelBar colours: Raised track, Text fill, Line
+        // border). Paint-only, after the native paint and on WM_PRINTCLIENT so
+        // PrintWindow screenshots match what is on screen.
+        private sealed class ProgressPainter : NativeWindow
+        {
+            private const int WmPaint = 0x000F;
+            private const int WmPrintClient = 0x0318;
+            private readonly ProgressBar bar;
+
+            internal ProgressPainter(ProgressBar bar) { this.bar = bar; }
+
+            internal void Attach()
+            {
+                if (bar == null || bar.IsDisposed || !bar.IsHandleCreated) return;
+                try
+                {
+                    if (Handle != bar.Handle) AssignHandle(bar.Handle);
+                }
+                catch (InvalidOperationException) { }
+            }
+
+            internal void Detach()
+            {
+                try { if (Handle != IntPtr.Zero) ReleaseHandle(); }
+                catch (InvalidOperationException) { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (bar == null || bar.IsDisposed) return;
+                try
+                {
+                    if (m.Msg == WmPaint)
+                    {
+                        using (Graphics graphics = Graphics.FromHwnd(bar.Handle)) Overpaint(graphics);
+                    }
+                    else if (m.Msg == WmPrintClient)
+                    {
+                        using (Graphics graphics = Graphics.FromHdc(m.WParam)) Overpaint(graphics);
+                    }
+                }
+                catch (Exception) { }
+            }
+
+            private void Overpaint(Graphics graphics)
+            {
+                Rectangle bounds = bar.ClientRectangle;
+                if (bounds.Width <= 1 || bounds.Height <= 1) return;
+                using (SolidBrush track = new SolidBrush(Raised))
+                    graphics.FillRectangle(track, bounds);
+                if (bar.Style != ProgressBarStyle.Marquee)
+                {
+                    int range = bar.Maximum - bar.Minimum;
+                    int fill = range <= 0 ? 0 : (int)Math.Round(bounds.Width * (double)(bar.Value - bar.Minimum) / range);
+                    if (fill > 0)
+                    {
+                        if (fill > bounds.Width) fill = bounds.Width;
+                        using (SolidBrush brush = new SolidBrush(Text))
+                            graphics.FillRectangle(brush, bounds.X, bounds.Y, fill, bounds.Height);
+                    }
+                }
+                using (Pen pen = new Pen(Line))
+                    graphics.DrawRectangle(pen, bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
             }
         }
 

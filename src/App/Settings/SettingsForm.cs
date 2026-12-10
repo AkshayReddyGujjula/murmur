@@ -375,7 +375,7 @@ namespace Murmur.App.Settings
 
         internal void ShowError(string message)
         {
-            MessageBox.Show(this, message, SettingsProgram.WindowTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Theme.ShowAlert(this, message);
         }
 
         internal void OpenFolder(string folder)

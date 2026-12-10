@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
 using Murmur.App.Core;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -127,9 +128,8 @@ namespace Murmur.App.Settings
                 Reload();
                 return;
             }
-            if (!on && MessageBox.Show(FindForm(), "Delete the usage stats saved on this PC?\r\n\r\n"
-                + "No transcript text is included in them.", SettingsProgram.WindowTitle,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            if (!on && Theme.ShowConfirm(FindForm(), "Delete the usage stats saved on this PC?\r\n\r\n"
+                + "No transcript text is included in them.", "Yes", "No"))
             {
                 ClearStatsFile();
             }
@@ -138,8 +138,7 @@ namespace Murmur.App.Settings
 
         private void ResetStats()
         {
-            if (MessageBox.Show(FindForm(), "Delete all usage stats?\r\n\r\nThis cannot be undone.",
-                SettingsProgram.WindowTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (!Theme.ShowConfirm(FindForm(), "Delete all usage stats?\r\n\r\nThis cannot be undone.", "Yes", "No")) return;
             if (!ClearStatsFile()) return;
             Reload();
             Host.ShowSaved("Reset");

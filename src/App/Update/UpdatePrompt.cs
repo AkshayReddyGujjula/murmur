@@ -83,14 +83,29 @@ namespace Murmur.App.Update
             dialog.BackColor = Theme.Window;
             dialog.ForeColor = Theme.Text;
             dialog.AutoScaleMode = AutoScaleMode.Font;
-            dialog.ClientSize = new Size(520, 190);
+            // Measure the message (and widen for long button labels) so a long failure
+            // message never clips behind the button row.
+            int[] widths = new int[buttons.Length];
+            int total = 0;
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                widths[i] = Math.Max(96, TextRenderer.MeasureText(buttons[i], dialogFont).Width + 28);
+                total += widths[i] + (i > 0 ? 8 : 0);
+            }
+            int clientWidth = Math.Max(520, total + 32);
+            int labelWidth = clientWidth - 32;
+            int labelHeight = TextRenderer.MeasureText(text ?? "", dialogFont, new Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+            labelHeight = Math.Max(dialogFont.Height, Math.Min(labelHeight, 280));
+            int linkY = 16 + labelHeight + 6;
+            int buttonsY = link != null ? linkY + 24 + 8 : 16 + labelHeight + 14;
+            dialog.ClientSize = new Size(clientWidth, buttonsY + 30 + 16);
             Label message = new Label { Text = text, AutoSize = false };
-            message.SetBounds(16, 16, 488, link == null ? 120 : 96);
+            message.SetBounds(16, 16, labelWidth, labelHeight);
             dialog.Controls.Add(message);
             if (link != null)
             {
                 LinkLabel notes = new LinkLabel { Text = "Release notes", AutoSize = true, TabStop = false };
-                notes.Location = new Point(16, 118);
+                notes.Location = new Point(16, linkY);
                 notes.LinkClicked += delegate
                 {
                     try { using (Process.Start(new ProcessStartInfo(link) { UseShellExecute = true })) { } }
@@ -100,13 +115,13 @@ namespace Murmur.App.Update
             }
             int safe = buttons.Length > 1 ? 1 : 0;
             result[0] = safe;
-            int right = 504;
+            int right = clientWidth - 16;
             for (int i = buttons.Length - 1; i >= 0; i--)
             {
                 int index = i;
                 Button button = new Button { Text = buttons[i], UseMnemonic = false, TabIndex = i == safe ? 0 : 1 + i };
-                int width = Math.Max(96, TextRenderer.MeasureText(buttons[i], dialog.Font).Width + 28);
-                button.SetBounds(right - width, 148, width, 30);
+                int width = widths[i];
+                button.SetBounds(right - width, buttonsY, width, 30);
                 right -= width + 8;
                 button.Click += delegate { result[0] = index; dialog.Close(); };
                 dialog.Controls.Add(button);

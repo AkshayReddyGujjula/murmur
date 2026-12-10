@@ -470,7 +470,7 @@ namespace Murmur.App.Settings
                     }
                     finally { Host.Loading = loading; }
                     Save();
-                    MessageBox.Show(FindForm(), "Added " + added + " and updated " + merged + " vocabulary terms.", SettingsProgram.WindowTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Theme.ShowAlert(FindForm(), "Added " + added + " and updated " + merged + " vocabulary terms.");
                 }
                 catch (Exception error) { Host.ShowError("Couldn't import the file: " + error.Message); }
             }

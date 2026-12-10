@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.Reflection;
 using System.Windows.Forms;
+using Murmur.App.Ui;
 using Murmur.App.Update;
 
 namespace Murmur.App.Settings

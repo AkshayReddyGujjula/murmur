@@ -7,6 +7,7 @@ using System.IO;
 using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Meetings;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -367,12 +368,10 @@ namespace Murmur.App.Settings
                 Host.ShowError("Stop the active meeting recording before deleting it.");
                 return;
             }
-            if (MessageBox.Show(
+            if (!Theme.ShowConfirm(
                 FindForm(),
                 "Move meeting \"" + s.FolderName + "\" to the Recycle Bin?",
-                SettingsProgram.WindowTitle,
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Question) != DialogResult.OK)
+                "OK", "Cancel"))
             {
                 return;
             }
