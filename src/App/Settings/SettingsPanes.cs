@@ -520,7 +520,7 @@ namespace Murmur.App.Settings
         };
         private RadioButton _always, _sleep, _demand;
         private NumericUpDown _minutes, _localIdle;
-        private ComboBox _transcriber, _model, _backend, _style;
+        private ComboBox _transcriber, _model, _backend, _style, _livePreview;
         private Label _transcriberNote, _runtime, _testResult;
         private Button _test;
         private readonly List<string> _modelIds = new List<string>();
@@ -569,6 +569,11 @@ namespace Murmur.App.Settings
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalStyle = (LocalStyleMode)index; }); });
             Row("Style", _style);
             Note("Verbatim in Text also makes the local engine verbatim.");
+            _livePreview = Combo("Live preview (offline mode)",
+                new string[] { "Off", "Caption pill", "Type live into the app", "Both" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); });
+            Row("Live preview (offline)", _livePreview);
+            Note("Offline mode only (Claude mode has no interim text). Pauses automatically on battery, Battery Saver, low battery (< 25%), or Cohere 2B on CPU.");
             _localIdle = Number("Minutes the local engine stays loaded", 1, 240, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalIdleMinutes = value; }); });
             Row("Keep loaded for", _localIdle, Inline("minutes after the last take"));
             Note("Then the engine process exits and all its memory returns to Windows.");
@@ -616,6 +621,7 @@ namespace Murmur.App.Settings
                 _transcriberNote.Text = TranscriberNotes[(int)s.Transcriber];
                 Select(_backend, (int)s.LocalBackend);
                 Select(_style, (int)s.LocalStyle);
+                Select(_livePreview, (int)s.LivePreview);
                 SetNumber(_localIdle, s.LocalIdleMinutes);
 
                 string root = ModelsPane.StoreRoot(s);

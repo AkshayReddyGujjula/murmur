@@ -376,6 +376,47 @@ namespace Murmur.App.Audio
             }
         }
 
+        // Copies a sub-range [startSample, startSample + count) into float32 without cloning the whole take.
+        public float[] SnapshotFloat32(int startSample, int count)
+        {
+            const float inv32768 = 1.0f / 32768.0f;
+            if (count <= 0) return EmptyFloat32;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0)
+                {
+                    return EmptyFloat32;
+                }
+                int start = startSample < 0 ? 0 : startSample;
+                if (start >= totalSamples)
+                {
+                    return EmptyFloat32;
+                }
+                int available = totalSamples - start;
+                int actual = count < available ? count : available;
+                float[] result = new float[actual];
+                int copied = 0;
+                int pos = start;
+                while (copied < actual)
+                {
+                    int segIndex = pos / segmentSamples;
+                    int segOffset = pos % segmentSamples;
+                    short[] seg = segments[segIndex];
+                    int segAvail = segmentSamples - segOffset;
+                    int left = actual - copied;
+                    int chunk = left < segAvail ? left : segAvail;
+                    for (int j = 0; j < chunk; j++)
+                    {
+                        result[copied + j] = seg[segOffset + j] * inv32768;
+                    }
+                    copied += chunk;
+                    pos += chunk;
+                }
+                return result;
+            }
+        }
+
         public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot)
         {
             lock (gate)

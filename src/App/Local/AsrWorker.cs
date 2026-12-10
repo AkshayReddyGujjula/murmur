@@ -48,19 +48,24 @@ namespace Murmur.App.Local
         private readonly Stream pipe;
         private readonly IAsrEngine engine;
         private readonly object writeLock = new object();
-        private readonly BlockingCollection<Frame> work = new BlockingCollection<Frame>();
+        private readonly object workLock = new object();
+        private readonly Queue<Frame> work = new Queue<Frame>();
+        private Frame pendingPreview;
         private readonly HashSet<ulong> cancelled = new HashSet<ulong>();
         private readonly Stopwatch idle = Stopwatch.StartNew();
         private bool initialized;
         private uint idleExitSeconds = DefaultIdleExitSeconds;
         private AsrLoadRequest loaded;
         private long limitBytes;
+        private bool previewHeadroomAdded;
         private volatile bool busy;
         private volatile bool memoryTripped;
         private volatile bool shuttingDown;   // a clean Shutdown closes the pipe; the reader must not report "parent gone"
         private long peakPrivate;
         private ulong currentId;
         private bool hasCurrent;
+        private ulong currentPreviewId;
+        private bool hasCurrentPreview;
 
         internal AsrWorker(Stream pipe, IAsrEngine engine)
         {
@@ -82,7 +87,7 @@ namespace Murmur.App.Local
             while (true)
             {
                 Frame frame;
-                if (!work.TryTake(out frame, (int)Math.Min(int.MaxValue, (long)idleExitSeconds * 1000)))
+                if (!TryDequeueWork((int)Math.Min(int.MaxValue, (long)idleExitSeconds * 1000), out frame))
                 {
                     engine.Unload();
                     return AsrWorkerMain.ExitIdle;
@@ -111,6 +116,35 @@ namespace Murmur.App.Local
             }
         }
 
+        private bool TryDequeueWork(int timeoutMs, out Frame frame)
+        {
+            Stopwatch wait = Stopwatch.StartNew();
+            lock (workLock)
+            {
+                while (true)
+                {
+                    if (work.Count > 0)
+                    {
+                        frame = work.Dequeue();
+                        return true;
+                    }
+                    if (pendingPreview != null)
+                    {
+                        frame = pendingPreview;
+                        pendingPreview = null;
+                        return true;
+                    }
+                    long left = (long)timeoutMs - wait.ElapsedMilliseconds;
+                    if (left <= 0)
+                    {
+                        frame = null;
+                        return false;
+                    }
+                    Monitor.Wait(workLock, (int)Math.Min(int.MaxValue, left));
+                }
+            }
+        }
+
         private void Handle(Frame frame)
         {
             if (frame.Type == MessageType.Hello) { Reply(Hello(HelloRequest.Decode(frame)).Encode()); return; }
@@ -127,11 +161,15 @@ namespace Murmur.App.Local
                 case MessageType.Transcribe:
                     Reply(Transcribe(TranscribeRequest.Decode(frame)).Encode());
                     break;
+                case MessageType.Preview:
+                    Reply(Preview(PreviewRequest.Decode(frame)).Encode());
+                    break;
                 case MessageType.Unload:
                     SimpleRequest.DecodeEmpty(frame);
                     engine.Unload();
                     loaded = null;
                     limitBytes = 0;
+                    previewHeadroomAdded = false;
                     memoryTripped = false;
                     Reply(ResultReply.Encode(MessageType.UnloadReply, AsrError.Ok, ""));
                     break;
@@ -196,6 +234,7 @@ namespace Murmur.App.Local
         {
             uint mb = request.MemoryLimitMB > 0 ? request.MemoryLimitMB : MemoryGate.DefaultPrivateLimitMB(modelBytes, backend);
             limitBytes = (long)mb * 1024 * 1024;
+            previewHeadroomAdded = false;
         }
 
         private static AsrLoadRequest CpuCopy(AsrLoadRequest request)
@@ -220,6 +259,102 @@ namespace Murmur.App.Local
             lock (cancelled) { currentId = request.Id; hasCurrent = true; }
             try { return TranscribeCore(request); }
             finally { lock (cancelled) { hasCurrent = false; cancelled.Remove(request.Id); } }
+        }
+
+        private AsrPreviewResult Preview(PreviewRequest request)
+        {
+            lock (cancelled)
+            {
+                currentId = request.Id;
+                hasCurrent = true;
+                currentPreviewId = request.Id;
+                hasCurrentPreview = true;
+            }
+            try { return PreviewCore(request); }
+            finally
+            {
+                lock (cancelled)
+                {
+                    hasCurrent = false;
+                    hasCurrentPreview = false;
+                    cancelled.Remove(request.Id);
+                }
+            }
+        }
+
+        private AsrPreviewResult PreviewCore(PreviewRequest request)
+        {
+            ulong id = request.Id;
+            if (!engine.Loaded || loaded == null)
+                return AsrPreviewResult.Failure(id, request.Revision, request.WindowStartMs, AsrError.NotLoaded, "No model is loaded.");
+            if (request.Pcm.Length == 0)
+                return AsrPreviewResult.Failure(id, request.Revision, request.WindowStartMs, AsrError.BadAudio, "No audio.");
+            if (IsCancelled(id))
+            {
+                AsrPreviewResult skipped = AsrPreviewResult.Failure(id, request.Revision, request.WindowStartMs, AsrError.Cancelled, "Cancelled.");
+                skipped.Aborted = true;
+                return skipped;
+            }
+            // Account for the preview session's KV + scheduler scratch in the default memory limit.
+            if (!previewHeadroomAdded && loaded.MemoryLimitMB == 0 && limitBytes > 0)
+            {
+                limitBytes += (long)MemoryGate.PreviewSessionHeadroomMB * 1024 * 1024;
+                previewHeadroomAdded = true;
+            }
+
+            AsrPreviewResult result = AsrPreviewResult.Failure(id, request.Revision, request.WindowStartMs, AsrError.Ok, "");
+            result.AudioMs = request.Pcm.Length * 1000.0 / TranscribeRequest.SampleRate;
+            Func<bool> abort = delegate { return memoryTripped || IsCancelled(id); };
+            Stopwatch clock = Stopwatch.StartNew();
+            ChunkOutput output;
+            busy = true;
+            try { output = engine.RunPreview(request.Pcm, 0, request.Pcm.Length, request.Vocabulary, abort); }
+            catch (AsrException error)
+            {
+                clock.Stop();
+                busy = false;
+                result.Error = error.Code;
+                result.Message = error.Message;
+                result.RunMs = clock.Elapsed.TotalMilliseconds;
+                return result;
+            }
+            finally { clock.Stop(); busy = false; }
+
+            result.RunMs = clock.Elapsed.TotalMilliseconds;
+            result.EncodeMs = output.EncodeMs;
+            if (memoryTripped)
+            {
+                engine.Unload();
+                loaded = null;
+                limitBytes = 0;
+                previewHeadroomAdded = false;
+                memoryTripped = false;
+                result.Error = AsrError.MemoryLimit;
+                result.Message = "The worker exceeded its memory limit; the model was unloaded.";
+                result.Aborted = true;
+                return result;
+            }
+            if (output.Aborted || IsCancelled(id))
+            {
+                result.Error = AsrError.Cancelled;
+                result.Message = "Cancelled.";
+                result.Aborted = true;
+                return result;
+            }
+            RepetitionResult guard = RepetitionGuard.Check(output.Text);
+            result.Text = guard.Text;
+            AsrWord[] words = new AsrWord[output.Words.Count];
+            for (int i = 0; i < output.Words.Count; i++)
+            {
+                AsrWord w = output.Words[i];
+                AsrWord abs = new AsrWord();
+                abs.StartMs = w.StartMs + request.WindowStartMs;
+                abs.EndMs = w.EndMs + request.WindowStartMs;
+                abs.Text = w.Text;
+                words[i] = abs;
+            }
+            result.Words = words;
+            return result;
         }
 
         private bool IsCancelled(ulong id)
@@ -319,11 +454,46 @@ namespace Murmur.App.Local
                         try { id = SimpleRequest.DecodeCancel(frame); }
                         catch (ProtocolException) { continue; }
                         lock (cancelled) cancelled.Add(hasCurrent && id == 0 ? currentId : id);
+                        lock (workLock)
+                        {
+                            if (pendingPreview != null && (id == 0 || PreviewFrameId(pendingPreview) == id))
+                                pendingPreview = null;
+                        }
                     }
                     else if (frame.Type == MessageType.Status)
                         Reply(Status().Encode());
+                    else if (frame.Type == MessageType.Preview)
+                    {
+                        lock (workLock)
+                        {
+                            // Coalesce: keep only the newest pending preview window.
+                            pendingPreview = frame;
+                            Monitor.Pulse(workLock);
+                        }
+                    }
                     else
-                        work.Add(frame);
+                    {
+                        if (frame.Type == MessageType.Transcribe || frame.Type == MessageType.Unload
+                            || frame.Type == MessageType.Load || frame.Type == MessageType.Shutdown)
+                        {
+                            // Final transcription or lifecycle change preempts any in-flight or queued preview.
+                            lock (cancelled) { if (hasCurrentPreview) cancelled.Add(currentPreviewId); }
+                            lock (workLock)
+                            {
+                                pendingPreview = null;
+                                work.Enqueue(frame);
+                                Monitor.Pulse(workLock);
+                            }
+                        }
+                        else
+                        {
+                            lock (workLock)
+                            {
+                                work.Enqueue(frame);
+                                Monitor.Pulse(workLock);
+                            }
+                        }
+                    }
                 }
             }
             catch (ProtocolException error)
@@ -376,6 +546,12 @@ namespace Murmur.App.Local
                 else over.Reset();
                 Thread.Sleep(200);
             }
+        }
+
+        private static ulong PreviewFrameId(Frame frame)
+        {
+            return frame != null && frame.Payload != null && frame.Payload.Length >= 8
+                ? BitConverter.ToUInt64(frame.Payload, 0) : 0UL;
         }
 
         private void Reply(Frame frame)

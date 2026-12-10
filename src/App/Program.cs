@@ -926,6 +926,7 @@ namespace Murmur.App
                 _rescueExpiresUtc = null;
                 _takeAudio.Begin(_takeId);
                 _mic.Start();
+                if (_takeLocal) StartLocalLivePreview(_takeId);
                 ScheduleIdleCheck();
                 return;
             }
@@ -965,6 +966,7 @@ namespace Murmur.App
         private void EndTakeUi(bool hideOverlay)
         {
             CancelPendingPaste();
+            ResetLocalLivePreviewUi();
             _pasteWindow = IntPtr.Zero;
             _takeId = 0;
             _takeRecording = false;
@@ -985,6 +987,7 @@ namespace Murmur.App
         // Cancels whichever engine owns the take: the local run in flight and/or the Claude take.
         private void CancelTakeEngines(int id)
         {
+            CancelLocalLivePreview();
             if (_takeLocal && _local != null) _local.Cancel();
             if (id < LocalTakeIdBase && _engine != null) _engine.CancelTake(id);
         }
@@ -1082,6 +1085,8 @@ namespace Murmur.App
                 ScheduleIdleCheck();
                 return;
             }
+            if (TryDeliverLiveTypedTake(id, text, pasteWindow, rescued)) return;
+            bool swapCaptionFinal = ShouldSwapCaptionPillToFinal(id);
             EndTakeUi(false);
             _resultNote = rescued ? " · transcribed locally" : null;
             if (rescued) NoteRescue();
@@ -1089,7 +1094,12 @@ namespace Murmur.App
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
-            try { Deliver(text, pasteWindow, "take " + id, false); }
+            try
+            {
+                Deliver(text, pasteWindow, "take " + id, false);
+                if (swapCaptionFinal && !_overlayFailed && _lastResultNotice == null)
+                    _overlay.ShowLivePreviewFinal(text);
+            }
             finally
             {
                 _voiceEnter = false;
@@ -1509,9 +1519,11 @@ namespace Murmur.App
         {
             int id = _takeId;
             _stopping = true;
+            string frozenCaption = StopLocalLivePreviewForFinal();
             _mic.Stop();
             _takeAudio.End();
-            _overlay.ShowMode(OverlayMode.Working, "");
+            if (!String.IsNullOrEmpty(frozenCaption)) _overlay.FreezeLivePreviewForFinal(frozenCaption);
+            else _overlay.ShowMode(OverlayMode.Working, "");
             if (_overlayFailed) return;
             if (pcm == null)
             {
@@ -2248,6 +2260,7 @@ namespace Murmur.App
             _disposed = true;
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
             CancelPendingPaste();
+            DisposeLocalLivePreview();
             _clipboardRestore.Dispose();
             StopMeetingUiTimer();
             _overlay.ShowMode(OverlayMode.Hidden, "");

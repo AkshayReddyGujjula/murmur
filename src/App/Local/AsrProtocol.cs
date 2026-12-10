@@ -55,6 +55,7 @@ namespace Murmur.App.Local
         internal const byte Unload = 0x05;
         internal const byte Status = 0x06;
         internal const byte Shutdown = 0x07;
+        internal const byte Preview = 0x08;
 
         internal const byte HelloReply = 0x81;
         internal const byte LoadReply = 0x82;
@@ -62,6 +63,7 @@ namespace Murmur.App.Local
         internal const byte UnloadReply = 0x85;
         internal const byte StatusReply = 0x86;
         internal const byte ShutdownReply = 0x87;
+        internal const byte PreviewReply = 0x88;
         internal const byte ErrorReply = 0x8F;
     }
 
@@ -515,6 +517,144 @@ namespace Murmur.App.Local
         internal static ulong DecodeCancel(Frame f) { PayloadReader r = new PayloadReader(f); ulong id = r.U64(); r.End(); return id; }
         internal static Frame Empty(byte type) { return new Frame(type, new byte[0]); }
         internal static void DecodeEmpty(Frame f) { new PayloadReader(f).End(); }
+    }
+
+    // Live-preview request carrying a rolling audio window (<= 30 s) and its take-relative offset.
+    public sealed class PreviewRequest
+    {
+        public const int MaxSamples = TranscribeRequest.SampleRate * 30;
+        public ulong Id;
+        public ulong Revision;
+        public long WindowStartMs;
+        public float[] Pcm;
+        public AsrPcmFormat WireFormat;
+        public string[] Vocabulary;
+
+        internal Frame Encode()
+        {
+            int count = Pcm == null ? 0 : Pcm.Length;
+            int width = WireFormat == AsrPcmFormat.Int16 ? 2 : 4;
+            int pcmBytes = count * width;
+            byte[] pcmData = new byte[pcmBytes];
+            if (WireFormat == AsrPcmFormat.Int16)
+            {
+                for (int i = 0, b = 0; i < count; i++, b += 2)
+                {
+                    float v = Pcm[i] * 32768f;
+                    short s = v >= 32767f ? (short)32767 : v <= -32768f ? (short)-32768 : (short)Math.Round(v);
+                    pcmData[b] = (byte)s;
+                    pcmData[b + 1] = (byte)(s >> 8);
+                }
+            }
+            else if (pcmBytes > 0)
+            {
+                Buffer.BlockCopy(Pcm, 0, pcmData, 0, pcmBytes);
+            }
+            return new PayloadWriter()
+                .U64(Id)
+                .U64(Revision)
+                .I64(WindowStartMs)
+                .U8((int)WireFormat)
+                .U32(TranscribeRequest.SampleRate)
+                .U32((uint)count)
+                .Bytes(pcmData)
+                .Strings(Vocabulary)
+                .ToFrame(MessageType.Preview);
+        }
+
+        internal static PreviewRequest Decode(Frame f)
+        {
+            PayloadReader r = new PayloadReader(f);
+            PreviewRequest m = new PreviewRequest();
+            m.Id = r.U64();
+            m.Revision = r.U64();
+            m.WindowStartMs = r.I64();
+            m.WireFormat = r.Enum<AsrPcmFormat>(1);
+            uint rate = r.U32();
+            uint count = r.U32();
+            int byteLen;
+            int pcmOffset = r.SkipBytesSlice(out byteLen);
+            m.Vocabulary = r.Strings(1024);
+            r.End();
+            if (m.WindowStartMs < 0) throw new ProtocolException("Window start offset cannot be negative.");
+            if (rate != TranscribeRequest.SampleRate) throw new ProtocolException("Only 16 kHz audio is accepted.");
+            if (count > MaxSamples) throw new ProtocolException("Preview audio exceeds the 30-second limit.");
+            int width = m.WireFormat == AsrPcmFormat.Int16 ? 2 : 4;
+            if ((long)count * width != byteLen) throw new ProtocolException("Sample count does not match the audio bytes.");
+            m.Pcm = new float[count];
+            byte[] payload = r.BufferRef;
+            if (width == 4)
+            {
+                if (byteLen > 0) Buffer.BlockCopy(payload, pcmOffset, m.Pcm, 0, byteLen);
+                float[] pcm = m.Pcm;
+                for (int i = 0; i < pcm.Length; i++)
+                    if (Single.IsNaN(pcm[i]) || Single.IsInfinity(pcm[i])) throw new ProtocolException("Audio contains NaN or infinity.");
+            }
+            else
+            {
+                const float Inv32768 = 1f / 32768f;
+                float[] pcm = m.Pcm;
+                for (int i = 0, b = pcmOffset; i < pcm.Length; i++, b += 2)
+                    pcm[i] = (short)(payload[b] | (payload[b + 1] << 8)) * Inv32768;
+            }
+            return m;
+        }
+    }
+
+    public sealed class AsrPreviewResult
+    {
+        public ulong Id;
+        public ulong Revision;
+        public long WindowStartMs;
+        public AsrError Error;
+        public string Message;
+        public string Text;
+        public bool Aborted;
+        public double RunMs;
+        public double EncodeMs;
+        public double AudioMs;
+        public AsrWord[] Words;
+        public bool Ok { get { return Error == AsrError.Ok; } }
+
+        internal Frame Encode()
+        {
+            PayloadWriter w = new PayloadWriter()
+                .U64(Id).U64(Revision).I64(WindowStartMs)
+                .I32((int)Error).Str(Message).Str(Text).Bool(Aborted)
+                .F64(RunMs).F64(EncodeMs).F64(AudioMs);
+            int count = Words == null ? 0 : Words.Length;
+            w.U32((uint)count);
+            for (int i = 0; i < count; i++) w.I64(Words[i].StartMs).I64(Words[i].EndMs).Str(Words[i].Text);
+            return w.ToFrame(MessageType.PreviewReply);
+        }
+
+        internal static AsrPreviewResult Decode(Frame f)
+        {
+            PayloadReader r = new PayloadReader(f);
+            AsrPreviewResult m = new AsrPreviewResult();
+            m.Id = r.U64(); m.Revision = r.U64(); m.WindowStartMs = r.I64();
+            m.Error = (AsrError)r.I32(); m.Message = r.Str(); m.Text = r.Str(); m.Aborted = r.Bool();
+            m.RunMs = r.F64(); m.EncodeMs = r.F64(); m.AudioMs = r.F64();
+            uint count = r.U32();
+            if (count > 1000000) throw new ProtocolException("Too many words.");
+            m.Words = new AsrWord[count];
+            for (int i = 0; i < m.Words.Length; i++)
+            {
+                AsrWord word = new AsrWord();
+                word.StartMs = r.I64(); word.EndMs = r.I64(); word.Text = r.Str();
+                m.Words[i] = word;
+            }
+            r.End();
+            return m;
+        }
+
+        internal static AsrPreviewResult Failure(ulong id, ulong revision, long windowStartMs, AsrError error, string message)
+        {
+            AsrPreviewResult m = new AsrPreviewResult();
+            m.Id = id; m.Revision = revision; m.WindowStartMs = windowStartMs;
+            m.Error = error; m.Message = message ?? ""; m.Text = ""; m.Words = new AsrWord[0];
+            return m;
+        }
     }
 
     // ---- Replies --------------------------------------------------------------------------
