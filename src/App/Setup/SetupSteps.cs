@@ -99,12 +99,15 @@ namespace Murmur.App.Setup
             label.ForeColor = SettingsForm.Warning;
         }
 
+        // primary=true (Ink-white fill) is reserved for the footer Next/Done/Get started button;
+        // every in-page action is a secondary button, so a page never shows two white primaries (D-10).
+        // Secondaries use the Card fill + LineStrong edge tokens so they read as buttons on Window (D-01).
         internal static Button FlatButton(string text, bool primary)
         {
             Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
-            button.BackColor = primary ? SettingsForm.Ink : SettingsForm.Surface;
+            button.BackColor = primary ? SettingsForm.Ink : Theme.Card;
             button.ForeColor = primary ? SettingsForm.OnInk : SettingsForm.Ink;
-            button.FlatAppearance.BorderColor = primary ? SettingsForm.Ink : SettingsForm.Line;
+            button.FlatAppearance.BorderColor = primary ? SettingsForm.Ink : Theme.LineStrong;
             button.FlatAppearance.MouseOverBackColor = primary ? SettingsForm.Muted : SettingsForm.SurfaceAlt;
             button.FlatAppearance.MouseDownBackColor = primary ? SettingsForm.Muted : SettingsForm.Line;
             button.Cursor = Cursors.Hand;
@@ -159,10 +162,20 @@ namespace Murmur.App.Setup
         // A caption column, then the controls side by side.
         protected FlowLayoutPanel Row(string caption, params Control[] controls)
         {
+            Label captionLabel;
+            return Row(caption, out captionLabel, controls);
+        }
+
+        // Row overload that retains the caption label, for captions that must follow a control's
+        // Enabled state (dim with it, D-03).
+        protected FlowLayoutPanel Row(string caption, out Label captionLabel, params Control[] controls)
+        {
+            captionLabel = null;
             FlowLayoutPanel row = Flow();
             if (caption != null)
             {
                 Label label = MakeLabel(caption, SettingsForm.Ink);
+                captionLabel = label;
                 label.AutoSize = false;
                 label.Size = new Size(Host.Px(150), Host.BodyFont.Height + Host.Px(12));
                 label.TextAlign = ContentAlignment.MiddleLeft;
@@ -196,7 +209,7 @@ namespace Murmur.App.Setup
         protected RecorderBox Recorder(string name, bool allowNone)
         {
             RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, Font = Host.BodyFont };
-            box.Size = new Size(Host.Px(220), Host.BodyFont.Height + Host.Px(14));
+            box.Size = new Size(Host.Px(220), Host.BodyFont.Height + Host.Px(8));
             return box;
         }
 
@@ -259,11 +272,11 @@ namespace Murmur.App.Setup
             _claudeSection = Section("Claude Code");
             _installed = Status();
             _signedIn = Status();
-            _install = MakeButton("Install Claude Code", true, delegate { Host.AskTray(SetupIpc.InstallClaude); _installPoll.Start(); });
-            _signIn = MakeButton("Sign in to Claude", true, delegate { Host.AskTray(SetupIpc.SignIn); });
+            _install = MakeButton("Install Claude Code", false, delegate { Host.AskTray(SetupIpc.InstallClaude); _installPoll.Start(); });
+            _signIn = MakeButton("Sign in to Claude", false, delegate { Host.AskTray(SetupIpc.SignIn); });
             _setup = MakeButton("Run Claude first-time setup", false, delegate { Host.AskTray(SetupIpc.FirstTimeSetup); });
             _check = MakeButton("Check again", false, delegate { Host.RequestClaudeStatus(); });
-            _startTray = MakeButton("Start Murmur", true, delegate { Host.StartTray(); Host.RequestClaudeStatus(); });
+            _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RequestClaudeStatus(); });
             Buttons(_install, _signIn, _startTray, _check, _setup);
             _signInNote = Note("Sign in opens a small window, and your browser asks you to sign in. If the browser shows a code, "
                 + "paste it into the small window (right-click) and press Enter. Murmur has its own sign-in, so your other Claude apps aren't affected. "
@@ -424,7 +437,7 @@ namespace Murmur.App.Setup
             _useSuggest = MakeButton("Use the suggested folder", false, delegate { UseFolder(Host.Model.Suggestion); });
             Buttons(_useSuggest);
             Section("Download");
-            _download = MakeButton("Download now", true, delegate { Download(); });
+            _download = MakeButton("Download now", false, delegate { Download(); });
             _cancel = MakeButton("Cancel", false, delegate { if (Host.Model.Cancel != null) Host.Model.Cancel.Cancel(); _cancel.Enabled = false; });
             Buttons(_download, _cancel);
             _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(12)), AccessibleName = "Download progress", BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink };
@@ -803,7 +816,7 @@ namespace Murmur.App.Setup
                 if (error == null) Host.Choices.Meeting = b;
                 RefreshView();
             };
-            _shortcutRow = Row("Start or stop a meeting", _shortcut);
+            _shortcutRow = Row("Start or stop", _shortcut);
             _details.Add(_shortcutRow);
             _shortcutError = MakeLabel("", SettingsForm.ErrorRed);
             Add(_shortcutError);
@@ -905,7 +918,7 @@ namespace Murmur.App.Setup
 
     internal sealed class TryItStep : SetupStep
     {
-        private Label _steps, _status, _pasteNote, _nothing;
+        private Label _steps, _status, _pasteNote, _nothing, _intoCaption;
         private TextBox _box;
         private CheckBox _auto;
         private ComboBox _into;
@@ -921,9 +934,8 @@ namespace Murmur.App.Setup
             _steps = Body("");
             _box = new TextBox
             {
-                Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = Host.BodyFont,
-                BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, AccessibleName = "Test box",
-                Size = new Size(Host.Px(520), Host.BodyFont.Height * 4 + Host.Px(12))
+                Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = Host.BodyFont,
+                BackColor = Theme.Card, ForeColor = SettingsForm.Ink, AccessibleName = "Test box"
             };
             _box.TextChanged += delegate
             {
@@ -931,11 +943,24 @@ namespace Murmur.App.Setup
                 if (_box.TextLength - _length >= 2 && !Host.TextArrived) { Host.TextArrived = true; Host.RefreshCurrent(); }
                 _length = _box.TextLength;
             };
-            Add(_box);
+            // A FixedSingle TextBox keeps a system-grey native border Theme does not repaint while
+            // enabled (D-04), so the box is borderless inside a 1px frame painted with the theme token.
+            Panel boxFrame = new Panel
+            {
+                Size = new Size(Host.Px(520), Host.BodyFont.Height * 4 + Host.Px(12)),
+                BackColor = Theme.Card, Padding = new Padding(1)
+            };
+            boxFrame.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Theme.LineStrong)) e.Graphics.DrawRectangle(pen, 0, 0, boxFrame.Width - 1, boxFrame.Height - 1);
+            };
+            _box.Dock = DockStyle.Fill;
+            boxFrame.Controls.Add(_box);
+            Add(boxFrame);
             _status = Status();
             _nothing = MakeLabel("", SettingsForm.Warning);
             Add(_nothing);
-            _startTray = MakeButton("Start Murmur", true, delegate { Host.StartTray(); Host.RefreshCurrent(); });
+            _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RefreshCurrent(); });
             Buttons(_startTray);
 
             Section("When a transcript is ready");
@@ -945,7 +970,7 @@ namespace Murmur.App.Setup
                 Host.Choices.PasteInto = PasteDestinations.At(index);
                 Host.SaveChoices(false);
             });
-            Row("If I switch windows", _into);
+            Row("If I switch windows", out _intoCaption, _into);
             _pasteNote = Note("");
             Note("Murmur always copies the transcript too. Password fields are never pasted into.");
         }
@@ -971,6 +996,8 @@ namespace Murmur.App.Setup
                 if (_into.SelectedIndex != into) _into.SelectedIndex = into;
             });
             _into.Enabled = c.AutoPaste;
+            // The caption belongs to the combo, so it dims with it (D-03).
+            if (_intoCaption != null) _intoCaption.ForeColor = c.AutoPaste ? SettingsForm.Ink : Theme.DisabledText;
             _pasteNote.Text = c.AutoPaste ? "The text appears in the box by itself."
                 : "Auto paste is off, so Murmur copies the text: click the box and press Ctrl+V.";
             if (Host.NoTray) Show(_status, StepResult.Problem, "Murmur isn't running, so nothing can be transcribed. Start it, then try again.");
