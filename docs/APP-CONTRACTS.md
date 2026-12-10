@@ -1610,6 +1610,14 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   0 ok/help, 1 usage, 2 input not found, 3 decode failed, 4 engine not ready (incl. the RAM
   pre-check), 5 transcription failed, 6 cancelled, 7 output write failed. `StartupArguments`
   gains `TranscribeSwitch`/`IsTranscribe` (bare `--transcribe` is a usage error, never the tray).
+  Murmur.exe is a GUI (`/target:winexe`) app: `CliConsole.Connect` keeps any stdout/stderr the
+  parent redirected (pipe, file, console handle) and reopens a missing one on the parent console
+  (`AttachConsole(ATTACH_PARENT_PROCESS)` + `CONOUT$`), re-enabling Ctrl+C (`SetConsoleCtrlHandler(NULL,
+  FALSE)`, since `start /b` ignores it) so `Console.CancelKeyPress` cancels the job. A console prompt does
+  not wait for a GUI app, so run it as `start "" /wait /b Murmur.exe --transcribe <file>` in cmd
+  (`%ERRORLEVEL%` is then the exit code) or `Murmur.exe --transcribe <file> | Out-Host` in PowerShell
+  (`$LASTEXITCODE`); run bare, the prompt returns at once and output interleaves with it. The usage text
+  says the same. Scripts that capture output (pipes) need no wrapper.
 - **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
   select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
   default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result

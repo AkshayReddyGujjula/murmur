@@ -21,6 +21,14 @@ namespace Murmur.Tests.App
         {
             // This exe doubles as the ASR worker host for the live test.
             if (args.Length > 0 && args[0] == "--asr-worker") return AsrWorkerMain.Run(args);
+            // Stands in for the GUI Murmur.exe's --transcribe console hookup (see TestCliConsole).
+            if (args.Length > 0 && args[0] == "--cli-console-probe")
+            {
+                CliConsole.Connect();
+                Console.Out.WriteLine("probe-out");
+                Console.Error.WriteLine("probe-err");
+                return 42;
+            }
 
             self = Process.GetCurrentProcess().MainModule.FileName;
             scratch = Path.Combine(Path.GetTempPath(), "murmur-files-tests-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -35,6 +43,7 @@ namespace Murmur.Tests.App
                 TestJobWithFakeTranscriber();
                 TestCancel();
                 TestScratchLocationAndSweep();
+                TestCliConsole();
                 TestFaithfulRules();
                 TestMemoryGateOffline();
                 Console.WriteLine("PASS: media decoding, chunking, export formats, CLI parsing/exits, cancel, faithful rules, memory gate.");
@@ -552,6 +561,135 @@ namespace Murmur.Tests.App
                 Check(FileTranscriptionEngine.SweepStaleScratch(Path.Combine(dir, "missing")) == 0, "missing folder is a no-op");
             }
             finally { Environment.SetEnvironmentVariable("MURMUR_FILES_SCRATCH", previous); }
+        }
+
+        // Regression: Murmur.exe is /target:winexe, so a console that runs `--transcribe` gave it no
+        // stdout/stderr. Redirected streams must still be used as is; missing ones attach to the parent
+        // console. MURMUR_CLI_EXE=<path to build\Murmur.exe> runs the attach case against the real exe.
+        private static void TestCliConsole()
+        {
+            Check(CliConsole.NeedsParentConsole(IntPtr.Zero, 0), "missing std handle attaches");
+            Check(CliConsole.NeedsParentConsole(new IntPtr(-1), 0), "invalid std handle attaches");
+            Check(CliConsole.NeedsParentConsole(new IntPtr(8), CliConsole.FileTypeUnknown), "unknown handle attaches");
+            Check(!CliConsole.NeedsParentConsole(new IntPtr(8), 3) && !CliConsole.NeedsParentConsole(new IntPtr(8), 1)
+                && !CliConsole.NeedsParentConsole(new IntPtr(8), 2), "pipe, file and console handles are kept");
+
+            ProcessStartInfo info = new ProcessStartInfo(self, "--cli-console-probe");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            using (Process child = Process.Start(info))
+            {
+                string output = child.StandardOutput.ReadToEnd();
+                string error = child.StandardError.ReadToEnd();
+                child.WaitForExit();
+                Check(output.Trim() == "probe-out" && error.Trim() == "probe-err" && child.ExitCode == 42,
+                    "redirected streams are kept (" + output.Trim() + "|" + error.Trim() + "|" + child.ExitCode + ")");
+            }
+
+            using (SafeConsoleBuffer console = SafeConsoleBuffer.Open())
+            {
+                if (console == null) { Console.WriteLine("SKIP: CLI console attach (this test process has no console)."); return; }
+                string real = Environment.GetEnvironmentVariable("MURMUR_CLI_EXE");
+                string exe = String.IsNullOrEmpty(real) ? self : real;
+                string arguments = String.IsNullOrEmpty(real) ? "--cli-console-probe" : "--transcribe --help";
+                string expectOut = String.IsNullOrEmpty(real) ? "probe-out" : "Usage: Murmur.exe --transcribe";
+                string expectErr = String.IsNullOrEmpty(real) ? "probe-err" : "start \"\" /wait";
+                int exit = NativeLaunch.RunWithoutStdHandles(exe, arguments, String.IsNullOrEmpty(real));
+                string screen = console.ReadAll();
+                Check(exit == (String.IsNullOrEmpty(real) ? 42 : 0), "attached run exit code " + exit);
+                Check(screen.Contains(expectOut) && screen.Contains(expectErr), "output reaches the parent console after AttachConsole");
+                Console.WriteLine("CLI console attach verified against " + Path.GetFileName(exe) + ".");
+            }
+        }
+
+        private sealed class SafeConsoleBuffer : IDisposable
+        {
+            private readonly Microsoft.Win32.SafeHandles.SafeFileHandle handle;
+            private SafeConsoleBuffer(Microsoft.Win32.SafeHandles.SafeFileHandle handle) { this.handle = handle; }
+
+            internal static SafeConsoleBuffer Open()
+            {
+                var h = NativeLaunch.CreateFile("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); return null; }
+                return new SafeConsoleBuffer(h);
+            }
+
+            internal string ReadAll()
+            {
+                NativeLaunch.ScreenBufferInfo info;
+                if (!NativeLaunch.GetConsoleScreenBufferInfo(handle, out info)) return "";
+                int length = info.SizeX * info.SizeY;
+                StringBuilder text = new StringBuilder(length);
+                int read;
+                NativeLaunch.ReadConsoleOutputCharacter(handle, text, length, 0, out read);
+                return text.ToString();
+            }
+
+            public void Dispose() { handle.Dispose(); }
+        }
+
+        private static class NativeLaunch
+        {
+            [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+            internal struct ScreenBufferInfo
+            {
+                public short SizeX, SizeY, CursorX, CursorY;
+                public ushort Attributes;
+                public short Left, Top, Right, Bottom, MaxX, MaxY;
+            }
+
+            [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+            private struct StartupInfo
+            {
+                public int cb; public string lpReserved, lpDesktop, lpTitle;
+                public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+                public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+            }
+
+            [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+            private struct ProcessInformation { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+            // Like a console launching a GUI exe: no std handles; DETACHED_PROCESS makes a console-subsystem
+            // stand-in start without a console of its own.
+            internal static int RunWithoutStdHandles(string exe, string arguments, bool detach)
+            {
+                StartupInfo si = new StartupInfo();
+                si.cb = System.Runtime.InteropServices.Marshal.SizeOf(typeof(StartupInfo));
+                si.dwFlags = 0x100 | 0x1;   // STARTF_USESTDHANDLES (all null) | STARTF_USESHOWWINDOW
+                si.wShowWindow = 7;          // SW_SHOWMINNOACTIVE
+                ProcessInformation pi;
+                StringBuilder command = new StringBuilder("\"" + exe + "\" " + arguments);
+                if (!CreateProcess(null, command, IntPtr.Zero, IntPtr.Zero, true, detach ? 0x8u : 0u, IntPtr.Zero, null, ref si, out pi))
+                    throw new Exception("CreateProcess failed: " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                try
+                {
+                    if (WaitForSingleObject(pi.hProcess, 60000) != 0) throw new Exception("console probe timed out");
+                    uint code;
+                    GetExitCodeProcess(pi.hProcess, out code);
+                    return (int)code;
+                }
+                finally { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+            }
+
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+            private static extern bool CreateProcess(string app, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit, uint flags,
+                IntPtr env, string dir, ref StartupInfo si, out ProcessInformation pi);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+            private static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+            private static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+            private static extern bool CloseHandle(IntPtr handle);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+            internal static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa,
+                uint creation, uint flags, IntPtr template);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+            internal static extern bool GetConsoleScreenBufferInfo(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out ScreenBufferInfo info);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+            internal static extern bool ReadConsoleOutputCharacter(Microsoft.Win32.SafeHandles.SafeFileHandle handle, StringBuilder text,
+                int length, int coord, out int read);
         }
 
         private static void TestFaithfulRules()
