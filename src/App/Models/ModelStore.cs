@@ -88,6 +88,10 @@ namespace Murmur.App.Models
             return models.AsReadOnly();
         }
 
+        // Renames the model folder to a .deleting-<guid> sibling first: NTFS refuses to rename a
+        // folder while a file inside is open (a worker reading the GGUF during a load, or another
+        // program), so an in-use model fails cleanly and stays installed. Only then is the renamed tree deleted;
+        // anything left behind is ignored by listings and removed by the next delete.
         public bool DeleteModel(string id)
         {
             string directory = ModelDirectory(id);
@@ -96,9 +100,36 @@ namespace Murmur.App.Models
             {
                 ModelPaths.CheckPath(directory);
                 if (!Directory.Exists(directory)) return false;
-                DeleteTree(directory);
+                RemoveDeletionLeftovers();
+                string doomed = Path.Combine(Root, DeletingPrefix + Guid.NewGuid().ToString("N"));
+                ModelPaths.CheckPath(doomed);
+                try { Directory.Move(directory, doomed); }
+                catch (IOException) { throw ModelInUse(id); }
+                catch (UnauthorizedAccessException) { throw ModelInUse(id); }
+                TryDeleteTree(doomed);
                 return true;
             }
+        }
+
+        private const string DeletingPrefix = ".deleting-";
+
+        private static IOException ModelInUse(string id)
+        {
+            return new IOException("The model " + id + " is in use (being loaded, or open in another program), so it was"
+                + " not deleted. Try again in a moment; if it keeps failing, quit Murmur and close programs using it.");
+        }
+
+        private void RemoveDeletionLeftovers()
+        {
+            foreach (string leftover in Directory.GetDirectories(Root, DeletingPrefix + "*"))
+                TryDeleteTree(leftover);
+        }
+
+        private static void TryDeleteTree(string path)
+        {
+            try { DeleteTree(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         // Logical bytes of model payloads, including partial files. Hardlinks count at their file length.

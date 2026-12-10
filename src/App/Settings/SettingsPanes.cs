@@ -625,8 +625,12 @@ namespace Murmur.App.Settings
 
                 string resolved = LocalRuntime.Resolve(s.RuntimeDirectory, root);
                 string shown = String.IsNullOrEmpty(s.RuntimeDirectory) ? "Default (" + (resolved ?? DefaultInstallFolder(s)) + ")" : s.RuntimeDirectory;
-                _runtime.Text = shown + (resolved == null ? "\r\nNot found: put transcribe.cpp 0.6.0 (transcribe.dll) here." : "");
-                _runtime.ForeColor = resolved == null ? SettingsForm.ErrorRed : SettingsForm.Ink;
+                string runtimeProblem = resolved == null ? "Not found: put transcribe.cpp 0.6.0 (transcribe.dll) here."
+                    : RuntimeSecurity.CheckDirectoryAcl(resolved) == null ? null
+                    : "Other users can change this folder, so Murmur will not load it. In Settings > Models, use"
+                        + " \"Download recommended model\" to install a private copy, or remove write access for other users.";
+                _runtime.Text = shown + (runtimeProblem == null ? "" : "\r\n" + runtimeProblem);
+                _runtime.ForeColor = runtimeProblem != null ? SettingsForm.ErrorRed : SettingsForm.Ink;
                 _test.Enabled = !_testing;
             }
             finally { Host.Loading = loading; }

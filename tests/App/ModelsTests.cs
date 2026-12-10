@@ -295,6 +295,24 @@ namespace Murmur.Tests.App
             Check(store.ListInstalled().Count == 0, "marker size check rejects truncated payload");
             Check(store.DeleteModel(item.Id) && !store.DeleteModel(item.Id) && File.Exists(source), "delete owned model only");
 
+            // A model the local engine has open is refused intact (it used to lose .complete first and
+            // then fail on the GGUF, leaving a model that could no longer be listed or deleted).
+            InstalledModel busy = store.ImportGguf(source);
+            string leftover = Path.Combine(store.Root, ".deleting-leftover");
+            Directory.CreateDirectory(leftover);
+            File.WriteAllBytes(Path.Combine(leftover, "old.gguf"), new byte[8]);
+            using (new FileStream(Path.Combine(busy.DirectoryPath, "local.gguf"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                IOException inUse = null;
+                try { store.DeleteModel(busy.Id); }
+                catch (IOException error) { inUse = error; }
+                Check(inUse != null && inUse.Message.Contains("in use"), "deleting an open model fails cleanly: " + (inUse == null ? "no error" : inUse.Message));
+                Check(store.ListInstalled(true).Any(model => model.Id == busy.Id), "the open model stays installed and verified");
+            }
+            Check(store.ListInstalled().All(model => model.Id == busy.Id), "work folders are never listed");
+            Check(store.DeleteModel(busy.Id) && !Directory.Exists(busy.DirectoryPath) && !Directory.Exists(leftover)
+                && !Directory.EnumerateDirectories(store.Root, ".deleting-*").Any(), "delete after close succeeds and clears leftovers");
+
             var linkStore = new ModelStore(Path.Combine(temp, "link-store"));
             InstalledModel link = linkStore.ImportGguf(source, true);
             File.WriteAllBytes(source, new byte[gguf.Length]);

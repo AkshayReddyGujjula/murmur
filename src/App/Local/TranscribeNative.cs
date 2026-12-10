@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -384,6 +385,10 @@ namespace Murmur.App.Local
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FreeLibrary(IntPtr module);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetModuleFileNameW(IntPtr module, StringBuilder fileName, uint size);
 
@@ -407,7 +412,8 @@ namespace Murmur.App.Local
         // Verifies every pinned native file (SHA-256 while held open with FileShare.Read only to
         // mitigate TOCTOU), restricts the worker's DLL search path to System32 + the verified dir,
         // loads core DLLs by absolute path, then checks version and every bound struct size.
-        // Call once per worker process.
+        // module is set only when every check passed; on failure the handles taken here are freed,
+        // so a later Hello re-runs every check.
         internal static string Load(string runtimeDirectory, TranscribeLogCallback log, out AsrError error)
         {
             error = AsrError.Ok;
@@ -425,6 +431,8 @@ namespace Murmur.App.Local
                 return problem;
             }
 
+            List<IntPtr> handles = new List<IntPtr>();
+            bool succeeded = false;
             try
             {
                 string contractProblem = CheckContract(verified.ContractJson);
@@ -434,13 +442,14 @@ namespace Murmur.App.Local
                     return RuntimeSecurity.VerificationFailedMessage + ": " + contractProblem;
                 }
 
-                // Defence in depth: warn when ACLs are permissive, but allow loading because all
-                // pinned SHA-256 hashes matched.
-                string aclWarning = RuntimeSecurity.CheckDirectoryAcl(verified.Directory);
-                if (aclWarning != null)
+                // Fail closed when another non-admin principal can write the folder or its DLLs: the
+                // checks above are a snapshot, and the loader searches this folder (before System32)
+                // for MSVCP140/VCRUNTIME140/vulkan-1 while ggml enumerates ggml-cpu-*.dll in it.
+                string aclProblem = RuntimeSecurity.CheckDirectoryAcl(verified.Directory);
+                if (aclProblem != null)
                 {
-                    try { Console.Error.WriteLine("WARN: " + aclWarning); }
-                    catch (IOException) { }
+                    error = AsrError.RuntimeVerificationFailed;
+                    return aclProblem;
                 }
 
                 uint searchFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS;
@@ -464,6 +473,7 @@ namespace Murmur.App.Local
                         error = AsrError.RuntimeMissing;
                         return pin.Name + " failed to load (" + Marshal.GetLastWin32Error() + ").";
                     }
+                    handles.Add(handle);
                     StringBuilder loaded = new StringBuilder(1024);
                     uint length = GetModuleFileNameW(handle, loaded, (uint)loaded.Capacity);
                     if (length == 0 || length >= (uint)loaded.Capacity
@@ -485,9 +495,6 @@ namespace Murmur.App.Local
                     return RuntimeSecurity.VerificationFailedMessage + ": transcribe.dll was not loaded.";
                 }
 
-                module = transcribeHandle;
-                loadedDirectory = verified.Directory;
-
                 string runtimeVersion = PtrToUtf8String(transcribe_version());
                 if (runtimeVersion != PinnedVersion)
                 {
@@ -502,13 +509,18 @@ namespace Murmur.App.Local
                     transcribe_log_set(logPin, IntPtr.Zero);
                 }
 
+                module = transcribeHandle;
+                loadedDirectory = verified.Directory;
                 backendLock = verified;
                 verified = null;
+                succeeded = true;
                 return null;
             }
             finally
             {
                 if (verified != null) verified.Dispose();
+                if (!succeeded)
+                    for (int i = handles.Count - 1; i >= 0; i--) FreeLibrary(handles[i]);
             }
         }
 

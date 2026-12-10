@@ -382,21 +382,25 @@ namespace Murmur.App.Settings
             UpdateButtons();
         }
 
+        // A runtime other users can write is refused by the worker, so it does not count: the
+        // recommended download then installs a private copy and selects it.
         private static bool HasVerifiedRuntime(string directory)
         {
-            if (directory == null) return false;
-            VerifiedRuntimeLock verified;
-            string failure = RuntimeSecurity.VerifyAndLock(directory, out verified);
-            if (verified != null) verified.Dispose();
-            return failure == null;
+            return directory != null && RuntimeFailure(directory) == null;
         }
 
         private static void VerifyRuntime(string directory)
         {
+            string failure = RuntimeFailure(directory);
+            if (failure != null) throw new InvalidDataException(failure);
+        }
+
+        private static string RuntimeFailure(string directory)
+        {
             VerifiedRuntimeLock verified;
             string failure = RuntimeSecurity.VerifyAndLock(directory, out verified);
-            if (verified != null) verified.Dispose();
-            if (failure != null) throw new InvalidDataException(failure);
+            if (verified == null) return failure;
+            using (verified) return RuntimeSecurity.CheckDirectoryAcl(verified.Directory);
         }
 
         private void ReportDownload(ModelDownloadProgress progress)

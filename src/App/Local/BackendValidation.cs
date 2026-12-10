@@ -159,8 +159,8 @@ namespace Murmur.App.Local
                 firstHw = false;
                 string hwKey = r.ReadString();
                 if (!r.Consume(':')) throw new FormatException();
-                if (r.TryReadNull()) { root[hwKey] = null; continue; }
-                if (!r.Consume('{')) throw new FormatException();
+                if (!r.PeekObject()) { r.SkipValue(0); continue; }   // null or not an object: absent
+                r.Consume('{');
                 var models = new Dictionary<string, Dictionary<string, BenchRecord>>();
                 bool firstModel = true;
                 while (true)
@@ -170,8 +170,8 @@ namespace Murmur.App.Local
                     firstModel = false;
                     string modelKey = r.ReadString();
                     if (!r.Consume(':')) throw new FormatException();
-                    if (r.TryReadNull()) { models[modelKey] = null; continue; }
-                    if (!r.Consume('{')) throw new FormatException();
+                    if (!r.PeekObject()) { r.SkipValue(0); continue; }
+                    r.Consume('{');
                     var backends = new Dictionary<string, BenchRecord>();
                     bool firstBe = true;
                     while (true)
@@ -181,7 +181,8 @@ namespace Murmur.App.Local
                         firstBe = false;
                         string beKey = r.ReadString();
                         if (!r.Consume(':')) throw new FormatException();
-                        backends[beKey] = r.TryReadNull() ? null : ReadBenchRecord(r);
+                        if (!r.PeekObject()) { r.SkipValue(0); continue; }
+                        backends[beKey] = ReadBenchRecord(r);
                     }
                     models[modelKey] = backends;
                 }
@@ -239,6 +240,12 @@ namespace Murmur.App.Local
                 SkipWs();
                 if (pos < len && text[pos] == ch) { pos++; return true; }
                 return false;
+            }
+
+            public bool PeekObject()
+            {
+                SkipWs();
+                return pos < len && text[pos] == '{';
             }
 
             public bool TryReadNull()

@@ -44,6 +44,7 @@ namespace Murmur.App.Local
         private Worker worker;
         private AsrLoadRequest lastLoad;
         private bool modelLoaded;
+        private bool workerRejected;   // the last request failed with a well-formed ErrorReply (worker still serving)
         private long nextId;
         private long activeId;
         private bool disposed;
@@ -116,8 +117,11 @@ namespace Murmur.App.Local
                     result = AsrTranscription.Failure(0, AsrError.NotLoaded, "Call Load first.");
                 else
                 {
+                    pcm16k = FiniteSamples(pcm16k);
                     result = TranscribeOnce(pcm16k, vocabulary);
-                    if (result.Error == AsrError.Timeout || result.Error == AsrError.WorkerCrashed || result.Error == AsrError.Protocol)
+                    // A payload the worker rejected with an ErrorReply would be rejected again: no restart.
+                    if (result.Error == AsrError.Timeout || result.Error == AsrError.WorkerCrashed
+                        || (result.Error == AsrError.Protocol && !workerRejected))
                     {
                         Kill();
                         AsrTranscription retry = TranscribeOnce(pcm16k, vocabulary);
@@ -130,6 +134,20 @@ namespace Murmur.App.Local
                 result.TotalMs = clock.Elapsed.TotalMilliseconds;
                 return result;
             }
+        }
+
+        // The worker rejects NaN/infinity as a protocol error; a glitching capture device should
+        // cost a click, not the take. Copies only when a sample needs replacing.
+        internal static float[] FiniteSamples(float[] pcm)
+        {
+            float[] clean = null;
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                if (!Single.IsNaN(pcm[i]) && !Single.IsInfinity(pcm[i])) continue;
+                if (clean == null) clean = (float[])pcm.Clone();
+                clean[i] = 0f;
+            }
+            return clean ?? pcm;
         }
 
         // Cancels the transcription in flight, if any. Safe from any thread.
@@ -386,6 +404,7 @@ namespace Murmur.App.Local
         {
             reply = null;
             message = "";
+            workerRejected = false;
             Worker w = worker;
             if (w == null) { message = "No worker is running."; return AsrError.WorkerCrashed; }
             Frame stale;
@@ -410,8 +429,11 @@ namespace Murmur.App.Local
                 if (reply.Type == replyType) return AsrError.Ok;
                 if (reply.Type == MessageType.ErrorReply)
                 {
-                    try { return ResultReply.Decode(reply, out message); }
+                    AsrError rejected;
+                    try { rejected = ResultReply.Decode(reply, out message); }
                     catch (ProtocolException error) { message = error.Message; return AsrError.Protocol; }
+                    workerRejected = true;
+                    return rejected;
                 }
                 if (replyType == MessageType.ShutdownReply || reply.Type == MessageType.StatusReply) continue;
                 message = "Unexpected reply type.";

@@ -83,8 +83,10 @@ namespace Murmur.App.Local
     //   transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz SHA-256
     //   d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f).
     // - Rejects unexpected *.dll files in the runtime folder (prevents DLL planting / ggml pickup).
-    // - Inspects DACLs as defence-in-depth (warns if writable by non-admin principals; never fails
-    //   solely on ACLs when hashes match).
+    // - Refuses a runtime folder (or pinned file) that another non-admin principal can write: the
+    //   DLLs import MSVCP140/VCRUNTIME140 (and vulkan-1) from the search path, which puts the runtime
+    //   folder before System32, and ggml enumerates ggml-cpu-*.dll there, so a planted DLL dropped
+    //   after the snapshot checks would load.
     internal static class RuntimeSecurity
     {
         internal const string VerificationFailedMessage = "Local engine runtime failed verification";
@@ -406,70 +408,78 @@ namespace Murmur.App.Local
             }
         }
 
-        // Defence-in-depth DACL inspection: returns a warning message if the runtime folder or any
-        // pinned DLL grants write/append/delete/modify/change-permissions/take-ownership rights to
-        // any principal other than the current user, SYSTEM, and Administrators. Returns null when
-        // permissions are tight. Never throws; callers log the warning and do not fail solely on ACLs.
+        internal const string PrivateRuntimeAdvice =
+            " In Settings > Models, use \"Download recommended model\" to install a private copy of the runtime,"
+            + " or remove write access for other users from this folder.";
+
+        // NT SERVICE\TrustedInstaller (owns Windows system files).
+        private static readonly SecurityIdentifier TrustedInstallerSid =
+            new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+
+        // Fail-closed DACL check, run after the hashes verify and before any DLL loads: returns a
+        // refusal message when the runtime folder or any pinned file is owned by, or grants
+        // write/append/delete/change-permissions/take-ownership rights to, any principal other than
+        // the current user, SYSTEM, Administrators or TrustedInstaller, or when the ACL cannot be
+        // read. Returns null when only trusted principals can change the folder. Never throws.
         internal static string CheckDirectoryAcl(string runtimeDirectory)
         {
+            string notChecked = VerificationFailedMessage + ": the runtime folder (" + runtimeDirectory
+                + ") could not be checked for write access by other users." + PrivateRuntimeAdvice;
             try
             {
-                if (String.IsNullOrEmpty(runtimeDirectory) || !Directory.Exists(runtimeDirectory)) return null;
+                if (String.IsNullOrEmpty(runtimeDirectory) || !Directory.Exists(runtimeDirectory)) return notChecked;
                 SecurityIdentifier currentUser = null;
                 using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
                 {
                     if (identity != null) currentUser = identity.User;
                 }
-                SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                if (currentUser == null) return notChecked;
 
                 HashSet<string> principals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 List<string> ordered = new List<string>();
-                bool folderWritable = CollectUntrustedWritablePrincipals(Directory.GetAccessControl(runtimeDirectory), currentUser, systemSid, adminsSid, principals, ordered);
+                const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner;
+                bool folderWritable = CollectUntrustedWritablePrincipals(Directory.GetAccessControl(runtimeDirectory, sections), currentUser, principals, ordered);
                 bool fileWritable = false;
                 for (int i = 0; i < PinnedFiles.Length; i++)
                 {
                     string filePath = Path.Combine(runtimeDirectory, PinnedFiles[i].Name);
                     if (!File.Exists(filePath)) continue;
-                    if (CollectUntrustedWritablePrincipals(File.GetAccessControl(filePath), currentUser, systemSid, adminsSid, principals, ordered))
+                    if (CollectUntrustedWritablePrincipals(File.GetAccessControl(filePath, sections), currentUser, principals, ordered))
                         fileWritable = true;
                 }
                 if (!folderWritable && !fileWritable) return null;
-                string scope = folderWritable && fileWritable ? "runtime folder and DLL(s)"
-                    : folderWritable ? "runtime folder" : "runtime DLL(s)";
-                return "Local engine " + scope + " (" + runtimeDirectory + ") is writable by non-admin principal(s): "
-                    + String.Join(", ", ordered.ToArray())
-                    + ". Allowing load only because SHA-256 hash verification passed.";
+                string scope = folderWritable && fileWritable ? "runtime folder and its DLLs"
+                    : folderWritable ? "runtime folder" : "runtime DLLs";
+                return VerificationFailedMessage + ": the " + scope + " (" + runtimeDirectory + ") can be changed by other users ("
+                    + String.Join(", ", ordered.ToArray()) + "), so Murmur will not load it." + PrivateRuntimeAdvice;
             }
-            catch (UnauthorizedAccessException)
-            {
-                return "Could not inspect ACL on local engine runtime folder (" + runtimeDirectory + "); relying on SHA-256 hash verification.";
-            }
-            catch (IOException)
-            {
-                return "Could not inspect ACL on local engine runtime folder (" + runtimeDirectory + "); relying on SHA-256 hash verification.";
-            }
-            catch (InvalidOperationException)
-            {
-                return "Could not inspect ACL on local engine runtime folder (" + runtimeDirectory + "); relying on SHA-256 hash verification.";
-            }
-            catch (NotSupportedException)
-            {
-                return "Could not inspect ACL on local engine runtime folder (" + runtimeDirectory + "); relying on SHA-256 hash verification.";
-            }
+            catch (SystemException) { }   // access denied, I/O, unsupported file system...
+            return notChecked;
+        }
+
+        private static bool IsTrustedPrincipal(SecurityIdentifier sid, SecurityIdentifier currentUser)
+        {
+            return sid != null && (sid.Equals(currentUser) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || sid.Equals(TrustedInstallerSid));
         }
 
         private static bool CollectUntrustedWritablePrincipals(
             FileSystemSecurity security,
             SecurityIdentifier currentUser,
-            SecurityIdentifier systemSid,
-            SecurityIdentifier adminsSid,
             HashSet<string> seen,
             List<string> ordered)
         {
             if (security == null) return false;
-            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
             bool found = false;
+            // The owner can always rewrite the DACL.
+            SecurityIdentifier owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (!IsTrustedPrincipal(owner, currentUser))
+            {
+                found = true;
+                string label = DescribePrincipal(owner, null) + " (owner)";
+                if (seen.Add(label)) ordered.Add(label);
+            }
+            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
             for (int i = 0; i < rules.Count; i++)
             {
                 FileSystemAccessRule rule = rules[i] as FileSystemAccessRule;
@@ -479,13 +489,10 @@ namespace Murmur.App.Local
                 if (!grantsWrite) continue;
 
                 SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
-                if (sid != null)
-                {
-                    if (sid.Equals(systemSid) || sid.Equals(adminsSid)) continue;
-                    if (currentUser != null && sid.Equals(currentUser)) continue;
-                    if (sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid)
-                        && (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
-                }
+                if (IsTrustedPrincipal(sid, currentUser)) continue;
+                // Inherit-only CREATOR OWNER applies to children created later, whose owner is the creator.
+                if (sid != null && sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid)
+                    && (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
                 found = true;
                 string label = DescribePrincipal(sid, rule.IdentityReference);
                 if (seen.Add(label)) ordered.Add(label);

@@ -567,7 +567,16 @@ downloads can resume from their cached partial archive.
 Imports work offline. GGUF import reads little-endian v2 or v3 metadata and
 copies the file by default. An opted-in hardlink shares changes with the
 source when the filesystem supports it. Folder import copies the expected files
-from a known layout. Deletion takes a model ID and refuses reparse points.
+from a known layout. Deletion takes a model ID and refuses reparse points. It first renames the
+model folder to a `.deleting-<guid>` sibling. NTFS refuses that while a file inside is open, for example
+while a worker reads the GGUF during a load or another program has it open. The model then stays
+installed and the error says it is in use. After the rename, the tree is deleted. Leftover
+`.deleting-*` folders are never listed and the next delete removes them. A loaded model does not keep
+its GGUF open: transcribe.cpp 0.6.0 reads it into memory.
+
+A runtime that is otherwise verified is still not reused when other users can write to it (see the
+worker's runtime ACL rule). In that case **Download recommended model** installs a private copy and
+**Use this model** selects it. The Engine pane shows the same problem under the runtime folder.
 
 ## Settings window (`src/App/Settings/`, namespace `Murmur.App.Settings`)
 
@@ -665,7 +674,10 @@ App module; the caller passes paths, a hardware key and settings in. Test group 
 real worker, `--fake-worker <mode>` runs the real worker loop with a scripted engine).
 `MURMUR_LIVE_ASR=1` adds a live run against `D:\murmur-dev` (override with
 `MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`; `MURMUR_LIVE_VALIDATE=1` also
-runs the Vulkan validation).
+runs the Vulkan validation). The default runtime is
+`D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan`.
+`RuntimeInstaller` installed it with a private DACL, because the worker refuses a runtime that
+other users can write.
 
 ### Process and transport
 - `Murmur.exe --asr-worker <pipe-name>` calls `AsrWorkerMain.Run(args)` (pipe name = last
@@ -720,11 +732,20 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   by absolute path via `LoadLibraryExW` while keeping the read-only handles open (backend DLL
   handles remain open until `transcribe_init_backends_ex` completes). Loaded module paths are
   re-checked with `GetModuleFileNameW`, followed by `contract.json`, `transcribe_version()`,
-  and `transcribe_abi_struct_size` checks. Any verification mismatch returns
-  `RuntimeVerificationFailed` ("Local engine runtime failed verification") and Auto mode treats
-  local as unavailable. Defence in depth: DACLs on the runtime folder and pinned DLLs are
-  inspected; write/append/delete permissions granted to principals other than the current user,
-  SYSTEM, and Administrators log a warning without failing if all hashes match. The log callback
+  and `transcribe_abi_struct_size` checks. The worker records the runtime as loaded only after
+  every check passes. On a failure it frees the handles it loaded, so a later Hello runs every
+  check again. Any verification mismatch returns `RuntimeVerificationFailed` ("Local engine
+  runtime failed verification"), and Auto mode treats local as unavailable.
+- **Runtime ACL (fails closed):** after the hashes match and before any DLL loads, the worker
+  checks the owner and DACL of the runtime folder and of every pinned file. It refuses the runtime
+  with `RuntimeVerificationFailed` when any principal other than the current user, SYSTEM,
+  Administrators or TrustedInstaller owns it or has write, append, delete, change-permissions or
+  take-ownership rights. It also refuses when the ACL cannot be read. The reason: the pinned DLLs
+  import MSVCP140/VCRUNTIME140 (and vulkan-1) through the search path, which checks this folder
+  before System32, and ggml enumerates `ggml-cpu-*.dll` here. The unexpected-DLL check is only a
+  snapshot, so another local user could plant a DLL after it runs. The message names those
+  principals and says to use **Download recommended model** in Settings > Models, which installs
+  into a private-DACL folder, or to remove write access for other users. The log callback
   delegate is pinned for the process.
 - **Backends:** `transcribe_init_backends_ex` runs once, at the first Load: CPU-only mask for a
   CPU load (the Vulkan driver never loads), CPU+Vulkan for a Vulkan load. A later Load that
@@ -761,9 +782,12 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   `Transcribe(float[] pcm16k, string[] vocabulary)`, `Cancel()` (any thread), `Status()`,
   `Unload()`, `Stop()` (Shutdown, then kill), `Dispose()`.
 - Timeouts: connect + Hello 15 s, Load 180 s, Transcribe `max(10 s, 3 × audio length)`.
-  No reply in time → the worker is killed. On Timeout, WorkerCrashed or Protocol the client
-  restarts the worker once, reloads the last model and retries; `Restarted` is set.
-  `MemoryLimit` and `Cancelled` are not retried.
+  No reply in time → the worker is killed. On Timeout, WorkerCrashed, or a Protocol error the
+  client itself detected, the client restarts the worker once, reloads the last model and retries;
+  `Restarted` is set. A request the worker rejected with an `ErrorReply` is returned as is: the
+  worker is still serving, so it is not restarted. `MemoryLimit` and `Cancelled` are not retried.
+- NaN and infinite samples are replaced with 0 before sending (the worker rejects them); the
+  caller's buffer is not changed.
 - Idle policy (`AsrIdlePolicy`): after `IdleUnload` (default 5 min) without a request the
   worker is stopped, so all its memory returns to the OS; the next Transcribe restarts it and
   reloads the last model.
@@ -775,15 +799,17 @@ with fallback disabled, twice (the second, warm run is timed). Empty output, nor
 > 0.5 against `expectedText` (or against the CPU transcript when none is given), a crash or a
 load on the wrong backend marks Vulkan `bad`, and the recommendation is CPU. Results go to
 `<modelsRoot>\bench.json`: `hardwareKey → model id (file name) → "cpu"|"vulkan" →
-{Status, LatencyMs, LoadMs, Wer, Reason, CheckedUtc}`; a corrupt file is ignored.
+{Status, LatencyMs, LoadMs, Wer, Reason, CheckedUtc}`. A corrupt file is ignored. At any level,
+a `null` or non-object value counts as absent.
 
 ### Tray integration (Phase 5b)
 
 Pure pieces live in `LocalSelection.cs` (tested in group `Local`); `LocalTranscriber` is the tray-side
 controller; Program wires them.
 
-- **Models without the store marker.** `LocalModels.Scan(root)`: every non-link folder directly under the
-  models root that holds exactly one `.gguf` is a model; its id is the file name without extension (the
+- **Models without the store marker.** `LocalModels.Scan(root)`: every non-link, non-dot-named folder directly
+  under the models root that holds exactly one `.gguf` is a model. Dot-named folders are the store's work
+  folders (`.import-*`, `.deleting-*`); its id is the file name without extension (the
   bench.json key). Tier by name: `cohere-transcribe` + `nano` → Nano, `cohere-transcribe` → 2B,
   `parakeet` → Parakeet, else Other. Pointing `ModelsDirectory` at `D:\murmur-dev\models` works.
 - **Runtime.** `LocalRuntime.Resolve(setting, modelsRoot)`: the configured folder only, else
@@ -824,7 +850,12 @@ controller; Program wires them.
   a session also shows a tray note with Claude's reason. Auto never keeps a model loaded "just in case":
   the worker starts only for a take that runs locally.
 - **Lifetime.** The worker exits after `LocalIdleMinutes` (AsrClient idle policy) or on quit; changing the
-  runtime folder or idle minutes replaces the client. Local only unloads Claude and never warms it.
+  runtime folder or idle minutes replaces the client.
+- **Threading.** `LocalTranscriber.Configure` runs on the UI thread. It publishes the new config without
+  waiting for the engine lock, which a load or run can hold for up to 180 s. It drops an idle stale worker
+  only when that lock is free. Each `Transcribe` and `Prewarm` reads the config once when it starts. The
+  next call replaces the worker when the process settings changed. `Cancel()` cancels every call that
+  started before it, whether running or waiting. A call that starts later never clears that cancel. Local only unloads Claude and never warms it.
 - **Vulkan validation (simplified).** No separate validation clip and no user audio is persisted. Vulkan is
   trusted until it misbehaves on a real take: a Vulkan load that fell back to CPU, a run that ended on CPU,
   a backend/load/run error or a crash, or empty text from audio with sound. Each is a strike (in memory,

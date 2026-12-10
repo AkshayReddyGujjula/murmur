@@ -57,6 +57,7 @@ namespace Murmur.App.Local
         private long limitBytes;
         private volatile bool busy;
         private volatile bool memoryTripped;
+        private volatile bool shuttingDown;   // a clean Shutdown closes the pipe; the reader must not report "parent gone"
         private long peakPrivate;
         private ulong currentId;
         private bool hasCurrent;
@@ -91,6 +92,7 @@ namespace Murmur.App.Local
                 {
                     if (frame.Type == MessageType.Shutdown)
                     {
+                        shuttingDown = true;
                         engine.Unload();
                         Reply(ResultReply.Encode(MessageType.ShutdownReply, AsrError.Ok, ""));
                         return AsrWorkerMain.ExitOk;
@@ -334,7 +336,8 @@ namespace Murmur.App.Local
             catch (IOException) { }
             catch (ObjectDisposedException) { }
             // The parent closed its end or died. Native code may be mid-call, so do not wait for it.
-            Terminate(AsrWorkerMain.ExitParentGone);
+            // After a clean Shutdown the main thread is already returning ExitOk.
+            if (!shuttingDown) Terminate(AsrWorkerMain.ExitParentGone);
         }
 
         private AsrStatus Status()

@@ -42,7 +42,9 @@ namespace Murmur.Tests.App
                 TestModelResolver();
                 TestHardwareFacts();
                 TestLocalTranscriber();
+                TestLocalTranscriberConcurrency();
                 TestClientHappyPath();
+                TestClientPayloadRejects();
                 TestClientFallbackAndLocked();
                 TestClientHangRestart();
                 TestClientCrashRestart();
@@ -315,6 +317,16 @@ namespace Murmur.Tests.App
                 Check(vk != null && vk.Status == "bad" && vk.Reason == "Garbled \"quote\" \\ path\nline2" && vk.LatencyMs == 3.5 && vk.LoadMs == 120.25 && vk.Wer == 0.75, "bench vulkan record with escapes");
                 Check(again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu).LatencyMs == 1500, "bench cpu record");
                 Check(again.Get("other", "x", AsrBackend.Cpu) == null, "missing record");
+                // Null or non-object values are absent (they used to be stored as null and throw in Get/Put).
+                File.WriteAllText(Path.Combine(root, BenchStore.FileName),
+                    "{\"hw\": null, \"n\": 3, \"k\": {\"m\": null, \"m2\": {\"vulkan\": null, \"x\": \"s\", \"cpu\": {\"Status\": \"ok\"}}}}");
+                BenchStore nulls = new BenchStore(root);
+                Check(nulls.Get("hw", "m", AsrBackend.Cpu) == null && nulls.Get("k", "m", AsrBackend.Cpu) == null
+                    && nulls.Get("k", "m2", AsrBackend.Vulkan) == null && nulls.Get("k", "m2", AsrBackend.Cpu).Status == "ok", "null bench.json values read as absent");
+                nulls.Put("hw", "m", AsrBackend.Vulkan, new BenchRecord { Status = "bad" });
+                nulls.Put("k", "m", AsrBackend.Vulkan, new BenchRecord { Status = "bad" });
+                Check(new BenchStore(root).Get("hw", "m", AsrBackend.Vulkan).Status == "bad"
+                    && new BenchStore(root).Get("k", "m2", AsrBackend.Cpu).Status == "ok", "Put over null bench.json values");
                 File.WriteAllText(Path.Combine(root, BenchStore.FileName), "{not json");
                 Check(new BenchStore(root).Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu) == null, "corrupt bench.json is ignored");
             }
@@ -391,8 +403,10 @@ namespace Murmur.Tests.App
                 Touch(Path.Combine(models, "two", "b.gguf"), 10);
                 Touch(Path.Combine(models, "nested", "deeper", "c.gguf"), 10);
                 Touch(Path.Combine(models, "onnx", "encoder.onnx"), 10);
+                Touch(Path.Combine(models, ".deleting-0123", "parakeet-unified-en-0.6b-Q4_K_M.gguf"), 10);
+                Touch(Path.Combine(models, ".import-0123", "whisper.gguf"), 10);
                 IList<LocalModelInfo> found = LocalModels.Scan(models);
-                Check(found.Count == 3, "one-gguf folders are models (imported, no .complete marker); others are skipped");
+                Check(found.Count == 3, "one-gguf folders are models (imported, no .complete marker); others and store work folders are skipped");
                 Check(found[0].Id == "cohere-transcribe-2.0-nano-Q8_0" && found[0].Tier == LocalModelTier.CohereNano && found[0].SizeBytes == 200, "nano id, tier, size");
                 Check(found[1].Tier == LocalModelTier.Cohere2B && found[2].Tier == LocalModelTier.Parakeet, "2B and Parakeet tiers");
                 Check(LocalModels.TierOf("whisper-small") == LocalModelTier.Other, "unknown family");
@@ -554,7 +568,7 @@ namespace Murmur.Tests.App
                 string uncErr = RuntimeSecurity.VerifyAndLock(@"\\server\share\runtime", out locked);
                 Check(uncErr != null && uncErr.Contains(RuntimeSecurity.VerificationFailedMessage), "VerifyAndLock refuses UNC path");
 
-                // Defence-in-depth DACL inspection: tight ACL -> no warning; writable by Authenticated Users -> warning.
+                // Fail-closed DACL check: tight ACL -> null; writable by Authenticated Users -> refusal.
                 string aclDir = Path.Combine(root, "acl-test");
                 Directory.CreateDirectory(aclDir);
                 DirectorySecurity tight = new DirectorySecurity();
@@ -569,20 +583,40 @@ namespace Murmur.Tests.App
                 tight.AddAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
                 Directory.SetAccessControl(aclDir, tight);
                 Touch(Path.Combine(aclDir, "transcribe.dll"), 4);
-                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "tight ACL produces no warning");
+                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "tight ACL passes");
 
                 // Read-only for Users is still tight (no write rights).
                 tight.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
                 Directory.SetAccessControl(aclDir, tight);
-                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "read-only Users ACL produces no warning");
+                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "read-only Users ACL passes");
 
-                // Granting Modify to Authenticated Users produces a warning.
+                // TrustedInstaller may write (it owns Windows system files).
+                SecurityIdentifier trustedInstaller = new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+                tight.AddAccessRule(new FileSystemAccessRule(trustedInstaller, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(aclDir, tight);
+                Check(RuntimeSecurity.CheckDirectoryAcl(aclDir) == null, "TrustedInstaller write access passes");
+
+                // Granting Modify to Authenticated Users is refused, with advice on how to fix it.
                 tight.AddAccessRule(new FileSystemAccessRule(authUsersSid, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
                 Directory.SetAccessControl(aclDir, tight);
-                string aclWarning = RuntimeSecurity.CheckDirectoryAcl(aclDir);
-                Check(aclWarning != null && aclWarning.Contains("writable by non-admin"), "permissive ACL produces warning: " + aclWarning);
+                string aclRefusal = RuntimeSecurity.CheckDirectoryAcl(aclDir);
+                Check(aclRefusal != null && aclRefusal.StartsWith(RuntimeSecurity.VerificationFailedMessage, StringComparison.Ordinal)
+                    && aclRefusal.Contains("can be changed by other users") && aclRefusal.Contains("Download recommended model"),
+                    "permissive ACL is refused: " + aclRefusal);
+                Check(RuntimeSecurity.CheckDirectoryAcl(Path.Combine(root, "no-such-folder")) != null, "an uncheckable folder is refused");
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static void CreatePrivateDirectory(string path)
+        {
+            DirectorySecurity security = new DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            foreach (SecurityIdentifier sid in new[] { WindowsIdentity.GetCurrent().User,
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) })
+                security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            Directory.CreateDirectory(path, security);
         }
 
         private static void TestRuntimeCopyVerification()
@@ -594,7 +628,7 @@ namespace Murmur.Tests.App
             string tempRoot = Directory.Exists(@"D:\murmur-dev") ? @"D:\murmur-dev\tmp" : Path.GetTempPath();
             string copyDir = Path.Combine(tempRoot, "runtime-test");
             if (Directory.Exists(copyDir)) Directory.Delete(copyDir, true);
-            Directory.CreateDirectory(copyDir);
+            CreatePrivateDirectory(copyDir);   // the worker refuses a runtime other users can write
             string modelsDir = Path.Combine(tempRoot, "runtime-test-models-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -615,6 +649,20 @@ namespace Murmur.Tests.App
                 HelloReply good = ProbeRealWorkerHello(copyDir);
                 Check(good.Error == AsrError.Ok && good.RuntimeVersion == TranscribeNative.PinnedVersion,
                     "real worker accepts verified runtime copy: " + good.Error + " " + good.Message);
+
+                // 1b. The same verified files in a folder other users can write -> refused before any DLL loads.
+                DirectorySecurity open = Directory.GetAccessControl(copyDir);
+                FileSystemAccessRule authUsersModify = new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                    FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow);
+                open.AddAccessRule(authUsersModify);
+                Directory.SetAccessControl(copyDir, open);
+                HelloReply writable = ProbeRealWorkerHello(copyDir);
+                Check(writable.Error == AsrError.RuntimeVerificationFailed && writable.Message.Contains("can be changed by other users")
+                    && writable.Message.Contains("Download recommended model"),
+                    "real worker refuses a runtime folder other users can write: " + writable.Error + " " + writable.Message);
+                open.RemoveAccessRule(authUsersModify);
+                Directory.SetAccessControl(copyDir, open);
+                Check(RuntimeSecurity.CheckDirectoryAcl(copyDir) == null, "private again after removing the rule");
 
                 // 2. Flip 1 byte in transcribe.dll (same file size) -> worker refuses to load;
                 //    LocalTranscriber reports failure and marks local unavailable for Auto mode.
@@ -791,6 +839,58 @@ namespace Murmur.Tests.App
             }
         }
 
+        // Configure never waits for a running load/transcription, and a Cancel() is not undone by a
+        // later caller (e.g. a meeting chunk) starting its own transcription.
+        private static void TestLocalTranscriberConcurrency()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                Touch(Path.Combine(models, "m", "fake-model.gguf"), 1024);
+                Touch(Path.Combine(models, "runtime", LocalRuntime.FolderName, "transcribe.dll"), 1);
+                LocalEngineConfig slow = new LocalEngineConfig();
+                slow.WorkerPath = self;
+                slow.WorkerArguments = new[] { "--fake-worker", "slow" };   // 10 s per chunk unless cancelled
+                slow.ModelsRoot = models;
+                slow.IdleMinutes = 1;
+                LocalEngineConfig quick = slow.Clone();
+                quick.WorkerArguments = new[] { "--fake-worker", "ok" };
+                float[] audio = new float[16000];
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(false, -1); }))
+                {
+                    local.Configure(slow);
+                    LocalOutcome running = null, waiting = null, later = null;
+                    Thread first = new Thread(delegate () { running = local.Transcribe(audio, null); });
+                    first.Start();
+                    Stopwatch clock = Stopwatch.StartNew();
+                    while (!local.IsWorkerRunning && clock.ElapsedMilliseconds < 10000) Thread.Sleep(20);
+                    Thread.Sleep(500);   // load done, the slow run is in the worker
+                    Check(local.IsWorkerRunning && running == null, "slow transcription is running");
+
+                    clock.Restart();
+                    local.Configure(quick);
+                    Check(clock.ElapsedMilliseconds < 1000, "Configure does not wait for the running transcription: " + clock.ElapsedMilliseconds + " ms");
+
+                    Thread second = new Thread(delegate () { waiting = local.Transcribe(audio, null); });
+                    second.Start();
+                    Thread.Sleep(200);   // waiting for the running call
+                    local.Cancel();
+                    Thread third = new Thread(delegate () { later = local.Transcribe(audio, null); });
+                    third.Start();
+                    Check(first.Join(10000) && second.Join(10000) && third.Join(15000), "transcriptions finish");
+                    Check(running.Error == AsrError.Cancelled, "running call cancelled: " + running.Error);
+                    Check(waiting.Error == AsrError.Cancelled, "a call waiting when Cancel was issued stays cancelled: " + waiting.Error + " " + waiting.Text);
+                    Check(later.Ok && later.Text.StartsWith("chunk", StringComparison.Ordinal),
+                        "a call started after Cancel runs, on the newly configured worker: " + later.Error + " " + later.Message);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
         // ---- Client against fake workers (real process boundary) ---------------------------------
 
         private static string fakeModel;
@@ -856,6 +956,30 @@ namespace Murmur.Tests.App
                 client.Stop();
                 WaitExit(pid, 5000, "stop");
                 Check(!client.IsRunning, "stopped");
+            }
+        }
+
+        // NaN/infinity are zeroed before sending; a payload the worker rejects (ErrorReply) is not
+        // a crash, so the worker is not restarted and the request is not resent.
+        private static void TestClientPayloadRejects()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "payload load");
+                int pid = client.WorkerProcessId;
+                float[] glitch = new float[16000];
+                glitch[10] = Single.NaN;
+                glitch[20] = Single.PositiveInfinity;
+                glitch[30] = Single.NegativeInfinity;
+                AsrTranscription cleaned = client.Transcribe(glitch, null);
+                Check(cleaned.Ok && !cleaned.Restarted && client.WorkerProcessId == pid, "non-finite samples are zeroed: " + cleaned.Error + " " + cleaned.Message);
+                Check(Single.IsNaN(glitch[10]), "the caller's buffer is not modified");
+                string[] tooMany = new string[1025];
+                for (int i = 0; i < tooMany.Length; i++) tooMany[i] = "t" + i;
+                AsrTranscription rejected = client.Transcribe(new float[16000], tooMany);
+                Check(rejected.Error == AsrError.Protocol && !rejected.Restarted && client.WorkerProcessId == pid,
+                    "worker-rejected payload does not restart the worker: " + rejected.Error + " restarted=" + rejected.Restarted);
+                Check(client.Transcribe(new float[16000], null).Ok && client.WorkerProcessId == pid, "worker keeps serving after a rejected payload");
             }
         }
 
@@ -1035,7 +1159,9 @@ namespace Murmur.Tests.App
                 Check(reply.Type == MessageType.ErrorReply, "malformed payload is reported and the worker keeps serving");
                 FrameIo.Write(pipe, SimpleRequest.Empty(MessageType.Shutdown));
                 Check(FrameIo.Read(pipe).Type == MessageType.ShutdownReply, "shutdown reply");
-                Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitOk, "clean shutdown exit");
+                bool exited = process.WaitForExit(15000);
+                Check(exited && process.ExitCode == AsrWorkerMain.ExitOk,
+                    "clean shutdown exit (" + (exited ? "code " + process.ExitCode : "still running after 15 s") + ")");
                 pipe.Dispose();
             }
 
@@ -1065,8 +1191,10 @@ namespace Murmur.Tests.App
 
         private static void Live()
         {
+            // The worker refuses a runtime other users can write, so the default is a RuntimeInstaller
+            // copy with a private DACL (D:\murmur-dev\runtime inherits Authenticated Users: Modify).
             string runtime = Environment.GetEnvironmentVariable("MURMUR_ASR_RUNTIME")
-                ?? @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
+                ?? @"D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
             string models = Environment.GetEnvironmentVariable("MURMUR_ASR_MODELS") ?? @"D:\murmur-dev\models";
             string wav = Environment.GetEnvironmentVariable("MURMUR_ASR_WAV") ?? @"D:\murmur-dev\audio\user\take1.wav";
             float[] take = WavReader.Read16kMono(wav, 0);

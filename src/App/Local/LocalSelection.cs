@@ -18,7 +18,8 @@ namespace Murmur.App.Local
     }
 
     // Finds models without needing the model store's .complete marker: every non-link folder
-    // directly under the root that holds exactly one .gguf file is a model.
+    // directly under the root that holds exactly one .gguf file is a model. Dot-named folders are
+    // the store's own work folders (.import-*, .deleting-*), never models.
     public static class LocalModels
     {
         public static IList<LocalModelInfo> Scan(string modelsRoot)
@@ -29,7 +30,7 @@ namespace Murmur.App.Local
                 if (String.IsNullOrEmpty(modelsRoot) || !Directory.Exists(modelsRoot)) return found;
                 foreach (string directory in Directory.GetDirectories(modelsRoot))
                 {
-                    if (IsLink(directory)) continue;
+                    if (IsLink(directory) || Path.GetFileName(directory).StartsWith(".", StringComparison.Ordinal)) continue;
                     string[] files = Directory.GetFiles(directory, "*.gguf", SearchOption.TopDirectoryOnly);
                     if (files.Length != 1 || IsLink(files[0])) continue;
                     LocalModelInfo model = new LocalModelInfo();
