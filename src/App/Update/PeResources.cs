@@ -183,8 +183,10 @@ namespace Murmur.App.Update
                 }
                 widths[t] = width;
             }
-            int table = cursor;
-            for (int t = 0; t < manifestResource; t++) table += widths[t] * rows[t];
+            long start = cursor;
+            for (int t = 0; t < manifestResource; t++) start += (long)widths[t] * rows[t];
+            pe.Check(start, (long)widths[manifestResource] * rows[manifestResource]);
+            int table = (int)start;
 
             int rowWidth = widths[manifestResource];
             int[] col = columns[manifestResource];

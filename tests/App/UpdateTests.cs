@@ -427,6 +427,7 @@ namespace Murmur.Tests.App
 
             // Success.
             string dir = InstallFolder("ok", oldBytes, newBytes);
+            File.WriteAllText(Path.Combine(dir, "Murmur.previous.exe"), "stale backup from an earlier update");
             var launched = new List<string>();
             var log = new List<string>();
             UpdateApplier applier = new UpdateApplier(log.Add, delegate(int p, int t) { return true; }, launched.Add);
