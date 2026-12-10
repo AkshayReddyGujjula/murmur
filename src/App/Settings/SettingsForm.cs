@@ -345,6 +345,26 @@ namespace Murmur.App.Settings
             catch (Exception error) { ShowError("Couldn't open the link: " + error.Message); }
         }
 
+        internal void ShowSection(string name)
+        {
+            int index = Array.IndexOf(PaneNames, name);
+            if (index >= 0) _nav.SelectedIndex = index;
+        }
+
+        // Adds sounds-like spellings to a vocabulary term. When the Text pane is open it owns the
+        // rules (its grid would otherwise overwrite the file on its next save), so it applies them.
+        internal string AddVocabulary(string term, IEnumerable<string> heard)
+        {
+            foreach (SettingsPane pane in _panes)
+            {
+                TextPane text = pane as TextPane;
+                if (text != null) return text.AddVocabulary(term, heard);
+            }
+            string error = VocabularyTeaching.AddToFile(TextRulesPath, term, heard);
+            if (error == null) NotifyTray();
+            return error;
+        }
+
         internal static DateTime Stamp(string path)
         {
             try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue; }

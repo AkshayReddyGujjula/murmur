@@ -38,6 +38,7 @@ namespace Murmur.Tests.App
                 CheckHistoryRemove();
                 CheckLocalSettings();
                 CheckHardwareMapping();
+                CheckTeachWord();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -46,6 +47,45 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void CheckTeachWord()
+        {
+            // Auto-stop: 3 s at most, or 0.7 s of quiet after speech.
+            RecordingStopPolicy policy = new RecordingStopPolicy();
+            Check(!policy.ShouldStop(0, 0.1f) && !policy.ShouldStop(1000, 0.1f) && !policy.HeardSpeech, "silence keeps listening");
+            Check(!policy.ShouldStop(1100, 0.6f) && policy.HeardSpeech && !policy.ShouldStop(1500, 0.3f) && !policy.ShouldStop(2100, 0.1f), "speech, then a short pause");
+            Check(policy.ShouldStop(2200, 0.1f), "0.7 s of quiet after speech stops");
+            policy = new RecordingStopPolicy();
+            Check(!policy.ShouldStop(2999, 0.1f) && policy.ShouldStop(3000, 0.1f), "3 s maximum without speech");
+            policy = new RecordingStopPolicy();
+            Check(policy.ShouldStop(3000, 0.9f), "3 s maximum while still speaking");
+
+            // Transcription glue with a fake engine; audio is cleared after use.
+            int calls = 0;
+            string reply = "Cooper net ease.";
+            bool ok = true;
+            WordTeacher teacher = new WordTeacher(delegate(float[] pcm)
+            {
+                calls++;
+                return new LocalOutcome { Ok = ok, Text = reply, Message = ok ? "" : "Local engine runtime not found" };
+            });
+            float[] audio = new float[16000];
+            for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
+            string error;
+            Check(teacher.Run(audio, out error) == "cooper net ease" && error == null && calls == 1, "heard text is normalised");
+            Check(audio.All(x => x == 0f), "audio is cleared after transcription");
+            Check(teacher.Run(new float[16000], out error) == null && error.StartsWith("Nothing heard") && calls == 1, "silence never reaches the engine");
+            Check(teacher.Run(null, out error) == null && error.Contains("microphone"), "no audio from the microphone");
+            for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
+            ok = false;
+            Check(teacher.Run(audio, out error) == null && error.Contains("runtime not found"), "engine errors are shown");
+            ok = true;
+            reply = " ... ";
+            for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
+            Check(teacher.Run(audio, out error) == null && error.StartsWith("Nothing heard"), "empty transcript");
+            Check(WordTeacher.Describe("Kubernetes", "kubernetes").Contains("already right") && WordTeacher.Describe("Kubernetes", "cooper net ease") == "cooper net ease",
+                "attempts equal to the word are marked");
         }
 
         private static void CheckModelDownloads()

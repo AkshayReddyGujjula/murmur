@@ -15,7 +15,9 @@ namespace Murmur.App.Settings
     {
         private CheckBox _verbatim, _fillers, _corrections, _fuzzy, _technical;
         private TextRules _loaded = new TextRules();   // keeps settings this pane doesn't show
-        private DataGridView _replacements, _vocabulary, _snippets;
+        private DataGridView _replacements, _vocabulary, _snippets, _commands;
+        private TabControl _tabs;
+        private TabPage _snippetsPage;
         private TextBox _testIn, _testOut;
         private Label _error;
         private DateTime _stamp;
@@ -34,12 +36,15 @@ namespace Murmur.App.Settings
             _technical = Check("Format technical text (\"localhost 3000\" becomes \"localhost:3000\", spoken email addresses)", delegate { Save(); });
 
             Section("Word rules");
-            TabControl tabs = new TabControl { Height = Host.Px(300), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
+            TabControl tabs = _tabs = new TabControl { Height = Host.Px(300), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
             tabs.Margin = new Padding(0, Host.Px(2), Host.Px(4), Host.Px(4));
             _replacements = Grid("Replacements", new string[] { "Heard", "Write instead" });
             _vocabulary = Grid("Vocabulary", new string[] { "Term", "Sounds like (separate with ;)" });
             _snippets = Grid("Snippets", new string[] { "Say", "Text" });
             _snippets.Columns[1].ReadOnly = true;
+            _snippets.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Mid-dictation", FillWeight = 30, MinimumWidth = Host.Px(96),
+                ToolTipText = "Also works when said as its own sentence inside a longer dictation" });
+            _snippets.DefaultValuesNeeded += delegate(object sender, DataGridViewRowEventArgs e) { e.Row.Cells[3].Value = false; };
             _snippets.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e)
             {
                 string value = e.Value as string;
@@ -54,13 +59,36 @@ namespace Murmur.App.Settings
             tabs.TabPages.Add(Page("Replacements", _replacements, "Replace a heard phrase with your own text, for example \"murmur app\" → \"Murmur\".",
                 RemoveButton(_replacements)));
             tabs.TabPages.Add(Page("Vocabulary", _vocabulary, "Names and terms to spell your way. Add what speech recognition tends to write as \"sounds like\".",
+                MakeButton("Add word…", delegate { AddWord(); }), MakeButton("Teach a word…", delegate { TeachWord(); }),
                 RemoveButton(_vocabulary), MakeButton("Import CSV…", delegate { ImportCsv(); }), MakeButton("Export CSV…", delegate { ExportCsv(); })));
-            tabs.TabPages.Add(Page("Snippets", _snippets, "Say the whole phrase on its own to paste the saved text. Double-click Text (or press F2) to edit it.",
-                RemoveButton(_snippets), MakeButton("Edit text…", delegate { if (_snippets.CurrentCell != null) EditSnippet(_snippets.CurrentCell.RowIndex); })));
+            _snippetsPage = Page("Snippets", _snippets, "Say the phrase on its own to paste the saved text. Tick Mid-dictation to also use it as its own sentence inside a longer dictation. Double-click Text (or press F2) to edit it.",
+                RemoveButton(_snippets), MakeButton("Edit text…", delegate { if (_snippets.CurrentCell != null) EditSnippet(_snippets.CurrentCell.RowIndex); }));
+            tabs.TabPages.Add(_snippetsPage);
             tabs.TabPages.Add(TestPage());
             Add(tabs);
             _error = ErrorLabel();
+
             Add(MakeButton("Open rules file", delegate { OpenRulesFile(); }));
+
+            Section("Voice commands");
+            Note("Say a command as its own sentence (or between commas) and Murmur acts on it instead of typing it. " +
+                 "For example, \"Thanks for the update. New paragraph. See you Monday.\" puts a blank line between the sentences, " +
+                 "while \"I need a new line of code\" is typed as said. \"Scratch that\" removes your previous sentence. " +
+                 "\"Press Enter\" works only as the last thing you say, after an automatic paste, and never in terminals.");
+            _commands = Grid("Voice commands", new string[] { "Command", "Say (separate with ;)" });
+            _commands.Dock = DockStyle.None;
+            _commands.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            _commands.AllowUserToAddRows = false;
+            _commands.AllowUserToDeleteRows = false;
+            _commands.Columns[0].ReadOnly = true;
+            _commands.Columns[0].FillWeight = 40;
+            _commands.Height = Font.Height + Host.Px(14) + VoiceCommandRule.All.Length * _commands.RowTemplate.Height + Host.Px(4);
+            _commands.Margin = new Padding(0, Host.Px(2), Host.Px(4), Host.Px(4));
+            Add(_commands);
+            FlowLayoutPanel commandButtons = Flow();
+            commandButtons.Controls.Add(MakeButton("Reset to defaults", delegate { ResetCommands(); }));
+            commandButtons.Controls.Add(MakeButton("Your own phrases…", delegate { _tabs.SelectedTab = _snippetsPage; ScrollControlIntoView(_tabs); _snippets.Focus(); }));
+            Add(commandButtons);
         }
 
         private DataGridView Grid(string name, string[] headers)
@@ -161,7 +189,8 @@ namespace Murmur.App.Settings
                 _vocabulary.Rows.Clear();
                 foreach (VocabularyRule rule in rules.Vocabulary) _vocabulary.Rows.Add(rule.Term, String.Join("; ", rule.SoundsLike ?? new string[0]), rule.Enabled);
                 _snippets.Rows.Clear();
-                foreach (SnippetRule rule in rules.Snippets) _snippets.Rows.Add(rule.Trigger, rule.Text, rule.Enabled);
+                foreach (SnippetRule rule in rules.Snippets) _snippets.Rows.Add(rule.Trigger, rule.Text, rule.Enabled, rule.Anywhere);
+                FillCommands(rules.VoiceCommands);
             }
             finally { Host.Loading = loading; }
             _invalid = false;
@@ -238,7 +267,18 @@ namespace Murmur.App.Settings
                 string problem = Phrase(trigger, "the phrase to say")
                     ?? (text.Length == 0 ? "add the snippet text (double-click Text)" : text.Length > TextRules.MaxSnippetLength ? "a snippet is longer than " + TextRules.MaxSnippetLength + " characters" : null);
                 if (Mark(row, problem, ref error)) continue;
-                rules.Snippets.Add(new SnippetRule { Trigger = trigger.Trim(), Text = text, Enabled = On(row) });
+                object anywhere = row.Cells[3].Value;
+                rules.Snippets.Add(new SnippetRule { Trigger = trigger.Trim(), Text = text, Enabled = On(row), Anywhere = anywhere is bool && (bool)anywhere });
+            }
+            rules.VoiceCommands = new List<VoiceCommandRule>();
+            foreach (DataGridViewRow row in Rows(_commands))
+            {
+                List<string> phrases = new List<string>();
+                foreach (string phrase in Cell(row, 1).Split(';')) if (phrase.Trim().Length > 0) phrases.Add(phrase.Trim());
+                string problem = phrases.Count > TextRules.MaxAliases ? "a command can have at most " + TextRules.MaxAliases + " phrases" : null;
+                foreach (string phrase in phrases) if (problem == null) problem = Phrase(phrase, "each phrase");
+                if (Mark(row, problem, ref error)) continue;
+                rules.VoiceCommands.Add(new VoiceCommandRule { Command = (VoiceCommand)row.Tag, Phrases = phrases.ToArray(), Enabled = On(row) });
             }
             if (error == null && (rules.Replacements.Count > TextRules.MaxEntries || rules.Vocabulary.Count > TextRules.MaxEntries || rules.Snippets.Count > TextRules.MaxEntries))
                 error = "each list can hold at most " + TextRules.MaxEntries + " entries.";
@@ -293,9 +333,68 @@ namespace Murmur.App.Settings
                     string ignored;
                     _pipeline = new TextPipeline(Collect(out ignored));
                 }
-                _testOut.Text = _testIn.Text.Length == 0 ? "" : _pipeline.Apply(_testIn.Text);
+                bool enter = false;
+                string output = _testIn.Text.Length == 0 ? "" : _pipeline.Apply(_testIn.Text, out enter);
+                _testOut.Text = enter ? output + "\r\n[then presses Enter]" : output;
             }
             catch (Exception error) { _testOut.Text = "Couldn't run the rules: " + error.Message; }
+        }
+
+        private void FillCommands(List<VoiceCommandRule> commands)
+        {
+            _commands.Rows.Clear();
+            foreach (VoiceCommandRule rule in commands)
+            {
+                int index = _commands.Rows.Add(VoiceCommandRule.Label(rule.Command), String.Join("; ", rule.Phrases ?? new string[0]), rule.Enabled);
+                _commands.Rows[index].Tag = rule.Command;
+            }
+        }
+
+        private void ResetCommands()
+        {
+            _commands.EndEdit();
+            bool loading = Host.Loading;
+            Host.Loading = true;
+            try { FillCommands(VoiceCommandRule.CreateDefaults()); }
+            finally { Host.Loading = loading; }
+            Save();
+        }
+
+        // Called by the Add word and Teach a word dialogs, and through SettingsForm by History:
+        // the grid stays the source of truth, then the usual Save writes the file.
+        internal string AddVocabulary(string term, IEnumerable<string> heard)
+        {
+            if (!_readable) return "text-rules.json couldn't be read, so nothing was saved. Open the rules file in Text to fix it.";
+            _vocabulary.EndEdit();
+            string error;
+            TextRules rules = Collect(out error);
+            if (error != null) return "Fix the highlighted row in Text first: " + error;
+            string problem = VocabularyTeaching.AddSoundsLike(rules, term, heard);
+            if (problem != null) return problem;
+            bool loading = Host.Loading;
+            Host.Loading = true;
+            try
+            {
+                _vocabulary.Rows.Clear();
+                foreach (VocabularyRule rule in rules.Vocabulary) _vocabulary.Rows.Add(rule.Term, String.Join("; ", rule.SoundsLike ?? new string[0]), rule.Enabled);
+            }
+            finally { Host.Loading = loading; }
+            Save();
+            return _error.Visible ? _error.Text : null;
+        }
+
+        private void AddWord()
+        {
+            string term, heard;
+            if (!AddWordDialog.Ask(FindForm(), Host, "", "", out term, out heard)) return;
+            string error = AddVocabulary(term, new[] { heard });
+            if (error != null) Host.ShowError(error);
+        }
+
+        private void TeachWord()
+        {
+            using (TeachWordDialog dialog = new TeachWordDialog(Host))
+                dialog.ShowDialog(FindForm());
         }
 
         private void EditSnippet(int rowIndex)
