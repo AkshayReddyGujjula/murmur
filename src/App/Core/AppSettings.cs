@@ -88,6 +88,8 @@ namespace Murmur.App.Core
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
         public bool MeetingCaptureAppOnly = false; // false = all system audio for the Them track
         public string MeetingCaptureApp = "";      // exe file name, e.g. Zoom.exe; kept while AppOnly is off
+        public bool MeetingDetection = false;   // ask "Record this meeting?" when a meeting app opens the mic (never records by itself)
+        public string MeetingDetectionOffApps = ""; // comma list of meeting app keys the user turned off ("" = all known apps count)
         public bool SetupCompleted = false;     // first-run setup finished; existing files without the key: true
         public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
         public bool KeepStats = true;           // local usage totals only; default on
@@ -338,6 +340,15 @@ namespace Murmur.App.Core
                         {
                             result.MeetingCaptureApp = CleanExeName(value);
                         }
+                        else if (string.Equals(key, "MeetingDetection", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedDetection;
+                            if (TryParseBool(value, out parsedDetection)) result.MeetingDetection = parsedDetection;
+                        }
+                        else if (string.Equals(key, "MeetingDetectionOffApps", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.MeetingDetectionOffApps = CleanKeyList(value);
+                        }
                         else if (string.Equals(key, "SetupCompleted", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedSetup;
@@ -441,6 +452,9 @@ namespace Murmur.App.Core
             MeetingCaptureApp = CleanExeName(MeetingCaptureApp);
             lines.Add("MeetingCaptureAppOnly=" + MeetingCaptureAppOnly.ToString());
             lines.Add("MeetingCaptureApp=" + MeetingCaptureApp);
+            lines.Add("MeetingDetection=" + MeetingDetection.ToString());
+            MeetingDetectionOffApps = CleanKeyList(MeetingDetectionOffApps);
+            lines.Add("MeetingDetectionOffApps=" + MeetingDetectionOffApps);
             lines.Add("SetupCompleted=" + SetupCompleted.ToString());
             lines.Add("SetupPrompts=" + SetupPrompts.ToString());
             lines.Add("KeepStats=" + KeepStats.ToString());
@@ -546,6 +560,22 @@ namespace Murmur.App.Core
                 return max;
             }
             return value;
+        }
+
+        // Lower-case comma list of simple keys ([a-z0-9-]); anything else is dropped.
+        private static string CleanKeyList(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            List<string> keys = new List<string>();
+            foreach (string part in value.Split(new char[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string key = part.Trim().ToLowerInvariant();
+                bool simple = key.Length > 0 && key.Length <= 32;
+                for (int i = 0; simple && i < key.Length; i++)
+                    simple = (key[i] >= 'a' && key[i] <= 'z') || (key[i] >= '0' && key[i] <= '9') || key[i] == '-';
+                if (simple && !keys.Contains(key)) keys.Add(key);
+            }
+            return string.Join(",", keys.ToArray());
         }
 
         private static bool TryParseBool(string value, out bool result)
