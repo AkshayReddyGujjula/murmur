@@ -34,7 +34,11 @@ namespace Murmur.App.Ui
             try
             {
                 using (GraphicsPath shape = Rounded(square, size * 0.24f))
-                using (SolidBrush fill = new SolidBrush(Color.Black))
+                // Brand window colour, not pure black: on the dark title bar (caption set to
+                // Theme.Window by ApplyDarkTitleBar) the tile interior then merges with the
+                // caption instead of reading as a mismatched black box; the LineStrong ring
+                // and white bars still define the mark at 16-32px.
+                using (SolidBrush fill = new SolidBrush(Theme.Window))
                 {
                     g.FillPath(fill, shape);
                 }
