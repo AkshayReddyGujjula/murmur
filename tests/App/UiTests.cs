@@ -897,6 +897,18 @@ namespace Murmur.Tests.App
             Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, true) > 0f && LiveCaptionAnimator.WordSlideOffset(2.0, 2.5, 1f, true) == 0f, "word glides subtly into place");
             Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, false) == 0f, "reduced motion disables slide");
 
+            LiveCaptionAnimator paced = new LiveCaptionAnimator();
+            paced.Update("one two", "three four five", 1.0, 650);
+            Check(paced.Tokens[0].AppearedAt == 1.0 && paced.Tokens[1].AppearedAt > 1.0,
+                "caption shows the first new word immediately and paces the next");
+            Check(paced.Tokens[4].AppearedAt <= 1.325, "a caption update finishes revealing words within half the decode interval");
+            Check(LiveCaptionAnimator.WordOpacity(paced.Tokens[1].AppearedAt, 1.0, false, false) == 0f,
+                "reduced motion still paces text without fading it");
+            double thirdAppeared = paced.Tokens[2].AppearedAt;
+            paced.Update("one two three", "four six", 1.2, 650);
+            Check(paced.Tokens[2].AppearedAt == thirdAppeared && !paced.Tokens[2].Tentative,
+                "a second decode keeps prior word timing while promoting tentative words");
+
             anim.SetFinal("best hiking trails near lake tahoe", 3.0);
             for (int i = 0; i < anim.Tokens.Count; i++)
                 Check(!anim.Tokens[i].Tentative, "SetFinal marks every word non-tentative");

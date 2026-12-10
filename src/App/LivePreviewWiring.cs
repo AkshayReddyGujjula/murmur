@@ -15,15 +15,22 @@ namespace Murmur.App
     internal sealed partial class TrayApp
     {
         private const long LiveModifierWaitLimitMs = 1000;
+        internal delegate LiveSendResult LiveInputSender(LiveTypingTarget target, int backspaces, string text,
+            bool allowPasswordCache, out bool partialInsert, out string error);
+        private static readonly LiveInputSender SendLiveInput = UnicodeTextInjector.TrySendGuarded;
 
         private System.Windows.Forms.Timer _livePreviewTimer;
         private System.Windows.Forms.Timer _liveTypeTimer;
         private System.Windows.Forms.Timer _livePatchTimer;
+        private CancellationTokenSource _livePreviewCancellation;
         private LivePreviewScheduler _liveScheduler;
         private LocalAgreementCommitter _liveCommitter;
         private LiveTypingCommandGuard _liveCommandGuard;
         private LiveTypingTarget _liveTarget;
         private readonly Queue<string> _liveTypeQueue = new Queue<string>();
+        private string _liveTypeWord;
+        private int _liveTypeOffset;
+        private int _liveTypeWordDelayMs;
         private readonly StringBuilder _liveTypedBuilder = new StringBuilder();
         private readonly List<string> _liveHeldPrefixWords = new List<string>();
         private Stopwatch _liveModifierWaitWatch;
@@ -64,7 +71,8 @@ namespace Murmur.App
             }
 
             _liveScheduler = scheduler;
-            _liveCommitter = new LocalAgreementCommitter();
+            _liveCommitter = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+            _livePreviewCancellation = new CancellationTokenSource();
             _livePreviewTakeId = takeId;
             _liveActiveMode = mode;
             _liveNextRevision = 0;
@@ -99,9 +107,9 @@ namespace Murmur.App
             if (_livePreviewTimer == null)
             {
                 _livePreviewTimer = new System.Windows.Forms.Timer();
-                _livePreviewTimer.Interval = 250; // <= 4 Hz poll/update cadence, stopped whenever idle
                 _livePreviewTimer.Tick += OnLivePreviewTick;
             }
+            _livePreviewTimer.Interval = scheduler.PollIntervalMs;
             _livePreviewTimer.Start();
         }
 
@@ -139,6 +147,7 @@ namespace Murmur.App
             ulong revision = ++_liveNextRevision;
             string[] vocabulary = VocabularyTerms();
             LocalTranscriber local = EnsureLocal();
+            CancellationToken cancellation = _livePreviewCancellation.Token;
             _liveInFlight = true;
 
             ThreadPool.QueueUserWorkItem(delegate
@@ -146,7 +155,7 @@ namespace Murmur.App
                 AsrPreviewResult result;
                 try
                 {
-                    result = local.Preview(windowPcm, plan.WindowStartMs, revision, vocabulary, 8000);
+                    result = local.Preview(windowPcm, plan.WindowStartMs, revision, vocabulary, 8000, cancellation);
                 }
                 catch (Exception error)
                 {
@@ -220,7 +229,7 @@ namespace Murmur.App
             {
                 if (!String.IsNullOrEmpty(update.CommittedText) || !String.IsNullOrEmpty(update.TentativeText))
                 {
-                    _overlay.SetLivePreview(OverlayLivePreviewKind.Caption, update.CommittedText, update.TentativeText);
+                    _overlay.SetLivePreview(OverlayLivePreviewKind.Caption, update.CommittedText, update.TentativeText, _liveScheduler.CurrentStrideMs);
                     _liveShownCaption = true;
                 }
             }
@@ -229,13 +238,13 @@ namespace Murmur.App
                 if (IsLiveTypingActive())
                 {
                     string untypedTentative = BuildUntypedPreview(update.TentativeText);
-                    _overlay.SetLivePreview(OverlayLivePreviewKind.TypingLiveTentative, "", untypedTentative);
+                    _overlay.SetLivePreview(OverlayLivePreviewKind.TypingLiveTentative, "", untypedTentative, _liveScheduler.CurrentStrideMs);
                     _liveShownCaption = true;
                 }
                 else if (!String.IsNullOrEmpty(update.CommittedText) || !String.IsNullOrEmpty(update.TentativeText))
                 {
                     // Fallback to caption pill when live typing was blocked/paused (e.g. terminal or voice command).
-                    _overlay.SetLivePreview(OverlayLivePreviewKind.Caption, update.CommittedText, update.TentativeText);
+                    _overlay.SetLivePreview(OverlayLivePreviewKind.Caption, update.CommittedText, update.TentativeText, _liveScheduler.CurrentStrideMs);
                     _liveShownCaption = true;
                 }
             }
@@ -252,19 +261,17 @@ namespace Murmur.App
         private string BuildUntypedPreview(string tentative)
         {
             StringBuilder sb = new StringBuilder();
+            foreach (string queued in _liveTypeQueue)
+            {
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(queued);
+            }
             for (int i = 0; i < _liveHeldPrefixWords.Count; i++)
             {
                 string held = _liveHeldPrefixWords[i];
                 if (String.IsNullOrEmpty(held)) continue;
                 if (sb.Length > 0) sb.Append(' ');
                 sb.Append(held);
-            }
-            foreach (string queued in _liveTypeQueue)
-            {
-                string trimmed = queued.Trim();
-                if (trimmed.Length == 0) continue;
-                if (sb.Length > 0) sb.Append(' ');
-                sb.Append(trimmed);
             }
             if (!String.IsNullOrEmpty(tentative))
             {
@@ -312,7 +319,11 @@ namespace Murmur.App
                 string sanitized = UnicodeTextInjector.SanitizeForTyping(ready[i]);
                 if (sanitized.Length > 0) _liveTypeQueue.Enqueue(sanitized);
             }
-            if (_liveTypeQueue.Count > 0) EnsureLiveTypeTimer();
+            if (_liveTypeQueue.Count > 0)
+            {
+                _liveTypeWordDelayMs = LiveTypingPace.WordDelayMs(_liveTypeQueue.Count, _liveScheduler.CurrentStrideMs);
+                EnsureLiveTypeTimer();
+            }
         }
 
         private void EnsureLiveTypeTimer()
@@ -320,13 +331,23 @@ namespace Murmur.App
             if (_liveTypeTimer == null)
             {
                 _liveTypeTimer = new System.Windows.Forms.Timer();
-                _liveTypeTimer.Interval = 12; // paced inter-word typing (~12 ms) so apps never drop input
                 _liveTypeTimer.Tick += OnLiveTypeTick;
             }
-            if (!_liveTypeTimer.Enabled) _liveTypeTimer.Start();
+            if (!_liveTypeTimer.Enabled)
+            {
+                _liveTypeTimer.Interval = LiveTypingPace.RunDelayMs;
+                _liveTypeTimer.Start();
+            }
+            else if (_liveTypeTimer.Interval > _liveTypeWordDelayMs)
+                _liveTypeTimer.Interval = _liveTypeWordDelayMs;
         }
 
         private void OnLiveTypeTick(object sender, EventArgs e)
+        {
+            SendNextLiveTypeRun(SendLiveInput);
+        }
+
+        internal void SendNextLiveTypeRun(LiveInputSender send)
         {
             if (_disposed || _takeId == 0 || !_takeLocal || _stopping || _livePreviewTakeId != _takeId
                 || !IsLiveTypingActive() || _liveTypeQueue.Count == 0)
@@ -335,22 +356,40 @@ namespace Murmur.App
                 return;
             }
 
-            string word = _liveTypeQueue.Peek();
-            string chunk = (_liveTypedBuilder.Length > 0 && !AttachesLeftForTyping(word[0])) ? (" " + word) : word;
+            if (_liveTypeWord == null)
+            {
+                string word = _liveTypeQueue.Peek();
+                _liveTypeWord = _liveTypedBuilder.Length > 0 && !AttachesLeftForTyping(word[0]) ? " " + word : word;
+            }
+            int runLength = LiveTypingPace.RunLength(_liveTypeWord, _liveTypeOffset);
+            string chunk = _liveTypeWord.Substring(_liveTypeOffset, runLength);
             bool partialInsert;
             string error;
-            LiveSendResult result = UnicodeTextInjector.TrySendGuarded(_liveTarget, 0, chunk, true, out partialInsert, out error);
+            LiveSendResult result = send(_liveTarget, 0, chunk, true, out partialInsert, out error);
             if (result == LiveSendResult.Sent)
             {
                 _liveModifierWaitWatch = null;
-                _liveTypeQueue.Dequeue();
                 _liveTypedBuilder.Append(chunk);
+                _liveTypeOffset += runLength;
+                if (_liveTypeOffset < _liveTypeWord.Length)
+                {
+                    _liveTypeTimer.Interval = LiveTypingPace.RunDelayMs;
+                    return;
+                }
+                _liveTypeWord = null;
+                _liveTypeOffset = 0;
+                _liveTypeQueue.Dequeue();
                 if (_liveTypeQueue.Count == 0) StopLiveTypeTimer();
+                else _liveTypeTimer.Interval = _liveTypeWordDelayMs;
+                if (_liveActiveMode == LivePreviewMode.Both)
+                    _overlay.SetLivePreview(OverlayLivePreviewKind.TypingLiveTentative, "",
+                        BuildUntypedPreview(_liveCommitter.TentativeText), _liveScheduler.CurrentStrideMs);
                 return;
             }
             if (result == LiveSendResult.ModifierHeld)
             {
                 // Bounded retry while a modifier key is temporarily held.
+                _liveTypeTimer.Interval = LiveTypingPace.RunDelayMs;
                 if (_liveModifierWaitWatch == null) _liveModifierWaitWatch = Stopwatch.StartNew();
                 if (_liveModifierWaitWatch.ElapsedMilliseconds >= LiveModifierWaitLimitMs)
                 {
@@ -407,7 +446,7 @@ namespace Murmur.App
             _liveTypeQueue.Clear();
             _liveHeldPrefixWords.Clear();
             _liveModifierWaitWatch = null;
-            if (_local != null) _local.CancelPreview();
+            AbortLocalLivePreview();
             _liveInFlight = false;
             if (_liveShownCaption && _liveCommitter != null
                 && (_liveActiveMode == LivePreviewMode.CaptionPill
@@ -420,7 +459,6 @@ namespace Murmur.App
         {
             StopLocalLivePreviewTimers();
             CancelPendingLivePatch();
-            if (_local != null) _local.CancelPreview();
             ClearLiveTakeState();
         }
 
@@ -660,6 +698,8 @@ namespace Murmur.App
         private void StopLiveTypeTimer()
         {
             if (_liveTypeTimer != null) _liveTypeTimer.Stop();
+            _liveTypeWord = null;
+            _liveTypeOffset = 0;
         }
 
         private void CancelPendingLivePatch()
@@ -671,6 +711,7 @@ namespace Murmur.App
 
         private void ClearLiveTakeState()
         {
+            AbortLocalLivePreview();
             _liveScheduler = null;
             _liveCommitter = null;
             _liveCommandGuard = null;
@@ -689,6 +730,15 @@ namespace Murmur.App
             _liveTypingPasswordDetected = false;
             _liveTypingUiaTimedOut = false;
             _liveShownCaption = false;
+        }
+
+        private void AbortLocalLivePreview()
+        {
+            if (_livePreviewCancellation == null) return;
+            _livePreviewCancellation.Cancel();
+            _livePreviewCancellation.Dispose();
+            _livePreviewCancellation = null;
+            if (_local != null) _local.CancelPreview();
         }
 
         private void DisposeLocalLivePreview()

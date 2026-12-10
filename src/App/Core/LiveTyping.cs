@@ -196,9 +196,29 @@ namespace Murmur.App.Core
         }
     }
 
-    // Detects voice commands (e.g. "scratch that", "new line", "press enter"), mid-dictation snippets,
-    // and self-correction cues in live preview text so live typing pauses before injecting command words
-    // literally and lets the final TextPipeline pass resolve them cleanly.
+    internal static class LiveTypingPace
+    {
+        internal const int RunDelayMs = 25;
+        internal const int MaxRunChars = 8;
+
+        internal static int WordDelayMs(int wordCount, int previewStrideMs)
+        {
+            int budgetMs = Math.Min(360, previewStrideMs / 2);
+            return Math.Max(RunDelayMs, Math.Min(110, budgetMs / Math.Max(1, wordCount - 1)));
+        }
+
+        internal static int RunLength(string text, int offset)
+        {
+            int length = Math.Min(MaxRunChars, text.Length - offset);
+            int end = offset + length;
+            if (end < text.Length && Char.IsHighSurrogate(text[end - 1]) && Char.IsLowSurrogate(text[end]))
+                length--;
+            return length;
+        }
+    }
+
+    // Detects voice commands, snippets, and self-correction cues so live typing
+    // can pause and let the final TextPipeline resolve them.
     public sealed class LiveTypingCommandGuard
     {
         private static readonly string[] CorrectionCues = { "sorry", "no wait", "wait no", "actually", "i mean" };
