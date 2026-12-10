@@ -144,6 +144,9 @@ public sealed class AppSettings {
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
+    public PasteDestination PasteInto = OriginalWindow;  // OriginalWindow | CurrentWindow | CopyOnly; saved values kept
+    public bool ReturnToPreviousWindow = true;  // Settings > Paste > Return me to the window I was in
+    public bool RestoreMinimizedTarget = false; // Settings > Paste > Also switch back to a minimized window
     public bool EscapeCancels = true;
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
     public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
@@ -237,6 +240,20 @@ public static class Autostart {                    // HKCU\Software\Microsoft\Wi
     public static bool IsEnabled(); public static void Set(bool enabled, string exePath);
     public static string CommandFor(string exePath); // pure: quoted path plus --background
 }
+public sealed class TakeTarget { IntPtr Window; uint ProcessId; long ProcessStart; IntPtr Focus; } // remembered at take start
+public enum TargetChoice { Paste, Restore, CopyOnly }
+public interface IWindowApi { Foreground, Exists, ProcessOf, ProcessStart, FocusOf, IsHung, IsMinimized, Unminimize, Activate, Wait }
+public static class TargetRestore {                // src/App/Core/TargetRestore.cs
+    public static readonly IWindowApi Native;      // Win32; tests inject a fake desktop
+    public static TakeTarget Capture(IWindowApi api, IntPtr window);   // never throws, unknowns stay 0
+    public static TargetChoice Choose(PasteDestination d, TakeTarget origin, IntPtr foreground, out IntPtr window); // pure; origin null = Paste last
+    public static bool Validate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error);   // read-only
+    public static bool TryActivate(IWindowApi api, TakeTarget t, bool allowMinimized, out string error); // Validate + bounded activation
+    public static bool TrySwitchBack(IWindowApi api, TakeTarget t, bool allowMinimized, PasteChord chord,
+        Func<IntPtr, PasteDecision> decide, out bool password, out string error);  // TryActivate + guards again
+    public static bool TryReturn(IWindowApi api, TakeTarget previous, IntPtr restored, out string error);
+}
+public static class PasteDestinations { Labels; At(int); IndexOf(PasteDestination); } // Settings/setup choice order
 public enum PasteChord { CtrlV, CtrlShiftV, ShiftInsert }
 public enum PasteRoute { Inject, ClipboardOnlyElevated, ClipboardOnlyUnknown, RefusePassword }
 public static class AutoPaste {                    // SendInput, only when user enabled
@@ -276,6 +293,33 @@ replace that session's clipboard. Neither test mode sends input.
   The take still goes to Recent. UI Automation `IsPassword` (browsers, WPF, UWP) is not queried: it needs
   extra assemblies and cross-process UIA calls. The check is repeated just before injection. With auto
   paste off the destination is unknown and the transcript is always copied.
+- **If I switch windows while Murmur is finishing** (`PasteInto`, Settings > Paste and setup). At take
+  start Murmur remembers the foreground window, its process ID and process start time, and the focused
+  control (`GetGUIThreadInfo`); the caret is not recorded. At delivery, if the foreground is still that
+  window, delivery is unchanged. Otherwise: *Paste where I started* (`OriginalWindow`, the default for
+  new installs and files without the key) switches back; *Paste where I am now* (`CurrentWindow`) pastes
+  into the current window as before; *Just copy* (`CopyOnly`) copies with "Copied - press Ctrl+V to paste".
+  Saved values are kept, so older files that wrote `CurrentWindow` keep pasting where the user is now.
+  Paste last always targets the current window.
+- **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
+  process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
+  answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless
+  `RestoreMinimizedTarget` is on (then `ShowWindow(SW_RESTORE)`). The pre-copy password, integrity and
+  terminal decisions are made for the start window. After copying, Murmur attaches its thread's input to
+  the current foreground thread (skipped when that thread is hung) and to the start window's thread, calls
+  `SetForegroundWindow`, `BringWindowToTop` and `SetFocus` on the remembered control, detaches, and checks
+  that the window is in front with that control focused. Up to 3 attempts, 20 ms apart. Then `Inspect`
+  and `Decide` run again: a password focus, a non-Inject route or a different chord means no paste. The
+  usual guarded paste follows (same foreground, clipboard sequence and marker, password re-check, held
+  keys, terminal chord, no Enter in terminals). Any failure, including Windows' foreground lock, leaves
+  the transcript copied with the existing "Copied - press <chord> to paste" (or password) message and
+  never pastes into another window. Elevated and unknown-integrity start windows stay copy-only and are
+  not switched to.
+- **Return me to the window I was in** (`ReturnToPreviousWindow`, on by default). After a switch back,
+  whether or not the paste was sent, Murmur waits 500 ms (the paste and any Enter are routed to the start
+  window by then) and activates the previous foreground window and its focused control, but only while
+  no take or paste is pending, the start window is still in front, and the previous window exists, is not
+  hung and is not minimized.
 - **Elevated targets.** The target's token integrity (`PROCESS_QUERY_LIMITED_INFORMATION`, `TOKEN_QUERY`,
   `TokenIntegrityLevel`) is compared with Murmur's. A higher target is clipboard-only: "Copied - this app
   runs as administrator; press Ctrl+V". If the target window is known but either level cannot be read

@@ -29,7 +29,8 @@ namespace Murmur.App.Core
     public enum PasteDestination
     {
         CurrentWindow,
-        OriginalWindow
+        OriginalWindow,   // switch back to the start window when the user moved on (TargetRestore)
+        CopyOnly          // the user moved on: copy only
     }
 
     // Auto: Claude first, local engine when Claude is unavailable or a take fails.
@@ -67,7 +68,9 @@ namespace Murmur.App.Core
         public bool KeepHistory = true;
         public int HistoryLimit = 25;
         public bool AutoPaste = false;
-        public PasteDestination PasteInto = PasteDestination.CurrentWindow;
+        public PasteDestination PasteInto = PasteDestination.OriginalWindow;   // files keep their saved value
+        public bool ReturnToPreviousWindow = true;    // after pasting into a restored start window
+        public bool RestoreMinimizedTarget = false;   // un-minimize a minimized start window
         public bool EscapeCancels = true;
         public bool PrivateClipboard = true;
         public bool RestoreClipboardAfterPaste = true;
@@ -234,6 +237,16 @@ namespace Murmur.App.Core
                             PasteDestination parsed = (PasteDestination)Enum.Parse(typeof(PasteDestination), value, true);
                             if (Enum.IsDefined(typeof(PasteDestination), parsed)) result.PasteInto = parsed;
                         }
+                        else if (string.Equals(key, "ReturnToPreviousWindow", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedReturn;
+                            if (TryParseBool(value, out parsedReturn)) result.ReturnToPreviousWindow = parsedReturn;
+                        }
+                        else if (string.Equals(key, "RestoreMinimizedTarget", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedMinimized;
+                            if (TryParseBool(value, out parsedMinimized)) result.RestoreMinimizedTarget = parsedMinimized;
+                        }
                         else if (string.Equals(key, "EscapeCancels", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedEscape;
@@ -378,6 +391,8 @@ namespace Murmur.App.Core
             lines.Add("HistoryLimit=" + HistoryLimit.ToString());
             lines.Add("AutoPaste=" + AutoPaste.ToString());
             lines.Add("PasteInto=" + PasteInto.ToString());
+            lines.Add("ReturnToPreviousWindow=" + ReturnToPreviousWindow.ToString());
+            lines.Add("RestoreMinimizedTarget=" + RestoreMinimizedTarget.ToString());
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
             lines.Add("PrivateClipboard=" + PrivateClipboard.ToString());
             lines.Add("RestoreClipboardAfterPaste=" + RestoreClipboardAfterPaste.ToString());
