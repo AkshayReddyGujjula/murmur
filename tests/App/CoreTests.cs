@@ -111,7 +111,7 @@ namespace Murmur.Tests.App
             Check(defaults.KeepHistory == true, "settings default keephistory");
             Check(defaults.HistoryLimit == 25, "settings default historylimit");
             Check(defaults.AutoPaste == false, "settings default autopaste");
-            Check(defaults.PasteInto == PasteDestination.CurrentWindow, "paste destination defaults to completion focus");
+            Check(defaults.PasteInto == PasteDestination.OriginalWindow, "paste destination defaults to where dictation started");
             Check(defaults.EscapeCancels == true, "settings default escape");
 
             string corruptPath = Path.Combine(baseDir, "corrupt.ini");

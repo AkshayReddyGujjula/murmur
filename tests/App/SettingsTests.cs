@@ -293,7 +293,8 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.KeepHistory = false; }, SettingsChange.KeepHistory, "keep history");
             Diff(delegate(AppSettings s) { s.HistoryLimit = 10; }, SettingsChange.HistoryLimit, "history limit");
             Diff(delegate(AppSettings s) { s.AutoPaste = true; }, SettingsChange.Paste, "auto paste");
-            Diff(delegate(AppSettings s) { s.PasteInto = PasteDestination.OriginalWindow; }, SettingsChange.Paste, "paste destination");
+            Diff(delegate(AppSettings s) { s.PasteInto = PasteDestination.CurrentWindow; }, SettingsChange.Paste, "paste destination");
+            Diff(delegate(AppSettings s) { s.ReturnToPreviousWindow = false; s.RestoreMinimizedTarget = true; }, SettingsChange.None, "switch-back options are read live");
             Diff(delegate(AppSettings s) { s.PrivateClipboard = false; }, SettingsChange.None, "private clipboard is read live");
             Diff(delegate(AppSettings s) { s.SendEnterAfterPaste = true; }, SettingsChange.None, "enter after paste is read live");
             Diff(delegate(AppSettings s) { s.ModelsDirectory = @"D:\models"; }, SettingsChange.Models, "models folder");

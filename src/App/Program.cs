@@ -299,7 +299,7 @@ namespace Murmur.App
         private System.Windows.Forms.Timer _trayRetry;
         private System.Windows.Forms.Timer _pasteTimer;
         private readonly ClipboardRestore _clipboardRestore = new ClipboardRestore();
-        private IntPtr _pasteWindow;
+        private TakeTarget _takeTarget;   // the window a take started in (paste into the original window)
         // _takeId: engine id of the take in progress (0 = none), from the start press until it is
         // copied, failed, cancelled or discarded. _takeRecording: Claude confirmed listening.
         private int _takeId;
@@ -902,7 +902,7 @@ namespace Murmur.App
                 _takeLocal = route == TakeRoute.Local;
                 _takeRescued = _takeLocal && ClaudeAllowed;
                 _rescueReason = claudeWhy;
-                _pasteWindow = AutoPaste.CaptureTarget().WindowHandle;
+                _takeTarget = TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
                 _overlay.ShowMode(_takeLocal ? OverlayMode.Recording : OverlayMode.Starting, "");
                 if (_overlayFailed) return;
                 SetCancelKey(true);
@@ -965,7 +965,7 @@ namespace Murmur.App
         private void EndTakeUi(bool hideOverlay)
         {
             CancelPendingPaste();
-            _pasteWindow = IntPtr.Zero;
+            _takeTarget = null;
             _takeId = 0;
             _takeRecording = false;
             _stopping = false;
@@ -1057,7 +1057,7 @@ namespace Murmur.App
         // auto paste, history, then the take's audio is discarded.
         private void DeliverTake(int id, string text)
         {
-            IntPtr pasteWindow = _pasteWindow;
+            TakeTarget origin = _takeTarget;
             bool rescued = _takeLocal && _takeRescued;
             bool pressEnter = false;
             _lastActivityUtc = DateTime.UtcNow;
@@ -1089,7 +1089,7 @@ namespace Murmur.App
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
-            try { Deliver(text, pasteWindow, "take " + id, false); }
+            try { Deliver(text, origin, "take " + id, false); }
             finally
             {
                 _voiceEnter = false;
@@ -1117,11 +1117,12 @@ namespace Murmur.App
             else text = _lastTranscript;
             if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
             _resultNote = null;
-            Deliver(text, AutoPaste.CaptureTarget().WindowHandle, "last transcript", true);
+            Deliver(text, null, "last transcript", true); // always the current window
         }
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
-        private void Deliver(string text, IntPtr pasteWindow, string what, bool explicitPaste)
+        // origin: where the take started (TargetRestore), or null for the current window.
+        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste)
         {
             CancelPendingPaste();
             string error;
@@ -1132,12 +1133,29 @@ namespace Murmur.App
             // terminals receive single-line text. History keeps the original.
             IntPtr window = IntPtr.Zero;
             PasteDecision decision = null;
+            TakeTarget restore = null;
+            bool switchedCopy = false;
             string clipboardText = text;
             if (DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste))
             {
-                window = AutoPaste.SelectTarget(_settings.PasteInto, pasteWindow, AutoPaste.CaptureTarget()).WindowHandle;
-                decision = AutoPaste.Decide(AutoPaste.Inspect(window));
-                if (decision.IsTerminal) clipboardText = AutoPaste.FlattenForTerminal(text);
+                TargetChoice choice = TargetRestore.Choose(_settings.PasteInto, origin, AutoPaste.CaptureTarget().WindowHandle, out window);
+                string why;
+                if (choice == TargetChoice.Restore && !TargetRestore.Validate(TargetRestore.Native, origin, _settings.RestoreMinimizedTarget, out why))
+                {
+                    _log.Info("Not switching back to paste: " + why);
+                    choice = TargetChoice.CopyOnly;
+                }
+                if (choice == TargetChoice.CopyOnly)
+                {
+                    window = IntPtr.Zero;
+                    switchedCopy = true;
+                }
+                else
+                {
+                    if (choice == TargetChoice.Restore) restore = origin;
+                    decision = AutoPaste.Decide(AutoPaste.Inspect(window));
+                    if (decision.IsTerminal) clipboardText = AutoPaste.FlattenForTerminal(text);
+                }
             }
             if (decision != null && decision.Route == PasteRoute.RefusePassword)
             {
@@ -1155,7 +1173,12 @@ namespace Murmur.App
                 // The sequence baseline is read after the write; the marker proves the
                 // clipboard still holds this write when the paste is sent.
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste);
+                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore);
+                else if (switchedCopy)
+                {
+                    _lastResultNotice = "Copied - press Ctrl+V to paste";
+                    _overlay.ShowResult(true, _lastResultNotice);
+                }
                 else _overlay.ShowResult(true, "Copied" + _resultNote);
             }
             else
@@ -1210,7 +1233,7 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -1231,6 +1254,12 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Transcript copied", "Murmur could not check this app, so it did not paste. Press " + chord + " to paste.");
                 return;
             }
+            TakeTarget previous = null;
+            if (restore != null)
+            {
+                if (_settings.ReturnToPreviousWindow) previous = TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
+                if (!SwitchBack(restore, target, decision, chord, previous)) return;
+            }
             System.Windows.Forms.Timer paste = new System.Windows.Forms.Timer();
             _pasteTimer = paste;
             paste.Interval = 25;
@@ -1247,6 +1276,7 @@ namespace Murmur.App
                 if (progress == PasteProgress.WaitingForKeys) return;
                 _clipboardRestore.FinishPaste(progress, _log);
                 CancelPendingPaste();
+                ScheduleReturn(previous, target.WindowHandle);
                 if (progress == PasteProgress.Sent)
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote);
@@ -1272,6 +1302,42 @@ namespace Murmur.App
             // stop shortcut's keys to be released, while retaining all target guards.
             attempt(null, EventArgs.Empty);
             if (_pasteTimer == paste) paste.Start();
+        }
+
+        // The user switched windows while the take finished: bring the start window and
+        // its focused control back, then run the delivery guards again against it. Any
+        // failure leaves the transcript copied and never pastes elsewhere.
+        private bool SwitchBack(TakeTarget restore, AutoPasteTarget target, PasteDecision decision, string chord, TakeTarget previous)
+        {
+            string why;
+            bool password;
+            if (TargetRestore.TrySwitchBack(TargetRestore.Native, restore, _settings.RestoreMinimizedTarget, decision.Chord,
+                delegate(IntPtr window) { return AutoPaste.Decide(AutoPaste.Inspect(window)); }, out password, out why)) return true;
+            _log.Info("Auto-paste skipped after switching back: " + why);
+            _clipboardRestore.FinishPaste(PasteProgress.Skipped, _log);
+            ScheduleReturn(previous, target.WindowHandle);
+            _lastResultNotice = password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
+            _overlay.ShowResult(true, _lastResultNotice);
+            if (_tray != null) _tray.Notify("Transcript copied", "Automatic paste was skipped. Press " + chord + " to paste.");
+            return false;
+        }
+
+        // After a switch back, return the user to the window they were in once the
+        // paste (and any Enter) has been routed to the start window.
+        private void ScheduleReturn(TakeTarget previous, IntPtr restored)
+        {
+            if (previous == null) return;
+            System.Windows.Forms.Timer back = new System.Windows.Forms.Timer();
+            back.Interval = TargetRestore.ReturnDelayMilliseconds;
+            back.Tick += delegate {
+                back.Stop();
+                back.Dispose();
+                // A new take or a pending paste owns the foreground now.
+                if (_disposed || _takeId != 0 || _pasteTimer != null) return;
+                string error;
+                if (!TargetRestore.TryReturn(TargetRestore.Native, previous, restored, out error)) _log.Info("Stayed in the original window: " + error);
+            };
+            back.Start();
         }
 
         // Some targets (browsers) paste asynchronously, so Enter follows after a short
