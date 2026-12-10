@@ -31,7 +31,7 @@ namespace Murmur.App.Settings
         internal const float HeadingScale = 1.7f, SectionScale = 1.05f;
         private static readonly Color Sidebar = Color.FromArgb(243, 243, 243);
         private static readonly Color SidebarSelected = Color.FromArgb(228, 228, 228);
-        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "History", "Stats", "About" };
+        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "Files", "History", "Stats", "About" };
 
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
@@ -54,7 +54,9 @@ namespace Murmur.App.Settings
         private readonly SolidBrush _inkBrush = new SolidBrush(Ink);
         internal Font HeadingFont, SectionFont, NoteFont;
 
-        public SettingsForm(string dataDirectory)
+        public SettingsForm(string dataDirectory) : this(dataDirectory, null) { }
+
+        public SettingsForm(string dataDirectory, string initialPaneName)
         {
             DataDirectory = dataDirectory;
             SettingsPath = Path.Combine(dataDirectory, "settings.ini");
@@ -112,7 +114,14 @@ namespace Murmur.App.Settings
             _savedTimer.Tick += delegate { _savedTimer.Stop(); _saved.Visible = false; };
 
             ApplyDpi(_dpi, false);
-            _nav.SelectedIndex = 0;
+            int initial = String.IsNullOrEmpty(initialPaneName) ? 0 : Array.IndexOf(PaneNames, initialPaneName);
+            _nav.SelectedIndex = initial < 0 ? 0 : initial;
+        }
+
+        internal void ShowPaneByName(string name)
+        {
+            int index = String.IsNullOrEmpty(name) ? -1 : Array.IndexOf(PaneNames, name);
+            if (index >= 0) _nav.SelectedIndex = index;
         }
 
         internal int Px(int value) { return (int)Math.Round(value * _dpi / 96.0); }
@@ -247,6 +256,7 @@ namespace Murmur.App.Settings
                 case "Text": return new TextPane(this);
                 case "Models": return new ModelsPane(this);
                 case "Meetings": return new MeetingsPane(this);
+                case "Files": return new FilesPane(this);
                 case "History": return new HistoryPane(this);
                 case "Stats": return new StatsPane(this);
                 default: return new AboutPane(this);

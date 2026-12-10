@@ -29,6 +29,12 @@ namespace Murmur.App.Settings
 
         public static int Run()
         {
+            return RunPane(null);
+        }
+
+        // Opens the settings window on one pane (by name), e.g. the tray's "Transcribe a file…".
+        public static int RunPane(string paneName)
+        {
             string dataDirectory = null;
             try
             {
@@ -52,7 +58,7 @@ namespace Murmur.App.Settings
                         StartupFailure.ShowMessage(StartupFailure.FormatMessage(e.Exception, report, "Murmur Settings closed unexpectedly."));
                         Application.ExitThread();
                     };
-                    using (SettingsForm form = new SettingsForm(dataDirectory)) Application.Run(form);
+                    using (SettingsForm form = new SettingsForm(dataDirectory, paneName)) Application.Run(form);
                     return 0;
                 }
             }
