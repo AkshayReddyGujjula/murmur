@@ -17,6 +17,8 @@ namespace Murmur.App.Settings
         private RecorderBox _shortcut;
         private NumericUpDown _retention;
         private CheckBox _echoDedup;
+        private Button _claudeAllow, _claudeRemove;
+        private Label _claudeStatus, _claudePath, _claudeAuto, _claudeHelp, _claudeError;
         private ListView _list;
         private Button _openTranscript, _openFolder, _delete;
 
@@ -37,7 +39,7 @@ namespace Murmur.App.Settings
             folderButtons.Controls.Add(MakeButton("Change…", delegate { ChangeFolder(); }));
             folderButtons.Controls.Add(MakeButton("Use default", delegate
             {
-                Host.UpdateSettings(delegate(AppSettings s) { s.MeetingsDirectory = null; });
+                if (Host.UpdateSettings(delegate(AppSettings s) { s.MeetingsDirectory = null; })) SyncClaudeSkillAfterFolderChange();
                 Reload();
             }));
             folderButtons.Controls.Add(MakeButton("Open folder", delegate
@@ -65,6 +67,17 @@ namespace Murmur.App.Settings
                 Host.UpdateSettings(delegate(AppSettings s) { s.MeetingEchoDedup = on; });
             });
             Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows a visible recording indicator whenever a meeting is active.");
+
+            Section("Claude Code access");
+            _claudeAllow = MakeButton("Allow Claude to access meetings", delegate { AllowClaude(); });
+            Add(_claudeAllow);
+            _claudeHelp = Note("Adds a Murmur skill to Claude Code so it can read your meeting transcripts (read-only, stays on this PC).");
+            _claudeStatus = Add(new Label { AutoSize = true, ForeColor = SettingsForm.Ink, MaximumSize = new Size(Host.Px(560), 0), AccessibleName = "Claude Code access status" });
+            _claudePath = Add(new Label { AutoSize = true, ForeColor = SettingsForm.Ink, MaximumSize = new Size(Host.Px(560), 0), AccessibleName = "Claude Code skill path" });
+            _claudeAuto = Note("Claude Code will use this automatically when you ask about a meeting");
+            _claudeRemove = MakeButton("Remove access", delegate { RemoveClaude(); });
+            Add(_claudeRemove);
+            _claudeError = ErrorLabel();
 
             Section("Past meetings");
             _list = new ListView
@@ -112,12 +125,84 @@ namespace Murmur.App.Settings
             _shortcutError.Visible = false;
             SetNumber(_retention, s.MeetingAudioRetentionDays);
             _echoDedup.Checked = s.MeetingEchoDedup;
+            UpdateClaudeAccessUi();
             RefreshMeetings();
         }
 
         public override void OnExternalChange(bool settingsChanged)
         {
             Reload();
+        }
+
+        // Access state comes from the skill file itself: installed means a file carrying
+        // Murmur's marker exists at the central Claude Code skill path.
+        private void UpdateClaudeAccessUi()
+        {
+            string skillPath = ClaudeSkill.DefaultSkillPath();
+            bool installed = ClaudeSkill.IsInstalled(skillPath);
+            _claudeAllow.Visible = !installed;
+            _claudeHelp.Visible = !installed;
+            _claudeStatus.Visible = installed;
+            _claudeStatus.Text = "✓ Claude Code can read your meetings";
+            _claudePath.Visible = installed;
+            _claudePath.Text = skillPath ?? "";
+            _claudeAuto.Visible = installed;
+            _claudeRemove.Visible = installed;
+        }
+
+        private void AllowClaude()
+        {
+            try
+            {
+                string meetingsRoot = MeetingPaths.ResolveDirectory(Host.Current.MeetingsDirectory);
+                ClaudeSkill.Write(ClaudeSkill.DefaultSkillPath(), meetingsRoot);
+                _claudeError.Visible = false;
+                UpdateClaudeAccessUi();
+                Host.ShowSaved("Access allowed");
+            }
+            catch (Exception ex)
+            {
+                _claudeError.Text = "Couldn't write the skill file: " + ex.Message;
+                _claudeError.Visible = true;
+                UpdateClaudeAccessUi();
+            }
+        }
+
+        private void RemoveClaude()
+        {
+            string skillPath = ClaudeSkill.DefaultSkillPath();
+            try
+            {
+                if (ClaudeSkill.Remove(skillPath))
+                {
+                    _claudeError.Visible = false;
+                }
+                else if (skillPath != null && File.Exists(skillPath))
+                {
+                    _claudeError.Text = "Couldn't remove the skill file: it was not created by Murmur, so Murmur left it alone.";
+                    _claudeError.Visible = true;
+                }
+                UpdateClaudeAccessUi();
+            }
+            catch (Exception ex)
+            {
+                _claudeError.Text = "Couldn't remove the skill file: " + ex.Message;
+                _claudeError.Visible = true;
+                UpdateClaudeAccessUi();
+            }
+        }
+
+        private void SyncClaudeSkillAfterFolderChange()
+        {
+            try
+            {
+                ClaudeSkill.SyncIfInstalled(ClaudeSkill.DefaultSkillPath(), MeetingPaths.ResolveDirectory(Host.Current.MeetingsDirectory));
+            }
+            catch (Exception ex)
+            {
+                _claudeError.Text = "Couldn't update the skill file: " + ex.Message;
+                _claudeError.Visible = true;
+            }
         }
 
         private void ApplyMeetingShortcut(ShortcutBinding meeting)
@@ -160,7 +245,7 @@ namespace Murmur.App.Settings
                     Host.ShowError("Please choose a regular folder rather than a symbolic link or junction.");
                     return;
                 }
-                Host.UpdateSettings(delegate(AppSettings s) { s.MeetingsDirectory = chosen; });
+                if (Host.UpdateSettings(delegate(AppSettings s) { s.MeetingsDirectory = chosen; })) SyncClaudeSkillAfterFolderChange();
                 Reload();
             }
         }

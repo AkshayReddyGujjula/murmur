@@ -914,3 +914,57 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
   (open `meeting.md`, open folder, delete to Recycle Bin).
+
+### Claude Code skill (`src/App/Meetings/ClaudeSkill.cs`)
+
+Opt-in, off by default, meetings transcripts only (never dictation history). There is **no
+AppSettings key**: access state is derived from the skill file itself, so the pane, the tray and
+tests cannot disagree.
+
+- **File.** `%USERPROFILE%\.claude\skills\murmur-meetings\SKILL.md` (personal skills load in every
+  project on this machine). `ClaudeSkill.SkillPathForUserProfile` / `DefaultSkillPath` resolve it;
+  tests inject a temp profile and never touch the real `.claude` folder.
+- **Marker.** The first body line is an exact `<!-- Managed by Murmur: ... -->` HTML comment
+  (`ClaudeSkill.MarkerLine`, after the frontmatter so `---` stays on line 1). `Write` refuses to
+  overwrite a file without it; `Remove` deletes the file (and the folder, when empty) only with
+  it; `SyncIfInstalled` rewrites only with it.
+- **Grant/remove.** Settings > Meetings: "Allow Claude to access meetings" writes the file
+  atomically (`JsonUtil.WriteAtomicUtf8`) with the resolved meetings root; a failure shows
+  "Couldn't write the skill file: …". Once the marker file exists the pane shows
+  "✓ Claude Code can read your meetings", the skill path, and "Remove access", which deletes it.
+- **Folder changes.** Changing or resetting `MeetingsDirectory` in the pane rewrites the file
+  in that process; the tray does the same on startup and whenever a settings reload carries the
+  `Meetings` diff (`Program.SyncClaudeSkillFile`, failures logged, never transcript text).
+- **Content.** Frontmatter `name: murmur-meetings`, a `description` naming meetings/calls/what
+  was said or decided/action items/"the meeting on <date>", and bare `allowed-tools: Read Grep
+  Glob`. The body gives the absolute root, the `yyyy-MM-dd HHmm` folder naming, which files to
+  use (`meeting.md` to read, `transcript.jsonl` (`track`/`start_ms`/`end_ms`/`text`) to grep
+  with timestamps, `manifest.json` for date/duration/`status`), date and topic search, You/Them
+  quotes with `mm:ss` timestamps, and read-only limits (never modify anything, never open `.wav`,
+  `recording`/`interrupted` may be incomplete). Under 100 lines. The root is written plainly (no
+  YAML escaping needed outside frontmatter); spaces and backslashes are preserved exactly, a
+  trailing separator is dropped, and a multi-line root is rejected.
+
+What the current Claude Code docs say (checked 2026-12-10):
+
+- Personal skills live at `~/.claude/skills/<skill-name>/SKILL.md` and load in all projects on
+  the machine; the frontmatter must start on line 1, `name` defaults to the folder name, and
+  `description` (recommended, truncated with `when_to_use` at 1,536 chars in the listing) is
+  what Claude uses to decide when to load a skill automatically:
+  <https://code.claude.com/docs/en/skills>
+- `allowed-tools` pre-approves the listed tools without prompting once the skill is invoked;
+  the grant clears on the next user message after that turn, unlisted tools still follow normal
+  permission settings, and managed settings can ignore it:
+  <https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill>
+- Bare tool names in allow rules (as opposed to `Tool(*)`) pre-approve outside the working
+  directories too, except protected and network paths; someone who sets
+  `permissions.blockReadsOutsideWorkingDirectories` can still refuse outside reads:
+  <https://code.claude.com/docs/en/permissions>
+  So `Read Grep Glob` should let the skill read a meetings folder outside the session's project
+  without prompts in a default setup, but Murmur cannot promise that (deny/ask rules, managed
+  settings and the block-reads setting all override it). Read-only tools inside the working
+  directories need no approval anyway.
+
+Test file: `tests/App/MeetingsTests.cs` (`CheckClaudeSkill`, group `Meetings`): content and
+frontmatter, path handling, write/sync/remove, foreign-file protection, and the
+`MeetingsDirectory` settings round-trip the skill is built from.

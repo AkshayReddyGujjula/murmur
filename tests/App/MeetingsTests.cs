@@ -34,6 +34,7 @@ namespace Murmur.Tests.App
                 CheckRecoveryFlowWithTruncatedWav();
                 CheckRetentionSelectionAndApply();
                 CheckSettingsDefaultsAndMeetingTextRules();
+                CheckClaudeSkill();
                 CheckBacklogQueueAndSlowTranscriberSession();
                 Console.WriteLine("PASS: Meetings timeline alignment, WAV rewrite/repair, manifest, chunker, export, echo dedup, recovery, retention, settings and backlog queue (" + checks + " checks).");
                 return 0;
@@ -679,6 +680,108 @@ namespace Murmur.Tests.App
                 string processed = meetingPipe.Apply("um we use murmur app with wasapi on Monday, sorry, Tuesday");
                 Check(processed.Contains("Murmur") && processed.Contains("WASAPI"), "replacements and vocabulary applied in meetings");
                 Check(processed.Contains("um") && processed.Contains("Monday"), "fillers and self-corrections kept faithful in meetings");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckClaudeSkill()
+        {
+            // Content: frontmatter first, read-only tools, marker, and the full layout.
+            string content = ClaudeSkill.BuildContent(@"D:\meetings").Replace("\r\n", "\n");
+            string[] lines = content.Split('\n');
+            Check(lines.Length > 0 && lines[0] == "---", "skill frontmatter opens on line 1");
+            Check(content.Contains("\nname: murmur-meetings\n"), "skill name in frontmatter");
+            Check(content.Contains("\ndescription: "), "skill description in frontmatter");
+            Check(ClaudeSkill.Description.Length > 80 && ClaudeSkill.Description.Length <= 1536, "skill description is present and within the listing cap");
+            Check(content.Contains("\nallowed-tools: Read Grep Glob\n"), "skill allowed-tools are bare read-only tools");
+            Check(content.Contains(ClaudeSkill.MarkerLine), "skill carries Murmur's marker line");
+            Check(content.IndexOf("---\n" + ClaudeSkill.MarkerLine, StringComparison.Ordinal) > 0, "marker follows the closing frontmatter marker");
+            Check(content.Contains("- Meetings root: D:\\meetings"), "meetings root written plainly");
+            Check(content.Contains("yyyy-MM-dd HHmm"), "skill explains date-time folder names");
+            Check(content.Contains("meeting.md") && content.Contains("transcript.jsonl") && content.Contains("manifest.json")
+                && content.Contains("transcript.srt") && content.Contains("transcript.vtt"), "skill names every text file");
+            Check(content.Contains("\"track\":\"You|Them\"") && content.Contains("\"start_ms\"") && content.Contains("\"end_ms\""), "skill explains transcript.jsonl fields");
+            Check(content.Contains("*/transcript.jsonl") && content.Contains("*/meeting.md"), "skill explains searching all meetings");
+            Check(content.Contains("mm:ss"), "skill asks for mm:ss timestamps");
+            Check(content.Contains("You or Them"), "skill quotes speakers as You/Them");
+            Check(content.Contains("Never modify, move, rename, or delete"), "skill is read-only about meeting files");
+            Check(content.Contains("Never open `mic.wav`"), "skill never opens audio");
+            Check(content.Contains("dictation history"), "skill excludes dictation history");
+            Check(content.Contains("`recording`") && content.Contains("`interrupted`") && content.Contains("`finished`"), "skill explains manifest status");
+            Check(lines.Length < 100, "skill is well under 100 lines (" + lines.Length + ")");
+
+            // Path escaping: spaces and backslashes survive exactly; a trailing
+            // separator is dropped; CR/LF injection is rejected.
+            string spaced = ClaudeSkill.BuildContent(@"D:\My Meetings\sub folder\");
+            Check(spaced.Contains("- Meetings root: D:\\My Meetings\\sub folder\r\n") || spaced.Contains("- Meetings root: D:\\My Meetings\\sub folder\n"), "spaces and backslashes preserved, trailing separator dropped");
+            Check(ClaudeSkill.BuildContent(@"D:\").Contains("- Meetings root: D:\\\r\n") || ClaudeSkill.BuildContent(@"D:\").Contains("- Meetings root: D:\\\n"), "drive root kept intact");
+            bool threw = false;
+            try { ClaudeSkill.BuildContent("D:\\meetings\r\ninjected"); }
+            catch (ArgumentException) { threw = true; }
+            Check(threw, "multi-line meetings root rejected");
+            threw = false;
+            try { ClaudeSkill.BuildContent("  "); }
+            catch (ArgumentException) { threw = true; }
+            Check(threw, "empty meetings root rejected");
+
+            // Injected target paths only: a fake user profile under temp.
+            string dir = NewTempDir("claudeskill");
+            try
+            {
+                string profile = Path.Combine(dir, "home");
+                string skillPath = ClaudeSkill.SkillPathForUserProfile(profile);
+                Check(skillPath == Path.Combine(profile, ".claude", "skills", "murmur-meetings", "SKILL.md"), "skill path is the central personal skills folder");
+                Check(ClaudeSkill.SkillPathForUserProfile(" ") == null, "blank profile has no skill path");
+                Check(!ClaudeSkill.IsInstalled(skillPath), "no access before the file exists");
+                Check(!ClaudeSkill.SyncIfInstalled(skillPath, @"D:\meetings"), "sync before install does nothing");
+                Check(!File.Exists(skillPath), "sync before install creates nothing");
+                Check(!ClaudeSkill.Remove(skillPath), "remove before install does nothing");
+
+                ClaudeSkill.Write(skillPath, @"D:\meetings");
+                Check(File.Exists(skillPath) && ClaudeSkill.IsInstalled(skillPath), "write installs the skill");
+                string written = File.ReadAllText(skillPath, Encoding.UTF8);
+                Check(written.Contains("- Meetings root: D:\\meetings"), "written skill has the meetings root");
+                Check(written.Contains(ClaudeSkill.MarkerLine), "written skill has the marker");
+                Check(Directory.GetFiles(Path.GetDirectoryName(skillPath)).Length == 1, "atomic write leaves no temp file");
+
+                Check(ClaudeSkill.SyncIfInstalled(skillPath, @"E:\Other Meetings"), "sync rewrites an installed skill");
+                written = File.ReadAllText(skillPath, Encoding.UTF8);
+                Check(written.Contains("- Meetings root: E:\\Other Meetings"), "sync updates the meetings root");
+                Check(!written.Contains("D:\\meetings"), "sync drops the old meetings root");
+
+                // Removing a Murmur file deletes it and its (now empty) folder.
+                Check(ClaudeSkill.Remove(skillPath), "remove deletes a Murmur skill");
+                Check(!File.Exists(skillPath), "removed skill file is gone");
+                Check(!Directory.Exists(Path.GetDirectoryName(skillPath)), "removed skill folder is gone");
+
+                // A non-empty skill folder keeps its other files.
+                ClaudeSkill.Write(skillPath, @"D:\meetings");
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(skillPath), "keep.txt"), "keep");
+                Check(ClaudeSkill.Remove(skillPath), "remove works with extra files in the folder");
+                Check(!File.Exists(skillPath) && File.Exists(Path.Combine(Path.GetDirectoryName(skillPath), "keep.txt")), "extra file in the skill folder is kept");
+
+                // A foreign file is never deleted, synced over, or overwritten.
+                string foreignPath = ClaudeSkill.SkillPathForUserProfile(Path.Combine(dir, "other-home"));
+                Directory.CreateDirectory(Path.GetDirectoryName(foreignPath));
+                File.WriteAllText(foreignPath, "my own skill\n");
+                Check(!ClaudeSkill.IsInstalled(foreignPath), "foreign file is not Murmur access");
+                Check(!ClaudeSkill.Remove(foreignPath), "foreign file is not removed");
+                Check(!ClaudeSkill.SyncIfInstalled(foreignPath, @"D:\meetings"), "foreign file is not synced");
+                threw = false;
+                try { ClaudeSkill.Write(foreignPath, @"D:\meetings"); }
+                catch (InvalidOperationException) { threw = true; }
+                Check(threw, "write refuses to clobber a foreign skill");
+                Check(File.ReadAllText(foreignPath) == "my own skill\n", "foreign file left untouched");
+
+                // The meetings folder itself still round-trips through settings, and the
+                // loaded value is what the skill is built from.
+                AppSettings settings = new AppSettings();
+                settings.MeetingsDirectory = @"D:\meetings";
+                string ini = Path.Combine(dir, "settings.ini");
+                settings.Save(ini);
+                AppSettings loaded = AppSettings.Load(ini);
+                Check(loaded.MeetingsDirectory == @"D:\meetings", "meetings folder round-trips for the skill");
+                Check(ClaudeSkill.BuildContent(MeetingPaths.ResolveDirectory(loaded.MeetingsDirectory)).Contains("- Meetings root: D:\\meetings"), "skill built from the loaded settings folder");
             }
             finally { DeleteDirSafe(dir); }
         }

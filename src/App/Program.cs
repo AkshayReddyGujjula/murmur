@@ -338,6 +338,7 @@ namespace Murmur.App
             _historyPath = Path.Combine(_dataDir, "history.dat");
             _log = new AppLog(Path.Combine(_dataDir, "murmur.log"));
             _settings = AppSettings.Load(_settingsPath);
+            SyncClaudeSkillFile();
             _textRulesPath = AppDataLocation.TextRulesPath;
             // TextRules/TextPipeline, TranscriptHistory (DPAPI) and LocalTranscriber are initialized
             // lazily on first use so the idle resident tray stays fast and avoids loading extra assemblies.
@@ -649,6 +650,7 @@ namespace Murmur.App
             bool transcriberChanged = _settings.Transcriber != fresh.Transcriber;
             _settings = fresh;
             _log.Info("Settings changed in the settings window (" + change + ").");
+            if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) SyncClaudeSkillFile();
             if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
             if ((change & Murmur.App.Settings.SettingsChange.Overlay) != 0) _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
             if ((change & Murmur.App.Settings.SettingsChange.KeepHistory) != 0 && !_settings.KeepHistory)
@@ -661,6 +663,20 @@ namespace Murmur.App
             if ((change & Murmur.App.Settings.SettingsChange.Shortcuts) != 0) ReapplyShortcuts();
             if ((change & (Murmur.App.Settings.SettingsChange.Local | Murmur.App.Settings.SettingsChange.Models)) != 0) ApplyTranscriber(transcriberChanged);
             ScheduleIdleCheck();
+        }
+
+        // If Murmur's Claude Code skill file is installed, keep its meetings root matching
+        // the current setting. No file (or a foreign file) means no access and no write.
+        private void SyncClaudeSkillFile()
+        {
+            try
+            {
+                ClaudeSkill.SyncIfInstalled(ClaudeSkill.DefaultSkillPath(), MeetingPaths.ResolveDirectory(_settings.MeetingsDirectory));
+            }
+            catch (Exception error)
+            {
+                _log.Error("Couldn't update the Claude Code skill file.", error);
+            }
         }
 
         // Local options are re-read on every local take; the transcriber choice also decides
