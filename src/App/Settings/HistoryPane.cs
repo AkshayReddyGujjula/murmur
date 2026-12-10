@@ -37,7 +37,7 @@ namespace Murmur.App.Settings
     {
         private TextBox _search, _preview;
         private ListView _list;
-        private Button _copy, _delete, _clear;
+        private Button _copy, _delete, _clear, _addWord;
         private Label _empty;
         private IList<HistoryEntry> _entries = new List<HistoryEntry>();
         private DateTime _stamp = DateTime.MaxValue;
@@ -69,6 +69,7 @@ namespace Murmur.App.Settings
             _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = Host.Px(90), BackColor = Color.FromArgb(248, 248, 248), AccessibleName = "Selected transcript" };
             _preview.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             Add(_preview);
+            Note("Spot a misheard word? Select it in the transcript above, then choose Add to vocabulary (or right-click).");
             _copy = MakeButton("Copy", delegate { CopySelected(); });
             _delete = MakeButton("Delete", delegate { DeleteSelected(); });
             _clear = MakeButton("Clear all…", delegate
@@ -76,7 +77,15 @@ namespace Murmur.App.Settings
                 if (MessageBox.Show(FindForm(), "Delete all saved transcripts?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
                 Done(HistoryOps.Clear(Host));
             });
+            _addWord = MakeButton("Add to vocabulary…", delegate { AddToVocabulary(); });
+            ContextMenu menu = new ContextMenu();
+            menu.MenuItems.Add("Add to vocabulary…", delegate { AddToVocabulary(); });
+            menu.MenuItems.Add("Copy transcript", delegate { CopySelected(); });
+            menu.Popup += delegate { foreach (MenuItem item in menu.MenuItems) item.Enabled = Selected() != null; };
+            _list.ContextMenu = menu;
+            _preview.ContextMenu = menu;
             FlowLayoutPanel actions = Flow();
+            actions.Controls.Add(_addWord);
             actions.Controls.Add(_copy);
             actions.Controls.Add(_delete);
             actions.Controls.Add(_clear);
@@ -127,6 +136,7 @@ namespace Murmur.App.Settings
             _preview.Text = entry == null ? "" : entry.Text.Replace("\r\n", "\n").Replace("\n", "\r\n");
             _copy.Enabled = entry != null;
             _delete.Enabled = entry != null;
+            _addWord.Enabled = entry != null;
         }
 
         private void CopySelected()
@@ -136,6 +146,19 @@ namespace Murmur.App.Settings
             string error;
             if (ClipboardWriter.TrySetText(entry.Text, Host.Current.PrivateClipboard, out error)) Host.ShowSaved("Copied");
             else Host.ShowError("Couldn't copy: " + error);
+        }
+
+        // The text selected in the transcript (if any) becomes the sounds-like spelling.
+        private void AddToVocabulary()
+        {
+            if (Selected() == null) return;
+            string heard = _preview.SelectionLength > 0 ? _preview.SelectedText.Replace("\r\n", " ").Trim() : "";
+            if (heard.Length > TextRules.MaxPhraseLength) heard = heard.Substring(0, TextRules.MaxPhraseLength);
+            string term, sounds;
+            if (!AddWordDialog.Ask(FindForm(), Host, "", heard, out term, out sounds)) return;
+            string error = Host.AddVocabulary(term, new[] { sounds });
+            if (error != null) Host.ShowError(error);
+            else Host.ShowSaved("Added to vocabulary");
         }
 
         private void DeleteSelected()

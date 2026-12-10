@@ -26,6 +26,7 @@ namespace Murmur.App.Core
         public string Trigger;
         public string Text;
         public bool Enabled = true;
+        public bool Anywhere;   // also expands when said as its own sentence inside a dictation
     }
 
     public sealed class TextRules
@@ -42,7 +43,8 @@ namespace Murmur.App.Core
             "Rules are applied to completed dictation. Enabled defaults to true. Add entries to the matching list.",
             "Replacements example: {\"From\":\"murmur app\",\"To\":\"Murmur\",\"Enabled\":true}",
             "Vocabulary example: {\"Term\":\"PyTorch\",\"SoundsLike\":[\"pie torch\"],\"Enabled\":true}",
-            "Snippets example: {\"Trigger\":\"my signature\",\"Text\":\"Thanks,\\nAlex\",\"Enabled\":true}"
+            "Snippets example: {\"Trigger\":\"my signature\",\"Text\":\"Thanks,\\nAlex\",\"Enabled\":true,\"Anywhere\":false}",
+            "VoiceCommands: NewLine, NewParagraph, ScratchThat and PressEnter, each with its Phrases. A command works only when said as its own sentence or clause."
         };
 
         public bool Verbatim;
@@ -53,6 +55,7 @@ namespace Murmur.App.Core
         public List<ReplacementRule> Replacements = new List<ReplacementRule>();
         public List<VocabularyRule> Vocabulary = new List<VocabularyRule>();
         public List<SnippetRule> Snippets = new List<SnippetRule>();
+        public List<VoiceCommandRule> VoiceCommands = VoiceCommandRule.CreateDefaults();
 
         public static TextRules Load(string path, AppLog log = null)
         {
@@ -125,7 +128,8 @@ namespace Murmur.App.Core
 
             AppendReplacements(json, rules.Replacements).AppendLine(",");
             AppendVocabulary(json, rules.Vocabulary).AppendLine(",");
-            AppendSnippets(json, rules.Snippets).AppendLine();
+            AppendSnippets(json, rules.Snippets).AppendLine(",");
+            AppendVoiceCommands(json, rules.VoiceCommands).AppendLine();
             json.AppendLine("}");
 
             byte[] bytes = Utf8.GetBytes(json.ToString());
@@ -206,6 +210,31 @@ namespace Murmur.App.Core
                 json.Append(",\"Text\":");
                 AppendJsonString(json, rule.Text);
                 json.Append(",\"Enabled\":");
+                json.Append(rule.Enabled ? "true" : "false");
+                json.Append(",\"Anywhere\":");
+                json.Append(rule.Anywhere ? "true}" : "false}");
+            }
+            if (entries.Count > 0) json.AppendLine().Append("  ");
+            return json.Append(']');
+        }
+
+        private static StringBuilder AppendVoiceCommands(StringBuilder json, List<VoiceCommandRule> entries)
+        {
+            json.Append("  \"VoiceCommands\": [");
+            for (int i = 0; i < entries.Count; i++)
+            {
+                VoiceCommandRule rule = entries[i];
+                if (i == 0) json.AppendLine();
+                else json.AppendLine(",");
+                json.Append("    {\"Command\":");
+                AppendJsonString(json, rule.Command.ToString());
+                json.Append(",\"Phrases\":[");
+                for (int j = 0; j < rule.Phrases.Length; j++)
+                {
+                    if (j > 0) json.Append(',');
+                    AppendJsonString(json, rule.Phrases[j]);
+                }
+                json.Append("],\"Enabled\":");
                 json.Append(rule.Enabled ? "true}" : "false}");
             }
             if (entries.Count > 0) json.AppendLine().Append("  ");
@@ -310,7 +339,26 @@ namespace Murmur.App.Core
                         rules.Snippets.Add(rule);
                 }
             }
+            // Exactly one entry per built-in command, in a fixed order; missing ones get defaults.
+            rules.VoiceCommands = new List<VoiceCommandRule>(VoiceCommandRule.All.Length);
+            foreach (VoiceCommand command in VoiceCommandRule.All)
+            {
+                VoiceCommandRule found = null;
+                if (VoiceCommands != null)
+                    foreach (VoiceCommandRule rule in VoiceCommands)
+                        if (rule != null && rule.Command == command) { found = rule; break; }
+                string[] phrases = found == null || found.Phrases == null ? VoiceCommandRule.DefaultPhrases(command) : BoundedPhrases(found.Phrases);
+                rules.VoiceCommands.Add(new VoiceCommandRule { Command = command, Phrases = phrases, Enabled = found == null || found.Enabled });
+            }
             return rules;
+        }
+
+        private static string[] BoundedPhrases(string[] phrases)
+        {
+            List<string> valid = new List<string>(Math.Min(phrases.Length, MaxAliases));
+            for (int i = 0; i < phrases.Length && valid.Count < MaxAliases; i++)
+                if (IsPhrase(phrases[i])) valid.Add(phrases[i].Trim());
+            return valid.Count == 0 ? EmptyAliases : valid.ToArray();
         }
 
         private static bool IsPhrase(string value)
@@ -377,6 +425,8 @@ namespace Murmur.App.Core
                         rules.Vocabulary = ReadVocabularyList();
                     else if (string.Equals(key, "Snippets", StringComparison.OrdinalIgnoreCase))
                         rules.Snippets = ReadSnippetList();
+                    else if (string.Equals(key, "VoiceCommands", StringComparison.OrdinalIgnoreCase))
+                        rules.VoiceCommands = ReadVoiceCommandList();
                     else
                         SkipValue(1);
 
@@ -508,11 +558,65 @@ namespace Murmur.App.Core
                     if (string.Equals(key, "Trigger", StringComparison.OrdinalIgnoreCase)) rule.Trigger = ReadNullableString();
                     else if (string.Equals(key, "Text", StringComparison.OrdinalIgnoreCase)) rule.Text = ReadNullableString();
                     else if (string.Equals(key, "Enabled", StringComparison.OrdinalIgnoreCase)) rule.Enabled = ReadBool();
+                    else if (string.Equals(key, "Anywhere", StringComparison.OrdinalIgnoreCase)) rule.Anywhere = ReadBool();
                     else SkipValue(3);
                     SkipWhitespace();
                     char next = Peek();
                     if (next == ',') { pos++; SkipWhitespace(); continue; }
                     if (next == '}') { pos++; return rule; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            // Unknown commands (from a newer version) are skipped; null leaves the defaults.
+            private List<VoiceCommandRule> ReadVoiceCommandList()
+            {
+                if (TryLiteral("null")) return null;
+                Expect('[');
+                List<VoiceCommandRule> list = new List<VoiceCommandRule>();
+                SkipWhitespace();
+                if (Peek() == ']') { pos++; return list; }
+                while (true)
+                {
+                    if (!TryLiteral("null"))
+                    {
+                        VoiceCommandRule rule = ReadVoiceCommand();
+                        if (rule != null) list.Add(rule);
+                    }
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == ']') { pos++; return list; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private VoiceCommandRule ReadVoiceCommand()
+            {
+                Expect('{');
+                VoiceCommandRule rule = new VoiceCommandRule();
+                bool known = false;
+                SkipWhitespace();
+                if (Peek() == '}') { pos++; return null; }
+                while (true)
+                {
+                    string key = ReadString();
+                    SkipWhitespace();
+                    Expect(':');
+                    SkipWhitespace();
+                    if (string.Equals(key, "Command", StringComparison.OrdinalIgnoreCase))
+                    {
+                        VoiceCommand command;
+                        known = VoiceCommandRule.TryParseCommand(ReadNullableString(), out command);
+                        rule.Command = command;
+                    }
+                    else if (string.Equals(key, "Phrases", StringComparison.OrdinalIgnoreCase)) rule.Phrases = ReadStringArray();
+                    else if (string.Equals(key, "Enabled", StringComparison.OrdinalIgnoreCase)) rule.Enabled = ReadBool();
+                    else SkipValue(3);
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == '}') { pos++; return known ? rule : null; }
                     throw new InvalidDataException();
                 }
             }
@@ -1221,10 +1325,12 @@ namespace Murmur.App.Core
         private readonly PhraseIndex replacements, aliases, casing;
         private readonly Dictionary<int, Dictionary<int, List<FuzzyTerm>>> fuzzy;
         private readonly int maxFuzzyWords;
+        private readonly VoiceCommandSet commands;
 
         public TextPipeline(TextRules rules)
         {
             rules = rules.Bounded();
+            commands = VoiceCommandSet.Build(rules);
             verbatim = rules.Verbatim;
             removeFillers = rules.RemoveFillers;
             fixSelfCorrections = rules.FixSelfCorrections;
@@ -1287,10 +1393,36 @@ namespace Murmur.App.Core
 
         public string Apply(string transcript)
         {
+            bool pressEnter;
+            return Apply(transcript, out pressEnter);
+        }
+
+        // Voice commands run first, on the raw take: a whole-take snippet still wins, and a take
+        // without commands goes through exactly the same clean-up as before. Each stretch of text
+        // between commands is then cleaned up on its own (fillers, corrections, vocabulary,
+        // punctuation, technical formatting), so line breaks never merge or trim across lines.
+        // pressEnter: the take ended with a "press Enter" command.
+        public string Apply(string transcript, out bool pressEnter)
+        {
+            pressEnter = false;
             if (verbatim || string.IsNullOrEmpty(transcript)) return transcript;
             string snippet;
             if (snippets.Count != 0 && snippets.TryGetValue(TrimTrigger(transcript), out snippet)) return snippet;
+            List<VoiceCommandSet.Piece> pieces = commands.IsEmpty ? null : commands.Split(transcript, out pressEnter);
+            if (pieces == null) return ApplyCleanup(transcript, true);
+            List<string> parts = new List<string>(pieces.Count);
+            List<bool> literal = new List<bool>(pieces.Count);
+            for (int i = 0; i < pieces.Count; i++)
+            {
+                parts.Add(pieces[i].Literal ? pieces[i].Text : ApplyCleanup(pieces[i].Text, false));
+                literal.Add(pieces[i].Literal);
+            }
+            return VoiceCommandSet.Join(parts, literal);
+        }
 
+        private string ApplyCleanup(string transcript, bool wholeTake)
+        {
+            string snippet;
             string text = transcript;
             List<ProtectedMatch> protectedMatches = null;
             if (fixSelfCorrections)
@@ -1304,11 +1436,11 @@ namespace Murmur.App.Core
                 catch (RegexMatchTimeoutException) { return text; }
             }
 
-            if (snippets.Count != 0 && !object.ReferenceEquals(text, transcript) &&
+            if (wholeTake && snippets.Count != 0 && !object.ReferenceEquals(text, transcript) &&
                 snippets.TryGetValue(TrimTrigger(text), out snippet)) return snippet;
 
             StringBuilder result = new StringBuilder(text.Length);
-            bool checkCleanedSnippet = removeFillers && snippets.Count != 0;
+            bool checkCleanedSnippet = wholeTake && removeFillers && snippets.Count != 0;
             StringBuilder snippetInput = checkCleanedSnippet && protectedMatches.Count != 0 ? new StringBuilder(text.Length) : null;
             List<Span> literalSpans = new List<Span>(protectedMatches.Count);
             int start = 0;

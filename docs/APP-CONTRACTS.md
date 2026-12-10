@@ -169,8 +169,23 @@ public sealed class TextRules {
     public bool FixSelfCorrections = true;
     public bool FuzzyVocabulary = true;
     public bool FormatTechnicalText = true;
+    public List<VoiceCommandRule> VoiceCommands;  // always the four built-ins (missing ones = defaults)
     public static TextRules Load(string path, AppLog log = null); // missing or corrupt file uses defaults
     public void Save(string path);                // bounded JSON, atomic replacement
+}
+public sealed class SnippetRule { public string Trigger, Text; public bool Enabled = true; public bool Anywhere; }
+public enum VoiceCommand { NewLine, NewParagraph, ScratchThat, PressEnter }
+public sealed class VoiceCommandRule {             // JSON: {"Command":"NewLine","Phrases":["new line","newline"],"Enabled":true}
+    public VoiceCommand Command; public string[] Phrases; public bool Enabled = true;
+    public static string[] DefaultPhrases(VoiceCommand c); // new line|newline · new paragraph · scratch that · press enter|send
+    public static List<VoiceCommandRule> CreateDefaults();
+}
+public static class VocabularyTeaching {           // Teach a word, Add word, History > Add to vocabulary
+    public static string NormalizeHeard(string heard);     // lowercase, one space, no outer punctuation, , ; -> space
+    public static bool SameAsTerm(string term, string heard); // equal apart from case and punctuation
+    public static List<string> Variants(string term, IEnumerable<string> heard); // normalised, de-duplicated, minus the term
+    public static string AddSoundsLike(TextRules rules, string term, IEnumerable<string> heard); // error or null; merges by term
+    public static string AddToFile(string path, string term, IEnumerable<string> heard);         // never overwrites an unreadable file
 }
 public enum TextRulesReadStatus { Loaded, Missing, Invalid, Busy }
 public static class TextRulesReader {              // the tray's reload path
@@ -180,8 +195,9 @@ public static class TextRulesReader {              // the tray's reload path
     public static TextRulesReadStatus Read(string path, AppLog log, out TextRules rules);
 }
 public sealed class TextPipeline {
-    public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, and snippets
+    public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, snippets and voice commands
     public string Apply(string transcript);       // pure, thread-safe
+    public string Apply(string transcript, out bool pressEnter); // pressEnter: the take ended with a press-Enter command
 }
 public sealed class HistoryEntry { public DateTime TimeUtc; public string Text; }
 public sealed class TranscriptHistory {
@@ -297,8 +313,8 @@ replace that session's clipboard. Neither test mode sends input.
   restoring and excludes the restored item from history and sync to avoid duplicating it. Adjacent
   successful pastes carry forward the original snapshot while the temporary write is still current.
   Copy-only routes and failed or skipped injections keep the transcript available for a manual paste.
-- **Enter after paste** (`SendEnterAfterPaste`, off by default) is sent 150 ms after a successful
-  injection. It needs the same foreground window, the same focused control as right after the paste
+- **Enter after paste** (`SendEnterAfterPaste`, off by default, or a take that ended with the "press Enter"
+  voice command) is sent 150 ms after a successful injection. It needs the same foreground window, the same focused control as right after the paste
   (an unknown focus gets no Enter), a focus that is not a password edit, and no held modifier.
   Terminals never get Enter: it would run the pasted text as a command.
 - **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
@@ -346,6 +362,25 @@ the compound cue `, no wait, actually`, requires a replacement of at most three 
 reply. A standalone weekday such as `Tuesday. Sorry, Wednesday.` can be corrected across the
 sentence break. Standalone integers are eligible for correction. Structured numeric text and
 quoted or code spans stay protected.
+
+**Voice commands** run first, on the raw take (after the Verbatim check and the whole-take snippet
+check). A trigger phrase counts only as a whole clause: bounded by the start or end of the take, a line
+break, or `. ! ? ; ,` followed by whitespace. Matching ignores case, outer punctuation and hyphens; with
+`RemoveFillers` it also ignores standalone fillers (um, uh, erm, uhm, er, ah, hmm) around the phrase. A
+clause holding quotes, symbols or code never matches, so `I need a new line of code` and `"new line"` are
+typed. New line inserts CRLF, new paragraph CRLF CRLF; a comma or semicolon left dangling before the command
+is dropped, sentence punctuation is kept. Scratch that removes the previous item of this take: a line break
+or inserted phrase, else the last sentence (back to `. ! ?` + whitespace or a line break; a filler-only
+sentence does not count), or the words of the current sentence before it; when the removed sentence started
+with a capital, a plain lowercase next word is capitalised. Press Enter counts only when nothing but
+punctuation or fillers follows; elsewhere it is ordinary text. Enabled snippets with `Anywhere` act as custom
+phrases with the same clause rule and insert their text as is. Built-in phrases win over snippet triggers.
+A take without commands takes exactly the old path. With commands, each stretch of text between them is
+cleaned up on its own (fillers, corrections, vocabulary, Tidy, technical formatting) and joined: breaks
+join tightly, other neighbours get one space. Leading and trailing breaks are kept; a take that is only
+breaks counts as empty ("No text"). Terminals flatten the breaks like any newline. Meetings disable every
+command (`MeetingTextRules`). Old files without `VoiceCommands` load the defaults, and their snippets have
+`Anywhere = false`. Each command can be turned off or given up to 16 phrases (empty = never triggers).
 
 An enabled snippet expands on a case-insensitive whole-utterance match, either on the original
 take or after speech cleanup. Leading and trailing whitespace and trailing punctuation are ignored.
@@ -663,12 +698,33 @@ local engine: model = "Recommended (auto)" or a scanned model, backend Auto / GP
 Clean / Verbatim, keep loaded 1–240 minutes, runtime folder with Change… and Use default, and "Test local
 engine", which probes the GPU in a child, then loads the model in a worker child of the settings process
 and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone audio) ·
-Text (five clean-up toggles; Replacements, Vocabulary and Snippets grids; vocabulary CSV
-import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting, merged by term; a live
-Test tab; open the rules file) · Models (`ModelsDirectory` with folder picker, installed list
+Text (five clean-up toggles; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
+column (`Anywhere`); vocabulary CSV import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting,
+merged by term; Add word… and Teach a word…; a live Test tab that also notes "then presses Enter"; open the
+rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to defaults and a link to
+Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, installed list
 with size and delete, .gguf import with progress and cancel, disabled download button,
-hardware summary) · History (search, list, preview, copy, delete, clear all) · About (version
+hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
+right-click menu, with the text selected in the preview as the sounds-like spelling) · About (version
 from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections.
+
+**Vocabulary edits from dialogs.** Add word, Teach a word and History's Add to vocabulary go through
+`SettingsForm.AddVocabulary`: when the Text pane is built it merges into its grid and saves (so its next
+save cannot drop the addition; a row with an error blocks it with a message), else
+`VocabularyTeaching.AddToFile` writes text-rules.json and the tray is notified.
+
+**Teach a word** (`TeachWord.cs`). The user types the word and records it up to three times. Capture uses
+`MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker); `RecordingStopPolicy` stops at
+3 s, or after 0.7 s below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` shows
+the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
+`LocalTranscriber` owned by the dialog (a worker child of the settings process, configured from settings.ini
+exactly like Test local engine, with the user's local style and no vocabulary boost), then zeroed
+(`WordTeacher`). Silent recordings never reach the engine. Nothing is written to disk. The dialog prewarms
+the model when it opens and disposes the worker when it closes. The settings process is used rather than
+the tray because it already hosts this worker for Test local engine, needs no new IPC carrying audio, and
+leaves the tray's engine and takes untouched. Without a usable runtime or model the dialog shows why and an
+Open Models button. Attempts equal to the word (apart from case and punctuation) are shown as "already right"
+and not added.
 
 `ShortcutRecorder` (pure): modifier key-downs are tracked by side (extended flag for Ctrl/Alt,
 scan code 0x36 for right Shift). A bindable main key completes a chord with side-agnostic
