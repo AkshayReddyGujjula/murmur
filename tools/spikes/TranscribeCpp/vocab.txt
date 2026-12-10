@@ -1,0 +1,22 @@
+Murmur
+GitHub Actions
+Claude Code
+WASAPI
+MicLevelMeter.cs
+Parakeet
+transcribe.cpp
+Vulkan
+GTX 1660 Ti
+Kubernetes
+kubectl
+OAuth
+PostgreSQL
+Next.js
+localhost:3000
+PyTorch
+requirements.txt
+4096
+16,000
+300 milliseconds
+Wednesday
+team@example.com

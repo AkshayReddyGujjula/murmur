@@ -8,3 +8,6 @@ release/
 !.env.example
 data/
 
+
+# Spike build outputs
+tools/spikes/**/*.exe
