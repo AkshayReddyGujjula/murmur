@@ -11,8 +11,8 @@ namespace Murmur.App.Update
     // ======================================================================================
     internal static class ReleaseKey
     {
-        internal const string ModulusBase64 = "";
-        internal const string ExponentBase64 = "";
+        internal const string ModulusBase64 = "yWIqnwQdmNqgnoKE5HvUpsAix4GLjvQn9sitjTTuwyfBbUwW28yaasSCIC5/+hg27wBQPIldm8ArvCZJRhAblhjh8PSWw6SKm5BiGIUyEeOBNSls43qUjqolATKKebGX9sSHfYUf1nahd+B9rQvzxkg4dqDZMIDgGCJjNg4hfv3ajLwkAsI1fWh2/iRCt6JK3STatPQHLmCG0xEuawPN6ZBDqoZZwf4O9SIoqVzW85vF4PE6dvWX6CrUDj9ffgFPry8o63b66w11hUco7xklLYC209tGXK53gUcUtf+g/bfamqNyh17F7a5vXurQR7kdU5R4MsdOv6uz45Sdqnuc6Pfev/b4DS7MQHTv4oPb3rwTXNbPt1qHOKuSpFRI/zrgXnCOQA0Yfrhn+VDjJI8SPafVWB6Ch2h2knfu+vt/j8MBqVh8mQyZh/9Q0uySZCsOGzB/l4Emuh40pfWoV9qwFb4+Cr/Xf7JjuUQHuDi6fwBw5MRaR0zQJY+6TFPQfhlF";
+        internal const string ExponentBase64 = "AQAB";
 
         internal static bool IsConfigured
         {
