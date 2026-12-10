@@ -9,8 +9,8 @@ namespace Murmur.App.Ui
 {
     public static class Logo
     {
-        private static readonly Color BorderColour = Color.FromArgb(42, 42, 42);
-        private static readonly Color RecordingColour = Color.FromArgb(255, 69, 58);
+        private static readonly Color BorderColour = Theme.LineStrong;
+        private static readonly Color RecordingColour = Theme.Recording;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr handle);

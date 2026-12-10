@@ -7,6 +7,7 @@ using System.Windows.Forms;
 using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Local;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -132,6 +133,7 @@ namespace Murmur.App.Settings
             Text = "Teach a word";
             Font = host.Font;
             ForeColor = SettingsForm.Ink;
+            BackColor = Theme.Window;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MinimizeBox = false;
             MaximizeBox = false;
@@ -184,6 +186,7 @@ namespace Murmur.App.Settings
             layout.Controls.Add(buttons);
             CancelButton = cancel;
             Controls.Add(layout);
+            Theme.StyleForm(this);
 
             AppSettings s = host.Current;
             LocalEngineConfig config = new LocalEngineConfig();   // as Engine > Test local engine
@@ -374,6 +377,7 @@ namespace Murmur.App.Settings
                 dialog.Text = "Add to vocabulary";
                 dialog.Font = host.Font;
                 dialog.ForeColor = SettingsForm.Ink;
+                dialog.BackColor = Theme.Window;
                 dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dialog.MinimizeBox = false;
                 dialog.MaximizeBox = false;
@@ -400,6 +404,7 @@ namespace Murmur.App.Settings
                 layout.Controls.Add(buttons, 0, 3);
                 layout.SetColumnSpan(buttons, 2);
                 dialog.Controls.Add(layout);
+                Theme.StyleForm(dialog);
                 dialog.AcceptButton = ok;
                 dialog.CancelButton = cancel;
                 ok.Enabled = correct.Text.Trim().Length > 0;

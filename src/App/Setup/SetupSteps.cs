@@ -58,7 +58,7 @@ namespace Murmur.App.Setup
         {
             Label label = MakeLabel(text, SettingsForm.Ink);
             label.Font = Host.SectionFont;
-            label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(16), 0, Host.Px(4));
+            label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(20), 0, Host.Px(6));
             return Add(label);
         }
 

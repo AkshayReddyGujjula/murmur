@@ -37,6 +37,7 @@ namespace Murmur.App.Setup
                         return 0;
                     }
                     SettingsProgram.EnableDpiAwareness();
+                    Theme.EnableProcessDarkMode();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -123,6 +124,7 @@ namespace Murmur.App.Setup
             Icon = Logo.CreateIcon(32, false);
             BackColor = SettingsForm.Surface;
             ForeColor = SettingsForm.Ink;
+            Theme.StyleForm(this);
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -279,6 +281,7 @@ namespace Murmur.App.Setup
                 step.AccessibleName = StepNames[index];
                 _content.Controls.Add(step);
                 step.Build();
+                Theme.StyleTree(step);
                 _steps[index] = step;
             }
             _current = index;

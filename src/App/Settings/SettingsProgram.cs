@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -48,6 +49,7 @@ namespace Murmur.App.Settings
                         return 0;
                     }
                     EnableDpiAwareness();
+                    Theme.EnableProcessDarkMode();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);

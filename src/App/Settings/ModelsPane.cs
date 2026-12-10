@@ -13,6 +13,7 @@ using Murmur.App.Core;
 using Murmur.App.Hardware;
 using Murmur.App.Local;
 using Murmur.App.Models;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -194,6 +195,7 @@ namespace Murmur.App.Settings
                 var license = new LinkLabel
                 {
                     Text = "License", AutoSize = true, AccessibleName = "License for " + entry.DisplayName,
+                    LinkColor = Theme.Link, ActiveLinkColor = Theme.LinkActive, VisitedLinkColor = Theme.Link,
                     Margin = new Padding(Host.Px(4), Host.Px(7), 0, 0)
                 };
                 license.LinkClicked += delegate { Host.OpenUrl(entry.LicenseUrl); };

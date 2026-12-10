@@ -17,20 +17,20 @@ namespace Murmur.App.Settings
     internal sealed class SettingsForm : Form
     {
         private const int WmDpiChanged = 0x02E0;
-        internal static readonly Color Ink = Color.FromArgb(26, 26, 26);
-        internal static readonly Color Muted = Color.FromArgb(96, 96, 96);
-        internal static readonly Color ErrorRed = Color.FromArgb(196, 43, 28);
-        internal static readonly Color SavedGreen = Color.FromArgb(16, 124, 16);
-        // Also used by the setup wizard, so one theme change covers both windows.
-        internal static readonly Color Surface = Color.White;                      // window background
-        internal static readonly Color SurfaceAlt = Color.FromArgb(243, 243, 243); // raised areas, empty step marks
-        internal static readonly Color Line = Color.FromArgb(180, 180, 180);       // borders, empty meter track
-        internal static readonly Color Link = Color.FromArgb(0, 95, 184);
-        internal static readonly Color Warning = Color.FromArgb(157, 93, 0);       // advice, not an error
-        internal static readonly Color OnInk = Color.White;                        // text on an Ink fill
+        // All colours are the shared dark theme (Ui/Theme.cs); also used by the setup wizard.
+        internal static readonly Color Ink = Theme.Text;
+        internal static readonly Color Muted = Theme.Muted;
+        internal static readonly Color ErrorRed = Theme.Error;
+        internal static readonly Color SavedGreen = Theme.Saved;
+        internal static readonly Color Surface = Theme.Window;      // window background
+        internal static readonly Color SurfaceAlt = Theme.Raised;   // raised areas, empty step marks
+        internal static readonly Color Line = Theme.Line;           // borders, empty meter track
+        internal static readonly Color Link = Theme.Link;
+        internal static readonly Color Warning = Theme.Warning;     // advice, not an error
+        internal static readonly Color OnInk = Theme.OnText;        // text on an Ink fill
         internal const float HeadingScale = 1.7f, SectionScale = 1.05f;
-        private static readonly Color Sidebar = Color.FromArgb(243, 243, 243);
-        private static readonly Color SidebarSelected = Color.FromArgb(228, 228, 228);
+        private static readonly Color Sidebar = Theme.Sidebar;
+        private static readonly Color SidebarSelected = Theme.Selection;
         private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "Files", "History", "Stats", "About" };
 
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
@@ -50,8 +50,6 @@ namespace Murmur.App.Settings
         private readonly SettingsPane[] _panes = new SettingsPane[PaneNames.Length];
         private readonly List<IDisposable> _fonts = new List<IDisposable>();
         private readonly SolidBrush _sidebarBrush = new SolidBrush(Sidebar);
-        private readonly SolidBrush _sidebarSelectedBrush = new SolidBrush(SidebarSelected);
-        private readonly SolidBrush _inkBrush = new SolidBrush(Ink);
         internal Font HeadingFont, SectionFont, NoteFont;
 
         public SettingsForm(string dataDirectory) : this(dataDirectory, null) { }
@@ -70,14 +68,19 @@ namespace Murmur.App.Settings
 
             Text = SettingsProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);
-            BackColor = Color.White;
+            BackColor = Surface;
             ForeColor = Ink;
+            Theme.StyleForm(this);
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = true;
             KeyPreview = true;
 
             _sidebar = new Panel { Dock = DockStyle.Left, BackColor = Sidebar };
+            _sidebar.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawLine(pen, _sidebar.Width - 1, 0, _sidebar.Width - 1, _sidebar.Height);
+            };
             _logo = new PictureBox { BackColor = Sidebar, AccessibleRole = AccessibleRole.Graphic, AccessibleName = "Murmur logo" };
             _logo.Paint += delegate(object sender, PaintEventArgs e)
             {
@@ -97,8 +100,12 @@ namespace Murmur.App.Settings
             _sidebar.Controls.Add(_brand);
             _sidebar.Controls.Add(_logo);
 
-            _content = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
-            _header = new Panel { Dock = DockStyle.Top, BackColor = Color.White };
+            _content = new Panel { Dock = DockStyle.Fill, BackColor = Surface };
+            _header = new Panel { Dock = DockStyle.Top, BackColor = Surface };
+            _header.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawLine(pen, 0, _header.Height - 1, _header.Width, _header.Height - 1);
+            };
             _title = new Label { AutoSize = true, ForeColor = Ink, AccessibleRole = AccessibleRole.StaticText };
             _saved = new Label { AutoSize = true, ForeColor = SavedGreen, Visible = false, Text = "✓ Saved", AccessibleName = "Saved" };
             _header.Controls.Add(_title);
@@ -196,11 +203,11 @@ namespace Murmur.App.Settings
 
         private Font Track(Font font) { _fonts.Add(font); return font; }
 
-        // The system message font, scaled by monitor DPI / system DPI and a relative size.
+        // The shared theme font: system message font one point larger, scaled by monitor
+        // DPI / system DPI and a relative size.
         internal static Font CreateFont(float dpiScale, float relative, FontStyle style)
         {
-            using (Font system = SystemFonts.MessageBoxFont)
-                return new Font(system.FontFamily.Name, system.SizeInPoints * relative * dpiScale, style);
+            return Theme.CreateFont(dpiScale, relative, style);
         }
 
         private void PlaceHeader()
@@ -213,13 +220,34 @@ namespace Murmur.App.Settings
         {
             if (e.Index < 0) return;
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            e.Graphics.FillRectangle(selected ? _sidebarSelectedBrush : _sidebarBrush, e.Bounds);
+            e.Graphics.FillRectangle(_sidebarBrush, e.Bounds);
             if (selected)
-                e.Graphics.FillRectangle(_inkBrush, e.Bounds.Left, e.Bounds.Top + Px(8), Px(3), e.Bounds.Height - Px(16));
+            {
+                Rectangle highlight = new Rectangle(e.Bounds.Left + Px(2), e.Bounds.Top + Px(2),
+                    Math.Max(0, e.Bounds.Width - Px(4)), Math.Max(0, e.Bounds.Height - Px(4)));
+                using (System.Drawing.Drawing2D.GraphicsPath path = Rounded(highlight, Px(7)))
+                using (SolidBrush brush = new SolidBrush(SidebarSelected))
+                    e.Graphics.FillPath(brush, path);
+            }
             Rectangle text = new Rectangle(e.Bounds.Left + Px(16), e.Bounds.Top, e.Bounds.Width - Px(16), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, PaneNames[e.Index], selected ? SectionFont : Font, text, Ink,
+            TextRenderer.DrawText(e.Graphics, PaneNames[e.Index], selected ? SectionFont : Font, text, selected ? Ink : Muted,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
-            if ((e.State & DrawItemState.Focus) != 0 && _nav.Focused) ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
+            if ((e.State & DrawItemState.Focus) != 0 && _nav.Focused)
+                ControlPaint.DrawFocusRectangle(e.Graphics,
+                    new Rectangle(e.Bounds.Left + Px(3), e.Bounds.Top + Px(3), Math.Max(0, e.Bounds.Width - Px(6)), Math.Max(0, e.Bounds.Height - Px(6))));
+        }
+
+        private static System.Drawing.Drawing2D.GraphicsPath Rounded(Rectangle bounds, int radius)
+        {
+            System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath();
+            int diameter = Math.Max(0, radius * 2);
+            if (diameter == 0) { path.AddRectangle(bounds); return path; }
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
         private void ShowPane(int index)
@@ -236,6 +264,7 @@ namespace Murmur.App.Settings
                 Loading = true;
                 try { pane.Build(); pane.Reload(); }
                 finally { Loading = false; }
+                Theme.StyleTree(pane);
                 _panes[index] = pane;
             }
             for (int i = 0; i < _panes.Length; i++)
@@ -397,8 +426,6 @@ namespace Murmur.App.Settings
             {
                 _savedTimer.Dispose();
                 _sidebarBrush.Dispose();
-                _sidebarSelectedBrush.Dispose();
-                _inkBrush.Dispose();
                 foreach (IDisposable font in _fonts) font.Dispose();
                 _fonts.Clear();
             }

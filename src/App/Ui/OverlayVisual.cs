@@ -99,10 +99,10 @@ namespace Murmur.App.Ui
         {
             OverlayDrawCache c = GetCache(cache);
             Logo.FillRounded(c.PillPath, bounds, bounds.Height / 2f);
-            c.Brush.Color = Colour(Color.Black, opacity);
+            c.Brush.Color = Colour(Theme.Window, opacity);
             g.FillPath(c.Brush, c.PillPath);
             RectangleF border = bounds; border.Inflate(-0.5f, -0.5f);
-            Color borderColor = redAccent ? Color.FromArgb(180, 56, 48) : Color.FromArgb(42, 42, 42);
+            Color borderColor = redAccent ? Color.FromArgb(180, 56, 48) : Theme.Line;
             Logo.FillRounded(c.BorderPath, border, border.Height / 2f);
             c.Pen.Color = Colour(borderColor, opacity);
             c.Pen.Width = redAccent ? 1.25f : 1f;
@@ -145,13 +145,13 @@ namespace Murmur.App.Ui
                 {
                     float pulse = animate ? 1f + 0.08f * (float)Math.Sin(seconds * 4) : 1f;
                     float radius = 2.7f * scale * pulse;
-                    c.Brush.Color = Colour(Color.FromArgb(255, 69, 58), opacity);
+                    c.Brush.Color = Colour(Theme.Recording, opacity);
                     g.FillEllipse(c.Brush, 16f * scale - radius, cy - radius, radius * 2f, radius * 2f);
                     float left = 26f * scale, span = width - left - 10f * scale;
                     if (span <= 0) return;
                     float bar = Math.Max(1f, OverlayMotion.BarWidth(span));
                     float step = (span - bar) / (OverlayMotion.Bars - 1);
-                    c.Brush.Color = Colour(Color.White, opacity);
+                    c.Brush.Color = Colour(Theme.Text, opacity);
                     GraphicsPath path = c.BarPath;
                     for (int i = 0; i < OverlayMotion.Bars; i++)
                     {
@@ -176,7 +176,7 @@ namespace Murmur.App.Ui
                     // Pulsing red recording dot on the left.
                     float pulse = animate ? 1f + 0.12f * (float)Math.Sin(seconds * 3.5) : 1f;
                     float dotRadius = 3.2f * scale * pulse;
-                    c.Brush.Color = Colour(Color.FromArgb(255, 69, 58), opacity);
+                    c.Brush.Color = Colour(Theme.Recording, opacity);
                     g.FillEllipse(c.Brush, 16f * scale - dotRadius, cy - dotRadius, dotRadius * 2f, dotRadius * 2f);
 
                     // Two level dots on the right: You (mic) and Them (system).
@@ -192,7 +192,7 @@ namespace Murmur.App.Ui
                     float textRight = youX - 9f * scale;
                     if (textRight > textLeft)
                     {
-                        c.Brush.Color = Colour(Color.White, opacity);
+                        c.Brush.Color = Colour(Theme.Text, opacity);
                         g.DrawString(string.IsNullOrEmpty(caption) ? "00:00" : caption, c.GetCaptionFont(scale), c.Brush,
                             new RectangleF(textLeft, 0f, textRight - textLeft, height), c.CaptionFormat);
                     }
@@ -207,13 +207,13 @@ namespace Murmur.App.Ui
                         beat = beat * beat;
                         float radius = (1.65f + 0.45f * beat) * scale;
                         float y = cy - (animate ? 2.2f * beat * scale : 0f);
-                        c.Brush.Color = Colour(Color.White, opacity * (0.35f + 0.65f * beat));
+                        c.Brush.Color = Colour(Theme.Text, opacity * (0.35f + 0.65f * beat));
                         g.FillEllipse(c.Brush, width / 2f + (i - 1) * 9f * scale - radius, y - radius, radius * 2f, radius * 2f);
                     }
                     return;
                 }
                 // Explicit launch hints and actionable setup errors retain their copy.
-                c.Brush.Color = Colour(mode == OverlayMode.Error ? Color.FromArgb(255, 101, 90) : Color.White, opacity);
+                c.Brush.Color = Colour(mode == OverlayMode.Error ? Theme.Error : Theme.Text, opacity);
                 g.DrawString(caption, c.GetCaptionFont(scale), c.Brush,
                     new RectangleF(12f * scale, 0, Math.Max(0, width - 24f * scale), height), c.CaptionFormat);
             }
@@ -225,7 +225,7 @@ namespace Murmur.App.Ui
             float unit = height / OverlayMotion.Height;
             float cx = width / 2f, cy = height / 2f;
             Pen pen = c.ResultPen;
-            pen.Color = Colour(success ? Color.FromArgb(68, 215, 138) : Color.FromArgb(255, 101, 90), opacity);
+            pen.Color = Colour(success ? Theme.Saved : Theme.Error, opacity);
             pen.Width = 2f * unit;
             if (success)
             {
@@ -245,7 +245,7 @@ namespace Murmur.App.Ui
             float clamped = Single.IsNaN(level) ? 0f : Math.Max(0f, Math.Min(1f, level));
             float radius = (2.1f + 1.4f * clamped) * scale;
             float alpha = opacity * (0.28f + 0.72f * clamped);
-            Color color = filledCore ? Color.White : Color.FromArgb(200, 200, 200);
+            Color color = filledCore ? Theme.Text : Theme.Muted;
             brush.Color = Colour(color, alpha);
             g.FillEllipse(brush, cx - radius, cy - radius, radius * 2f, radius * 2f);
         }

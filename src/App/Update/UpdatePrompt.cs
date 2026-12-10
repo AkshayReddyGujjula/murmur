@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Update
 {
@@ -62,7 +63,11 @@ namespace Murmur.App.Update
                     dialog.ShowInTaskbar = true;
                     dialog.StartPosition = FormStartPosition.CenterScreen;
                     dialog.TopMost = true;
-                    dialog.Font = SystemFonts.MessageBoxFont;
+                    Font dialogFont = Theme.CreateFont(1f, 1f, FontStyle.Regular);
+                    dialog.Font = dialogFont;
+                    dialog.Disposed += delegate { dialogFont.Dispose(); };
+                    dialog.BackColor = Theme.Window;
+                    dialog.ForeColor = Theme.Text;
                     dialog.AutoScaleMode = AutoScaleMode.Font;
                     dialog.ClientSize = new Size(520, 190);
                     Label message = new Label { Text = text, AutoSize = false };
@@ -92,6 +97,7 @@ namespace Murmur.App.Update
                         dialog.Controls.Add(button);
                         if (i == 0) dialog.AcceptButton = button;
                     }
+                    Theme.StyleForm(dialog);
                     dialog.ShowDialog();
                     return result;
                 }

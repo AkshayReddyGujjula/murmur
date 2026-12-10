@@ -22,7 +22,7 @@ namespace Murmur.App.Settings
         {
             Host = host;
             AutoScroll = true;
-            BackColor = Color.White;
+            BackColor = Theme.Window;
             Padding = new Padding(0, 0, host.Px(8), host.Px(12));
             Stack = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top };
             Stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -45,7 +45,7 @@ namespace Murmur.App.Settings
         protected Label Section(string text)
         {
             Label label = new Label { Text = text, AutoSize = true, Font = Host.SectionFont, ForeColor = SettingsForm.Ink };
-            label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(18), 0, Host.Px(4));
+            label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(22), 0, Host.Px(6));
             return Add(label);
         }
 
@@ -92,7 +92,10 @@ namespace Murmur.App.Settings
 
         protected Button MakeButton(string text, EventHandler click)
         {
-            Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, UseVisualStyleBackColor = true };
+            Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, UseVisualStyleBackColor = false, FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.Text };
+            button.FlatAppearance.BorderColor = Theme.Line;
+            button.FlatAppearance.MouseOverBackColor = Theme.Raised;
+            button.FlatAppearance.MouseDownBackColor = Theme.Selection;
             button.Padding = new Padding(Host.Px(8), Host.Px(2), Host.Px(8), Host.Px(2));
             button.Click += click;
             return button;
@@ -157,7 +160,7 @@ namespace Murmur.App.Settings
                 | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             TabStop = true;
             Cursor = Cursors.Hand;
-            BackColor = Color.White;
+            BackColor = Theme.Card;
             AccessibleRole = AccessibleRole.PushButton;
             _timeout.Tick += delegate { Stop(); };
         }
@@ -263,9 +266,9 @@ namespace Murmur.App.Settings
         protected override void OnPaint(PaintEventArgs e)
         {
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (SolidBrush back = new SolidBrush(_recording ? Color.FromArgb(245, 245, 245) : Color.White))
+            using (SolidBrush back = new SolidBrush(_recording ? Theme.Raised : Theme.Card))
                 e.Graphics.FillRectangle(back, box);
-            Color line = Focused || _recording ? SettingsForm.Ink : Color.FromArgb(180, 180, 180);
+            Color line = Focused || _recording ? SettingsForm.Ink : Theme.Line;
             using (Pen pen = new Pen(line, Focused || _recording ? 2f : 1f))
                 e.Graphics.DrawRectangle(pen, Focused || _recording ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
             string text = _recording ? "Press keys…  (Esc cancels)" : _binding.Label;
@@ -766,7 +769,7 @@ namespace Murmur.App.Settings
 
         private LinkLabel Link(string text, string url)
         {
-            LinkLabel link = new LinkLabel { Text = text, AutoSize = true, LinkColor = Color.FromArgb(0, 95, 184), ActiveLinkColor = Color.FromArgb(0, 70, 140), AccessibleName = text };
+            LinkLabel link = new LinkLabel { Text = text, AutoSize = true, LinkColor = Theme.Link, ActiveLinkColor = Theme.LinkActive, VisitedLinkColor = Theme.Link, AccessibleName = text };
             link.LinkClicked += delegate { Host.OpenUrl(url); };
             return link;
         }

@@ -6,6 +6,7 @@ using System.IO;
 using System.Text;
 using System.Windows.Forms;
 using Murmur.App.Core;
+using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
@@ -97,7 +98,7 @@ namespace Murmur.App.Settings
             DataGridView grid = new DataGridView
             {
                 Dock = DockStyle.Fill, AllowUserToAddRows = true, AllowUserToDeleteRows = true, AllowUserToResizeRows = false,
-                RowHeadersVisible = false, BackgroundColor = Color.White, BorderStyle = BorderStyle.None,
+                RowHeadersVisible = false, BackgroundColor = Theme.Window, BorderStyle = BorderStyle.None,
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, SelectionMode = DataGridViewSelectionMode.CellSelect,
                 EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2, AccessibleName = name, StandardTab = true,
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize, EnableHeadersVisualStyles = true
@@ -120,7 +121,7 @@ namespace Murmur.App.Settings
 
         private TabPage Page(string title, DataGridView grid, string note, params Button[] buttons)
         {
-            TabPage page = new TabPage(title) { BackColor = Color.White, Padding = new Padding(Host.Px(6)) };
+            TabPage page = new TabPage(title) { BackColor = Theme.Window, Padding = new Padding(Host.Px(6)) };
             FlowLayoutPanel bar = Flow();
             bar.Dock = DockStyle.Bottom;
             bar.Padding = new Padding(0, Host.Px(6), 0, 0);
@@ -153,14 +154,14 @@ namespace Murmur.App.Settings
 
         private TabPage TestPage()
         {
-            TabPage page = new TabPage("Test") { BackColor = Color.White, Padding = new Padding(Host.Px(6)) };
+            TabPage page = new TabPage("Test") { BackColor = Theme.Window, Padding = new Padding(Host.Px(6)) };
             TableLayoutPanel layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
             _testIn = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical, AccessibleName = "Test text, as if dictated" };
-            _testOut = new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(248, 248, 248), AccessibleName = "Result after word rules" };
+            _testOut = new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Card, AccessibleName = "Result after word rules" };
             _testIn.TextChanged += delegate { RunTest(); };
             layout.Controls.Add(new Label { Text = "Type something as if you had said it:", AutoSize = true }, 0, 0);
             layout.Controls.Add(_testIn, 0, 1);
@@ -423,6 +424,8 @@ namespace Murmur.App.Settings
                 padded.Controls.Add(text);
                 dialog.Controls.Add(padded);
                 dialog.Controls.Add(buttons);
+                dialog.BackColor = Theme.Window;
+                Theme.StyleForm(dialog);
                 dialog.AcceptButton = null; // Enter adds a line; use the OK button or Alt+O
                 ok.Text = "&OK";
                 dialog.CancelButton = cancel;
