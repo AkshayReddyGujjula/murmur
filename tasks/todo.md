@@ -279,7 +279,9 @@ Open for the user: default meetings folder is Documents (uploads if OneDrive syn
 - User answers: bare "new line"/"new paragraph" inserts the break; capitalise after new paragraph only; keep "send" as a press-Enter trigger; file transcription defaults to .txt + .md.
 - Merged later: paste into original window (+ one-time move of existing users to "paste where I started", user decision), record only one app (process loopback, live-verified on 26300), meeting detection prompt (off by default; mic alone is enough for desktop apps; browsers one entry; no background-tab scan; fallback to system audio applies to that meeting only — all user decisions).
 - Updater security review (Gemini): 3 high (verify/execute TOCTOU, --apply-update trusting caller hash, rollback bricking), 4 medium (prerelease promotion, unauthenticated IPC install, release-key ACL order, publish stale builds), 2 low. Fixes in progress (Opus); regenerate the release key afterwards (never used or published).
-- In progress: live preview (Gemini), speaker labels (Sol), record-one-app, meeting detection, paste-into-original-window (Opus), dark theme (Muse), follow-ups (DeepSeek), updater security review (Gemini).
+- Merged: speaker labels, voice/file follow-ups, very dark theme, live preview (integrated by its agent: Preview opcode 0x09/0x89, live typing uses TakeTarget + Deliver for handoffs), updater security fixes (all 9). Release key REGENERATED with the hardened script (folder + file locked to the user and SYSTEM); new public key embedded (ff06ed7). Back up D:\Murmur\release-key\.
+- Running: dark-theme sweep for dynamically created UI (Muse), final reviews A (delivery safety, Gemini), B (meetings/files/diarization, Opus), C (setup/settings/stats/updater recheck, Opus).
+- (older) In progress: live preview (Gemini), speaker labels (Sol), record-one-app, meeting detection, paste-into-original-window (Opus), dark theme (Muse), follow-ups (DeepSeek), updater security review (Gemini).
 
 ### Manual checklist (needs the user)
 
