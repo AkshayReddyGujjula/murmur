@@ -27,6 +27,8 @@ namespace Murmur.App
         {
             // The local speech worker child: no tray, mutex, self-install, window or COM UI.
             if (StartupArguments.IsAsrWorker(args)) return AsrWorkerMain.Run(args);
+            // A verified update replacing the installed copy after the tray exits (UpdateWiring).
+            if (Murmur.App.Update.UpdateApplyArguments.IsApplyUpdate(args)) return UpdateWiring.RunApply(args);
             if (StartupArguments.IsHardwareFacts(args)) return PrintHardwareFacts();
             // Invoked by the owned Claude child as VISUAL/EDITOR on Ctrl+G. Copies the unsent
             // prompt to the session handoff file, then empties the prompt so the composer is
@@ -286,6 +288,7 @@ namespace Murmur.App
         private InstanceSignal _reveal;
         private RegisteredWaitHandle _signalWait;
         private Murmur.App.Settings.TrayMessageWindow _messages; // settings-window messages
+        private Murmur.App.Update.UpdateService _updates;          // update checks and installs
         private bool _shortcutsSuspended;                         // a shortcut is being recorded
         private int _suspendGeneration;
         private Process _suspendedBy;
@@ -441,6 +444,7 @@ namespace Murmur.App
             _trayRetry.Start();
             StartShortcuts(background);
             StartSettingsMessages();
+            StartUpdates();
             if (!ClaudeAllowed) _log.Info("Transcriber: local only; Claude is not started.");
             else if (!File.Exists(_claudePath))
             {
@@ -611,6 +615,28 @@ namespace Murmur.App
             {
                 _messages = null;
                 _log.Error("Settings window messages unavailable.", error);
+            }
+        }
+
+        private void StartUpdates()
+        {
+            try
+            {
+                _updates = UpdateWiring.CreateService(_log, delegate(Action action) { Post(delegate { action(); }); },
+                    delegate(string title, string text) { if (_tray != null) _tray.Notify(title, text); },
+                    delegate { return _takeId != 0 ? "a dictation" : IsMeetingActive ? "a meeting recording" : null; },
+                    delegate { Application.ExitThread(); });
+                if (_messages != null)
+                {
+                    _messages.UpdateCheck = _updates.CheckNow;
+                    _messages.UpdateInstall = _updates.InstallRequested;
+                }
+                _updates.Start();
+            }
+            catch (Exception error)
+            {
+                _updates = null;
+                _log.Error("Updates unavailable.", error);
             }
         }
 
@@ -1916,6 +1942,7 @@ namespace Murmur.App
             menu.Add(Separator());
 
             menu.Add(Item("Settings…", OpenSettings));
+            if (_updates != null) menu.Add(Item(_updates.MenuLabel, _updates.MenuClicked));
             if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
             TrayItem account = Item("Account", null);
@@ -2217,6 +2244,7 @@ namespace Murmur.App
             _reveal = null; // Program owns the event and closes it after the tray is disposed.
             if (_input != null) _input.Dispose();
             if (_messages != null) _messages.Dispose();
+            if (_updates != null) _updates.Dispose();
             if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();

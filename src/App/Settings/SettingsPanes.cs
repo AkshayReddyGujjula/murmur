@@ -711,7 +711,7 @@ namespace Murmur.App.Settings
         }
     }
 
-    internal sealed class AboutPane : SettingsPane
+    internal sealed partial class AboutPane : SettingsPane
     {
         internal const string RepositoryUrl = "https://github.com/AkshayReddyGujjula/murmur";
 
@@ -735,6 +735,7 @@ namespace Murmur.App.Settings
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
             Add(Link("Releases and updates", RepositoryUrl + "/releases"));
+            BuildUpdates(); // AboutPaneUpdates.cs
             Section("Licences");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +
