@@ -70,6 +70,7 @@ namespace Murmur.App.Core
         public PasteDestination PasteInto = PasteDestination.CurrentWindow;
         public bool EscapeCancels = true;
         public bool PrivateClipboard = true;
+        public bool RestoreClipboardAfterPaste = true;
         public bool SendEnterAfterPaste = false;
         public string ModelsDirectory = null;   // null = the default model store under the data folder
         public TranscriberMode Transcriber = TranscriberMode.Auto;   // new installs and existing files alike
@@ -241,6 +242,11 @@ namespace Murmur.App.Core
                             bool parsedPrivate;
                             if (TryParseBool(value, out parsedPrivate)) result.PrivateClipboard = parsedPrivate;
                         }
+                        else if (string.Equals(key, "RestoreClipboardAfterPaste", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedRestore;
+                            if (TryParseBool(value, out parsedRestore)) result.RestoreClipboardAfterPaste = parsedRestore;
+                        }
                         else if (string.Equals(key, "SendEnterAfterPaste", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedEnter;
@@ -345,6 +351,7 @@ namespace Murmur.App.Core
             lines.Add("PasteInto=" + PasteInto.ToString());
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
             lines.Add("PrivateClipboard=" + PrivateClipboard.ToString());
+            lines.Add("RestoreClipboardAfterPaste=" + RestoreClipboardAfterPaste.ToString());
             lines.Add("SendEnterAfterPaste=" + SendEnterAfterPaste.ToString());
             ModelsDirectory = CleanDirectory(ModelsDirectory);
             lines.Add("ModelsDirectory=" + (ModelsDirectory ?? ""));

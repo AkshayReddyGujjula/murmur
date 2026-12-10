@@ -1,16 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Murmur.App.Core;
 
 namespace Murmur.Tests.App
 {
-    // Pure delivery logic only: no clipboard write, no SendInput, no real
-    // window is touched. Win32 calls used here are read-only queries.
+    // Offline by default. Opt in to the real clipboard tests on a test session.
     public static class DeliveryTests
     {
         private static void Check(bool ok, string name)
@@ -21,6 +22,7 @@ namespace Murmur.Tests.App
             }
         }
 
+        [STAThread]
         public static int Main()
         {
             try
@@ -43,6 +45,11 @@ namespace Murmur.Tests.App
                 TestStalledDelivery();
                 TestRulesReader(baseDir);
                 Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload keeps last good rules.");
+                if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
+                {
+                    TestLiveClipboard(baseDir);
+                    Console.WriteLine("PASS: STA clipboard round-trip, sequence guard, copy-only, consecutive pastes and size cap.");
+                }
                 return 0;
             }
             catch (Exception error)
@@ -330,27 +337,279 @@ namespace Murmur.Tests.App
         {
             AppSettings defaults = new AppSettings();
             Check(defaults.PrivateClipboard, "private clipboard on by default");
+            Check(defaults.RestoreClipboardAfterPaste, "clipboard restoration on by default");
             Check(!defaults.SendEnterAfterPaste, "enter after paste off by default");
 
             string legacyPath = Path.Combine(baseDir, "legacy.ini");
             File.WriteAllText(legacyPath, "Hotkey=CtrlSpace\nAutoPaste=True\n", new UTF8Encoding(false));
             AppSettings legacy = AppSettings.Load(legacyPath);
-            Check(legacy.PrivateClipboard && !legacy.SendEnterAfterPaste, "missing delivery keys use defaults");
+            Check(legacy.PrivateClipboard && legacy.RestoreClipboardAfterPaste && !legacy.SendEnterAfterPaste, "missing delivery keys use defaults");
 
             string path = Path.Combine(baseDir, "settings.ini");
             AppSettings settings = new AppSettings();
             settings.PrivateClipboard = false;
+            settings.RestoreClipboardAfterPaste = false;
             settings.SendEnterAfterPaste = true;
             settings.Save(path);
             string saved = File.ReadAllText(path);
             Check(saved.Contains("PrivateClipboard=False") && saved.Contains("SendEnterAfterPaste=True"), "delivery keys saved");
+            Check(saved.Contains("RestoreClipboardAfterPaste=False"), "restore setting saved");
             AppSettings loaded = AppSettings.Load(path);
-            Check(!loaded.PrivateClipboard && loaded.SendEnterAfterPaste, "delivery keys roundtrip");
+            Check(!loaded.PrivateClipboard && !loaded.RestoreClipboardAfterPaste && loaded.SendEnterAfterPaste, "delivery keys roundtrip");
+            settings.RestoreClipboardAfterPaste = true;
+            settings.Save(path);
+            Check(AppSettings.Load(path).RestoreClipboardAfterPaste, "explicitly enabled restore setting roundtrips");
 
-            File.WriteAllText(path, "PrivateClipboard=maybe\nSendEnterAfterPaste=??\n", new UTF8Encoding(false));
+            File.WriteAllText(path, "PrivateClipboard=maybe\nRestoreClipboardAfterPaste=??\nSendEnterAfterPaste=??\n", new UTF8Encoding(false));
             loaded = AppSettings.Load(path);
-            Check(loaded.PrivateClipboard && !loaded.SendEnterAfterPaste, "invalid delivery values keep defaults");
+            Check(loaded.PrivateClipboard && loaded.RestoreClipboardAfterPaste && !loaded.SendEnterAfterPaste, "invalid delivery values keep defaults");
         }
+
+        private static void TestLiveClipboard(string baseDir)
+        {
+            using (Control owner = new Control())
+            using (ClipboardRestore restore = new ClipboardRestore())
+            {
+                IntPtr window = owner.Handle;
+                uint unicode = ClipboardSnapshot.UnicodeText;
+                uint rtf = ClipboardSnapshot.RegisterClipboardFormat(DataFormats.Rtf);
+                uint html = ClipboardSnapshot.RegisterClipboardFormat(DataFormats.Html);
+                uint custom = ClipboardSnapshot.RegisterClipboardFormat("Murmur.Tests.CustomBinary");
+                uint exclusion = ClipboardSnapshot.RegisterClipboardFormat(ClipboardWriter.PrivacyFormats[0]);
+                uint history = ClipboardSnapshot.RegisterClipboardFormat(ClipboardWriter.PrivacyFormats[1]);
+                uint cloud = ClipboardSnapshot.RegisterClipboardFormat(ClipboardWriter.PrivacyFormats[2]);
+                const uint bitmap = 2, dib = 8, files = 15, dibV5 = 17;
+                var originals = new Dictionary<uint, byte[]> {
+                    { unicode, Encoding.Unicode.GetBytes("Original \u2603\0") },
+                    { rtf, Encoding.ASCII.GetBytes("{\\rtf1\\ansi Original}\0") },
+                    { html, Encoding.UTF8.GetBytes("<b>Original</b>\0") },
+                    { custom, new byte[] { 255, 0, 127, 9 } },
+                    { dib, ImageBytes(40) },
+                    { dibV5, ImageBytes(124) },
+                    { files, FileDropBytes() },
+                    { history, BitConverter.GetBytes(0) },
+                    { cloud, BitConverter.GetBytes(1) },
+                };
+                SetFixture(window, originals, null);
+                Guid marker = WriteForTest(restore, window, true, PasteRoute.Inject, "Temporary transcript", null);
+                Check(Clipboard.GetText() == "Temporary transcript" && ClipboardWriter.HasMarker(marker), "native write exposes Unicode and marker");
+                Check(Clipboard.GetText(TextDataFormat.Text) == "Temporary transcript", "native write also exposes synthesized ANSI text");
+                Check(ClipboardWriter.OpenClipboard(window), "open temporary clipboard");
+                try
+                {
+                    CheckBytes(exclusion, new byte[4]);
+                    CheckBytes(history, new byte[4]);
+                    CheckBytes(cloud, new byte[4]);
+                }
+                finally { ClipboardWriter.CloseClipboard(); }
+                restore.FinishPaste(PasteProgress.WaitingForKeys, null);
+                PumpClipboardTimer();
+                Check(ClipboardWriter.HasMarker(marker), "no restore while waiting to inject");
+                restore.FinishPaste(PasteProgress.Sent, null);
+                Check(ClipboardWriter.HasMarker(marker), "restore waits for the settle window");
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "Original \u2603" && !ClipboardWriter.HasMarker(marker), "restored Unicode and removed temporary marker");
+                Check(Clipboard.GetFileDropList().Count == 2, "restored file drop list readable through WinForms");
+                Check(ClipboardWriter.OpenClipboard(window), "open restored clipboard");
+                try
+                {
+                    foreach (var entry in originals) CheckBytes(entry.Key, entry.Value);
+                    CheckBytes(exclusion, new byte[4]);
+                    Check(ClipboardSnapshot.GetClipboardData(bitmap) != IntPtr.Zero, "Windows can synthesize a bitmap from restored DIBs");
+                }
+                finally { ClipboardWriter.CloseClipboard(); }
+
+                SetFixture(window, null, delegate
+                {
+                    IntPtr image = CreateBitmap(3, 2, 1, 32, IntPtr.Zero);
+                    Check(image != IntPtr.Zero, "create native bitmap fixture");
+                    if (SetClipboardData(bitmap, image) != IntPtr.Zero) return;
+                    DeleteObject(image);
+                    Check(false, "write native bitmap fixture");
+                });
+                WriteForTest(restore, window, true, PasteRoute.Inject, "Temporary image replacement", null, false);
+                Check(ClipboardWriter.OpenClipboard(window), "open nonprivate temporary clipboard");
+                try
+                {
+                    Check(ClipboardSnapshot.GetClipboardData(exclusion) == IntPtr.Zero
+                        && ClipboardSnapshot.GetClipboardData(history) == IntPtr.Zero
+                        && ClipboardSnapshot.GetClipboardData(cloud) == IntPtr.Zero, "the privacy setting also applies to native writes");
+                }
+                finally { ClipboardWriter.CloseClipboard(); }
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(ClipboardWriter.OpenClipboard(window), "open restored bitmap clipboard");
+                try
+                {
+                    IntPtr image = ClipboardSnapshot.GetClipboardData(bitmap);
+                    Check(image != IntPtr.Zero, "restored standalone native bitmap");
+                    using (System.Drawing.Bitmap copy = System.Drawing.Image.FromHbitmap(image))
+                        Check(copy.Width == 3 && copy.Height == 2, "standalone bitmap dimensions roundtrip");
+                }
+                finally { ClipboardWriter.CloseClipboard(); }
+
+                SetFixture(window, originals, null);
+                marker = WriteForTest(restore, window, true, PasteRoute.Inject, "Temporary transcript", null);
+                restore.FinishPaste(PasteProgress.Sent, null);
+                // Reuse the marker to prove the sequence check independently rejects the new write.
+                SetFixture(window, new Dictionary<uint, byte[]> {
+                    { unicode, Encoding.Unicode.GetBytes("Newer copy\0") },
+                    { ClipboardSnapshot.RegisterClipboardFormat(ClipboardWriter.MarkerFormat), marker.ToByteArray() },
+                }, null);
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "Newer copy", "newer clipboard wins despite the same marker");
+
+                SetFixture(window, originals, null);
+                WriteForTest(restore, window, true, PasteRoute.Inject, "First paste", null);
+                restore.FinishPaste(PasteProgress.Sent, null);
+                WriteForTest(restore, window, true, PasteRoute.Inject, "Second paste", null);
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "Original \u2603", "rapid pastes restore the original instead of the first transcript");
+
+                foreach (PasteRoute? route in new PasteRoute?[] { null, PasteRoute.ClipboardOnlyElevated, PasteRoute.ClipboardOnlyUnknown, PasteRoute.Inject })
+                {
+                    SetFixture(window, originals, null);
+                    WriteForTest(restore, window, true, route, "Copy only", null);
+                    restore.FinishPaste(route == PasteRoute.Inject ? PasteProgress.Skipped : PasteProgress.Sent, null);
+                    PumpClipboardTimer();
+                    Check(Clipboard.GetText() == "Copy only", "copy only retains the transcript (" + route + ")");
+                }
+                WriteForTest(restore, window, false, PasteRoute.Inject, "Restore disabled", null);
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "Restore disabled", "disabled restoration retains the transcript");
+
+                SetFixture(window, null, null);
+                WriteForTest(restore, window, true, PasteRoute.Inject, "Before empty restore", null);
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(!Clipboard.ContainsText(), "restored an empty clipboard");
+
+                string logPath = Path.Combine(baseDir, "clipboard.log");
+                SetFixture(window, null, delegate
+                {
+                    SetLargeFixture("Murmur.Tests.LargeOne");
+                    SetLargeFixture("Murmur.Tests.LargeTwo");
+                });
+                WriteForTest(restore, window, true, PasteRoute.Inject, "Over the size cap", new AppLog(logPath));
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "Over the size cap", "over-cap clipboard is not partially restored");
+                Check(File.ReadAllText(logPath).Contains("exceeded 64 MB"), "the size cap was logged");
+            }
+        }
+
+        private static Guid WriteForTest(ClipboardRestore restore, IntPtr window, bool enabled, PasteRoute? route, string text, AppLog log,
+            bool privateClipboard = true)
+        {
+            Guid marker;
+            uint sequence;
+            string error;
+            Check(restore.TryWrite(text, privateClipboard, enabled, route, window, log, out marker, out sequence, out error), "write test clipboard: " + error);
+            Check(marker != Guid.Empty && sequence == ClipboardWriter.GetClipboardSequenceNumber(), "write returns marker and sequence");
+            return marker;
+        }
+
+        private static void PumpClipboardTimer()
+        {
+            Stopwatch elapsed = Stopwatch.StartNew();
+            do
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            } while (elapsed.ElapsedMilliseconds < ClipboardRestore.SettleMilliseconds + 100);
+        }
+
+        private static void SetFixture(IntPtr window, Dictionary<uint, byte[]> formats, Action extra)
+        {
+            using (ClipboardSnapshot fixture = new ClipboardSnapshot())
+            {
+                if (formats != null)
+                    foreach (var entry in formats) Check(fixture.TryAddBytes(entry.Key, entry.Value), "allocate clipboard fixture");
+                Check(ClipboardWriter.OpenClipboard(window), "open clipboard for fixture");
+                try
+                {
+                    Check(ClipboardSnapshot.EmptyClipboard() && fixture.PublishOpen(), "set clipboard fixture");
+                    if (extra != null) extra();
+                }
+                finally { ClipboardWriter.CloseClipboard(); }
+            }
+        }
+
+        private static void CheckBytes(uint format, byte[] expected)
+        {
+            IntPtr data = ClipboardSnapshot.GetClipboardData(format);
+            Check(data != IntPtr.Zero && ClipboardSnapshot.GlobalSize(data).ToUInt64() >= (ulong)expected.Length, "restored format " + format);
+            IntPtr pointer = ClipboardSnapshot.GlobalLock(data);
+            Check(pointer != IntPtr.Zero, "lock restored format " + format);
+            try
+            {
+                for (int i = 0; i < expected.Length; i++)
+                    Check(Marshal.ReadByte(pointer, i) == expected[i], "restored bytes for format " + format);
+            }
+            finally { ClipboardSnapshot.GlobalUnlock(data); }
+        }
+
+        private static byte[] ImageBytes(int headerSize)
+        {
+            using (MemoryStream stream = new MemoryStream(new byte[headerSize + 4]))
+            using (BinaryWriter writer = new BinaryWriter(stream))
+            {
+                writer.Write(headerSize);
+                writer.Write(1); // width
+                writer.Write(1); // height
+                writer.Write((short)1); // color planes
+                writer.Write((short)24);
+                if (headerSize == 124)
+                {
+                    stream.Position = 56;
+                    writer.Write(0x73524742); // LCS_sRGB
+                }
+                stream.Position = headerSize;
+                writer.Write(0x00010203);
+                return stream.ToArray();
+            }
+        }
+
+        private static byte[] FileDropBytes()
+        {
+            using (MemoryStream stream = new MemoryStream())
+            using (BinaryWriter writer = new BinaryWriter(stream))
+            {
+                writer.Write(20); // offset to the file list
+                writer.Write(0); // POINT.x
+                writer.Write(0); // POINT.y
+                writer.Write(0); // client area
+                writer.Write(1); // wide paths
+                writer.Write(Encoding.Unicode.GetBytes("C:\\one.txt\0C:\\two.txt\0\0"));
+                return stream.ToArray();
+            }
+        }
+
+        private static void SetLargeFixture(string name)
+        {
+            IntPtr handle = GlobalAlloc(0x0002, (UIntPtr)(ClipboardSnapshot.MaxBytes / 2 + 1));
+            Check(handle != IntPtr.Zero, "allocate size cap fixture");
+            if (SetClipboardData(ClipboardSnapshot.RegisterClipboardFormat(name), handle) != IntPtr.Zero) return;
+            GlobalFree(handle);
+            Check(false, "publish size cap fixture");
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateBitmap(int width, int height, uint planes, uint depth, IntPtr bits);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr handle);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalFree(IntPtr memory);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetClipboardData(uint format, IntPtr data);
 
         private static void TestInspectionIsSafe()
         {
