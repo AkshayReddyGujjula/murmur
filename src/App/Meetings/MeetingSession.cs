@@ -15,6 +15,7 @@ namespace Murmur.App.Meetings
         public string Text = "";
         public string ModelId = "";
         public string ErrorMessage = "";
+        public TranscriptWord[] Words;
     }
 
     public interface IMeetingTranscriber
@@ -35,6 +36,7 @@ namespace Murmur.App.Meetings
         public Func<string[]> VocabularyProvider;
         public Func<IAudioStreamBackend> MicBackendFactory;
         public Func<IAudioStreamBackend> LoopbackBackendFactory;
+        public Action<string, MeetingManifest> LabelSpeakers;
     }
 
     public sealed class MeetingChunkJob
@@ -705,6 +707,8 @@ namespace Murmur.App.Meetings
             else lastThemText = text;
 
             TranscriptSegment seg = new TranscriptSegment(job.Track, job.StartMs, job.EndMs, text);
+            if (!isYou && options.LabelSpeakers != null)
+                seg.Words = DiarizationAssignment.AlignWords(seg, outcome.Words, job.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate);
             try
             {
                 MeetingTranscriptStore.AppendSegment(jsonlPath, seg);
@@ -740,7 +744,16 @@ namespace Murmur.App.Meetings
                 Log("Could not write meeting output files: " + ex.GetType().Name + ": " + ex.Message);
             }
 
+            if (options.LabelSpeakers != null && systemWav != null) systemWav.Dispose();
             SaveManifestSafe();
+            if (options.LabelSpeakers != null)
+            {
+                try
+                {
+                    options.LabelSpeakers(folderPath, manifest);
+                }
+                catch (Exception ex) { Log("Could not label meeting speakers: " + ex.GetType().Name + ": " + ex.Message); }
+            }
             Log("Meeting finished (" + MeetingExporter.FormatHms(durationMs) + ", " + segments.Count + " raw segment(s)).");
         }
 

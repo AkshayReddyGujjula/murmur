@@ -46,7 +46,8 @@ namespace Murmur.App.Settings
                 change |= SettingsChange.Local;
             if (!String.Equals(before.MeetingsDirectory, after.MeetingsDirectory, StringComparison.OrdinalIgnoreCase)
                 || before.MeetingAudioRetentionDays != after.MeetingAudioRetentionDays
-                || before.MeetingEchoDedup != after.MeetingEchoDedup)
+                || before.MeetingEchoDedup != after.MeetingEchoDedup
+                || before.MeetingSpeakerLabels != after.MeetingSpeakerLabels)
                 change |= SettingsChange.Meetings;
             return change;
         }

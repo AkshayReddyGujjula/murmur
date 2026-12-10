@@ -98,7 +98,12 @@ namespace Murmur.App.Models
             using (store.LockForWrite())
             {
                 string directory = store.ModelDirectory(record.id);
-                Directory.CreateDirectory(directory);
+                if (entry.Kind == DiarizationModelPin.Kind)
+                {
+                    Directory.CreateDirectory(store.Root);
+                    RuntimeInstaller.CreatePrivateDirectory(directory, "speaker labeling model folder");
+                }
+                else Directory.CreateDirectory(directory);
                 var needed = new bool[record.files.Length];
                 bool needsTransfer = false;
                 long remaining = 0;

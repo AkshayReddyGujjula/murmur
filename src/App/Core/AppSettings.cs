@@ -82,6 +82,7 @@ namespace Murmur.App.Core
         public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
         public bool MeetingEchoDedup = true;    // filter speaker bleed from mic when overlapping Them
+        public bool MeetingSpeakerLabels;       // post-process Them when the optional model is installed
         public bool MeetingConsentAcknowledged = false; // one-time consent reminder before first recording
         public bool SetupCompleted = false;     // first-run setup finished; existing files without the key: true
         public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
@@ -296,6 +297,11 @@ namespace Murmur.App.Core
                             int parsedRetention;
                             if (int.TryParse(value, out parsedRetention)) result.MeetingAudioRetentionDays = parsedRetention;
                         }
+                        else if (string.Equals(key, "MeetingSpeakerLabels", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool enabled;
+                            if (TryParseBool(value, out enabled)) result.MeetingSpeakerLabels = enabled;
+                        }
                         else if (string.Equals(key, "MeetingEchoDedup", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedDedup;
@@ -382,6 +388,7 @@ namespace Murmur.App.Core
             lines.Add("MeetingsDirectory=" + (MeetingsDirectory ?? ""));
             lines.Add("MeetingAudioRetentionDays=" + MeetingAudioRetentionDays.ToString());
             lines.Add("MeetingEchoDedup=" + MeetingEchoDedup.ToString());
+            lines.Add("MeetingSpeakerLabels=" + MeetingSpeakerLabels.ToString());
             lines.Add("MeetingConsentAcknowledged=" + MeetingConsentAcknowledged.ToString());
             lines.Add("SetupCompleted=" + SetupCompleted.ToString());
             lines.Add("SetupPrompts=" + SetupPrompts.ToString());

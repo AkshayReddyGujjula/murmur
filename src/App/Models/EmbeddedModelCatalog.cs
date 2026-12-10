@@ -10,6 +10,22 @@ namespace Murmur.App.Models
         private const string Cohere = "Cohere Transcribe";
         private const string Parakeet = "Parakeet";
 
+        internal static ModelEntry CreateDiarization()
+        {
+            return new ModelEntry
+            {
+                Id = DiarizationModelPin.Id, Kind = DiarizationModelPin.Kind, Runtime = "transcribe-cpp",
+                Family = "Nemotron-3-Diarization", DisplayName = "Nemotron-3 Diarization",
+                Languages = new string[0], License = "OpenMDW-1.1", LicenseUrl = "https://openmdw.ai/license/1-1/",
+                SizeBytes = DiarizationModelPin.SizeBytes,
+                Files = new[]
+                {
+                    new ModelFile { FileName = DiarizationModelPin.FileName, Url = DiarizationModelPin.Source,
+                        SizeBytes = DiarizationModelPin.SizeBytes, Sha256 = DiarizationModelPin.Sha256 }
+                }
+            };
+        }
+
         internal static ModelCatalog Create()
         {
             return ModelCatalog.Validate(new ModelCatalog
@@ -51,7 +67,8 @@ namespace Murmur.App.Models
                     Gguf("parakeet-tdt-0.6b-v2", "Q8_0", "Parakeet TDT 0.6B v2", Parakeet, "CC-BY-4.0",
                         "https://creativecommons.org/licenses/by/4.0/", 729574912,
                         "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
-                        "English batch transcription with vocabulary biasing.", Profile("optional", 3, .1769, 1145, 181, 1246, 1149, 703))
+                        "English batch transcription with vocabulary biasing.", Profile("optional", 3, .1769, 1145, 181, 1246, 1149, 703)),
+                    CreateDiarization()
                 }
             });
         }

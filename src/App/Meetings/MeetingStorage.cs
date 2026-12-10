@@ -583,6 +583,8 @@ namespace Murmur.App.Meetings
         public long StartMs;
         public long EndMs;
         public string Text = "";
+        public string Speaker;
+        internal TranscriptWord[] Words;
 
         public TranscriptSegment() { }
 
@@ -614,6 +616,21 @@ namespace Murmur.App.Meetings
               .Append(",\"end_ms\":").Append(segment.EndMs.ToString(CultureInfo.InvariantCulture))
               .Append(",\"text\":");
             JsonUtil.AppendQuoted(sb, segment.Text ?? "");
+            string speaker = DiarizationAssignment.SpeakerLabel(segment);
+            if (speaker != null) sb.Append(",\"speaker\":").Append(JsonUtil.Quote(speaker));
+            if (segment.Words != null && segment.Words.Length > 0)
+            {
+                sb.Append(",\"word_spans\":[");
+                for (int i = 0; i < segment.Words.Length; i++)
+                {
+                    TranscriptWord word = segment.Words[i];
+                    if (i != 0) sb.Append(',');
+                    sb.Append('[').Append(word.StartMs.ToString(CultureInfo.InvariantCulture)).Append(',')
+                        .Append(word.EndMs.ToString(CultureInfo.InvariantCulture)).Append(',')
+                        .Append(word.TextOffset.ToString(CultureInfo.InvariantCulture)).Append(']');
+                }
+                sb.Append(']');
+            }
             sb.Append('}');
             if (trailingNewline) sb.Append('\n');
         }
@@ -642,16 +659,23 @@ namespace Murmur.App.Meetings
 
         public static List<TranscriptSegment> ReadSegments(string jsonlPath)
         {
+            return ReadSegments(jsonlPath, false);
+        }
+
+        internal static List<TranscriptSegment> ReadSegments(string jsonlPath, bool strict)
+        {
             List<TranscriptSegment> list = new List<TranscriptSegment>();
             if (string.IsNullOrEmpty(jsonlPath) || !File.Exists(jsonlPath)) return list;
             using (FileStream fs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (StreamReader reader = new StreamReader(fs, Utf8NoBom))
+            using (StreamReader reader = new StreamReader(fs, strict ? new UTF8Encoding(false, true) : Utf8NoBom))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
                     TranscriptSegment seg = JsonUtil.TryParseTranscriptSegment(line);
                     if (seg != null) list.Add(seg);
+                    else if (strict && !String.IsNullOrWhiteSpace(line))
+                        throw new InvalidDataException("The meeting transcript contains an invalid JSONL row.");
                 }
             }
             return list;
@@ -719,6 +743,8 @@ namespace Murmur.App.Meetings
                 long endMs = 0;
                 bool hasEnd = false;
                 string text = null;
+                string speaker = null;
+                object words = null;
                 bool first = true;
                 while (true)
                 {
@@ -732,18 +758,22 @@ namespace Murmur.App.Meetings
                     else if (key == "start_ms") { long v; if (s.TryReadInt64(out v)) startMs = v; else s.SkipValue(0); }
                     else if (key == "end_ms") { long v; if (s.TryReadInt64(out v)) { endMs = v; hasEnd = true; } else s.SkipValue(0); }
                     else if (key == "text") { text = s.ReadStringOrNull(); }
+                    else if (key == "speaker") { speaker = s.ReadStringOrNull(); }
+                    else if (key == "word_spans") { words = s.ReadValue(0); }
                     else { s.SkipValue(0); }
                 }
                 s.SkipWs();
                 if (s.Position != line.Length) return null;
                 if (text == null) return null;
-                text = text.Trim();
-                if (text.Length == 0) return null;
+                if (String.IsNullOrWhiteSpace(text)) return null;
                 TranscriptSegment seg = new TranscriptSegment();
                 seg.Track = track;
                 seg.StartMs = startMs;
                 seg.EndMs = hasEnd ? endMs : startMs;
-                seg.Text = text;
+                seg.Text = text.Trim();
+                seg.Speaker = speaker;
+                seg.Speaker = DiarizationAssignment.SpeakerLabel(seg);
+                if (seg.Text.Length == text.Length) seg.Words = DiarizationAssignment.ParseWordSpans(seg, words);
                 return seg;
             }
             catch (FormatException)

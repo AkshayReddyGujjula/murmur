@@ -157,6 +157,7 @@ public sealed class AppSettings {
     public string MeetingsDirectory = null;     // absolute folder; null = %USERPROFILE%\Documents\Murmur Meetings
     public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
     public bool MeetingEchoDedup = true;        // text-level speaker bleed filter for You vs Them
+    public bool MeetingSpeakerLabels = false;  // optional post-meeting labels for Them
     public bool MeetingConsentAcknowledged = false; // one-time consent dialog before first recording
     public bool SetupCompleted = false;         // first-run setup finished; existing INI without the key: true
     public int SetupPrompts = 0;                // automatic setup offers so far; clamp 0..9
@@ -584,10 +585,19 @@ public sealed class TrayIcon : IDisposable {
 ## Model store (`src/App/Models/`)
 
 `ModelStore` takes a caller-selected root. `ModelCatalog.Load` uses the embedded
-catalogue or a complete replacement at `<root>\models.json`. The embedded
-catalogue includes five GGUFs and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan
-bundle. All entries pin HTTPS URLs, file sizes and SHA-256 hashes. Embedded GGUF
-IDs match their filenames without the extension, as used by the local resolver.
+catalogue or a replacement at `<root>\models.json` that keeps the embedded speaker labeling pin.
+The embedded catalogue includes five ASR GGUFs, an optional diarization GGUF,
+and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan bundle. All entries pin
+HTTPS URLs, file sizes and SHA-256 hashes. Embedded ASR GGUF IDs match their
+filenames without the extension, as used by the local resolver.
+
+`Nemotron-3-Diarization-Q8_0.gguf` (108,664,384 bytes) comes from the
+[Nemotron-3-Diarization GGUF repository](https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf)
+under [OpenMDW-1.1](https://openmdw.ai/license/1-1/).
+Its SHA-256 is `8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028`.
+The Models and Meetings panes share the resumable downloader. The downloader creates a private
+Windows DACL for the model folder and publishes the verified payload with the standard completion
+marker. The speaker labeling model has no ASR recommendation or activation.
 
 `ModelDownloader.Download` runs on the caller's thread and reports per-file
 progress. It retries interrupted downloads from the original URL and retains
@@ -871,6 +881,7 @@ and the worker keeps serving.
 | 0x05 Unload | empty | 0x85 `i32 error, str msg` |
 | 0x06 Status | empty (answered on the reader thread, even while busy) | 0x86 `i32 error, str msg, u8 state(0 empty, 1 loaded, 2 busy), str model, str backend, u64 private, u64 workingSet, u64 peakPrivate, i64 idleMs, i32 pid` |
 | 0x07 Shutdown | empty | 0x87 `i32 error, str msg`, then exit 0 |
+| 0x08 Diarize | `u64 id, str modelPath, str systemWavPath, u8 maxSystemRamPercent` | 0x88 `u64 id, i32 error, str msg, i64 audioMs, f64 runMs, u32 n, (i64 startMs, i64 endMs, i32 speakerId) x n` |
 | — | any request before Hello, unknown type, bad payload | 0x8F `i32 error, str msg` |
 
 Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
@@ -920,7 +931,15 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   Cohere's internal chunker); each chunk is fed with 0.25 s of padding on both sides. Text is
   joined dropping up to 3 leading words of the next chunk that repeat the previous tail;
   word timestamps are kept by midpoint inside each chunk's own core range.
-- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Unload in order.
+- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Diarize/Unload in order.
+- **Speaker labeling:** Hello checks for the pinned DLL's DIARIZE exports. Diarize unloads any
+  ASR model and uses CPU with the existing RAM gate (90% maximum projected physical use) and private
+  memory watchdog. It verifies the built-in model size and SHA-256 under a read lock before native
+  load, checks the file and folder for untrusted write access, and rejects links. The worker reads the
+  canonical finalized s16 `system.wav` in 30 s blocks into one native session using the default
+  offline preset (30.4 s lookahead). It frees the model and session before replying. Cancel uses the
+  request ID and the native abort callback. The client timeout is the load budget plus three times
+  the WAV duration. The next speech transcription reloads its ASR model.
 - **Repetition guard:** a 3+-word n-gram repeated ≥ 4 times in a row marks the reply `suspect`
   and cuts the chunk text after the first copy.
 - **Memory guard:** private bytes are sampled every 200 ms. Over the limit, the native abort
@@ -1046,6 +1065,19 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `text`). On finish, `MeetingExporter` writes `meeting.md` (`**You** · HH:MM:SS — text`),
   `transcript.srt` (`HH:MM:SS,mmm --> HH:MM:SS,mmm`, `You: …`), and `transcript.vtt`
   (`WEBVTT`, `HH:MM:SS.mmm --> HH:MM:SS.mmm`, `<v You>…`).
+- **Speaker labels.** With the optional model installed and `MeetingSpeakerLabels` enabled at recording
+  start, the post-pass labels only the `Them` track after the original transcript and exports are
+  saved. It chooses the retained turn with greatest overlap and numbers speakers by total speech
+  time, dropping speakers with less than 10 s. Numbered labels are anonymous within a meeting.
+  Alignable ASR word timestamps are stored as `word_spans` tuples of absolute start and end milliseconds
+  and the UTF-16 text offset, allowing a segment to split when the assigned speaker changes. Without
+  aligned word spans, each segment receives one assignment. Unmatched rows keep the channel label.
+  Labeled JSONL rows retain `track: "Them"` and gain `speaker: "Them 1"` (up to `Them 8`).
+  Markdown, SRT and VTT display the label, and the prior echo filter runs against the unsplit segments.
+  Each output is staged beside a flushed backup and then atomically replaced. A per-meeting mutex
+  serializes writers. A failed replacement rolls back the set, and startup recovers interrupted
+  replacements using the pending marker. External readers may see files from different generations
+  briefly during publication. Repeating a successful label action preserves the saved labels.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
   in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
   last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset
@@ -1073,7 +1105,13 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, and lists past meetings
-  (open `meeting.md`, open folder, delete to Recycle Bin).
+  (open `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
+  download, progress and a toggle available after installation. **Label speakers** applies the same
+  post-pass to a finished or recovered meeting that still has its system WAV and transcript.
+
+The live diarization test uses `MURMUR_LIVE_ASR=1` with `MURMUR_DIARIZE_WAV` pointing to a
+two-speaker 16 kHz mono PCM fixture named `system.wav`. Set `MURMUR_DIARIZE_MODEL` to override the
+private test model path. Use public-domain speech clips with more than 10 s of speech per speaker.
 
 ## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 

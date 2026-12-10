@@ -30,6 +30,7 @@ namespace Murmur.Tests.App
                 CheckArguments();
                 CheckModelsDirectory();
                 CheckModelDownloads();
+                CheckMeetingSpeakerModelStates();
                 CheckRecorder();
                 CheckValidation();
                 CheckVocabularyCsv();
@@ -47,6 +48,40 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void CheckMeetingSpeakerModelStates()
+        {
+            string temp = Path.Combine(Path.GetTempPath(), "murmur-speaker-settings-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var settings = new AppSettings { ModelsDirectory = temp };
+                Check(!settings.MeetingSpeakerLabels && MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.DownloadRequired,
+                    "speaker labels default off and require the extra model");
+                var store = new ModelStore(temp);
+                var entry = EmbeddedModelCatalog.CreateDiarization();
+                string folder = store.ModelDirectory(entry.Id);
+                RuntimeInstaller.CreatePrivateDirectory(folder, "speaker labeling model folder");
+                var file = entry.Files.Single();
+                string path = Path.Combine(folder, file.FileName);
+                using (var mock = File.Create(path)) mock.SetLength(file.SizeBytes);
+                Check(MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.DownloadRequired,
+                    "unfinished download cannot enable labels");
+                ModelStore.WriteMarker(folder, new InstallRecord { id = entry.Id, kind = entry.Kind, displayName = entry.DisplayName,
+                    family = entry.Family, runtime = entry.Runtime, catalogVersion = 2,
+                    files = new[] { new InstalledFile { fileName = file.FileName, sizeBytes = file.SizeBytes, sha256 = file.Sha256 } } });
+                Check(MeetingDiarization.State(settings, temp) == MeetingSpeakerLabelState.Installed, "verified marker unlocks the toggle without enabling it");
+                Check(LocalModels.Scan(temp).Count == 0, "diarization GGUF is excluded from ASR model selection");
+                settings.MeetingSpeakerLabels = true;
+                string ini = Path.Combine(temp, "settings.ini");
+                settings.Save(ini);
+                AppSettings saved = AppSettings.Load(ini);
+                Check(saved.MeetingSpeakerLabels && MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.Enabled,
+                    "explicit enablement persists");
+                File.Delete(path);
+                Check(MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.DownloadRequired, "removing the model disables effective speaker labeling");
+            }
+            finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
         }
 
         private static void CheckTeachWord()

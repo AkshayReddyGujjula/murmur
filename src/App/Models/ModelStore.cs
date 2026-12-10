@@ -73,6 +73,15 @@ namespace Murmur.App.Models
 
         public ModelCatalog LoadCatalog() { return ModelCatalog.Load(Root); }
 
+        internal string InstalledDiarizationPath()
+        {
+            InstalledModel model = ReadInstalled(ModelDirectory(DiarizationModelPin.Id), false, CancellationToken.None);
+            if (model == null || model.Kind != DiarizationModelPin.Kind || model.Files.Count != 1) return null;
+            ModelFile file = model.Files[0];
+            return DiarizationModelPin.IsFileName(file.FileName) && file.SizeBytes == DiarizationModelPin.SizeBytes
+                && file.Sha256 == DiarizationModelPin.Sha256 ? Path.Combine(model.DirectoryPath, file.FileName) : null;
+        }
+
         public IList<InstalledModel> ListInstalled(bool verifyHashes = false, CancellationToken cancellation = default(CancellationToken))
         {
             var models = new List<InstalledModel>();
@@ -416,7 +425,7 @@ namespace Murmur.App.Models
             DateTime timestamp;
             if (record == null || !String.Equals(record.id, id, StringComparison.OrdinalIgnoreCase)
                 || String.IsNullOrWhiteSpace(record.displayName) || String.IsNullOrWhiteSpace(record.family)
-                || (record.kind != "model" && record.kind != "runtime")
+                || (record.kind != "model" && record.kind != "runtime" && record.kind != DiarizationModelPin.Kind)
                 || (record.runtime != "transcribe-cpp" && record.runtime != "sherpa-onnx")
                 || record.catalogVersion < 0 || (record.catalogVersion == 0) != id.StartsWith("custom-", StringComparison.Ordinal)
                 || !DateTime.TryParseExact(record.installedUtc, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out timestamp)

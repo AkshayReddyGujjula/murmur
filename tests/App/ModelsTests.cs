@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using Murmur.App;
 using Murmur.App.Models;
 
 namespace Murmur.Tests.App
@@ -56,7 +57,8 @@ namespace Murmur.Tests.App
             string[] expected =
             {
                 "transcribe-cpp-0.6.0-win-x64-cpu-vulkan", "cohere-transcribe-2.0-Q8_0", "cohere-transcribe-2.0-nano-Q8_0",
-                "cohere-transcribe-2.0-nano-Q4_K_M", "parakeet-unified-en-0.6b-Q8_0", "parakeet-tdt-0.6b-v2-Q8_0"
+                "cohere-transcribe-2.0-nano-Q4_K_M", "parakeet-unified-en-0.6b-Q8_0", "parakeet-tdt-0.6b-v2-Q8_0",
+                DiarizationModelPin.Id
             };
             Check(defaults.Version == 2 && defaults.Entries.Select(e => e.Id).SequenceEqual(expected), "built-in runtime and GGUF IDs");
             foreach (ModelEntry entry in defaults.Entries)
@@ -84,6 +86,15 @@ namespace Murmur.Tests.App
             ModelCatalog custom = store.LoadCatalog();
             Check(custom.Version == 2 && custom.Entries[0].Kind == "runtime", "runtime entry loaded from override");
             Check(custom.Entries[0].Capabilities.Streaming && custom.Entries[0].RecommendedFlags[0] == "--cpu", "runtime metadata");
+            ModelEntry diarization = custom.Entries.Single(entry => entry.Kind == DiarizationModelPin.Kind);
+            ModelFile gguf = diarization.Files.Single();
+            Check(diarization.License == "OpenMDW-1.1" && diarization.LicenseUrl == "https://openmdw.ai/license/1-1/"
+                && diarization.Recommendation == null && gguf.FileName == "Nemotron-3-Diarization-Q8_0.gguf"
+                && gguf.Url == "https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf/resolve/main/" + gguf.FileName
+                && gguf.SizeBytes == 108664384 && gguf.Sha256 == "8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028",
+                "built-in diarization pin survives catalogue overrides");
+            gguf.Sha256 = PayloadHash;
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(diarization, false), "diarization pin cannot be changed by a catalogue");
             Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace("https://", "http://")), "insecure catalog URL");
             Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace(PayloadHash, "xyz")), "invalid SHA-256");
             foreach (string name in new[] { "../other.dll", "sub/other.dll", @"sub\\other.dll", "bad..dll", "NUL .dll", "x.partial", "x.dll:stream" })

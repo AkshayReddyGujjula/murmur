@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using Murmur.App.Local;
+using Murmur.App;
 
 namespace Murmur.Tests.App
 {
@@ -25,6 +27,7 @@ namespace Murmur.Tests.App
             try
             {
                 TestFraming();
+                TestDiarizationProtocol();
                 TestMalformedPayloads();
                 TestChunker();
                 TestJoin();
@@ -61,7 +64,12 @@ namespace Murmur.Tests.App
             }
             if (Environment.GetEnvironmentVariable("MURMUR_LIVE_ASR") == "1")
             {
-                try { Live(); }
+                try
+                {
+                    string diarizationWav = Environment.GetEnvironmentVariable("MURMUR_DIARIZE_WAV");
+                    if (!String.IsNullOrEmpty(diarizationWav)) LiveDiarization(diarizationWav);
+                    Live();
+                }
                 catch (Exception error)
                 {
                     Console.Error.WriteLine("FAIL (live): " + error);
@@ -86,6 +94,68 @@ namespace Murmur.Tests.App
             Frame back = FrameIo.Read(stream);
             Check(FrameIo.Read(stream) == null, "clean end of stream after a frame");
             return back;
+        }
+
+        private static void TestDiarizationProtocol()
+        {
+            var request = new DiarizeRequest { Id = 123, ModelPath = @"D:\Model folder\model.gguf",
+                WavPath = @"D:\Meeting folder\system.wav", MaxSystemRamPercent = 89 };
+            Frame requestFrame = RoundTrip(request.Encode());
+            DiarizeRequest decoded = DiarizeRequest.Decode(requestFrame);
+            Check(requestFrame.Type == MessageType.Diarize && decoded.Id == 123 && decoded.ModelPath == request.ModelPath
+                && decoded.WavPath == request.WavPath && decoded.MaxSystemRamPercent == 89, "diarization request round trip");
+
+            var result = new DiarizeResult { Id = 123, AudioMs = 95000, RunMs = 1650.25,
+                Turns = new[] { new DiarizeTurn { StartMs = 375, EndMs = 32765, SpeakerId = 8 } } };
+            Frame resultFrame = RoundTrip(result.Encode());
+            DiarizeResult restored = DiarizeResult.Decode(resultFrame);
+            Check(resultFrame.Type == MessageType.DiarizeReply && restored.Ok && restored.Id == 123 && restored.AudioMs == 95000
+                && restored.RunMs == 1650.25 && restored.Turns.Single().SpeakerId == 8
+                && restored.Turns[0].StartMs == 375 && restored.Turns[0].EndMs == 32765, "diarization reply round trip");
+            DiarizeResult failure = DiarizeResult.Decode(RoundTrip(DiarizeResult.Failure(42, AsrError.MemoryLimit, "limit").Encode()));
+            Check(failure.Id == 42 && failure.Error == AsrError.MemoryLimit && failure.Message == "limit" && failure.Turns.Length == 0,
+                "diarization failure round trip");
+            result.Turns[0].SpeakerId = 9;
+            bool rejected = false;
+            try { DiarizeResult.Decode(result.Encode()); }
+            catch (ProtocolException) { rejected = true; }
+            Check(rejected, "diarization result rejects out-of-range speaker IDs");
+        }
+
+        private static void LiveDiarization(string wav)
+        {
+            string runtime = Environment.GetEnvironmentVariable("MURMUR_ASR_RUNTIME")
+                ?? @"D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
+            string model = Environment.GetEnvironmentVariable("MURMUR_DIARIZE_MODEL")
+                ?? Path.Combine(@"D:\murmur-dev\models\nemotron-3-diarization", DiarizationModelPin.FileName);
+            using (var client = new AsrClient(new AsrClientOptions { WorkerPath = self, RuntimeDirectory = runtime }))
+            {
+                string models = Environment.GetEnvironmentVariable("MURMUR_ASR_MODELS") ?? @"D:\murmur-dev\models";
+                var load = new AsrLoadRequest { Backend = AsrBackend.Cpu, Timestamps = AsrTimestamps.Word, MaxSystemRamPercent = 88,
+                    ModelPath = Path.Combine(models, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf") };
+                AsrLoadResult loaded = client.Load(load);
+                Check(loaded.Ok, "load word-timestamp ASR before diarization: " + loaded.Message);
+                float[] audio = WavReader.Read16kMono(wav, 13);
+                AsrTranscription transcript = client.Transcribe(audio, null);
+                Check(transcript.Ok, "run ASR before diarization: " + transcript.Message);
+                int timedWords = transcript.Words.Count(word => word.EndMs > word.StartMs);
+                Console.WriteLine("LIVE DIARIZATION: ASR returned {0} timed words before speaker labeling.", timedWords);
+                int pid = client.WorkerProcessId;
+                Stopwatch timer = Stopwatch.StartNew();
+                DiarizeResult result = client.Diarize(model, wav, 88);
+                timer.Stop();
+                Check(result.Ok, "live diarization: " + result.Error + " " + result.Message);
+                var speakers = result.Turns.GroupBy(turn => turn.SpeakerId)
+                    .Select(group => new { Id = group.Key, Ms = group.Sum(turn => turn.EndMs - turn.StartMs) }).ToArray();
+                int retained = speakers.Count(speaker => speaker.Ms >= 10000);
+                Console.WriteLine("LIVE DIARIZATION: {0} speaker IDs ({1}), {2} with >= 10 s, {3} turns, {4:F2} s audio, {5:F2} s run, {6:F2} s wall, {7:F1}x real time",
+                    speakers.Length, String.Join(", ", speakers.Select(speaker => String.Format("{0}={1:F2}s", speaker.Id, speaker.Ms / 1000.0))),
+                    retained, result.Turns.Length, result.AudioMs / 1000.0, result.RunMs / 1000.0, timer.Elapsed.TotalSeconds,
+                    result.AudioMs / timer.Elapsed.TotalMilliseconds);
+                Check(retained == 2, "live two-speaker fixture yields two retained speakers");
+                Check(client.WorkerProcessId == pid, "diarization reused the worker after speech recognition");
+                Check(client.Transcribe(audio, null).Ok, "speech recognition reloads after diarization");
+            }
         }
 
         private static void TestFraming()

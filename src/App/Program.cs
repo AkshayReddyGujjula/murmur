@@ -1680,6 +1680,7 @@ namespace Murmur.App
             {
                 try
                 {
+                    DiarizationRewrite.RecoverPending(meetingsDir, _log.Info);
                     List<string> pending = MeetingRecovery.ScanInterrupted(meetingsDir);
                     if (pending.Count > 0 && !_disposed)
                     {
@@ -1813,7 +1814,8 @@ namespace Murmur.App
             string[] vocab = VocabularyTerms();
             options.VocabularyProvider = delegate { return vocab; };
 
-            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null));
+            MeetingDiarization.Configure(options, _settings, local);
+            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null, options.LabelSpeakers != null));
             session.Diagnostic += delegate(string line) { _log.Info(line); };
             session.LevelsUpdated += delegate(float you, float them) { if (!_overlayFailed) _overlay.PushMeetingLevels(you, them); };
             session.Warning += delegate(string warning)

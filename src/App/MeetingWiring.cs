@@ -12,12 +12,14 @@ namespace Murmur.App
     {
         private readonly LocalTranscriber local;
         private readonly Action ensureConfigured;
+        private readonly AsrTimestamps timestamps;
 
-        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured)
+        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured, bool wordTimestamps = false)
         {
             if (local == null) throw new ArgumentNullException("local");
             this.local = local;
             this.ensureConfigured = ensureConfigured;
+            timestamps = wordTimestamps ? AsrTimestamps.Word : AsrTimestamps.None;
         }
 
         public bool IsReady(out string reason)
@@ -29,22 +31,31 @@ namespace Murmur.App
         public void Prewarm()
         {
             if (ensureConfigured != null) ensureConfigured();
-            local.Prewarm();
+            local.Prewarm(timestamps);
         }
 
         public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
         {
             if (ensureConfigured != null) ensureConfigured();
-            LocalOutcome result = local.Transcribe(pcm16k, vocabulary);
+            LocalOutcome result = local.Transcribe(pcm16k, vocabulary, timestamps);
             // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
             // that was running or queued. Cancel only affects calls started before it, so retry once.
             if (result != null && !result.Ok && result.Error == AsrError.Cancelled)
-                result = local.Transcribe(pcm16k, vocabulary);
+                result = local.Transcribe(pcm16k, vocabulary, timestamps);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;
             outcome.Text = result == null ? "" : (result.Text ?? "");
             outcome.ModelId = result == null ? "" : (result.ModelId ?? "");
             outcome.ErrorMessage = result == null ? "Local transcription returned no result." : (result.Message ?? "");
+            if (result != null && result.Words.Length > 0)
+            {
+                outcome.Words = new TranscriptWord[result.Words.Length];
+                for (int i = 0; i < outcome.Words.Length; i++)
+                {
+                    AsrWord word = result.Words[i];
+                    outcome.Words[i] = new TranscriptWord { StartMs = word.StartMs, EndMs = word.EndMs, Text = word.Text };
+                }
+            }
             return outcome;
         }
     }

@@ -39,7 +39,7 @@ namespace Murmur.App.Local
         }
     }
 
-    internal sealed class AsrWorker
+    internal sealed partial class AsrWorker
     {
         private const double MaxChunkSeconds = AudioChunker.DefaultMaxSeconds;
         private const uint DefaultIdleExitSeconds = 1800;
@@ -126,6 +126,9 @@ namespace Murmur.App.Local
                     break;
                 case MessageType.Transcribe:
                     Reply(Transcribe(TranscribeRequest.Decode(frame)).Encode());
+                    break;
+                case MessageType.Diarize:
+                    Reply(Diarize(DiarizeRequest.Decode(frame)).Encode());
                     break;
                 case MessageType.Unload:
                     SimpleRequest.DecodeEmpty(frame);

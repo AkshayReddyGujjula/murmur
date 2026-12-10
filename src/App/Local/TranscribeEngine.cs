@@ -27,7 +27,7 @@ namespace Murmur.App.Local
         string Backend { get; }
     }
 
-    internal sealed class TranscribeEngine : IAsrEngine
+    internal sealed class TranscribeEngine : IAsrEngine, IAsrDiarizer
     {
         private const int MaxCallSamples = 35 * TranscribeRequest.SampleRate;
         private IntPtr model, session, language;
@@ -98,6 +98,12 @@ namespace Murmur.App.Local
             // Backends are loaded and mapped; only now drop the verification locks.
             TranscribeNative.ReleaseBackendLocks();
             backendMask = mask;
+        }
+
+        public DiarizeResult Diarize(DiarizeRequest request, Func<bool> abort)
+        {
+            InitBackends(TranscribeNative.TRANSCRIBE_BACKEND_MASK_CPU, runtimeDirectory);
+            return DiarizeNative.Run(request, abort);
         }
 
         public AsrLoadResult Load(AsrLoadRequest request)
@@ -197,6 +203,11 @@ namespace Murmur.App.Local
                 abortCheck = abort;
                 IntPtr start = new IntPtr(pin.AddrOfPinnedObject().ToInt64() + (long)offset * 4);
                 int status = TranscribeNative.transcribe_run(session, start, count, ref rp);
+                if (status == TranscribeNative.TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS && current.Timestamps == AsrTimestamps.Word)
+                {
+                    rp.Timestamps = TranscribeNative.TRANSCRIBE_TIMESTAMPS_NONE;
+                    status = TranscribeNative.transcribe_run(session, start, count, ref rp);
+                }
                 abortCheck = null;
 
                 ChunkOutput output = new ChunkOutput();

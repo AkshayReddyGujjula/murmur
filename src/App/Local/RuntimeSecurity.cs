@@ -87,7 +87,7 @@ namespace Murmur.App.Local
     //   DLLs import MSVCP140/VCRUNTIME140 (and vulkan-1) from the search path, which puts the runtime
     //   folder before System32, and ggml enumerates ggml-cpu-*.dll there, so a planted DLL dropped
     //   after the snapshot checks would load.
-    internal static class RuntimeSecurity
+    internal static partial class RuntimeSecurity
     {
         internal const string VerificationFailedMessage = "Local engine runtime failed verification";
         internal const string PinnedReleaseTarballSha256 = "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f";
