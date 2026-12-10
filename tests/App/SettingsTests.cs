@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Windows.Forms;
 using Murmur.App;
 using Murmur.App.Core;
 using Murmur.App.Files;
@@ -10,6 +12,7 @@ using Murmur.App.Hardware;
 using Murmur.App.Local;
 using Murmur.App.Models;
 using Murmur.App.Settings;
+using Murmur.App.Ui;
 
 namespace Murmur.Tests.App
 {
@@ -42,6 +45,7 @@ namespace Murmur.Tests.App
                 CheckHardwareMapping();
                 CheckTeachWord();
                 CheckFilesDefaults();
+                CheckPaneHelpers();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -84,6 +88,34 @@ namespace Murmur.Tests.App
                 Check(MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.DownloadRequired, "removing the model disables effective speaker labeling");
             }
             finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        private static void CheckPaneHelpers()
+        {
+            using (Label caption = new Label())
+            {
+                SettingsPane.DimCaption(caption, false);
+                Check(caption.ForeColor == Theme.DisabledText, "a disabled control dims its caption to DisabledText");
+                SettingsPane.DimCaption(caption, true);
+                Check(caption.ForeColor == SettingsForm.Ink, "an enabled control restores its caption to Ink");
+            }
+            using (Label hint = new Label())
+            {
+                SettingsPane.DimHint(hint, false);
+                Check(hint.ForeColor == Theme.DisabledText, "a disabled control dims its hint to DisabledText");
+                SettingsPane.DimHint(hint, true);
+                Check(hint.ForeColor == SettingsForm.Muted, "an enabled control restores its hint to Muted");
+            }
+            SettingsPane.DimCaption(null, false);
+            SettingsPane.DimHint(null, true);
+            Check(FilesPane.OutputFolderText(true, @"D:\out") == "Saved next to each source file.",
+                "next-to-source label is the short consequence form, not a repeat of the checkbox");
+            Check(FilesPane.OutputFolderText(false, null) == "Choose an output folder with the button below.",
+                "no output folder chosen reads as an instruction, not a placeholder");
+            Check(FilesPane.OutputFolderText(false, "") == "Choose an output folder with the button below.",
+                "an empty output folder reads as an instruction");
+            Check(FilesPane.OutputFolderText(false, @"D:\out") == @"Transcripts are saved in: D:\out",
+                "a chosen output folder is named in the label");
         }
 
         private static void CheckFilesDefaults()

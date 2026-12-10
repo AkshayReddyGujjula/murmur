@@ -93,7 +93,7 @@ namespace Murmur.App.Settings
         protected Button MakeButton(string text, EventHandler click)
         {
             Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, UseVisualStyleBackColor = false, FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.Text };
-            button.FlatAppearance.BorderColor = Theme.Line;
+            button.FlatAppearance.BorderColor = Theme.LineStrong;
             button.FlatAppearance.MouseOverBackColor = Theme.Raised;
             button.FlatAppearance.MouseDownBackColor = Theme.Selection;
             button.Padding = new Padding(Host.Px(8), Host.Px(2), Host.Px(8), Host.Px(2));
@@ -129,6 +129,24 @@ namespace Murmur.App.Settings
         protected Label Inline(string text)
         {
             return new Label { Text = text, AutoSize = true, ForeColor = SettingsForm.Muted, Padding = new Padding(0, Host.Px(6), 0, 0) };
+        }
+
+        // The caption label Row() created first in a row, if the row has one.
+        protected static Label RowCaption(FlowLayoutPanel row)
+        {
+            return row != null && row.Controls.Count > 0 ? row.Controls[0] as Label : null;
+        }
+
+        // A caption or hint belonging to a control dims with that control: Ink captions
+        // and Muted hints/notes use DisabledText while their control is disabled.
+        internal static void DimCaption(Label caption, bool enabled)
+        {
+            if (caption != null) caption.ForeColor = enabled ? SettingsForm.Ink : Theme.DisabledText;
+        }
+
+        internal static void DimHint(Label hint, bool enabled)
+        {
+            if (hint != null) hint.ForeColor = enabled ? SettingsForm.Muted : Theme.DisabledText;
         }
 
         protected static void Select(ComboBox combo, int index)
@@ -268,12 +286,29 @@ namespace Murmur.App.Settings
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
             using (SolidBrush back = new SolidBrush(_recording ? Theme.Raised : Theme.Card))
                 e.Graphics.FillRectangle(back, box);
-            Color line = Focused || _recording ? SettingsForm.Ink : Theme.Line;
+            Color line = Focused || _recording ? Theme.LineStrong : Theme.Line;
             using (Pen pen = new Pen(line, Focused || _recording ? 2f : 1f))
                 e.Graphics.DrawRectangle(pen, Focused || _recording ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
-            string text = _recording ? "Press keys…  (Esc cancels)" : _binding.Label;
-            TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(8, 0, Width - 16, Height),
-                _recording ? SettingsForm.Muted : SettingsForm.Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            Rectangle area = new Rectangle(8, 0, Width - 16, Height);
+            if (_recording)
+            {
+                TextRenderer.DrawText(e.Graphics, "Press keys…  (Esc cancels)", Font, area,
+                    SettingsForm.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            }
+            else
+            {
+                // Idle: the binding plus a muted click-to-record hint, so the box does not
+                // read as a plain read-only text box.
+                string text = _binding.Label;
+                TextRenderer.DrawText(e.Graphics, text, Font, area,
+                    SettingsForm.Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                int textWidth = TextRenderer.MeasureText(e.Graphics, text, Font).Width;
+                string hint = " — click to record";
+                if (textWidth + TextRenderer.MeasureText(e.Graphics, hint, Font).Width > area.Width) hint = " — click";
+                TextRenderer.DrawText(e.Graphics, hint, Font,
+                    new Rectangle(8 + textWidth, 0, Math.Max(0, Width - 16 - textWidth), Height),
+                    SettingsForm.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -288,6 +323,7 @@ namespace Murmur.App.Settings
         private CheckBox _autostart, _keepHistory;
         private ComboBox _placement;
         private NumericUpDown _limit;
+        private Label _limitCaption, _limitInline;
         private Button _clear;
 
         public GeneralPane(SettingsForm host) : base(host) { }
@@ -325,10 +361,11 @@ namespace Murmur.App.Settings
                     return;
                 }
                 Host.UpdateSettings(delegate(AppSettings s) { s.KeepHistory = on; });
-                _limit.Enabled = on;
+                SetHistoryLimitEnabled(on);
             });
             _limit = Number("Number of transcripts to keep", 1, 200, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.HistoryLimit = value; }); });
-            Row("Keep the last", _limit, Inline("transcripts"));
+            _limitInline = Inline("transcripts");
+            _limitCaption = RowCaption(Row("Keep the last", _limit, _limitInline));
             _clear = MakeButton("Clear history…", delegate
             {
                 if (Theme.ShowConfirm(FindForm(), "Delete all saved transcripts?", "OK", "Cancel"))
@@ -352,7 +389,17 @@ namespace Murmur.App.Settings
             Select(_placement, s.Placement == OverlayPlacement.TopCenter ? 1 : 0);
             _keepHistory.Checked = s.KeepHistory;
             SetNumber(_limit, s.HistoryLimit);
-            _limit.Enabled = s.KeepHistory;
+            SetHistoryLimitEnabled(s.KeepHistory);
+        }
+
+        // History off deletes the saved transcripts, so the limit row (with its caption
+        // and suffix) and Clear history… go disabled with the checkbox.
+        private void SetHistoryLimitEnabled(bool enabled)
+        {
+            _limit.Enabled = enabled;
+            _clear.Enabled = enabled;
+            DimCaption(_limitCaption, enabled);
+            DimHint(_limitInline, enabled);
         }
 
         public override void OnExternalChange(bool settingsChanged) { Reload(); }
@@ -368,7 +415,7 @@ namespace Murmur.App.Settings
         private RecorderBox _dictation, _pasteLast, _meeting;
         private ComboBox _preset, _mode, _mouse;
         private NumericUpDown _hold;
-        private Label _modeNote, _error;
+        private Label _modeNote, _error, _holdCaption, _holdInline;
         private CheckBox _escape;
 
         public ShortcutsPane(SettingsForm host) : base(host) { }
@@ -387,8 +434,8 @@ namespace Murmur.App.Settings
                 else _dictation.Focus();
             });
             _preset.Width = Host.Px(170);
-            Row("Shortcut", _dictation, _preset);
-            Note("Click the box and press the keys you want. A modifier on its own works too, for example Right Ctrl. Esc cancels.");
+            Row("Shortcut", _dictation, _preset, Inline("preset"));
+            Note("Click the left box and press the keys you want. The right box picks a preset. A modifier on its own works too, for example Right Ctrl. Esc cancels.");
             _mode = Combo("Shortcut mode", new string[] { "Hybrid", "Hold to talk", "Press to start and stop" }, delegate(int index)
             {
                 ShortcutMode mode = index == 0 ? ShortcutMode.Hybrid : index == 1 ? ShortcutMode.Hold : ShortcutMode.Toggle;
@@ -399,7 +446,8 @@ namespace Murmur.App.Settings
             Row("Mode", _mode);
             _modeNote = Note("");
             _hold = Number("Hold threshold in milliseconds", 100, 1000, 50, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.HoldThresholdMs = value; }); });
-            Row("Hold threshold", _hold, Inline("ms (a longer press counts as a hold)"));
+            _holdInline = Inline("ms (a longer press counts as a hold)");
+            _holdCaption = RowCaption(Row("Hold threshold", _hold, _holdInline));
             _mouse = Combo("Mouse side button", new string[] { "Off", "Back button (X1)", "Forward button (X2)" }, delegate(int index)
             {
                 MouseTrigger trigger = index == 1 ? MouseTrigger.XButton1 : index == 2 ? MouseTrigger.XButton2 : MouseTrigger.None;
@@ -446,6 +494,8 @@ namespace Murmur.App.Settings
         {
             _modeNote.Text = ModeNotes[mode == ShortcutMode.Hybrid ? 0 : mode == ShortcutMode.Hold ? 1 : 2];
             _hold.Enabled = mode != ShortcutMode.Toggle;
+            DimCaption(_holdCaption, _hold.Enabled);
+            DimHint(_holdInline, _hold.Enabled);
         }
 
         public override void Reload()
@@ -475,6 +525,7 @@ namespace Murmur.App.Settings
     {
         private CheckBox _auto, _enter, _private, _restore, _return, _minimized;
         private ComboBox _into;
+        private Label _intoCaption, _intoNote, _enterNote;
 
         public PastePane(SettingsForm host) : base(host) { }
 
@@ -485,12 +536,12 @@ namespace Murmur.App.Settings
             Note("Pastes the transcript into the target app when possible. Detected password fields are never pasted into.");
             _into = Combo("If I switch windows while Murmur is finishing", PasteDestinations.Labels,
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.PasteInto = PasteDestinations.At(index); }); Enable(); });
-            Row("If I switch windows", _into);
-            Note("While Murmur is finishing a take. Murmur only switches back to a window that is still open and responding.");
+            _intoCaption = RowCaption(Row("If I switch windows", _into));
+            _intoNote = Note("While Murmur is finishing a take. Murmur only switches back to a window that is still open and responding.");
             _return = Check("Return me to the window I was in", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.ReturnToPreviousWindow = on; }); });
             _minimized = Check("Also switch back to a minimized window", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreMinimizedTarget = on; }); });
             _enter = Check("Press Enter after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.SendEnterAfterPaste = on; }); });
-            Note("Sends the message straight away in chat apps. Never sent in terminals.");
+            _enterNote = Note("Sends the message straight away in chat apps. Never sent in terminals.");
             _restore = Check("Restore my clipboard after pasting", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.RestoreClipboardAfterPaste = on; }); });
             Note("Puts back what you copied before an automatic paste or Paste last.");
             Section("Privacy");
@@ -505,6 +556,9 @@ namespace Murmur.App.Settings
             bool original = _auto.Checked && _into.SelectedIndex == PasteDestinations.IndexOf(PasteDestination.OriginalWindow);
             _return.Enabled = original;
             _minimized.Enabled = original;
+            DimCaption(_intoCaption, _into.Enabled);
+            DimHint(_intoNote, _into.Enabled);
+            DimHint(_enterNote, _enter.Enabled);
         }
 
         public override void Reload()
@@ -531,7 +585,7 @@ namespace Murmur.App.Settings
         private RadioButton _always, _sleep, _demand;
         private NumericUpDown _minutes, _localIdle;
         private ComboBox _transcriber, _model, _backend, _style, _livePreview;
-        private Label _transcriberNote, _runtime, _testResult;
+        private Label _transcriberNote, _runtime, _runtimeProblem, _minutesInline, _testResult;
         private Button _test;
         private readonly List<string> _modelIds = new List<string>();
         private bool _testing;
@@ -557,7 +611,8 @@ namespace Murmur.App.Settings
             _minutes.Margin = new Padding(0, Host.Px(2), Host.Px(6), 0);
             sleepRow.Controls.Add(_sleep);
             sleepRow.Controls.Add(_minutes);
-            sleepRow.Controls.Add(Inline("minutes idle"));
+            _minutesInline = Inline("minutes idle");
+            sleepRow.Controls.Add(_minutesInline);
             Add(sleepRow);
             Note("Frees the memory when you're not dictating. The first take after a sleep starts a little slower.");
             _demand = Radio("Start on demand", EngineMode.OnDemand);
@@ -587,8 +642,12 @@ namespace Murmur.App.Settings
             _localIdle = Number("Minutes the local engine stays loaded", 1, 240, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalIdleMinutes = value; }); });
             Row("Keep loaded for", _localIdle, Inline("minutes after the last take"));
             Note("Then the engine process exits and all its memory returns to Windows.");
+            // Full-width rows, not a fixed caption flow row: long paths wrap within the
+            // stack width instead of clipping at the pane edge.
+            Add(new Label { Text = "Runtime folder", AutoSize = true, ForeColor = SettingsForm.Ink });
             _runtime = new Label { AutoSize = true, MaximumSize = new Size(Host.Px(560), 0), ForeColor = SettingsForm.Ink, AccessibleName = "Runtime folder" };
-            Row("Runtime folder", _runtime);
+            Add(_runtime);
+            _runtimeProblem = ErrorLabel();
             FlowLayoutPanel runtimeButtons = Flow();
             runtimeButtons.Controls.Add(MakeButton("Change…", delegate { ChangeRuntime(); }));
             runtimeButtons.Controls.Add(MakeButton("Use default", delegate { Host.UpdateSettings(delegate(AppSettings s) { s.RuntimeDirectory = null; }); Reload(); }));
@@ -611,6 +670,7 @@ namespace Murmur.App.Settings
                 if (Host.Loading || !radio.Checked) return;
                 Host.UpdateSettings(delegate(AppSettings s) { s.Engine = mode; });
                 _minutes.Enabled = mode == EngineMode.UnloadWhenIdle;
+                DimHint(_minutesInline, _minutes.Enabled);
             };
             return radio;
         }
@@ -627,6 +687,7 @@ namespace Murmur.App.Settings
                 _demand.Checked = s.Engine == EngineMode.OnDemand;
                 SetNumber(_minutes, s.IdleUnloadMinutes);
                 _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
+                DimHint(_minutesInline, _minutes.Enabled);
                 Select(_transcriber, (int)s.Transcriber);
                 _transcriberNote.Text = TranscriberNotes[(int)s.Transcriber];
                 Select(_backend, (int)s.LocalBackend);
@@ -659,8 +720,10 @@ namespace Murmur.App.Settings
                     : RuntimeSecurity.CheckDirectoryAcl(resolved) == null ? null
                     : "Other users can change this folder, so Murmur will not load it. In Settings > Models, use"
                         + " \"Download recommended model\" to install a private copy, or remove write access for other users.";
-                _runtime.Text = shown + (runtimeProblem == null ? "" : "\r\n" + runtimeProblem);
-                _runtime.ForeColor = runtimeProblem != null ? SettingsForm.ErrorRed : SettingsForm.Ink;
+                // The path itself is informational and stays Ink; only the problem line is red.
+                _runtime.Text = shown;
+                _runtimeProblem.Text = runtimeProblem ?? "";
+                _runtimeProblem.Visible = runtimeProblem != null;
                 _test.Enabled = !_testing;
             }
             finally { Host.Loading = loading; }

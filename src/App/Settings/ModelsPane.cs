@@ -60,8 +60,8 @@ namespace Murmur.App.Settings
             Section("Installed models");
             _list = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Height = Host.Px(130), AccessibleName = "Installed models", HeaderStyle = ColumnHeaderStyle.Nonclickable };
             _list.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
-            _list.Columns.Add("Name", Host.Px(300));
-            _list.Columns.Add("Size", Host.Px(90), HorizontalAlignment.Right);
+            _list.Columns.Add("Name", Host.Px(280));
+            _list.Columns.Add("Size", Host.Px(110));
             _list.Columns.Add("Installed", Host.Px(120));
             _list.SelectedIndexChanged += delegate { UpdateButtons(); };
             Add(_list);

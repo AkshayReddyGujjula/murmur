@@ -158,12 +158,13 @@ namespace Murmur.App.Local
         }
 
         // Runs one rolling-window preview on the already-loaded worker without blocking final Transcribe.
-        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs)
+        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken))
         {
             AsrClient c = client;
             if (disposed || c == null || !c.IsRunning)
                 return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Worker not ready.");
-            return c.Preview(pcm16k, windowStartMs, revision, vocabulary, timeoutMs);
+            return c.Preview(pcm16k, windowStartMs, revision, vocabulary, timeoutMs, cancellation);
         }
 
         // Aborts any in-flight preview immediately (called at key-up before final Transcribe).

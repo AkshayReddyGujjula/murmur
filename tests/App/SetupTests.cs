@@ -40,6 +40,7 @@ namespace Murmur.Tests.App
                 CheckClaudeAuth();
                 CheckSpeechDetector();
                 CheckKeyTranslate();
+                CheckWizardButtons();
                 Console.WriteLine("PASS: setup first-run decision, sync folders, writable check, drive advice, settings round-trip, choices merge, messages, auth parsing, speech and key checks (" + checks + " checks).");
                 return 0;
             }
@@ -403,6 +404,20 @@ namespace Murmur.Tests.App
             Check(ClaudeAuth.Parse(0, "{ \"loggedIn\": true, \"authMethod\": \"claude.ai\" }") == ClaudeStatus.SignedIn, "signed in");
             Check(ClaudeAuth.Parse(0, "{\"loggedIn\":false}") == ClaudeStatus.Unknown, "contradicting exit code is unknown");
             Check(ClaudeAuth.Parse(1, "error: unknown command") == ClaudeStatus.Unknown && ClaudeAuth.Parse(0, null) == ClaudeStatus.Unknown, "other output is unknown");
+        }
+
+        // Wizard buttons by token, not by paint (no window is shown): secondaries are Card with a
+        // LineStrong edge so they read as buttons on Window; only the primary keeps the Ink fill.
+        private static void CheckWizardButtons()
+        {
+            using (System.Windows.Forms.Button secondary = SetupStep.FlatButton("Back", false))
+            using (System.Windows.Forms.Button primary = SetupStep.FlatButton("Next", true))
+            {
+                Check(secondary.BackColor.ToArgb() == Murmur.App.Ui.Theme.Card.ToArgb()
+                    && secondary.FlatAppearance.BorderColor.ToArgb() == Murmur.App.Ui.Theme.LineStrong.ToArgb(), "wizard secondary button is Card with LineStrong edge");
+                Check(primary.BackColor.ToArgb() == Murmur.App.Ui.Theme.Text.ToArgb()
+                    && primary.FlatAppearance.BorderColor.ToArgb() == Murmur.App.Ui.Theme.Text.ToArgb(), "wizard primary button keeps the Ink fill");
+            }
         }
 
         private static void CheckSpeechDetector()

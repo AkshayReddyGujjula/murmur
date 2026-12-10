@@ -40,10 +40,16 @@ namespace Murmur.App.Meetings
         private const int WmMouseActivate = 0x0021;
         private const int MaNoActivate = 3;
 
-        private static readonly Color Surface = Color.FromArgb(0, 0, 0);
-        private static readonly Color Line = Color.FromArgb(0x2A, 0x2A, 0x2A);
-        private static readonly Color Hover = Color.FromArgb(0x1A, 0x1A, 0x1A);
-        private static readonly Color Dim = Color.FromArgb(0xA0, 0xA0, 0xA0);
+        // Colours match the shared theme tokens (Theme.Window/Card/Raised/LineStrong/
+        // Muted/Text in Ui/Theme.cs) as literals: the Detection, Meetings and Files
+        // test groups compile this folder without the Ui sources, so it cannot
+        // reference Theme directly.
+        private static readonly Color Surface = Color.FromArgb(0x0B, 0x0B, 0x0D);
+        private static readonly Color SecondaryFill = Color.FromArgb(0x16, 0x16, 0x1A);
+        private static readonly Color Line = Color.FromArgb(0x3F, 0x3F, 0x48);
+        private static readonly Color Hover = Color.FromArgb(0x1F, 0x1F, 0x26);
+        private static readonly Color Dim = Color.FromArgb(0x8B, 0x8B, 0x95);
+        private static readonly Color TextSoft = Color.FromArgb(0xF4, 0xF4, 0xF5);
 
         private readonly MeetingPromptText _text;
         private readonly Font _titleFont, _bodyFont;
@@ -143,12 +149,12 @@ namespace Murmur.App.Meetings
             using (GraphicsPath outline = Rounded(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), Px(12)))
                 g.DrawPath(border, outline);
             Size title = TextRenderer.MeasureText(g, _text.Title, _titleFont);
-            TextRenderer.DrawText(g, _text.Title, _titleFont, new Point(pad, pad), Color.White);
+            TextRenderer.DrawText(g, _text.Title, _titleFont, new Point(pad, pad), TextSoft);
             TextRenderer.DrawText(g, _text.Question, _bodyFont, new Point(pad, pad + title.Height + Px(2)), Dim);
             for (int i = 0; i < _buttons.Length; i++)
             {
                 bool primary = i == 0;
-                Color fill = primary ? (i == _hover ? Color.FromArgb(0xE6, 0xE6, 0xE6) : Color.White) : (i == _hover ? Hover : Surface);
+                Color fill = primary ? (i == _hover ? Color.FromArgb(0xE6, 0xE6, 0xE6) : TextSoft) : (i == _hover ? Hover : SecondaryFill);
                 using (GraphicsPath path = Rounded(_buttons[i], Px(8)))
                 using (SolidBrush brush = new SolidBrush(fill))
                 using (Pen pen = new Pen(primary ? fill : Line))
@@ -156,7 +162,7 @@ namespace Murmur.App.Meetings
                     g.FillPath(brush, path);
                     g.DrawPath(pen, path);
                 }
-                TextRenderer.DrawText(g, _text.Buttons[i], _bodyFont, _buttons[i], primary ? Color.Black : Color.White,
+                TextRenderer.DrawText(g, _text.Buttons[i], _bodyFont, _buttons[i], primary ? Surface : TextSoft,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             }
         }

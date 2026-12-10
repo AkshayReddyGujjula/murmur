@@ -90,6 +90,8 @@ namespace Murmur.App.Settings
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            using (SolidBrush track = new SolidBrush(Theme.Card))
+                e.Graphics.FillRectangle(track, 1, 1, Math.Max(0, Width - 2), Math.Max(0, Height - 2));
             using (Pen border = new Pen(SettingsForm.Muted))
                 e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
             int fill = (int)Math.Round((Width - 4) * level);
@@ -157,7 +159,9 @@ namespace Murmur.App.Settings
 
             FlowLayoutPanel recordRow = Flow();
             _record = Button("&Record", delegate { ToggleRecording(); });
-            _meter = new LevelBar { Width = host.Px(160), Height = Math.Max(host.Px(10), Font.Height / 2), Margin = new Padding(host.Px(8), host.Px(8), host.Px(8), 0) };
+            int meterHeight = Math.Max(host.Px(10), Font.Height / 2);
+            int meterTop = Math.Max(0, (host.Px(30) - meterHeight) / 2);
+            _meter = new LevelBar { Width = host.Px(160), Height = meterHeight, Margin = new Padding(host.Px(8), meterTop, host.Px(8), 0) };
             _openModels = Button("Open &Models", delegate { Close(); _host.ShowSection("Models"); });
             _openModels.Visible = false;
             recordRow.Controls.Add(_record);
@@ -232,6 +236,7 @@ namespace Murmur.App.Settings
         private Button Button(string text, EventHandler click)
         {
             Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, UseVisualStyleBackColor = true };
+            button.MinimumSize = new Size(0, _host.Px(30));
             button.Padding = new Padding(_host.Px(8), _host.Px(2), _host.Px(8), _host.Px(2));
             button.Click += click;
             return button;

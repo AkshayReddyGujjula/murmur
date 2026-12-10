@@ -219,7 +219,7 @@ namespace Murmur.App.Settings
             base.OnPaint(e);
             e.Graphics.Clear(BackColor);
             if (_snapshot == null) return;
-            int left = _host.Px(4), right = _host.Px(4), top = _host.Px(20), bottom = _host.Px(4);
+            int left = _host.Px(4), right = _host.Px(4), top = _host.Px(20), bottom = _host.Px(18);
             Rectangle area = new Rectangle(left, top,
                 Math.Max(1, ClientSize.Width - left - right),
                 Math.Max(1, ClientSize.Height - top - bottom));
@@ -242,7 +242,8 @@ namespace Murmur.App.Settings
                 TextFormatFlags.Right | TextFormatFlags.Top);
             int slot = Math.Max(3, area.Width / 30);
             int barWidth = Math.Max(1, slot - _host.Px(2));
-            using (SolidBrush bar = new SolidBrush(SettingsForm.Ink))
+            using (SolidBrush bar = new SolidBrush(SettingsForm.Muted))
+            using (SolidBrush todayBar = new SolidBrush(SettingsForm.Link))
             {
                 for (int i = 0; i < 30; i++)
                 {
@@ -252,9 +253,13 @@ namespace Murmur.App.Settings
                     int height = (int)Math.Round(area.Height * (double)words / max);
                     if (height < 1) height = 1;
                     int x = area.Left + i * slot + (slot - barWidth) / 2;
-                    e.Graphics.FillRectangle(bar, x, area.Bottom - height, barWidth, height);
+                    e.Graphics.FillRectangle(i == 29 ? todayBar : bar, x, area.Bottom - height, barWidth, height);
                 }
             }
+            int todayCentre = area.Left + 29 * slot + slot / 2;
+            TextRenderer.DrawText(e.Graphics, "today", _host.NoteFont,
+                new Rectangle(todayCentre - slot, area.Bottom, slot * 2, Math.Max(1, ClientSize.Height - area.Bottom)),
+                SettingsForm.Link, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.SingleLine);
         }
     }
 }

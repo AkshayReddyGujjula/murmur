@@ -214,7 +214,7 @@ namespace Murmur.App.Setup
             _subtitle.Font = BodyFont;
             _hint.Font = BodyFont;
             _back.Font = _next.Font = BodyFont;
-            _back.Padding = _next.Padding = new Padding(Px(14), Px(4), Px(14), Px(4));
+            _back.Padding = _next.Padding = new Padding(Px(8), Px(2), Px(8), Px(2));
             // Pages scroll, so a small or highly scaled screen gets a window that fits its work area.
             Rectangle work = Screen.FromPoint(Location).WorkingArea;
             Size wanted = SizeFromClientSize(new Size(Px(720), Px(580)));
@@ -657,7 +657,7 @@ namespace Murmur.App.Setup
             int bar = Math.Max(3, Height / 6);
             int top = (Height - bar) / 2;
             using (SolidBrush done = new SolidBrush(SettingsForm.Ink))
-            using (SolidBrush todo = new SolidBrush(SettingsForm.Line))
+            using (SolidBrush todo = new SolidBrush(Theme.LineStrong))
                 for (int i = 0; i < Count; i++)
                     e.Graphics.FillRectangle(i <= _current ? done : todo, left + i * (segment + gap), top, segment, bar);
         }
@@ -691,9 +691,9 @@ namespace Murmur.App.Setup
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            using (SolidBrush track = new SolidBrush(SettingsForm.SurfaceAlt)) e.Graphics.FillRectangle(track, ClientRectangle);
+            using (SolidBrush track = new SolidBrush(Theme.Selection)) e.Graphics.FillRectangle(track, ClientRectangle);
             using (SolidBrush fill = new SolidBrush(SettingsForm.Ink)) e.Graphics.FillRectangle(fill, 0, 0, (int)(Width * _value), Height);
-            using (Pen border = new Pen(SettingsForm.Line)) e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            using (Pen border = new Pen(Theme.LineStrong)) e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
             if (Mark > 0 && Mark < 1)
                 using (Pen mark = new Pen(SettingsForm.Muted)) e.Graphics.DrawLine(mark, (int)(Width * Mark), 0, (int)(Width * Mark), Height);
         }
@@ -764,8 +764,8 @@ namespace Murmur.App.Setup
         protected override void OnPaint(PaintEventArgs e)
         {
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (SolidBrush back = new SolidBrush(Focused ? SettingsForm.SurfaceAlt : SettingsForm.Surface)) e.Graphics.FillRectangle(back, box);
-            using (Pen pen = new Pen(Focused ? SettingsForm.Ink : SettingsForm.Line, Focused ? 2f : 1f))
+            using (SolidBrush back = new SolidBrush(Focused ? SettingsForm.SurfaceAlt : Theme.Card)) e.Graphics.FillRectangle(back, box);
+            using (Pen pen = new Pen(Focused ? Theme.LineStrong : SettingsForm.Line, Focused ? 2f : 1f))
                 e.Graphics.DrawRectangle(pen, Focused ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
             string text = Focused ? "Listening for your shortcut…" : Prompt;
             TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(10, 0, Width - 20, Height),

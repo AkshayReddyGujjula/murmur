@@ -37,7 +37,7 @@ namespace Murmur.App.Settings
             _technical = Check("Format technical text (\"localhost 3000\" becomes \"localhost:3000\", spoken email addresses)", delegate { Save(); });
 
             Section("Word rules");
-            TabControl tabs = _tabs = new TabControl { Height = Host.Px(300), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
+            TabControl tabs = _tabs = new TabControl { Height = Host.Px(334), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
             tabs.Margin = new Padding(0, Host.Px(2), Host.Px(4), Host.Px(4));
             _replacements = Grid("Replacements", new string[] { "Heard", "Write instead" });
             _vocabulary = Grid("Vocabulary", new string[] { "Term", "Sounds like (separate with ;)" });
@@ -101,7 +101,7 @@ namespace Murmur.App.Settings
                 RowHeadersVisible = false, BackgroundColor = Theme.Window, BorderStyle = BorderStyle.None,
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, SelectionMode = DataGridViewSelectionMode.CellSelect,
                 EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2, AccessibleName = name, StandardTab = true,
-                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize, EnableHeadersVisualStyles = true
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize, EnableHeadersVisualStyles = false
             };
             grid.RowTemplate.Height = Font.Height + Host.Px(10);
             foreach (string header in headers)
@@ -123,6 +123,7 @@ namespace Murmur.App.Settings
         {
             TabPage page = new TabPage(title) { BackColor = Theme.Window, Padding = new Padding(Host.Px(6)) };
             FlowLayoutPanel bar = Flow();
+            bar.WrapContents = true;
             bar.Dock = DockStyle.Bottom;
             bar.Padding = new Padding(0, Host.Px(6), 0, 0);
             foreach (Button button in buttons) { button.Margin = new Padding(0, 0, Host.Px(8), 0); bar.Controls.Add(button); }
@@ -139,7 +140,7 @@ namespace Murmur.App.Settings
 
         private Button RemoveButton(DataGridView grid)
         {
-            return MakeButton("Remove selected", delegate
+            Button button = MakeButton("Remove selected", delegate
             {
                 List<int> rows = new List<int>();
                 foreach (DataGridViewCell cell in grid.SelectedCells)
@@ -150,6 +151,16 @@ namespace Murmur.App.Settings
                 for (int i = rows.Count - 1; i >= 0; i--) grid.Rows.RemoveAt(rows[i]);
                 Save();
             });
+            button.Enabled = false;
+            grid.SelectionChanged += delegate { button.Enabled = HasSelectedRow(grid); };
+            return button;
+        }
+
+        private static bool HasSelectedRow(DataGridView grid)
+        {
+            foreach (DataGridViewCell cell in grid.SelectedCells)
+                if (cell.RowIndex >= 0 && cell.RowIndex < grid.Rows.Count && !grid.Rows[cell.RowIndex].IsNewRow) return true;
+            return false;
         }
 
         private TabPage TestPage()
@@ -161,7 +172,10 @@ namespace Murmur.App.Settings
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
             _testIn = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical, AccessibleName = "Test text, as if dictated" };
-            _testOut = new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Card, AccessibleName = "Result after word rules" };
+            _testOut = new TextBox { Multiline = true, Dock = DockStyle.Fill, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Sidebar, ForeColor = SettingsForm.Muted, AccessibleName = "Result after word rules" };
+            // Theme.StyleTree recolors every TextBox Card/Text when the pane is styled, so
+            // re-apply the read-only result colours once the handle exists (after styling).
+            _testOut.HandleCreated += delegate { _testOut.BackColor = Theme.Sidebar; _testOut.ForeColor = SettingsForm.Muted; };
             _testIn.TextChanged += delegate { RunTest(); };
             layout.Controls.Add(new Label { Text = "Type something as if you had said it:", AutoSize = true }, 0, 0);
             layout.Controls.Add(_testIn, 0, 1);
@@ -425,6 +439,8 @@ namespace Murmur.App.Settings
                 dialog.Controls.Add(padded);
                 dialog.Controls.Add(buttons);
                 dialog.BackColor = Theme.Window;
+                Form owner = FindForm();
+                if (owner != null && owner.Icon != null) dialog.Icon = owner.Icon;
                 Theme.StyleForm(dialog);
                 dialog.AcceptButton = null; // Enter adds a line; use the OK button or Alt+O
                 ok.Text = "&OK";

@@ -38,7 +38,9 @@ namespace Murmur.Tests.App
                 CheckOverlayRenderReuse();
                 CheckOverlayFaultHandling();
                 CheckOverlaySurfaceFailures();
-                CheckLivePreviewPillLayoutAndAnimation();
+                CheckLiveCaptionLayoutAndAnimation();
+                CheckLiveCaptionSharesStockPill();
+                CheckCaptionLayoutMatchesClaudeMode();
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckTrayIconConstruction();
@@ -893,7 +895,7 @@ namespace Murmur.Tests.App
             }
         }
 
-        private static void CheckLivePreviewPillLayoutAndAnimation()
+        private static void CheckLiveCaptionLayoutAndAnimation()
         {
             // Word fade-in & prefix stability (promoting tentative -> committed must not re-fade).
             LiveCaptionAnimator anim = new LiveCaptionAnimator();
@@ -907,14 +909,25 @@ namespace Murmur.Tests.App
             Check(!anim.Tokens[2].Tentative && anim.Tokens[2].AppearedAt == 1.0, "promoted word keeps original AppearedAt (no flicker)");
             Check(anim.Tokens[4].Tentative && anim.Tokens[4].AppearedAt == 2.0, "newly appended word gets new AppearedAt");
 
-            Check(LiveCaptionAnimator.WordOpacity(2.0, 2.0, false, true) == 0f, "word starts transparent at appearance");
-            float mid = LiveCaptionAnimator.WordOpacity(2.0, 2.1, false, true);
+            Check(LiveCaptionAnimator.WordOpacity(2.0, 2.0, true) == 0f, "word starts transparent at appearance");
+            float mid = LiveCaptionAnimator.WordOpacity(2.0, 2.1, true);
             Check(mid > 0.3f && mid < 0.7f, "word eases in smoothly at mid-fade");
-            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.5, false, true) - 1.0f) < 0.001f, "committed word settles at full opacity");
-            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.5, true, true) - 0.55f) < 0.001f, "tentative word settles at 55% opacity");
-            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.0, true, false) - 0.55f) < 0.001f, "reduced motion skips word fade");
+            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.5, true) - 1.0f) < 0.001f, "a word settles at full opacity (tentative words use the Muted colour instead)");
+            Check(LiveCaptionAnimator.WordOpacity(2.0, 2.0, false) == 1f, "reduced motion skips word fade");
             Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, true) > 0f && LiveCaptionAnimator.WordSlideOffset(2.0, 2.5, 1f, true) == 0f, "word glides subtly into place");
             Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, false) == 0f, "reduced motion disables slide");
+
+            LiveCaptionAnimator paced = new LiveCaptionAnimator();
+            paced.Update("one two", "three four five", 1.0, 650);
+            Check(paced.Tokens[0].AppearedAt == 1.0 && paced.Tokens[1].AppearedAt > 1.0,
+                "caption shows the first new word immediately and paces the next");
+            Check(paced.Tokens[4].AppearedAt <= 1.325, "a caption update finishes revealing words within half the decode interval");
+            Check(LiveCaptionAnimator.WordOpacity(paced.Tokens[1].AppearedAt, 1.0, false) == 0f,
+                "reduced motion still paces text without fading it");
+            double thirdAppeared = paced.Tokens[2].AppearedAt;
+            paced.Update("one two three", "four six", 1.2, 650);
+            Check(paced.Tokens[2].AppearedAt == thirdAppeared && !paced.Tokens[2].Tentative,
+                "a second decode keeps prior word timing while promoting tentative words");
 
             anim.SetFinal("best hiking trails near lake tahoe", 3.0);
             for (int i = 0; i < anim.Tokens.Count; i++)
@@ -924,57 +937,225 @@ namespace Murmur.Tests.App
             LiveCaptionAnimator many = new LiveCaptionAnimator();
             many.Update("one two three four five six seven eight nine ten", "eleven twelve", 0.0);
             Func<string, float> fixedWidth = delegate(string w) { return w.Length * 10f; };
-            LiveCaptionBlock block = LiveCaptionLayout.Wrap(many.Tokens, fixedWidth, 6f, 150f, 19f, 2);
+            LiveCaptionBlock block = LiveCaptionLayout.Wrap(many.Tokens, many.VisibleWordCount(0.0), fixedWidth, 6f, 150f, 19f, 2);
             Check(block.Lines.Count == 2 && block.TrimmedOlder, "wraps to last 2 lines and trims older lines");
             LiveCaptionLine lastLine = block.Lines[block.Lines.Count - 1];
             Check(lastLine.Words[lastLine.Words.Count - 1].Text == "twelve", "last visible word is the newest word");
             Check(block.ContentWidth <= 150f && block.ContentHeight == 38f, "wrapped dimensions stay within max width");
 
-            // Pill sizing for None, TypingLive, Caption (1 line vs 2 lines), TypingLiveTentative.
-            SizeF noneSize = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.None, null, 0f, 1f, 800f);
-            Check(noneSize.Width == OverlayMotion.RecordingWidth && noneSize.Height == LiveCaptionLayout.SingleLineHeight, "None keeps standard recording pill");
-            SizeF typingOnly = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.TypingLive, null, 60f, 1f, 800f);
-            Check(typingOnly.Width >= LiveCaptionLayout.TypingLivePillWidth && typingOnly.Height == LiveCaptionLayout.SingleLineHeight, "TypingLive compact pill");
-            SizeF twoLineSize = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.Caption, block, 0f, 1f, 800f);
-            Check(twoLineSize.Width >= LiveCaptionLayout.MinCaptionPillWidth && twoLineSize.Width <= LiveCaptionLayout.MaxCaptionPillWidth
-                && twoLineSize.Height == LiveCaptionLayout.TwoLineHeight, "2-line caption grows smoothly in width and height");
-            Check(LiveCaptionLayout.CornerRadius(twoLineSize.Height, 1f) < twoLineSize.Height / 2f, "2-line pill caps corner radius");
+            LiveCaptionAnimator rolling = new LiveCaptionAnimator();
+            string repeated = "";
+            for (int i = 0; i < LiveCaptionAnimator.MaxRetainedWords; i++) repeated += " echo";
+            rolling.Update(repeated, "", 1.0, 550);
+            double secondWord = rolling.Tokens[1].AppearedAt;
+            rolling.Update(repeated + " echo", "", 2.0, 550);
+            Check(rolling.Tokens[0].AppearedAt == secondWord && rolling.Tokens[47].AppearedAt == 2.0,
+                "a rolling caption with repeated words gives the new occurrence its own reveal time");
 
-            // Smooth width/height easing spring.
-            LivePillSizeSpring spring = new LivePillSizeSpring();
-            spring.Snap(132f, 41.58f);
-            spring.SetTarget(340f, 61.58f);
-            spring.Step(0.05, true);
-            Check(spring.CurrentWidth > 132f && spring.CurrentWidth < 340f, "width eases smoothly");
-            Check(spring.CurrentHeight > 41.58f && spring.CurrentHeight < 61.58f, "height eases smoothly");
-            for (int i = 0; i < 40; i++) spring.Step(0.016, true);
-            Check(Math.Abs(spring.CurrentWidth - 340f) < 0.5f && Math.Abs(spring.CurrentHeight - 61.58f) < 0.5f, "spring converges to target");
-            spring.SetTarget(200f, 41.58f);
-            spring.Step(0.01, false);
-            Check(spring.CurrentWidth == 200f && spring.CurrentHeight == 41.58f, "reduced motion snaps immediately");
+            LiveCaptionAnimator future = new LiveCaptionAnimator();
+            future.Update("old words stay", "newest", 1.0, 550);
+            LiveCaptionBlock early = LiveCaptionLayout.Wrap(future.Tokens, future.VisibleWordCount(1.0), fixedWidth, 6f, 70f, 21f, 2);
+            Check(early.Lines.Count == 1 && early.Lines[0].Words[0].Text == "old", "scheduled words do not wrap out already visible text");
+            LiveCaptionBlock later = LiveCaptionLayout.Wrap(future.Tokens, future.VisibleWordCount(2.0), fixedWidth, 6f, 70f, 21f, 2);
+            Check(later.Lines[1].Words[0].Text == "newest" && later.Lines[1].Words[0].Tentative,
+                "wrapped card keeps the newest tentative word");
 
-            // Bottom vs top anchoring keeps growing pill anchored to its edge.
-            RectangleF bottom1 = LiveCaptionLayout.AnchorBounds(520, 70, 260f, 42f, false, 1f);
-            RectangleF bottom2 = LiveCaptionLayout.AnchorBounds(520, 70, 360f, 62f, false, 1f);
-            Check(Math.Abs(bottom1.Bottom - bottom2.Bottom) < 0.01f && bottom2.Top < bottom1.Top, "bottom pill grows upward");
-            RectangleF top1 = LiveCaptionLayout.AnchorBounds(520, 70, 260f, 42f, true, 1f);
-            RectangleF top2 = LiveCaptionLayout.AnchorBounds(520, 70, 360f, 62f, true, 1f);
-            Check(Math.Abs(top1.Top - top2.Top) < 0.01f && top2.Bottom > top1.Bottom, "top pill grows downward");
+            LiveWordToken[] oversized = { new LiveWordToken("abcdefghijk😀", false, 0.0) };
+            LiveCaptionBlock truncated = LiveCaptionLayout.Wrap(oversized, 1, fixedWidth, 0f, 30f, 21f, 2);
+            Check(truncated.Lines[0].Words[0].Text == "…😀" && truncated.ContentWidth <= 30f,
+                "an oversized token keeps its tail without splitting a surrogate pair");
 
-            // Render LivePreviewContent into an offscreen bitmap with zero fault and reused draw cache.
-            using (OverlayDrawCache cache = new OverlayDrawCache())
-            using (Bitmap bmp = new Bitmap(520, 72, PixelFormat.Format32bppArgb))
-            using (Graphics g = Graphics.FromImage(bmp))
+            Size stock = new Size(136, 46);
+            Size stack = LiveCaptionLayout.StackSize(stock, new Size(800, 640), 1f);
+            Check(stack.Width == 364 && stack.Height == 114, "caption reserves a two-line slot under the voice pill");
+            RectangleF pill = new RectangleF((stack.Width - 132) / 2f, 2, 132, 42);
+            SizeF cardSize = LiveCaptionLayout.CardSize(block, stack.Width, 1f);
+            Check(cardSize.Width == block.ContentWidth + 26f && cardSize.Height == block.ContentHeight + 18f,
+                "card hugs the text with the mockup padding");
+            SizeF shortCard = LiveCaptionLayout.CardSize(early, stack.Width, 1f);
+            Check(shortCard.Width == LiveCaptionLayout.MinCardWidth, "a short caption keeps a minimum card width");
+            LiveCaptionBlock wide = new LiveCaptionBlock();
+            wide.ContentWidth = 900f;
+            Check(LiveCaptionLayout.CardSize(wide, stack.Width, 1f).Width == LiveCaptionLayout.MaxCardWidth,
+                "the card grows up to its maximum width, then wraps");
+            SizeF eased = LiveCaptionLayout.Approach(new SizeF(144f, 39f), new SizeF(300f, 60f), 0.03);
+            Check(eased.Width > 144f && eased.Width < 300f && eased.Height > 39f && eased.Height < 60f, "card size eases toward new text");
+            Check(LiveCaptionLayout.Approach(eased, new SizeF(300f, 60f), 1.0) == new SizeF(300f, 60f), "card size settles exactly");
+            RectangleF card = LiveCaptionLayout.CardBounds(pill, cardSize, stack.Width, 1f);
+            Check(card.Top == pill.Bottom + 8f && card.Width >= LiveCaptionLayout.MinCardWidth,
+                "caption has a separate rounded-card area across the eight pixel gap");
+            Check(Math.Abs(card.Left + card.Width / 2f - (pill.Left + pill.Width / 2f)) < 0.001f,
+                "voice pill and caption share a centre");
+
+            Rectangle leftMonitor = new Rectangle(-1440, 100, 1440, 900);
+            Size scaledStock = new Size(204, 69);
+            Size scaledStack = LiveCaptionLayout.StackSize(scaledStock, new Size(1374, 867), 1.5f);
+            Rectangle top = OverlayLayout.Place(leftMonitor, scaledStack, true, 33);
+            Rectangle bottom = OverlayLayout.Place(leftMonitor, scaledStack, false, 33);
+            Check(top.X < 0 && top.Top == leftMonitor.Top + 33 && bottom.Bottom == leftMonitor.Bottom - 33,
+                "a 150% DPI caption stack honors both positions on a monitor with negative coordinates");
+            Check(scaledStack.Height == (int)(stack.Height * 1.5f), "caption reserve scales with the voice pill");
+            Size compactStack = LiveCaptionLayout.StackSize(stock, new Size(235, 94), 1f);
+            Check(compactStack.Width <= 235 && compactStack.Height <= 94
+                && (compactStack.Width - stock.Width) % 2 == 0, "narrow work areas clamp the stack and preserve whole-pixel waveform alignment");
+        }
+
+        private static void CheckLiveCaptionSharesStockPill()
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(OverlayWindow);
+            MethodInfo draw = type.GetMethod("DrawVisual", fields);
+            using (OverlayWindow window = new OverlayWindow())
             {
-                g.Clear(Color.Transparent);
-                RectangleF rect = new RectangleF(40, 4, 420, 62);
-                float[] bars = new float[OverlayMotion.Bars];
-                for (int i = 0; i < bars.Length; i++) bars[i] = 0.6f;
-                OverlayVisual.Pill(g, rect, 1f, false, cache, LiveCaptionLayout.CornerRadius(rect.Height, 1f));
-                OverlayVisual.LivePreviewContent(g, rect, LiveCaptionLayout.CornerRadius(rect.Height, 1f),
-                    OverlayLivePreviewKind.Caption, block, bars, 1.5, 1f, true, false, 1f, cache);
-                Check(bmp.GetPixel(0, 0).A == 0, "live caption outside pill stays transparent");
-                Check(bmp.GetPixel(250, 35).A == 255, "live caption inside pill is opaque");
+                OverlayState state = (OverlayState)type.GetField("state", fields).GetValue(window);
+                state.Enter(OverlayMode.Recording, DateTime.UtcNow);
+                type.GetField("targetSize", fields).SetValue(window, new SizeF(132, 42));
+                type.GetField("fromSize", fields).SetValue(window, new SizeF(132, 42));
+                type.GetField("voiceCanvasHeight", fields).SetValue(window, 46);
+                type.GetField("workArea", fields).SetValue(window, new Rectangle(-1200, 0, 1200, 900));
+                type.GetField("animate", fields).SetValue(window, false);
+                WaveMotion wave = (WaveMotion)type.GetField("animatedWave", fields).GetValue(window);
+                for (int i = 0; i < wave.Values.Length; i++) wave.Values[i] = (i % 7 + 1) / 8f;
+                using (Bitmap stock = new Bitmap(136, 46, PixelFormat.Format32bppArgb))
+                using (Graphics stockGraphics = Graphics.FromImage(stock))
+                {
+                    stockGraphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    draw.Invoke(window, new object[] { stockGraphics, stock.Width, stock.Height, 4.0 });
+                    window.SetLiveCaption("Send the revised schedule to the whole team before Friday", "and include the latest forecast.",
+                        0);
+                    LiveCaptionBlock block = (LiveCaptionBlock)type.GetField("liveBlock", fields).GetValue(window);
+                    Check(block.Lines.Count == 2 && block.Lines[1].Words[block.Lines[1].Words.Count - 1].Tentative,
+                        "recording layout has two lines and the tentative tail");
+                    using (Bitmap full = new Bitmap(window.Width, window.Height, PixelFormat.Format32bppArgb))
+                    using (Graphics fullGraphics = Graphics.FromImage(full))
+                    {
+                        fullGraphics.SmoothingMode = stockGraphics.SmoothingMode;
+                        draw.Invoke(window, new object[] { fullGraphics, full.Width, full.Height, 4.0 });
+                        int offset = (full.Width - stock.Width) / 2;
+                        bool match = true;
+                        for (int y = 0; y < stock.Height; y++)
+                            for (int x = 0; x < stock.Width; x++)
+                                if (stock.GetPixel(x, y) != full.GetPixel(x + offset, y)) match = false;
+                        Check(match, "caption and stock recordings render identical voice pixels");
+                        Check(full.GetPixel(full.Width / 2, 48).A == 0, "space between pill and card stays transparent");
+                        Check(full.GetPixel(full.Width / 2, 56).A == 255, "caption card has its own opaque background");
+                    }
+                    window.SetLiveCaption("", "", 0);
+                    Check(type.GetField("liveBlock", fields).GetValue(window) == null,
+                        "an empty revised hypothesis clears the caption");
+                    Check(!window.Visible, "caption rendering stays off-screen during tests");
+                }
+            }
+        }
+
+        private static OverlayWindow RecordingOverlayForTests(bool top, bool animate)
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(OverlayWindow);
+            OverlayWindow window = new OverlayWindow();
+            window.PlaceAtTop = top;
+            ((OverlayState)type.GetField("state", fields).GetValue(window)).Enter(OverlayMode.Recording, DateTime.UtcNow);
+            type.GetField("targetSize", fields).SetValue(window, new SizeF(132, 42));
+            type.GetField("fromSize", fields).SetValue(window, new SizeF(132, 42));
+            type.GetField("workArea", fields).SetValue(window, new Rectangle(-1200, 0, 1200, 900));
+            type.GetField("animate", fields).SetValue(window, animate);
+            type.GetMethod("ApplyBounds", fields).Invoke(window, new object[] { false });
+            return window;
+        }
+
+        private static RectangleF OnScreen(OverlayWindow window, RectangleF local)
+        {
+            local.Offset(window.Left, window.Top);
+            return local;
+        }
+
+        private static int MaxRed(Bitmap bitmap, RectangleF area)
+        {
+            int max = 0;
+            for (int y = Math.Max(0, (int)area.Top); y < Math.Min(bitmap.Height, (int)Math.Ceiling(area.Bottom)); y++)
+                for (int x = Math.Max(0, (int)area.Left); x < Math.Min(bitmap.Width, (int)Math.Ceiling(area.Right)); x++)
+                {
+                    Color pixel = bitmap.GetPixel(x, y);
+                    if (pixel.A == 255 && pixel.R > max) max = pixel.R;
+                }
+            return max;
+        }
+
+        // Every live-preview mode keeps the Claude-mode recording pill (same rect, same pixels);
+        // the caption is a separate card under it, capped at two lines, with a muted tentative tail.
+        private static void CheckCaptionLayoutMatchesClaudeMode()
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(OverlayWindow);
+            const string committed = "Before the end of Friday afternoon let's send the revised launch plan and the budget notes to the whole team on Tuesday morning and then ask";
+            const string tentative = "everyone for feedback";
+            foreach (bool top in new[] { true, false })
+            {
+                using (OverlayWindow claude = RecordingOverlayForTests(top, false))
+                using (OverlayWindow caption = RecordingOverlayForTests(top, false))
+                {
+                    RectangleF claudePill = OnScreen(claude, claude.PillRect(claude.Width, 4.0));
+                    Check(claude.Width == 136 && claude.Height == 46, "Claude-mode recording surface is the stock 136x46");
+                    caption.SetLiveCaption(committed, tentative, 0);
+                    RectangleF captionPill = OnScreen(caption, caption.PillRect(caption.Width, 4.0));
+                    Check(captionPill.Size == claudePill.Size && captionPill.X == claudePill.X,
+                        "live caption keeps the Claude-mode pill size and horizontal position (" + (top ? "top" : "bottom") + ")");
+                    LiveCaptionBlock block = (LiveCaptionBlock)type.GetField("liveBlock", fields).GetValue(caption);
+                    Check(block.Lines.Count == 2 && block.TrimmedOlder, "a long caption is capped at two lines and drops the oldest (" + block.Lines.Count + ")");
+                    LiveCaptionLine last = block.Lines[1];
+                    Check(last.Words[last.Words.Count - 1].Text == "feedback" && last.Words[last.Words.Count - 1].Tentative,
+                        "the newest tentative word stays visible");
+                    RectangleF card = OnScreen(caption, caption.CardRect(caption.PillRect(caption.Width, 4.0), caption.Width));
+                    Check(Math.Abs(card.Top - (captionPill.Bottom + 8f)) < 0.01f, "caption card sits 8px under the pill");
+                    Check(Math.Abs(card.Height - (2 * LiveCaptionLayout.LineHeight + 2 * LiveCaptionLayout.VerticalPadding)) < 0.01f
+                        && card.Width <= LiveCaptionLayout.MaxCardWidth, "two-line card height and width cap");
+                    Check(Math.Abs(card.Left + card.Width / 2f - (captionPill.Left + captionPill.Width / 2f)) < 0.01f,
+                        "card centred under the pill");
+                    if (top)
+                        Check(captionPill.Y == claudePill.Y, "at the top of the screen the pill does not move and the card goes below");
+                    else
+                        Check(captionPill.Y < claudePill.Y && card.Bottom <= 900 - 22, "at the bottom the pill moves up so the card stays on-screen");
+
+                    // Tentative styling: committed words bright (Text), the tentative tail Muted.
+                    using (Bitmap frame = new Bitmap(caption.Width, caption.Height, PixelFormat.Format32bppArgb))
+                    using (Graphics g = Graphics.FromImage(frame))
+                    {
+                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        type.GetMethod("DrawVisual", fields).Invoke(caption, new object[] { g, frame.Width, frame.Height, 4.0 });
+                        RectangleF local = caption.CardRect(caption.PillRect(caption.Width, 4.0), caption.Width);
+                        float lineTop = local.Top + LiveCaptionLayout.VerticalPadding;
+                        float lineLeft = local.Left + (local.Width - last.Width) / 2f;
+                        LiveWordPlacement firstWord = block.Lines[0].Words[0];
+                        float firstLeft = local.Left + (local.Width - block.Lines[0].Width) / 2f;
+                        int bright = MaxRed(frame, new RectangleF(firstLeft + firstWord.X, lineTop, firstWord.Width, LiveCaptionLayout.LineHeight));
+                        LiveWordPlacement tail = last.Words[last.Words.Count - 1];
+                        int muted = MaxRed(frame, new RectangleF(lineLeft + tail.X, lineTop + LiveCaptionLayout.LineHeight, tail.Width, LiveCaptionLayout.LineHeight));
+                        Check(bright >= Theme.Text.R - 24 && muted <= Theme.Muted.R + 6 && muted >= Theme.Muted.R - 40,
+                            "committed words render bright and the tentative tail muted (" + bright + ", " + muted + ")");
+                    }
+                }
+            }
+
+            // Live typing only: no caption is ever sent, so the surface is exactly the Claude-mode one.
+            using (OverlayWindow typing = RecordingOverlayForTests(false, false))
+                Check(typing.Width == 136 && typing.Height == 46 && type.GetField("liveBlock", fields).GetValue(typing) == null,
+                    "live-typing-only recording shows the stock pill with no caption");
+
+            // Bottom edge with motion: the pill glides up instead of jumping, and the reserved
+            // caption slot stays for the rest of the take while a dropped caption fades out.
+            using (OverlayWindow glide = RecordingOverlayForTests(false, true))
+            {
+                int stockTop = glide.Top;
+                glide.SetLiveCaption("hello there", "friend", 0);
+                float lift = (float)type.GetField("liftFrom", fields).GetValue(glide);
+                Check(Math.Abs(lift - (stockTop - glide.Top)) < 0.01f && lift > 0f, "the pill starts where it was and glides up");
+                RectangleF startPill = OnScreen(glide, glide.PillRect(glide.Width, 4.0));
+                Check(Math.Abs(startPill.Top - (stockTop + 2f)) < 1.5f, "no visible jump when the caption appears");
+                Rectangle stacked = glide.Bounds;
+                glide.SetLiveCaption("", "", 0);
+                Check(glide.Bounds == stacked && type.GetField("fadingBlock", fields).GetValue(glide) != null,
+                    "a dropped caption fades out without moving the pill back down");
             }
         }
     }

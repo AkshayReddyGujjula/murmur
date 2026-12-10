@@ -10,7 +10,7 @@ namespace Murmur.App.Settings
     internal sealed partial class MeetingsPane
     {
         private ComboBox _captureSource, _captureApp;
-        private Label _captureNote;
+        private Label _captureNote, _captureSourceCaption, _captureAppCaption;
         private List<CaptureAppChoice> _captureChoices;
         private LoopbackSupportLevel _captureSupport;
 
@@ -29,14 +29,14 @@ namespace Murmur.App.Settings
                 });
                 UpdateCaptureUi();
             });
-            Row("Other side's audio", _captureSource);
+            _captureSourceCaption = RowCaption(Row("Other side's audio", _captureSource));
             _captureApp = Combo("App to record", new string[0], delegate(int index)
             {
                 string exe = SelectedCaptureExe();
                 if (exe.Length > 0) Host.UpdateSettings(delegate(AppSettings s) { s.MeetingCaptureApp = exe; });
                 UpdateCaptureUi();
             });
-            Row("Only this app", _captureApp, MakeButton("Refresh", delegate { LoadCaptureChoices(); ReloadCapture(); }));
+            _captureAppCaption = RowCaption(Row("Only this app", _captureApp, MakeButton("Refresh", delegate { LoadCaptureChoices(); ReloadCapture(); })));
             _captureNote = Note("");
         }
 
@@ -77,6 +77,8 @@ namespace Murmur.App.Settings
         {
             bool appOnly = _captureSource.SelectedIndex == 1;
             _captureApp.Enabled = appOnly;
+            DimCaption(_captureSourceCaption, _captureSource.Enabled);
+            DimCaption(_captureAppCaption, _captureApp.Enabled);
             string exe = SelectedCaptureExe();
             string name = AudioSessionApps.FriendlyName(exe);
             if (_captureSupport == LoopbackSupportLevel.Unsupported)
