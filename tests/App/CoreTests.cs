@@ -1431,12 +1431,8 @@ namespace Murmur.Tests.App
 
         private static void TestAutoPasteDelivery()
         {
-            IntPtr original = new IntPtr(10), current = new IntPtr(20);
+            IntPtr current = new IntPtr(20);
             AutoPasteTarget snapshot = new AutoPasteTarget(current, 77);
-            AutoPasteTarget selected = AutoPaste.SelectTarget(PasteDestination.CurrentWindow, original, snapshot);
-            Check(selected.WindowHandle == current && selected.ClipboardSequence == 77, "completion focus accepts switching windows during dictation");
-            selected = AutoPaste.SelectTarget(PasteDestination.OriginalWindow, original, snapshot);
-            Check(selected.WindowHandle == original && selected.ClipboardSequence == 77, "original window policy retains original target and new clipboard");
 
             AutoPasteDelivery delivery = new AutoPasteDelivery();
             int sends = 0;

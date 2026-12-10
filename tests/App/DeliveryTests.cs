@@ -793,7 +793,12 @@ namespace Murmur.Tests.App
             Check(loaded.PasteInto == PasteDestination.CopyOnly && !loaded.ReturnToPreviousWindow && loaded.RestoreMinimizedTarget, "paste-into settings roundtrip");
             File.WriteAllText(path, "AutoPaste=True\nPasteInto=CurrentWindow\n", new UTF8Encoding(false));
             loaded = AppSettings.Load(path);
-            Check(loaded.PasteInto == PasteDestination.CurrentWindow && loaded.ReturnToPreviousWindow && !loaded.RestoreMinimizedTarget, "older file keeps paste where I am now");
+            Check(loaded.PasteInto == PasteDestination.OriginalWindow && loaded.ReturnToPreviousWindow && !loaded.RestoreMinimizedTarget, "older file moves once to paste where I started");
+            // After a 0.2 save the user's explicit "paste where I am now" is kept.
+            AppSettings chosen = new AppSettings();
+            chosen.PasteInto = PasteDestination.CurrentWindow;
+            chosen.Save(path);
+            Check(AppSettings.Load(path).PasteInto == PasteDestination.CurrentWindow, "explicit current-window choice survives after the migration");
             File.WriteAllText(path, "PasteInto=OriginalWindow\n", new UTF8Encoding(false));
             Check(AppSettings.Load(path).PasteInto == PasteDestination.OriginalWindow, "older file keeps original window");
             File.WriteAllText(path, "AutoPaste=True\n", new UTF8Encoding(false));

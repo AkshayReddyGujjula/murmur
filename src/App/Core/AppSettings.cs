@@ -121,6 +121,7 @@ namespace Murmur.App.Core
                 result.ShortcutMode = ShortcutMode.Toggle;
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
                 ShortcutBinding dictation = null;
+                bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i];
@@ -237,6 +238,11 @@ namespace Murmur.App.Core
                             PasteDestination parsed = (PasteDestination)Enum.Parse(typeof(PasteDestination), value, true);
                             if (Enum.IsDefined(typeof(PasteDestination), parsed)) result.PasteInto = parsed;
                         }
+                        else if (string.Equals(key, "PasteTargetChosen", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedChosen;
+                            if (TryParseBool(value, out parsedChosen)) pasteTargetChosen = parsedChosen;
+                        }
                         else if (string.Equals(key, "ReturnToPreviousWindow", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedReturn;
@@ -346,6 +352,14 @@ namespace Murmur.App.Core
                     {
                     }
                 }
+                // One-time move to the 0.2 default: older Murmur always saved PasteInto=CurrentWindow, so a
+                // file without the 0.2 marker moves to "paste where I started". Once saved with the marker,
+                // the user's explicit choice (including CurrentWindow) is kept.
+                if (!pasteTargetChosen && result.PasteInto == PasteDestination.CurrentWindow)
+                {
+                    result.PasteInto = PasteDestination.OriginalWindow;
+                    result.ReturnToPreviousWindow = true;
+                }
                 // DictationShortcut wins over the legacy Hotkey key wherever either appears.
                 if (dictation != null) result.DictationShortcut = dictation;
                 result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
@@ -391,6 +405,7 @@ namespace Murmur.App.Core
             lines.Add("HistoryLimit=" + HistoryLimit.ToString());
             lines.Add("AutoPaste=" + AutoPaste.ToString());
             lines.Add("PasteInto=" + PasteInto.ToString());
+            lines.Add("PasteTargetChosen=True");
             lines.Add("ReturnToPreviousWindow=" + ReturnToPreviousWindow.ToString());
             lines.Add("RestoreMinimizedTarget=" + RestoreMinimizedTarget.ToString());
             lines.Add("EscapeCancels=" + EscapeCancels.ToString());
