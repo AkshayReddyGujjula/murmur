@@ -36,6 +36,10 @@ namespace Murmur.App
         {
             if (ensureConfigured != null) ensureConfigured();
             LocalOutcome result = local.Transcribe(pcm16k, vocabulary);
+            // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
+            // that was running or queued. Cancel only affects calls started before it, so retry once.
+            if (result != null && !result.Ok && result.Error == AsrError.Cancelled)
+                result = local.Transcribe(pcm16k, vocabulary);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;
             outcome.Text = result == null ? "" : (result.Text ?? "");
