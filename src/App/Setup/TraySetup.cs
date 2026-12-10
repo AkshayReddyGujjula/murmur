@@ -37,6 +37,11 @@ namespace Murmur.App
             _settings.SetupPrompts++;
             Save();
             _autoSignInTried = _autoSetupTried = true;
+            // Start skips CheckSignIn while the wizard is open, but its quiet half still runs here:
+            // it creates the owned profile on this thread before the engine warms up (as
+            // CheckSignIn does), and a signed-out profile keeps Auto on the local engine.
+            if (ClaudeAllowed && File.Exists(_claudePath))
+                QueryClaudeAuth(delegate(ClaudeStatus status) { if (status == ClaudeStatus.SignedOut) _claudeHealth.Block(DictationEngine.SignInMessage); });
             _log.Info("Opening first-run setup (offer " + _settings.SetupPrompts + " of " + FirstRun.MaxPrompts + ").");
             OpenSetup();
             return true;
