@@ -241,7 +241,7 @@ namespace Murmur.App.Settings
         {
             if (_list.SelectedItems.Count == 0) return;
             string id = (string)_list.SelectedItems[0].Tag;
-            if (MessageBox.Show(FindForm(), "Delete " + _list.SelectedItems[0].Text + " from disk?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            if (!Theme.ShowConfirm(FindForm(), "Delete " + _list.SelectedItems[0].Text + " from disk?", "OK", "Cancel")) return;
             string root = StoreRoot(Host.Current);
             RunOperation("Deleting model…", "Deleted the model.", false, delegate
             {

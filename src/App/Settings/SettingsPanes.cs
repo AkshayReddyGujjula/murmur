@@ -319,8 +319,7 @@ namespace Murmur.App.Settings
             Section("History");
             _keepHistory = Check("Keep recent transcripts (encrypted, on this PC only)", delegate(bool on)
             {
-                if (!on && MessageBox.Show(this, "Turning history off deletes the saved transcripts. Continue?", SettingsProgram.WindowTitle,
-                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                if (!on && !Theme.ShowConfirm(FindForm(), "Turning history off deletes the saved transcripts. Continue?", "OK", "Cancel"))
                 {
                     Host.Loading = true; _keepHistory.Checked = true; Host.Loading = false;
                     return;
@@ -332,7 +331,7 @@ namespace Murmur.App.Settings
             Row("Keep the last", _limit, Inline("transcripts"));
             _clear = MakeButton("Clear history…", delegate
             {
-                if (MessageBox.Show(this, "Delete all saved transcripts?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                if (Theme.ShowConfirm(FindForm(), "Delete all saved transcripts?", "OK", "Cancel"))
                 {
                     string error = HistoryOps.Clear(Host);
                     if (error == null) Host.ShowSaved(); else Host.ShowError(error);

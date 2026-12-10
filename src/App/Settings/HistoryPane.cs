@@ -75,7 +75,7 @@ namespace Murmur.App.Settings
             _delete = MakeButton("Delete", delegate { DeleteSelected(); });
             _clear = MakeButton("Clear all…", delegate
             {
-                if (MessageBox.Show(FindForm(), "Delete all saved transcripts?", SettingsProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+                if (!Theme.ShowConfirm(FindForm(), "Delete all saved transcripts?", "OK", "Cancel")) return;
                 Done(HistoryOps.Clear(Host));
             });
             _addWord = MakeButton("Add to vocabulary…", delegate { AddToVocabulary(); });

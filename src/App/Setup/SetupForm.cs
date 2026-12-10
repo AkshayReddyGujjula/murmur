@@ -551,15 +551,15 @@ namespace Murmur.App.Setup
 
         internal void ShowError(string message)
         {
-            MessageBox.Show(this, message, SetupProgram.WindowTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Theme.ShowAlert(this, message);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (e.CloseReason == CloseReason.UserClosing && Model.Busy)
             {
-                if (MessageBox.Show(this, "The model download is still running. Stop it and close setup? It resumes where it stopped next time.",
-                    SetupProgram.WindowTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                if (!Theme.ShowConfirm(this, "The model download is still running. Stop it and close setup? It resumes where it stopped next time.",
+                    "OK", "Cancel"))
                 {
                     e.Cancel = true;
                     return;

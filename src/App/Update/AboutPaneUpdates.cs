@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.Reflection;
 using System.Windows.Forms;
+using Murmur.App.Ui;
 using Murmur.App.Update;
 
 namespace Murmur.App.Settings
@@ -30,8 +31,7 @@ namespace Murmur.App.Settings
             Button check = MakeButton("Check for updates", delegate { RequestUpdate(SettingsIpc.UpdateCheck); });
             _updateInstall = MakeButton("Install update", delegate
             {
-                if (MessageBox.Show(this, _updateInstall.Text + "? Murmur closes, updates itself and starts again.", SettingsProgram.WindowTitle,
-                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                if (Theme.ShowConfirm(FindForm(), _updateInstall.Text + "? Murmur closes, updates itself and starts again.", "OK", "Cancel"))
                     RequestUpdate(SettingsIpc.UpdateInstall);
             });
             Row(null, check, _updateInstall);

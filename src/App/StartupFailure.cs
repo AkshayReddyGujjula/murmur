@@ -160,6 +160,7 @@ namespace Murmur.App
                     dialog.Font = font;
                     dialog.Disposed += delegate { font.Dispose(); };
                     message.Text = text; message.Multiline = true; message.ReadOnly = true;
+                    message.TabStop = false; // focus (and Enter) goes to OK, not an all-selected text box
                     message.ScrollBars = ScrollBars.Vertical;
                     message.SetBounds(16, 16, 488, 170);
                     close.Text = "OK"; close.DialogResult = DialogResult.OK;
@@ -186,7 +187,6 @@ namespace Murmur.App
                 using (Button decline = new Button())
                 {
                     dialog.Text = "Murmur";
-                    dialog.ClientSize = new System.Drawing.Size(520, 200);
                     dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
                     dialog.MaximizeBox = false; dialog.MinimizeBox = false;
                     dialog.StartPosition = FormStartPosition.CenterScreen;
@@ -194,12 +194,24 @@ namespace Murmur.App
                     Font font = DialogFont();
                     dialog.Font = font;
                     dialog.Disposed += delegate { font.Dispose(); };
+                    // Measure first: long labels ("Switch to all system audio") and
+                    // multi-paragraph texts (the meeting consent) clipped at the old
+                    // fixed 150px buttons / 130px label.
+                    int acceptWidth = Math.Max(100, TextRenderer.MeasureText(yes ?? "", font).Width + 28);
+                    int declineWidth = Math.Max(100, TextRenderer.MeasureText(no ?? "", font).Width + 28);
+                    int clientWidth = Math.Max(520, acceptWidth + declineWidth + 8 + 32);
+                    int labelWidth = clientWidth - 32;
+                    int labelHeight = TextRenderer.MeasureText(text ?? "", font,
+                        new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+                    labelHeight = Math.Max(font.Height, Math.Min(labelHeight, 280));
+                    int buttonsY = 16 + labelHeight + 12;
+                    dialog.ClientSize = new System.Drawing.Size(clientWidth, buttonsY + 30 + 16);
                     message.Text = text;
-                    message.SetBounds(16, 16, 488, 130);
+                    message.SetBounds(16, 16, labelWidth, labelHeight);
                     accept.Text = yes; accept.DialogResult = DialogResult.Yes;
-                    accept.SetBounds(244, 158, 150, 30);
+                    accept.SetBounds(clientWidth - 16 - declineWidth - 8 - acceptWidth, buttonsY, acceptWidth, 30);
                     decline.Text = no; decline.DialogResult = DialogResult.No;
-                    decline.SetBounds(404, 158, 100, 30);
+                    decline.SetBounds(clientWidth - 16 - declineWidth, buttonsY, declineWidth, 30);
                     dialog.Controls.Add(message); dialog.Controls.Add(accept); dialog.Controls.Add(decline);
                     Darken(dialog);
                     dialog.AcceptButton = accept; dialog.CancelButton = decline;
