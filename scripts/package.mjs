@@ -3,7 +3,7 @@ import { createHash, sign } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRecordName, loadReleaseKey } from './release-lib.mjs';
+import { buildRecordName, buildStateChange, loadReleaseKey } from './release-lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const version = readFileSync(join(root, 'VERSION'), 'utf8').trim();
@@ -18,15 +18,22 @@ const unsigned = options.includes('--unsigned');
 const keyPath = process.env.MURMUR_RELEASE_KEY || 'D:\\Murmur\\release-key\\murmur-release-private.pem';
 if (!unsigned && !existsSync(keyPath)) throw new Error(`Release key not found at ${keyPath}. Set MURMUR_RELEASE_KEY, or pass --unsigned for a local test package.`);
 const releaseKey = unsigned ? null : loadReleaseKey(keyPath);
-// Recorded before building so publish-release.mjs can require a clean build of exactly HEAD.
+// Recorded before building so publish-release.mjs can require a clean build of exactly HEAD, and
+// again after it: a commit, checkout or edit during the build fails the package.
 const git = list => spawnSync('git', list, { cwd: root, encoding: 'utf8', windowsHide: true });
-const headResult = git(['rev-parse', 'HEAD']);
-const statusResult = git(['status', '--porcelain']);
-const buildCommit = headResult.status === 0 ? headResult.stdout.trim() : null;
-const buildDirty = statusResult.status !== 0 || statusResult.stdout.trim() !== '';
+function sourceState() {
+  const head = git(['rev-parse', 'HEAD']);
+  const status = git(['status', '--porcelain']);
+  return { commit: head.status === 0 ? head.stdout.trim() : null, status: status.status === 0 ? status.stdout : null };
+}
+const before = sourceState();
+const buildCommit = before.commit;
+const buildDirty = before.status === null || before.status.trim() !== '';
 const build = spawnSync(process.execPath, [join(root, 'scripts', 'build.mjs'), 'build'], { cwd: root, stdio: 'inherit', windowsHide: true });
 if (build.error) throw build.error;
 if (build.status !== 0) process.exit(build.status || 1);
+const changed = buildStateChange(before, sourceState());
+if (changed) { console.error(`Refusing to package: ${changed} Build again.`); process.exit(1); }
 
 const releaseDirectory = join(root, 'release');
 const staging = join(releaseDirectory, `staging-${version}-${Date.now()}`);

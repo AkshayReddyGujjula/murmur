@@ -43,6 +43,8 @@ if (run('git', ['rev-parse', '-q', '--verify', `refs/tags/${tag}`], true).status
 const remoteTag = run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], true);
 if (remoteTag.status !== 0) fail('could not reach origin to check tags.');
 if (remoteTag.stdout.trim()) fail(`tag ${tag} already exists on origin.`);
+// Remote-tracking refs can be stale (or ahead of a force-pushed origin): refresh them first.
+if (run('git', ['fetch', '--quiet', '--no-tags', 'origin'], true).status !== 0) fail('could not fetch origin to check that HEAD is pushed.');
 if (!run('git', ['branch', '-r', '--contains', head], true).stdout.trim())
   fail(`HEAD ${head.slice(0, 12)} is not on origin. Push the branch yourself first (this script never pushes branches).`);
 

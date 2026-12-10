@@ -794,7 +794,7 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateCheck` | PostMessage | manual update check (at most one per 30 s); the tray shows the result (see Updates) |
-| `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). Never installs by itself |
+| `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). At most once per 30 s (its own cooldown, separate from `UpdateCheck`'s). Never installs by itself |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
@@ -1424,7 +1424,7 @@ Later / Skip this version and a Release notes link (`<releases page>/tag/<tag>`,
 tag; GitHub's `html_url` is not used). "You're up to date" and check failures are shown only for manual
 checks. The tray's dialog is the single consent gate: nothing is installed without clicking Install
 there. Settings' Install button (`Murmur.UpdateInstall`, which any same-user process can post) only opens
-that dialog; Settings asks nothing itself. Later is the dialog's focused, default (Enter) and cancel (Esc)
+that dialog, at most once per 30 s; Settings asks nothing itself. Later is the dialog's focused, default (Enter) and cancel (Esc)
 button, so a key pressed while typing elsewhere never installs; Install needs a click or Tab + Space.
 The same applies to "Install after it finishes" / "Not now". One update dialog is open at a time
 (requests meanwhile are dropped). Skip this version also forgets the offered update until the next check.
@@ -1457,7 +1457,8 @@ the key unless `--unsigned`. `UpdateClient.Prepare` fails closed on any problem:
    must lie in one section) must find the `Murmur.VERSION` resource equal to the version.
 6. Downloads also have a 5-minute deadline for the whole body, on top of the 30 s per-read timeout.
 It is saved as `%LOCALAPPDATA%\Murmur\updates\<version>\Murmur-Setup.exe` via `.partial` (links refused
-on `updates\`, `<version>\`, `.partial` and the final file), together with the signed
+on `updates\`, `<version>\`, `.partial` and the final file; the delete-and-rename of `.partial` to the final
+name is retried 5 times, 250 ms doubling, for antivirus locks), together with the signed
 `Murmur-update.json` and `.sig`. It is then opened with `FileShare.Read` and verified from that handle
 (length = signed size, SHA-256, embedded version; an earlier file of that name is read at most to the
 signed size, else replaced). The handle (`PreparedUpdate`) stays open until `Process.Start` has
@@ -1477,7 +1478,9 @@ verifies `Murmur-update.json` + `.sig` beside it against `ReleaseKey`, and requi
 size, SHA-256 and embedded `Murmur.VERSION` to match the manifest, the folder name to equal the version,
 the version to be stable and strictly newer than the `Murmur.VERSION` of the installed `Murmur.exe`,
 and the `<sha256>` argument to equal the manifest's (an extra check only). Then it waits up to 60 s for
-the old PID (on timeout it changes nothing; after a refusal it restarts the unchanged install). It
+the old PID, logs and waits up to 60 s more (an exit then still updates); if it never exits it changes
+nothing and starts the unchanged install with `--background` (a still-running tray's single-instance mutex
+makes that copy exit quietly), and after a refusal it restarts the unchanged install. It
 never re-reads the source: it hashes the current `Murmur.exe`, writes the verified in-memory bytes to
 `Murmur.next.exe` and `File.Replace`s it over `Murmur.exe` keeping `Murmur.previous.exe` (retrying
 briefly for scanners; if an attempt already renamed `Murmur.exe` to the backup and the backup has the
@@ -1497,10 +1500,11 @@ portable copies (anywhere else, e.g. beside data-location.txt or a data folder) 
 says "Updates are only available for installed copies".
 
 **Publishing.** `scripts/package.mjs` also writes `release/Murmur-build.json` (HEAD commit, whether the
-tree was dirty, version, exe SHA-256; not uploaded). `scripts/publish-release.mjs` prints a dry run;
+tree was dirty, version, exe SHA-256; not uploaded). It reads HEAD and `git status --porcelain` before
+and after the build and refuses to package when either changed (`buildStateChange`). `scripts/publish-release.mjs` prints a dry run;
 `--yes` runs `gh release create v<VERSION> <six files> --target <HEAD> --generate-notes` (`--prerelease`
 when VERSION has a suffix, else `--latest`). It refuses a dirty tree, an existing tag (local or origin), a
-HEAD that is not on origin, and (`release-lib.mjs` `verifyRelease`) files that don't match VERSION or
+HEAD that is not on origin (after `git fetch --no-tags origin`, so stale remote-tracking refs can't pass it), and (`release-lib.mjs` `verifyRelease`) files that don't match VERSION or
 each other: `Murmur.exe` in the zip must equal `Murmur-Setup.exe`; the build record must be a clean build
 of HEAD for this exe; the exe's `Murmur.VERSION` resource must equal the VERSION file exactly and its
 compiled `ReleaseKey` constants must equal `ReleaseKey.cs` (read with the CLR's reflection-only loader,

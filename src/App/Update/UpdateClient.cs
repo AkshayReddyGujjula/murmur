@@ -50,6 +50,10 @@ namespace Murmur.App.Update
         private readonly UpdateFetcher _fetcher;
         private readonly RSAParameters? _key;
 
+        // File operations, replaceable by tests to simulate an antivirus scanner holding the file.
+        internal Action<string, string> MoveFile = File.Move;
+        internal Action<int> Sleep = System.Threading.Thread.Sleep;
+
         // key null = this build has no release key: checks work, installs fail closed.
         public UpdateClient(IUpdateHttp http, RSAParameters? key)
         {
@@ -136,9 +140,13 @@ namespace Murmur.App.Update
                 CheckFile(exe, manifest);
                 string partial = final + ".partial";
                 WriteFresh(partial, exe);
-                RejectReparse(final);
-                if (File.Exists(final)) File.Delete(final);
-                File.Move(partial, final);
+                // Antivirus scanners briefly hold a freshly written executable open.
+                Retry(delegate
+                {
+                    RejectReparse(final);
+                    if (File.Exists(final)) File.Delete(final);
+                    MoveFile(partial, final);
+                });
                 // Re-read what is on disk, through the handle that stays open until it has started.
                 held = OpenVerified(final, manifest);
                 if (held == null)
@@ -155,6 +163,18 @@ namespace Murmur.App.Update
             }
             catch (Exception) { held.Dispose(); throw; }
             return new PreparedUpdate { Version = manifest.Version, ExePath = final, Sha256 = manifest.Sha256, Manifest = manifest, Handle = held };
+        }
+
+        // Same bounded retry as UpdateApplier: 5 attempts, 250 ms doubling (about 4 s in all).
+        private void Retry(Action action)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { action(); return; }
+                catch (IOException) { if (attempt >= 4) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= 4) throw; }
+                Sleep(250 << attempt);
+            }
         }
 
         // Opens `path` with FileShare.Read and verifies it from that handle (length, SHA-256 and the

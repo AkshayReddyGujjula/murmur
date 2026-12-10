@@ -40,7 +40,7 @@ namespace Murmur.App.Update
         private bool _checking, _preparing, _disposed, _dialogOpen;
         private ReleaseInfo _available;
         private PreparedUpdate _prepared;   // held open from verification until the update has started
-        private DateTime? _lastRequestUtc;
+        private DateTime? _lastRequestUtc, _lastInstallRequestUtc;
         private string _notifiedVersion;
         private IDisposable _cleanup, _deferred;
 
@@ -103,22 +103,30 @@ namespace Murmur.App.Update
         // Murmur.UpdateCheck from another process (Settings): at most one check per 30 seconds.
         public void CheckRequested()
         {
-            DateTime now = _o.UtcNow != null ? _o.UtcNow() : DateTime.UtcNow;
-            if (_lastRequestUtc.HasValue && now >= _lastRequestUtc.Value && now - _lastRequestUtc.Value < RequestCooldown)
-            {
-                _o.Log("Update check request ignored: one was made less than 30 seconds ago.");
-                return;
-            }
-            _lastRequestUtc = now;
+            if (Throttled(ref _lastRequestUtc, "check")) return;
             CheckNow();
         }
 
         // Murmur.UpdateInstall from another process (Settings' Install button). Any same-user process
-        // can post it, so it never installs: it only opens the tray's own Install / Later / Skip dialog.
+        // can post it, so it never installs: it only opens the tray's own Install / Later / Skip dialog,
+        // at most once per 30 seconds (its own cooldown, so Install right after a check still works).
         public void InstallRequested()
         {
+            if (Throttled(ref _lastInstallRequestUtc, "install")) return;
             if (_available != null && !_checking) Offer(_available);
             else CheckRequested();
+        }
+
+        private bool Throttled(ref DateTime? last, string what)
+        {
+            DateTime now = _o.UtcNow != null ? _o.UtcNow() : DateTime.UtcNow;
+            if (last.HasValue && now >= last.Value && now - last.Value < RequestCooldown)
+            {
+                _o.Log("Update " + what + " request ignored: one was made less than 30 seconds ago.");
+                return true;
+            }
+            last = now;
+            return false;
         }
 
         // One modal dialog at a time: requests that arrive while one is open are dropped.
