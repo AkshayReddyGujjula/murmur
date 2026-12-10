@@ -2,10 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Web.Script.Serialization;
 
 namespace Murmur.App.Core
 {
@@ -37,7 +35,9 @@ namespace Murmur.App.Core
         internal const int MaxPhraseLength = 200;
         internal const int MaxSnippetLength = 4000;
         private const int MaxFileBytes = 16 * 1024 * 1024;
+        private const int MaxJsonDepth = 16;
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly string[] EmptyAliases = new string[0];
         private static readonly string[] Help = {
             "Rules are applied to completed dictation. Enabled defaults to true. Add entries to the matching list.",
             "Replacements example: {\"From\":\"murmur app\",\"To\":\"Murmur\",\"Enabled\":true}",
@@ -70,7 +70,8 @@ namespace Murmur.App.Core
                 using (StreamReader reader = new StreamReader(file, Utf8))
                 {
                     if (file.Length > MaxFileBytes) throw new InvalidDataException();
-                    TextRules loaded = CreateSerializer().Deserialize<TextRules>(reader.ReadToEnd());
+                    string contents = reader.ReadToEnd();
+                    TextRules loaded = JsonReader.Parse(contents);
                     if (loaded == null) throw new InvalidDataException();
                     rules = loaded.Bounded();
                 }
@@ -88,28 +89,36 @@ namespace Murmur.App.Core
         public void Save(string path)
         {
             TextRules rules = Bounded();
-            JavaScriptSerializer serializer = CreateSerializer();
-            StringBuilder json = new StringBuilder();
+            int estimatedChars = 512 + rules.Replacements.Count * 64 + rules.Vocabulary.Count * 64 + rules.Snippets.Count * 96;
+            StringBuilder json = new StringBuilder(estimatedChars);
             json.AppendLine("{");
-            json.Append("  \"_help\": ").Append(serializer.Serialize(Help)).AppendLine(",");
-            json.Append("  \"Verbatim\": ").Append(serializer.Serialize(rules.Verbatim)).AppendLine(",");
-            json.Append("  \"RemoveFillers\": ").Append(serializer.Serialize(rules.RemoveFillers)).AppendLine(",");
-            json.Append("  \"FixSelfCorrections\": ").Append(serializer.Serialize(rules.FixSelfCorrections)).AppendLine(",");
-            json.Append("  \"FuzzyVocabulary\": ").Append(serializer.Serialize(rules.FuzzyVocabulary)).AppendLine(",");
-            json.Append("  \"FormatTechnicalText\": ").Append(serializer.Serialize(rules.FormatTechnicalText)).AppendLine(",");
-            AppendList(json, serializer, "Replacements", rules.Replacements).AppendLine(",");
-            AppendList(json, serializer, "Vocabulary", rules.Vocabulary).AppendLine(",");
-            AppendList(json, serializer, "Snippets", rules.Snippets).AppendLine();
+            json.Append("  \"_help\": [");
+            for (int i = 0; i < Help.Length; i++)
+            {
+                if (i > 0) json.Append(',');
+                AppendJsonString(json, Help[i]);
+            }
+            json.AppendLine("],");
+            json.Append("  \"Verbatim\": ").Append(rules.Verbatim ? "true" : "false").AppendLine(",");
+            json.Append("  \"RemoveFillers\": ").Append(rules.RemoveFillers ? "true" : "false").AppendLine(",");
+            json.Append("  \"FixSelfCorrections\": ").Append(rules.FixSelfCorrections ? "true" : "false").AppendLine(",");
+            json.Append("  \"FuzzyVocabulary\": ").Append(rules.FuzzyVocabulary ? "true" : "false").AppendLine(",");
+            json.Append("  \"FormatTechnicalText\": ").Append(rules.FormatTechnicalText ? "true" : "false").AppendLine(",");
+
+            AppendReplacements(json, rules.Replacements).AppendLine(",");
+            AppendVocabulary(json, rules.Vocabulary).AppendLine(",");
+            AppendSnippets(json, rules.Snippets).AppendLine();
             json.AppendLine("}");
-            string contents = json.ToString();
-            if (Utf8.GetByteCount(contents) > MaxFileBytes) throw new InvalidDataException("Word rules are too large.");
+
+            byte[] bytes = Utf8.GetBytes(json.ToString());
+            if (bytes.Length > MaxFileBytes) throw new InvalidDataException("Word rules are too large.");
 
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllText(temp, contents, Utf8);
+                File.WriteAllBytes(temp, bytes);
                 if (File.Exists(path)) File.Replace(temp, path, null);
                 else File.Move(temp, path);
             }
@@ -121,22 +130,108 @@ namespace Murmur.App.Core
             }
         }
 
-        private static JavaScriptSerializer CreateSerializer()
+        private static StringBuilder AppendReplacements(StringBuilder json, List<ReplacementRule> entries)
         {
-            return new JavaScriptSerializer { MaxJsonLength = MaxFileBytes, RecursionLimit = 16 };
-        }
-
-        private static StringBuilder AppendList<T>(StringBuilder json, JavaScriptSerializer serializer, string name, List<T> entries)
-        {
-            json.Append("  \"").Append(name).Append("\": [");
+            json.Append("  \"Replacements\": [");
             for (int i = 0; i < entries.Count; i++)
             {
+                ReplacementRule rule = entries[i];
                 if (i == 0) json.AppendLine();
                 else json.AppendLine(",");
-                json.Append("    ").Append(serializer.Serialize(entries[i]));
+                json.Append("    {\"From\":");
+                AppendJsonString(json, rule.From);
+                json.Append(",\"To\":");
+                AppendJsonString(json, rule.To);
+                json.Append(",\"Enabled\":");
+                json.Append(rule.Enabled ? "true}" : "false}");
             }
             if (entries.Count > 0) json.AppendLine().Append("  ");
-            return json.Append("]");
+            return json.Append(']');
+        }
+
+        private static StringBuilder AppendVocabulary(StringBuilder json, List<VocabularyRule> entries)
+        {
+            json.Append("  \"Vocabulary\": [");
+            for (int i = 0; i < entries.Count; i++)
+            {
+                VocabularyRule rule = entries[i];
+                if (i == 0) json.AppendLine();
+                else json.AppendLine(",");
+                json.Append("    {\"Term\":");
+                AppendJsonString(json, rule.Term);
+                json.Append(",\"SoundsLike\":[");
+                if (rule.SoundsLike != null)
+                {
+                    for (int j = 0; j < rule.SoundsLike.Length; j++)
+                    {
+                        if (j > 0) json.Append(',');
+                        AppendJsonString(json, rule.SoundsLike[j]);
+                    }
+                }
+                json.Append("],\"Enabled\":");
+                json.Append(rule.Enabled ? "true}" : "false}");
+            }
+            if (entries.Count > 0) json.AppendLine().Append("  ");
+            return json.Append(']');
+        }
+
+        private static StringBuilder AppendSnippets(StringBuilder json, List<SnippetRule> entries)
+        {
+            json.Append("  \"Snippets\": [");
+            for (int i = 0; i < entries.Count; i++)
+            {
+                SnippetRule rule = entries[i];
+                if (i == 0) json.AppendLine();
+                else json.AppendLine(",");
+                json.Append("    {\"Trigger\":");
+                AppendJsonString(json, rule.Trigger);
+                json.Append(",\"Text\":");
+                AppendJsonString(json, rule.Text);
+                json.Append(",\"Enabled\":");
+                json.Append(rule.Enabled ? "true}" : "false}");
+            }
+            if (entries.Count > 0) json.AppendLine().Append("  ");
+            return json.Append(']');
+        }
+
+        private static void AppendJsonString(StringBuilder sb, string value)
+        {
+            if (value == null)
+            {
+                sb.Append("null");
+                return;
+            }
+            sb.Append('"');
+            int start = 0;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c >= 0x20 && c != '"' && c != '\\') continue;
+                if (i > start) sb.Append(value, start, i - start);
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        sb.Append("\\u00");
+                        sb.Append(HexDigit((c >> 4) & 0xF));
+                        sb.Append(HexDigit(c & 0xF));
+                        break;
+                }
+                start = i + 1;
+            }
+            if (start < value.Length) sb.Append(value, start, value.Length - start);
+            sb.Append('"');
+        }
+
+        private static char HexDigit(int nibble)
+        {
+            return (char)(nibble < 10 ? ('0' + nibble) : ('a' + nibble - 10));
         }
 
         internal TextRules Bounded()
@@ -147,28 +242,451 @@ namespace Murmur.App.Core
                 FormatTechnicalText = FormatTechnicalText
             };
             if (Replacements != null)
-                rules.Replacements.AddRange(Replacements.Take(MaxEntries).Where(rule =>
-                    rule != null && IsPhrase(rule.From) && rule.To != null && rule.To.Length <= MaxSnippetLength));
+            {
+                int limit = Math.Min(Replacements.Count, MaxEntries);
+                if (limit > 0) rules.Replacements.Capacity = limit;
+                for (int i = 0; i < limit; i++)
+                {
+                    ReplacementRule rule = Replacements[i];
+                    if (rule != null && IsPhrase(rule.From) && rule.To != null && rule.To.Length <= MaxSnippetLength)
+                        rules.Replacements.Add(rule);
+                }
+            }
             if (Vocabulary != null)
             {
-                foreach (VocabularyRule rule in Vocabulary.Take(MaxEntries))
+                int limit = Math.Min(Vocabulary.Count, MaxEntries);
+                if (limit > 0) rules.Vocabulary.Capacity = limit;
+                for (int i = 0; i < limit; i++)
                 {
+                    VocabularyRule rule = Vocabulary[i];
                     if (rule == null || !IsPhrase(rule.Term)) continue;
+                    string[] aliases = EmptyAliases;
+                    if (rule.SoundsLike != null && rule.SoundsLike.Length > 0)
+                    {
+                        int aliasLimit = Math.Min(rule.SoundsLike.Length, MaxAliases);
+                        int valid = 0;
+                        for (int j = 0; j < aliasLimit; j++)
+                            if (IsPhrase(rule.SoundsLike[j])) valid++;
+                        if (valid > 0)
+                        {
+                            aliases = new string[valid];
+                            int dst = 0;
+                            for (int j = 0; j < aliasLimit; j++)
+                                if (IsPhrase(rule.SoundsLike[j])) aliases[dst++] = rule.SoundsLike[j];
+                        }
+                    }
                     rules.Vocabulary.Add(new VocabularyRule {
-                        Term = rule.Term, Enabled = rule.Enabled,
-                        SoundsLike = rule.SoundsLike == null ? new string[0] : rule.SoundsLike.Take(MaxAliases).Where(IsPhrase).ToArray()
+                        Term = rule.Term, Enabled = rule.Enabled, SoundsLike = aliases
                     });
                 }
             }
             if (Snippets != null)
-                rules.Snippets.AddRange(Snippets.Take(MaxEntries).Where(rule =>
-                    rule != null && IsPhrase(rule.Trigger) && rule.Text != null && rule.Text.Length <= MaxSnippetLength));
+            {
+                int limit = Math.Min(Snippets.Count, MaxEntries);
+                if (limit > 0) rules.Snippets.Capacity = limit;
+                for (int i = 0; i < limit; i++)
+                {
+                    SnippetRule rule = Snippets[i];
+                    if (rule != null && IsPhrase(rule.Trigger) && rule.Text != null && rule.Text.Length <= MaxSnippetLength)
+                        rules.Snippets.Add(rule);
+                }
+            }
             return rules;
         }
 
         private static bool IsPhrase(string value)
         {
             return value != null && value.Length <= MaxPhraseLength && !string.IsNullOrWhiteSpace(value);
+        }
+
+        // Strict, lightweight JSON parser for TextRules without loading System.Web.Extensions.
+        private struct JsonReader
+        {
+            private readonly string text;
+            private int pos;
+            private StringBuilder scratch;
+
+            private JsonReader(string text)
+            {
+                this.text = text;
+                pos = 0;
+                scratch = null;
+            }
+
+            internal static TextRules Parse(string json)
+            {
+                if (json == null || json.Length > MaxFileBytes) throw new InvalidDataException();
+                JsonReader reader = new JsonReader(json);
+                reader.SkipWhitespace();
+                if (reader.TryLiteral("null"))
+                {
+                    reader.SkipWhitespace();
+                    if (reader.pos != reader.text.Length) throw new InvalidDataException();
+                    return null;
+                }
+                TextRules rules = reader.ReadRootObject();
+                reader.SkipWhitespace();
+                if (reader.pos != reader.text.Length) throw new InvalidDataException();
+                return rules;
+            }
+
+            private TextRules ReadRootObject()
+            {
+                Expect('{');
+                TextRules rules = new TextRules();
+                SkipWhitespace();
+                if (Peek() == '}') { pos++; return rules; }
+                while (true)
+                {
+                    string key = ReadString();
+                    SkipWhitespace();
+                    Expect(':');
+                    SkipWhitespace();
+                    if (string.Equals(key, "Verbatim", StringComparison.OrdinalIgnoreCase))
+                        rules.Verbatim = ReadBool();
+                    else if (string.Equals(key, "RemoveFillers", StringComparison.OrdinalIgnoreCase))
+                        rules.RemoveFillers = ReadBool();
+                    else if (string.Equals(key, "FixSelfCorrections", StringComparison.OrdinalIgnoreCase))
+                        rules.FixSelfCorrections = ReadBool();
+                    else if (string.Equals(key, "FuzzyVocabulary", StringComparison.OrdinalIgnoreCase))
+                        rules.FuzzyVocabulary = ReadBool();
+                    else if (string.Equals(key, "FormatTechnicalText", StringComparison.OrdinalIgnoreCase))
+                        rules.FormatTechnicalText = ReadBool();
+                    else if (string.Equals(key, "Replacements", StringComparison.OrdinalIgnoreCase))
+                        rules.Replacements = ReadReplacementList();
+                    else if (string.Equals(key, "Vocabulary", StringComparison.OrdinalIgnoreCase))
+                        rules.Vocabulary = ReadVocabularyList();
+                    else if (string.Equals(key, "Snippets", StringComparison.OrdinalIgnoreCase))
+                        rules.Snippets = ReadSnippetList();
+                    else
+                        SkipValue(1);
+
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == '}') { pos++; return rules; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private List<ReplacementRule> ReadReplacementList()
+            {
+                if (TryLiteral("null")) return null;
+                Expect('[');
+                List<ReplacementRule> list = new List<ReplacementRule>();
+                SkipWhitespace();
+                if (Peek() == ']') { pos++; return list; }
+                while (true)
+                {
+                    if (TryLiteral("null")) list.Add(null);
+                    else list.Add(ReadReplacement());
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == ']') { pos++; return list; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private ReplacementRule ReadReplacement()
+            {
+                Expect('{');
+                ReplacementRule rule = new ReplacementRule();
+                SkipWhitespace();
+                if (Peek() == '}') { pos++; return rule; }
+                while (true)
+                {
+                    string key = ReadString();
+                    SkipWhitespace();
+                    Expect(':');
+                    SkipWhitespace();
+                    if (string.Equals(key, "From", StringComparison.OrdinalIgnoreCase)) rule.From = ReadNullableString();
+                    else if (string.Equals(key, "To", StringComparison.OrdinalIgnoreCase)) rule.To = ReadNullableString();
+                    else if (string.Equals(key, "Enabled", StringComparison.OrdinalIgnoreCase)) rule.Enabled = ReadBool();
+                    else SkipValue(3);
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == '}') { pos++; return rule; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private List<VocabularyRule> ReadVocabularyList()
+            {
+                if (TryLiteral("null")) return null;
+                Expect('[');
+                List<VocabularyRule> list = new List<VocabularyRule>();
+                SkipWhitespace();
+                if (Peek() == ']') { pos++; return list; }
+                while (true)
+                {
+                    if (TryLiteral("null")) list.Add(null);
+                    else list.Add(ReadVocabulary());
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == ']') { pos++; return list; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private VocabularyRule ReadVocabulary()
+            {
+                Expect('{');
+                VocabularyRule rule = new VocabularyRule();
+                SkipWhitespace();
+                if (Peek() == '}') { pos++; return rule; }
+                while (true)
+                {
+                    string key = ReadString();
+                    SkipWhitespace();
+                    Expect(':');
+                    SkipWhitespace();
+                    if (string.Equals(key, "Term", StringComparison.OrdinalIgnoreCase)) rule.Term = ReadNullableString();
+                    else if (string.Equals(key, "SoundsLike", StringComparison.OrdinalIgnoreCase)) rule.SoundsLike = ReadStringArray();
+                    else if (string.Equals(key, "Enabled", StringComparison.OrdinalIgnoreCase)) rule.Enabled = ReadBool();
+                    else SkipValue(3);
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == '}') { pos++; return rule; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private List<SnippetRule> ReadSnippetList()
+            {
+                if (TryLiteral("null")) return null;
+                Expect('[');
+                List<SnippetRule> list = new List<SnippetRule>();
+                SkipWhitespace();
+                if (Peek() == ']') { pos++; return list; }
+                while (true)
+                {
+                    if (TryLiteral("null")) list.Add(null);
+                    else list.Add(ReadSnippet());
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == ']') { pos++; return list; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private SnippetRule ReadSnippet()
+            {
+                Expect('{');
+                SnippetRule rule = new SnippetRule();
+                SkipWhitespace();
+                if (Peek() == '}') { pos++; return rule; }
+                while (true)
+                {
+                    string key = ReadString();
+                    SkipWhitespace();
+                    Expect(':');
+                    SkipWhitespace();
+                    if (string.Equals(key, "Trigger", StringComparison.OrdinalIgnoreCase)) rule.Trigger = ReadNullableString();
+                    else if (string.Equals(key, "Text", StringComparison.OrdinalIgnoreCase)) rule.Text = ReadNullableString();
+                    else if (string.Equals(key, "Enabled", StringComparison.OrdinalIgnoreCase)) rule.Enabled = ReadBool();
+                    else SkipValue(3);
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == '}') { pos++; return rule; }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private string[] ReadStringArray()
+            {
+                if (TryLiteral("null")) return null;
+                Expect('[');
+                SkipWhitespace();
+                if (Peek() == ']') { pos++; return EmptyAliases; }
+                List<string> items = new List<string>(4);
+                while (true)
+                {
+                    items.Add(ReadNullableString());
+                    SkipWhitespace();
+                    char next = Peek();
+                    if (next == ',') { pos++; SkipWhitespace(); continue; }
+                    if (next == ']') { pos++; return items.ToArray(); }
+                    throw new InvalidDataException();
+                }
+            }
+
+            private string ReadNullableString()
+            {
+                if (TryLiteral("null")) return null;
+                return ReadString();
+            }
+
+            private string ReadString()
+            {
+                Expect('"');
+                int start = pos;
+                while (pos < text.Length)
+                {
+                    char c = text[pos];
+                    if (c == '"')
+                    {
+                        string plain = text.Substring(start, pos - start);
+                        pos++;
+                        return plain;
+                    }
+                    if (c == '\\') break;
+                    if (c < 0x20) throw new InvalidDataException();
+                    pos++;
+                }
+                if (pos >= text.Length) throw new InvalidDataException();
+                if (scratch == null) scratch = new StringBuilder(64);
+                else scratch.Clear();
+                if (pos > start) scratch.Append(text, start, pos - start);
+                while (pos < text.Length)
+                {
+                    char c = text[pos++];
+                    if (c == '"') return scratch.ToString();
+                    if (c < 0x20) throw new InvalidDataException();
+                    if (c != '\\') { scratch.Append(c); continue; }
+                    if (pos >= text.Length) throw new InvalidDataException();
+                    char esc = text[pos++];
+                    switch (esc)
+                    {
+                        case '"': scratch.Append('"'); break;
+                        case '\\': scratch.Append('\\'); break;
+                        case '/': scratch.Append('/'); break;
+                        case 'b': scratch.Append('\b'); break;
+                        case 'f': scratch.Append('\f'); break;
+                        case 'n': scratch.Append('\n'); break;
+                        case 'r': scratch.Append('\r'); break;
+                        case 't': scratch.Append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > text.Length) throw new InvalidDataException();
+                            int code = (HexValue(text[pos]) << 12) | (HexValue(text[pos + 1]) << 8)
+                                | (HexValue(text[pos + 2]) << 4) | HexValue(text[pos + 3]);
+                            pos += 4;
+                            scratch.Append((char)code);
+                            break;
+                        default: throw new InvalidDataException();
+                    }
+                }
+                throw new InvalidDataException();
+            }
+
+            private static int HexValue(char c)
+            {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                throw new InvalidDataException();
+            }
+
+            private bool ReadBool()
+            {
+                if (TryLiteral("true")) return true;
+                if (TryLiteral("false")) return false;
+                throw new InvalidDataException();
+            }
+
+            private void SkipValue(int depth)
+            {
+                if (depth > MaxJsonDepth) throw new InvalidDataException();
+                SkipWhitespace();
+                char c = Peek();
+                if (c == '"') { ReadString(); return; }
+                if (c == '{')
+                {
+                    pos++;
+                    SkipWhitespace();
+                    if (Peek() == '}') { pos++; return; }
+                    while (true)
+                    {
+                        ReadString();
+                        SkipWhitespace();
+                        Expect(':');
+                        SkipValue(depth + 1);
+                        SkipWhitespace();
+                        char next = Peek();
+                        if (next == ',') { pos++; SkipWhitespace(); continue; }
+                        if (next == '}') { pos++; return; }
+                        throw new InvalidDataException();
+                    }
+                }
+                if (c == '[')
+                {
+                    pos++;
+                    SkipWhitespace();
+                    if (Peek() == ']') { pos++; return; }
+                    while (true)
+                    {
+                        SkipValue(depth + 1);
+                        SkipWhitespace();
+                        char next = Peek();
+                        if (next == ',') { pos++; SkipWhitespace(); continue; }
+                        if (next == ']') { pos++; return; }
+                        throw new InvalidDataException();
+                    }
+                }
+                if (TryLiteral("true") || TryLiteral("false") || TryLiteral("null")) return;
+                SkipNumber();
+            }
+
+            private void SkipNumber()
+            {
+                if (pos < text.Length && text[pos] == '-') pos++;
+                if (pos >= text.Length) throw new InvalidDataException();
+                if (text[pos] == '0') pos++;
+                else if (text[pos] >= '1' && text[pos] <= '9')
+                {
+                    while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9') pos++;
+                }
+                else throw new InvalidDataException();
+                if (pos < text.Length && text[pos] == '.')
+                {
+                    pos++;
+                    if (pos >= text.Length || text[pos] < '0' || text[pos] > '9') throw new InvalidDataException();
+                    while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9') pos++;
+                }
+                if (pos < text.Length && (text[pos] == 'e' || text[pos] == 'E'))
+                {
+                    pos++;
+                    if (pos < text.Length && (text[pos] == '+' || text[pos] == '-')) pos++;
+                    if (pos >= text.Length || text[pos] < '0' || text[pos] > '9') throw new InvalidDataException();
+                    while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9') pos++;
+                }
+            }
+
+            private void SkipWhitespace()
+            {
+                while (pos < text.Length)
+                {
+                    char c = text[pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+                    else break;
+                }
+            }
+
+            private char Peek()
+            {
+                if (pos >= text.Length) throw new InvalidDataException();
+                return text[pos];
+            }
+
+            private void Expect(char expected)
+            {
+                if (pos >= text.Length || text[pos] != expected) throw new InvalidDataException();
+                pos++;
+            }
+
+            private bool TryLiteral(string literal)
+            {
+                if (pos + literal.Length > text.Length) return false;
+                for (int i = 0; i < literal.Length; i++)
+                    if (text[pos + i] != literal[i]) return false;
+                pos += literal.Length;
+                return true;
+            }
         }
     }
 
@@ -184,71 +702,130 @@ namespace Murmur.App.Core
         private const string NumberWords = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen " +
             "sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion trillion";
         private const string NumericToken = @"(?<![\w+-])[+-]?\p{Nd}+";
-        private static readonly string NumberWord = "(?:" + NumberWords.Replace(' ', '|') + @")(?![\w'’])";
-        private static readonly string NumberPhrase = NumberWord +
-            @"(?:(?:[ \t-]+|(?<=hundred|thousand|million|billion|trillion)[ \t]+and[ \t]+)" + NumberWord + @"){0,5}";
-        private static readonly string CorrectionItem = @"(?:[+-]?\p{Nd}+|" + NumberPhrase + "|" + SpeechWord + ")";
         private const string TimeSuffix = @"[ \t]*(?i:[ap](?:\.?m)\b\.?)";
         private const string PathTail = @"[^\s<>""'`“”‘’]";
-        private const string RepeatSeparator = @"(?:[ \t]+|[ \t]*,[ \t]*)";
         private const string TechnicalTld = "com|org|net|io|dev|ai|co|uk|edu|gov";
         private const string DomainLabel = @"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
         private const string TechnicalStart = @"(?<![\w@./\\:+-])";
         private const string TechnicalEnd = @"(?![\w@/\\:#%'-]|’|\.[\w.-]|,\d|\?\S)";
-        private static readonly Regex Fillers = new Regex(@"(?<![\w'’-])(?:um|uh|erm|er|ah|uhm|hmm|mm)(?![\w'’-]),?[ \t]*", WordOptions);
-        private static readonly Regex Stutters = new Regex(
-            @"(?<![\w'’-])(?<word>" + SpeechWord + @")(?<second>" + RepeatSeparator + @"\k<word>(?![\w'’-]))" +
-            @"(?:" + RepeatSeparator + @"\k<word>(?![\w'’-]))*", WordOptions);
-        private static readonly Regex PhraseRepeats = new Regex(
-            @"(?<![\w'’-])(?<phrase>(?<first>" + SpeechWord + @")[ \t]+(?<second>" + SpeechWord + @")" +
-            @"(?:[ \t]+(?<third>" + SpeechWord + @"))?)(?:" + RepeatSeparator +
-            @"\k<first>[ \t]+\k<second>(?(third)[ \t]+\k<third>)(?![\w'’-]))+", WordOptions);
-        private static readonly Regex HyphenStutters = new Regex(
-            @"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions);
-        private static readonly Regex Corrections = new Regex(
-            @"(?<![\w'’+/-])(?<before>" + CorrectionItem + @")[ \t]*" +
-            @"(?:,[ \t]*(?<shortReply>no[ \t]+wait[ \t]*,[ \t]*actually)(?:[ \t]*,[ \t]*|[ \t]+)" +
-            @"|(?<shortReply>[.!])[ \t]+(?:no|sorry|i[ \t]+mean)[ \t]*,[ \t]*" +
-            @"|,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
-            @"(?=(?<after>" + CorrectionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions);
-        private static readonly Regex ProtectedText = new Regex(
-            @"(?<quoted>(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
-            @"|""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
-            @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w))" +
-            @"|(?<![\w@])[\w.!#$%&'*+/=?^_{}`|~\-]+@[\w\-]+(?:\.[\w\-]+)+(?![\w@])" +
-            @"|(?<!\w)(?i:[a-z][a-z0-9+.\-]*://|www\.)" + PathTail + "+" +
-            @"|(?<!\w)(?:[a-zA-Z]:[/\\]|(?:\.\.?|~)?/|\\\\|[\w.\-]+[/\\])" + PathTail + "*" +
-            @"|(?<![\w@.-])(?i:(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|app|ai|me|co|uk|us|ca|au|de))(?![\w-]|\.[\w-])" +
-            @"(?:/" + PathTail + "*|[?:#]" + PathTail + "+)?" +
-            @"|(?<![\w@.-])(?=[\w.-]*\p{L})(?:\.[\w-]+|[\w-]+\.[\w-]+)(?:\.[\w-]+)*(?![\w-]|\.[\w-])" +
-            @"|(?<![\w@.-])(?i:localhost):[0-9]+(?!\w)" +
-            @"|(?<![\w-])--[\w-]+(?:=" + PathTail + "+)?" +
-            @"|(?<!\w)(?=[\w]*[\p{L}\p{Nd}])\w*_\w*(?!\w)" +
-            @"|(?<!\w)(?=\w*\p{Ll})\p{L}[\p{L}\p{M}\p{Nd}]*\p{Lu}[\p{L}\p{M}\p{Nd}]*(?!\w)" +
-            @"|(?<!\w)(?i:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?!\w)" +
-            @"|(?<!\w)(?i:(?:0x[0-9a-f]+|(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,}))(?!\w)" +
-            @"|(?<!\w)(?i:(?:(?:" + Weekdays + @"),?[ \t]+)?(?:(?:" + Months + @")[ \t]+" + DayOfMonth +
-                @"(?:,?[ \t]+\d{4})?|" + DayOfMonth + @"[ \t]+(?:" + Months + @"))|(?:" + Weekdays + @")[ \t]+" + DayOfMonth + @")(?!\w)" +
-            @"|(?<!\w)\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?!\w)" +
-            "|" + NumericToken + @"(?:[.,:/-]\p{Nd}+)+(?:" + TimeSuffix + @"|%)?(?!\w)" +
-            "|" + NumericToken + "(?:" + TimeSuffix + "|%)" +
-            "|(?<integer>" + NumericToken + @")(?!\w)", RegexOptions.CultureInvariant);
-        private static readonly Regex Spaces = new Regex(@"[ \t]+");
-        private static readonly Regex TechnicalText = new Regex(
-            TechnicalStart + @"(?:(?<host>(?i:localhost))[ \t]+(?<port>[0-9]+)" +
-            @"|(?<=\A|[.!?][ \t]+|\n[ \t]*|\b(?i:to|email|mail|at)[ \t]+)" +
-            @"(?<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)[ \t]+(?i:at)[ \t]+(?<domain>(?i:(?:" + DomainLabel + @"\.)+(?:" + TechnicalTld + @")))" +
-            @"|(?<label>" + DomainLabel + @")[ \t]+(?i:dot)[ \t]+(?<tld>(?i:" + TechnicalTld + @")))" + TechnicalEnd,
-            RegexOptions.CultureInvariant);
-        private static readonly Regex AsciiWords = new Regex(@"[A-Za-z]+");
-        private static readonly Regex AsciiPhrase = new Regex(@"\A[A-Za-z]+(?:[ \t]+[A-Za-z]+)*\z");
-        private static readonly HashSet<string> LegitimateDoubles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "that", "had", "is" };
-        private static readonly HashSet<string> WeekdayNames = new HashSet<string>(Weekdays.Split('|'), StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> MonthNames = new HashSet<string>(Months.Split('|'), StringComparer.OrdinalIgnoreCase);
-        private static readonly Regex SpokenNumber = new Regex(@"\A" + NumberPhrase + @"\z", WordOptions);
+
+        // Lazy regexes: avoid static initialization cost until actually required.
+        private static readonly object RegexInitLock = new object();
+        private static volatile Regex hyphenStuttersRegex;
+        private static volatile Regex correctionsAnchoredRegex;
+        private static volatile Regex protectedTextAnchoredRegex;
+        private static volatile Regex technicalTextAnchoredRegex;
+        private static volatile Regex spokenNumberRegex;
+
+        private static Regex GetHyphenStuttersRegex()
+        {
+            Regex r = hyphenStuttersRegex;
+            if (r != null) return r;
+            lock (RegexInitLock)
+            {
+                if (hyphenStuttersRegex == null)
+                    hyphenStuttersRegex = new Regex(@"(?<![\w'’-])(?<fragment>[\p{L}\p{M}]+)-[ \t]+(?=\k<fragment>)", WordOptions);
+                return hyphenStuttersRegex;
+            }
+        }
+
+        private static string BuildNumberPhrasePattern()
+        {
+            string numberWord = "(?:" + NumberWords.Replace(' ', '|') + @")(?![\w'’])";
+            return numberWord +
+                @"(?:(?:[ \t-]+|(?<=hundred|thousand|million|billion|trillion)[ \t]+and[ \t]+)" + numberWord + @"){0,5}";
+        }
+
+        private static Regex GetCorrectionsAnchoredRegex()
+        {
+            Regex r = correctionsAnchoredRegex;
+            if (r != null) return r;
+            lock (RegexInitLock)
+            {
+                if (correctionsAnchoredRegex == null)
+                {
+                    string correctionItem = @"(?:[+-]?\p{Nd}+|" + BuildNumberPhrasePattern() + "|" + SpeechWord + ")";
+                    correctionsAnchoredRegex = new Regex(
+                        @"\G(?<![\w'’+/-])(?<before>" + correctionItem + @")[ \t]*" +
+                        @"(?:,[ \t]*(?<shortReply>no[ \t]+wait[ \t]*,[ \t]*actually)(?:[ \t]*,[ \t]*|[ \t]+)" +
+                        @"|(?<shortReply>[.!])[ \t]+(?:no|sorry|i[ \t]+mean)[ \t]*,[ \t]*" +
+                        @"|,[ \t]*(?:no(?:[ \t]+wait)?|sorry|i[ \t]+mean|actually)[ \t]*,[ \t]*(?![ \t]|actually(?![\w'’])))" +
+                        @"(?=(?<after>" + correctionItem + @")(?![\w'’+/-])(?(shortReply)[ \t]*(?=[.!?](?!\w)|\r?\n|\z)))", WordOptions);
+                }
+                return correctionsAnchoredRegex;
+            }
+        }
+
+        private static Regex GetProtectedTextAnchoredRegex()
+        {
+            Regex r = protectedTextAnchoredRegex;
+            if (r != null) return r;
+            lock (RegexInitLock)
+            {
+                if (protectedTextAnchoredRegex == null)
+                {
+                    protectedTextAnchoredRegex = new Regex(
+                        @"\G(?:(?<quoted>(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)" +
+                        @"|""(?:\\[^\r\n]|[^""\\])*""|“[^”]*”|‘(?:’(?=\w)|[^’])*’(?!\w)" +
+                        @"|(?<!\w)'(?:\\[^\r\n]|'(?=\w)|[^'\\\r\n])*'(?!\w))" +
+                        @"|(?<![\w@])[\w.!#$%&'*+/=?^_{}`|~\-]+@[\w\-]+(?:\.[\w\-]+)+(?![\w@])" +
+                        @"|(?<!\w)(?i:[a-z][a-z0-9+.\-]*://|www\.)" + PathTail + "+" +
+                        @"|(?<!\w)(?:[a-zA-Z]:[/\\]|(?:\.\.?|~)?/|\\\\|[\w.\-]+[/\\])" + PathTail + "*" +
+                        @"|(?<![\w@.-])(?i:(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|app|ai|me|co|uk|us|ca|au|de))(?![\w-]|\.[\w-])" +
+                        @"(?:/" + PathTail + "*|[?:#]" + PathTail + "+)?" +
+                        @"|(?<![\w@.-])(?=[\w.-]*\p{L})(?:\.[\w-]+|[\w-]+\.[\w-]+)(?:\.[\w-]+)*(?![\w-]|\.[\w-])" +
+                        @"|(?<![\w@.-])(?i:localhost):[0-9]+(?!\w)" +
+                        @"|(?<![\w-])--[\w-]+(?:=" + PathTail + "+)?" +
+                        @"|(?<!\w)(?=[\w]*[\p{L}\p{Nd}])\w*_\w*(?!\w)" +
+                        @"|(?<!\w)(?=\w*\p{Ll})\p{L}[\p{L}\p{M}\p{Nd}]*\p{Lu}[\p{L}\p{M}\p{Nd}]*(?!\w)" +
+                        @"|(?<!\w)(?i:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?!\w)" +
+                        @"|(?<!\w)(?i:(?:0x[0-9a-f]+|(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,}))(?!\w)" +
+                        @"|(?<!\w)(?i:(?:(?:" + Weekdays + @"),?[ \t]+)?(?:(?:" + Months + @")[ \t]+" + DayOfMonth +
+                            @"(?:,?[ \t]+\d{4})?|" + DayOfMonth + @"[ \t]+(?:" + Months + @"))|(?:" + Weekdays + @")[ \t]+" + DayOfMonth + @")(?!\w)" +
+                        @"|(?<!\w)\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?!\w)" +
+                        "|" + NumericToken + @"(?:[.,:/-]\p{Nd}+)+(?:" + TimeSuffix + @"|%)?(?!\w)" +
+                        "|" + NumericToken + "(?:" + TimeSuffix + "|%)" +
+                        "|(?<integer>" + NumericToken + @")(?!\w))", RegexOptions.CultureInvariant);
+                }
+                return protectedTextAnchoredRegex;
+            }
+        }
+
+        private static Regex GetTechnicalTextAnchoredRegex()
+        {
+            Regex r = technicalTextAnchoredRegex;
+            if (r != null) return r;
+            lock (RegexInitLock)
+            {
+                if (technicalTextAnchoredRegex == null)
+                {
+                    technicalTextAnchoredRegex = new Regex(
+                        @"\G" + TechnicalStart + @"(?:(?<host>(?i:localhost))[ \t]+(?<port>[0-9]+)" +
+                        @"|(?<=\A|[.!?][ \t]+|\n[ \t]*|\b(?i:to|email|mail|at)[ \t]+)" +
+                        @"(?<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)[ \t]+(?i:at)[ \t]+(?<domain>(?i:(?:" + DomainLabel + @"\.)+(?:" + TechnicalTld + @")))" +
+                        @"|(?<label>" + DomainLabel + @")[ \t]+(?i:dot)[ \t]+(?<tld>(?i:" + TechnicalTld + @")))" + TechnicalEnd,
+                        RegexOptions.CultureInvariant);
+                }
+                return technicalTextAnchoredRegex;
+            }
+        }
+
+        private static Regex GetSpokenNumberRegex()
+        {
+            Regex r = spokenNumberRegex;
+            if (r != null) return r;
+            lock (RegexInitLock)
+            {
+                if (spokenNumberRegex == null)
+                    spokenNumberRegex = new Regex(@"\A" + BuildNumberPhrasePattern() + @"\z", WordOptions);
+                return spokenNumberRegex;
+            }
+        }
+
         // The 2,500 most frequent ASCII words in google-10000-english.
         // https://github.com/first20hours/google-10000-english (derived from the Google Web Trillion Word Corpus).
-        private static readonly HashSet<string> CommonWords = new HashSet<string>((
+        // Built lazily on first fuzzy lookup so startup and idle memory pay nothing when unused.
+        private const string CommonWordsData =
             "a ability able about above abstract abuse ac academic accept acceptance accepted access accessories accommodation " +
             "according account accounting accounts across act action actions active activities activity actual actually ad add " +
             "added addition additional address admin administration administrative ads adult adults advance advanced advantage " +
@@ -401,12 +978,189 @@ namespace Murmur.App.Core
             "whole wholesale whose why wi wide wife wild will william williams win wind window windows wine winning winter " +
             "wireless wisconsin wish with within without woman women wood word words work worked workers working works workshop " +
             "world worldwide worth would write writing written wrong wrote www x xbox xml xp xxx y yahoo year years yellow yes " +
-            "yesterday yet york you young your yourself youth z zealand zip zone").Split(' '), StringComparer.OrdinalIgnoreCase);
+            "yesterday yet york you young your yourself youth z zealand zip zone";
+
+        private static readonly object CommonWordsLock = new object();
+        private static volatile HashSet<string> commonWords;
+
+        private static HashSet<string> GetCommonWords()
+        {
+            HashSet<string> set = commonWords;
+            if (set != null) return set;
+            lock (CommonWordsLock)
+            {
+                if (commonWords == null)
+                {
+                    HashSet<string> built = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    int start = 0;
+                    int len = CommonWordsData.Length;
+                    for (int i = 0; i <= len; i++)
+                    {
+                        if (i == len || CommonWordsData[i] == ' ')
+                        {
+                            if (i > start) built.Add(CommonWordsData.Substring(start, i - start));
+                            start = i + 1;
+                        }
+                    }
+                    commonWords = built;
+                }
+                return commonWords;
+            }
+        }
 
         private sealed class Phrase
         {
             public readonly string From, To;
             public Phrase(string from, string to) { From = from; To = to; }
+        }
+
+        // Open-addressed case-insensitive leading-word-char-run index for O(1) zero-alloc lookup,
+        // plus a small Dictionary<char, Phrase[]> for phrases starting with a non-word character.
+        private sealed class PhraseIndex
+        {
+            internal static readonly PhraseIndex Empty = new PhraseIndex(null, null);
+
+            private struct Bucket
+            {
+                public string Key;
+                public int Hash;
+                public Phrase[] Phrases;
+            }
+
+            private readonly Bucket[] wordBuckets;
+            private readonly int wordMask;
+            private readonly Dictionary<char, Phrase[]> nonWord;
+            public readonly bool IsEmpty;
+            public readonly bool HasNonWord;
+
+            private PhraseIndex(Bucket[] wordBuckets, Dictionary<char, Phrase[]> nonWord)
+            {
+                this.wordBuckets = wordBuckets;
+                wordMask = wordBuckets != null ? wordBuckets.Length - 1 : 0;
+                this.nonWord = nonWord;
+                HasNonWord = nonWord != null && nonWord.Count > 0;
+                IsEmpty = wordBuckets == null && !HasNonWord;
+            }
+
+            internal static PhraseIndex Build(List<Phrase> phrases)
+            {
+                if (phrases == null || phrases.Count == 0) return Empty;
+                Dictionary<string, List<Phrase>> wordGroups = null;
+                Dictionary<char, List<Phrase>> nonWordGroups = null;
+
+                for (int i = 0; i < phrases.Count; i++)
+                {
+                    Phrase p = phrases[i];
+                    if (IsWordCharAt(p.From, 0))
+                    {
+                        int keyLen = LeadingWordCharRun(p.From, 0);
+                        string key = keyLen == p.From.Length ? p.From : p.From.Substring(0, keyLen);
+                        if (wordGroups == null) wordGroups = new Dictionary<string, List<Phrase>>(StringComparer.OrdinalIgnoreCase);
+                        List<Phrase> list;
+                        if (!wordGroups.TryGetValue(key, out list))
+                            wordGroups.Add(key, list = new List<Phrase>(2));
+                        list.Add(p);
+                    }
+                    else
+                    {
+                        char key = char.ToUpperInvariant(p.From[0]);
+                        if (nonWordGroups == null) nonWordGroups = new Dictionary<char, List<Phrase>>();
+                        List<Phrase> list;
+                        if (!nonWordGroups.TryGetValue(key, out list))
+                            nonWordGroups.Add(key, list = new List<Phrase>(2));
+                        list.Add(p);
+                    }
+                }
+
+                Bucket[] buckets = null;
+                if (wordGroups != null && wordGroups.Count > 0)
+                {
+                    int cap = 8;
+                    int minCap = wordGroups.Count * 2;
+                    while (cap < minCap) cap <<= 1;
+                    buckets = new Bucket[cap];
+                    int mask = cap - 1;
+                    foreach (KeyValuePair<string, List<Phrase>> kv in wordGroups)
+                    {
+                        Phrase[] sorted = SortLongestFirstStable(kv.Value);
+                        int hash = ComputeHashIgnoreCase(kv.Key, 0, kv.Key.Length);
+                        int slot = hash & mask;
+                        while (buckets[slot].Key != null) slot = (slot + 1) & mask;
+                        buckets[slot].Key = kv.Key;
+                        buckets[slot].Hash = hash;
+                        buckets[slot].Phrases = sorted;
+                    }
+                }
+
+                Dictionary<char, Phrase[]> nonWordMap = null;
+                if (nonWordGroups != null && nonWordGroups.Count > 0)
+                {
+                    nonWordMap = new Dictionary<char, Phrase[]>(nonWordGroups.Count);
+                    foreach (KeyValuePair<char, List<Phrase>> kv in nonWordGroups)
+                        nonWordMap.Add(kv.Key, SortLongestFirstStable(kv.Value));
+                }
+
+                return new PhraseIndex(buckets, nonWordMap);
+            }
+
+            private static Phrase[] SortLongestFirstStable(List<Phrase> list)
+            {
+                Phrase[] arr = list.ToArray();
+                // Insertion sort is stable and fast for typical bucket sizes (1..4).
+                for (int i = 1; i < arr.Length; i++)
+                {
+                    Phrase current = arr[i];
+                    int len = current.From.Length;
+                    int j = i - 1;
+                    while (j >= 0 && arr[j].From.Length < len)
+                    {
+                        arr[j + 1] = arr[j];
+                        j--;
+                    }
+                    arr[j + 1] = current;
+                }
+                return arr;
+            }
+
+            internal Phrase[] FindWord(string text, int start, int length)
+            {
+                if (wordBuckets == null) return null;
+                int hash = ComputeHashIgnoreCase(text, start, length);
+                int slot = hash & wordMask;
+                while (true)
+                {
+                    string key = wordBuckets[slot].Key;
+                    if (key == null) return null;
+                    if (wordBuckets[slot].Hash == hash && key.Length == length &&
+                        string.Compare(text, start, key, 0, length, StringComparison.OrdinalIgnoreCase) == 0)
+                        return wordBuckets[slot].Phrases;
+                    slot = (slot + 1) & wordMask;
+                }
+            }
+
+            internal Phrase[] FindNonWord(char c)
+            {
+                if (nonWord == null) return null;
+                Phrase[] result;
+                return nonWord.TryGetValue(char.ToUpperInvariant(c), out result) ? result : null;
+            }
+
+            private static int ComputeHashIgnoreCase(string text, int start, int length)
+            {
+                unchecked
+                {
+                    int hash = (int)2166136261u;
+                    int end = start + length;
+                    for (int i = start; i < end; i++)
+                    {
+                        char c = text[i];
+                        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+                        else if (c >= 128) c = char.ToUpperInvariant(c);
+                        hash = (hash ^ c) * 16777619;
+                    }
+                    return hash;
+                }
+            }
         }
 
         private sealed class FuzzyTerm
@@ -428,10 +1182,22 @@ namespace Murmur.App.Core
             public Span(int start, int end, bool isProtected = false) { Start = start; End = end; Protected = isProtected; }
         }
 
+        private struct WordToken
+        {
+            public int Start, End;
+            public bool ValidLeft, ValidRight;
+        }
+
+        private struct ProtectedMatch
+        {
+            public int Index, Length;
+            public bool IsQuoted, IsInteger;
+        }
+
         private readonly bool verbatim, removeFillers, fixSelfCorrections, formatTechnicalText;
         private readonly Dictionary<string, string> snippets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<char, Phrase[]> replacements, aliases, casing;
-        private readonly Dictionary<int, Dictionary<string, List<FuzzyTerm>>> fuzzy = new Dictionary<int, Dictionary<string, List<FuzzyTerm>>>();
+        private readonly PhraseIndex replacements, aliases, casing;
+        private readonly Dictionary<int, Dictionary<int, List<FuzzyTerm>>> fuzzy;
         private readonly int maxFuzzyWords;
 
         public TextPipeline(TextRules rules)
@@ -441,34 +1207,60 @@ namespace Murmur.App.Core
             removeFillers = rules.RemoveFillers;
             fixSelfCorrections = rules.FixSelfCorrections;
             formatTechnicalText = rules.FormatTechnicalText;
-            foreach (SnippetRule rule in rules.Snippets)
+            for (int i = 0; i < rules.Snippets.Count; i++)
             {
+                SnippetRule rule = rules.Snippets[i];
                 if (rule.Enabled && !snippets.ContainsKey(rule.Trigger)) snippets.Add(rule.Trigger, rule.Text);
             }
+
             List<Phrase> soundsLike = new List<Phrase>();
-            List<Phrase> terms = new List<Phrase>();
-            List<Phrase> inflections = new List<Phrase>();
-            foreach (VocabularyRule rule in rules.Vocabulary)
+            List<Phrase> casingPhrases = new List<Phrase>(rules.Vocabulary.Count * 3);
+            List<Phrase> inflections = new List<Phrase>(rules.Vocabulary.Count * 2);
+            HashSet<string> common = null;
+
+            for (int i = 0; i < rules.Vocabulary.Count; i++)
             {
+                VocabularyRule rule = rules.Vocabulary[i];
                 if (!rule.Enabled) continue;
-                terms.Add(new Phrase(rule.Term, rule.Term));
+                casingPhrases.Add(new Phrase(rule.Term, rule.Term));
                 if (IsWordCharAt(rule.Term, rule.Term.Length - 1))
                 {
                     inflections.Add(new Phrase(rule.Term + "'s", rule.Term + "'s"));
                     inflections.Add(new Phrase(rule.Term + "’s", rule.Term + "’s"));
                     if (CanAddPluralS(rule.Term)) inflections.Add(new Phrase(rule.Term + "s", rule.Term + "s"));
                 }
-                foreach (string alias in rule.SoundsLike) soundsLike.Add(new Phrase(alias, rule.Term));
-                if (!rules.FuzzyVocabulary || !AsciiPhrase.IsMatch(rule.Term)) continue;
-                string[] words = rule.Term.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (rule.SoundsLike != null)
+                {
+                    for (int j = 0; j < rule.SoundsLike.Length; j++)
+                        soundsLike.Add(new Phrase(rule.SoundsLike[j], rule.Term));
+                }
+                if (!rules.FuzzyVocabulary || !IsAsciiPhrase(rule.Term)) continue;
+                string[] words = SplitHorizontalWords(rule.Term);
                 FuzzyTerm term = new FuzzyTerm(rule.Term, words);
-                if (term.Letters.Length < 5 || CommonWords.Contains(term.Letters)) continue;
+                if (term.Letters.Length < 5) continue;
+                if (common == null) common = GetCommonWords();
+                if (common.Contains(term.Letters)) continue;
+                if (fuzzy == null) fuzzy = new Dictionary<int, Dictionary<int, List<FuzzyTerm>>>();
                 AddFuzzyTerm(term);
-                maxFuzzyWords = Math.Max(maxFuzzyWords, words.Length);
+                if (words.Length > maxFuzzyWords) maxFuzzyWords = words.Length;
             }
-            aliases = IndexPhrases(soundsLike);
-            casing = IndexPhrases(terms.Concat(inflections));
-            replacements = IndexPhrases(rules.Replacements.Where(rule => rule.Enabled).Select(rule => new Phrase(rule.From, rule.To)));
+            // Append inflections after base terms to preserve exact original tie-breaking order.
+            for (int i = 0; i < inflections.Count; i++) casingPhrases.Add(inflections[i]);
+
+            aliases = PhraseIndex.Build(soundsLike);
+            casing = PhraseIndex.Build(casingPhrases);
+
+            List<Phrase> repList = null;
+            if (rules.Replacements.Count > 0)
+            {
+                repList = new List<Phrase>(rules.Replacements.Count);
+                for (int i = 0; i < rules.Replacements.Count; i++)
+                {
+                    ReplacementRule rule = rules.Replacements[i];
+                    if (rule.Enabled) repList.Add(new Phrase(rule.From, rule.To));
+                }
+            }
+            replacements = PhraseIndex.Build(repList);
         }
 
         public string Apply(string transcript)
@@ -478,42 +1270,80 @@ namespace Murmur.App.Core
             if (snippets.Count != 0 && snippets.TryGetValue(TrimTrigger(transcript), out snippet)) return snippet;
 
             string text = removeFillers && fixSelfCorrections ? FixCorrections(transcript) : transcript;
+            List<ProtectedMatch> protectedMatches = FindProtectedMatches(text);
             StringBuilder result = new StringBuilder(text.Length);
-            List<Span> literalSpans = new List<Span>();
+            List<Span> literalSpans = new List<Span>(protectedMatches.Count);
             int start = 0;
             int fuzzyRemaining = MaxFuzzyReplacements;
-            foreach (Match match in ProtectedText.Matches(text))
+            FuzzyWorkspace fuzzyWork = null;
+
+            for (int m = 0; m < protectedMatches.Count; m++)
             {
-                AppendProcessed(text, start, match.Index, transcript, result, literalSpans, ref fuzzyRemaining);
-                string token = match.Value;
+                ProtectedMatch match = protectedMatches[m];
+                AppendProcessed(text, start, match.Index, transcript, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
                 string rewrite = null;
-                if (!match.Groups["quoted"].Success && !token.Any(char.IsWhiteSpace))
+                if (!match.IsQuoted && !HasWhiteSpace(text, match.Index, match.Length))
                 {
-                    string alias = MatchWholeToken(token, aliases);
-                    rewrite = MatchWholeToken(alias ?? token, replacements) ?? alias;
+                    if (!aliases.IsEmpty || !replacements.IsEmpty)
+                    {
+                        string tokenVal = text.Substring(match.Index, match.Length);
+                        string alias = MatchWholeToken(tokenVal, aliases);
+                        rewrite = MatchWholeToken(alias ?? tokenVal, replacements) ?? alias;
+                    }
                 }
-                token = rewrite ?? token;
-                literalSpans.Add(new Span(result.Length, result.Length + token.Length, rewrite == null));
-                result.Append(token);
+                if (rewrite != null)
+                {
+                    literalSpans.Add(new Span(result.Length, result.Length + rewrite.Length, false));
+                    result.Append(rewrite);
+                }
+                else
+                {
+                    literalSpans.Add(new Span(result.Length, result.Length + match.Length, true));
+                    result.Append(text, match.Index, match.Length);
+                }
                 start = match.Index + match.Length;
             }
-            AppendProcessed(text, start, text.Length, transcript, result, literalSpans, ref fuzzyRemaining);
+            AppendProcessed(text, start, text.Length, transcript, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
             text = Tidy(result.ToString(), literalSpans);
             return formatTechnicalText ? FormatTechnical(text, literalSpans) : text;
         }
 
+        private sealed class FuzzyWorkspace
+        {
+            public readonly char[] Letters = new char[TextRules.MaxPhraseLength * 5 / 4];
+            public readonly int[] Row = new int[TextRules.MaxPhraseLength * 5 / 4 + 1];
+            public readonly List<int> WordStarts = new List<int>(8);
+            public readonly List<int> WordLengths = new List<int>(8);
+            public readonly List<bool> ExactWords = new List<bool>(8);
+            public readonly List<Span> ExactTerms = new List<Span>(8);
+        }
+
         private void AppendProcessed(string text, int start, int end, string transcript, StringBuilder result,
-            List<Span> literalSpans, ref int fuzzyRemaining)
+            List<Span> literalSpans, ref int fuzzyRemaining, ref FuzzyWorkspace fuzzyWork)
         {
             if (start == end) return;
-            string part = text.Substring(start, end - start);
+            string part = (start == 0 && end == text.Length) ? text : text.Substring(start, end - start);
             if (removeFillers) part = CleanSpeech(part, start == 0 ? transcript : null);
             part = RewritePhrases(part, aliases, null);
-            List<Span> exactTerms = maxFuzzyWords > 0 && fuzzyRemaining > 0 ? new List<Span>() : null;
+            List<Span> exactTerms = null;
+            if (maxFuzzyWords > 0 && fuzzyRemaining > 0)
+            {
+                if (fuzzyWork == null) fuzzyWork = new FuzzyWorkspace();
+                exactTerms = fuzzyWork.ExactTerms;
+                exactTerms.Clear();
+            }
             part = RewritePhrases(part, casing, exactTerms);
-            if (exactTerms != null) part = RewriteFuzzy(part, exactTerms, ref fuzzyRemaining);
+            if (exactTerms != null) part = RewriteFuzzy(part, exactTerms, ref fuzzyRemaining, ref fuzzyWork);
             part = RewritePhrases(part, replacements, literalSpans, result.Length);
             result.Append(part);
+        }
+
+        private static bool HasWhiteSpace(string text, int start, int length)
+        {
+            int end = start + length;
+            for (int i = start; i < end; i++)
+                if (char.IsWhiteSpace(text[i])) return true;
+            return false;
         }
 
         private static bool CanAddPluralS(string term)
@@ -526,31 +1356,260 @@ namespace Murmur.App.Core
                 !term.EndsWith("z", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsAsciiPhrase(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            int i = 0;
+            int len = text.Length;
+            if (!IsAsciiLetter(text[0])) return false;
+            while (i < len)
+            {
+                if (!IsAsciiLetter(text[i])) return false;
+                while (i < len && IsAsciiLetter(text[i])) i++;
+                if (i == len) return true;
+                if (text[i] != ' ' && text[i] != '\t') return false;
+                while (i < len && (text[i] == ' ' || text[i] == '\t')) i++;
+                if (i == len) return false;
+            }
+            return true;
+        }
+
+        private static string[] SplitHorizontalWords(string text)
+        {
+            int count = 0;
+            int i = 0;
+            int len = text.Length;
+            while (i < len)
+            {
+                while (i < len && (text[i] == ' ' || text[i] == '\t')) i++;
+                if (i < len)
+                {
+                    count++;
+                    while (i < len && text[i] != ' ' && text[i] != '\t') i++;
+                }
+            }
+            string[] words = new string[count];
+            int dst = 0;
+            i = 0;
+            while (i < len)
+            {
+                while (i < len && (text[i] == ' ' || text[i] == '\t')) i++;
+                int start = i;
+                while (i < len && text[i] != ' ' && text[i] != '\t') i++;
+                if (i > start) words[dst++] = text.Substring(start, i - start);
+            }
+            return words;
+        }
+
+        // Fast pre-filtered scanner using exact \G-anchored ProtectedText grammar.
+        private static List<ProtectedMatch> FindProtectedMatches(string text)
+        {
+            List<ProtectedMatch> matches = new List<ProtectedMatch>();
+            int len = text.Length;
+            Regex anchored = null;
+            int i = 0;
+            while (i < len)
+            {
+                char c = text[i];
+                // Characters that can never start any ProtectedText branch.
+                if (c <= ' ' || c == ',' || c == ';' || c == ':' || c == '(' || c == ')' ||
+                    c == '[' || c == ']' || c == '<' || c == '>' || c == '”' || c == '’')
+                {
+                    i++;
+                    continue;
+                }
+
+                bool isQuoteOpener = c == '`' || c == '"' || c == '“' || c == '‘' ||
+                    (c == '\'' && (i == 0 || !IsRegexWordChar(text[i - 1])));
+
+                if (!isQuoteOpener)
+                {
+                    // No non-quote branch can start immediately after \w.
+                    if (i > 0 && IsRegexWordChar(text[i - 1]))
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    // Fast-skip plain ASCII words (letters only, lowercase after index 0,
+                    // terminated by a char that cannot continue email/url/path/domain/dotted-id/localhost)
+                    // unless they are a weekday or month name.
+                    if (IsAsciiLetter(c))
+                    {
+                        int j = i + 1;
+                        while (j < len && IsAsciiLower(text[j])) j++;
+                        if (j == len || IsSafePlainWordTerminator(text, j))
+                        {
+                            if (!IsWeekdayOrMonthSlice(text, i, j - i))
+                            {
+                                i = j;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if (anchored == null) anchored = GetProtectedTextAnchoredRegex();
+                Match m = anchored.Match(text, i);
+                if (m.Success)
+                {
+                    matches.Add(new ProtectedMatch {
+                        Index = m.Index,
+                        Length = m.Length,
+                        IsQuoted = m.Groups["quoted"].Success,
+                        IsInteger = m.Groups["integer"].Success
+                    });
+                    i = m.Index + m.Length;
+                    if (m.Length == 0) i++;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+            return matches;
+        }
+
+        private static bool IsSafePlainWordTerminator(string text, int j)
+        {
+            char t = text[j];
+            if (t <= ' ' || t == ',' || t == ';' || t == ')' || t == ']' || t == '>' ||
+                t == '(' || t == '[' || t == '<' || t == '"' || t == '”' || t == '’')
+                return true;
+            if (t == '.' && (j + 1 == text.Length || text[j + 1] <= ' '))
+                return true;
+            return false;
+        }
+
+        private static bool IsWeekdayOrMonthSlice(string text, int start, int length)
+        {
+            if (length < 3 || length > 9) return false;
+            switch (AsciiLower(text[start]))
+            {
+                case 'a':
+                    return (length == 5 && EqualsAsciiIgnoreCase(text, start, "april")) ||
+                           (length == 6 && EqualsAsciiIgnoreCase(text, start, "august"));
+                case 'd':
+                    return length == 8 && EqualsAsciiIgnoreCase(text, start, "december");
+                case 'f':
+                    return (length == 6 && EqualsAsciiIgnoreCase(text, start, "friday")) ||
+                           (length == 8 && EqualsAsciiIgnoreCase(text, start, "february"));
+                case 'j':
+                    return (length == 4 && (EqualsAsciiIgnoreCase(text, start, "june") || EqualsAsciiIgnoreCase(text, start, "july"))) ||
+                           (length == 7 && EqualsAsciiIgnoreCase(text, start, "january"));
+                case 'm':
+                    return (length == 3 && EqualsAsciiIgnoreCase(text, start, "may")) ||
+                           (length == 5 && EqualsAsciiIgnoreCase(text, start, "march")) ||
+                           (length == 6 && EqualsAsciiIgnoreCase(text, start, "monday"));
+                case 'n':
+                    return length == 8 && EqualsAsciiIgnoreCase(text, start, "november");
+                case 'o':
+                    return length == 7 && EqualsAsciiIgnoreCase(text, start, "october");
+                case 's':
+                    return (length == 6 && EqualsAsciiIgnoreCase(text, start, "sunday")) ||
+                           (length == 8 && EqualsAsciiIgnoreCase(text, start, "saturday")) ||
+                           (length == 9 && EqualsAsciiIgnoreCase(text, start, "september"));
+                case 't':
+                    return (length == 7 && EqualsAsciiIgnoreCase(text, start, "tuesday")) ||
+                           (length == 8 && EqualsAsciiIgnoreCase(text, start, "thursday"));
+                case 'w':
+                    return length == 9 && EqualsAsciiIgnoreCase(text, start, "wednesday");
+                default:
+                    return false;
+            }
+        }
+
         private static string Tidy(string text, List<Span> literalSpans)
         {
-            literalSpans.RemoveAll(span => span.Start == span.End);
-            if (literalSpans.Count == 0) return TidyPart(text, 0, text.Length);
+            int dst = 0;
+            for (int i = 0; i < literalSpans.Count; i++)
+            {
+                if (literalSpans[i].Start != literalSpans[i].End)
+                    literalSpans[dst++] = literalSpans[i];
+            }
+            if (dst < literalSpans.Count) literalSpans.RemoveRange(dst, literalSpans.Count - dst);
+
             StringBuilder result = new StringBuilder(text.Length);
+            if (literalSpans.Count == 0)
+            {
+                AppendTidyPart(result, text, 0, text.Length, false);
+                return result.ToString();
+            }
             int start = 0;
             for (int i = 0; i < literalSpans.Count; i++)
             {
                 Span span = literalSpans[i];
-                result.Append(TidyPart(text, start, span.Start, span.Protected));
+                AppendTidyPart(result, text, start, span.Start, span.Protected);
                 int outputStart = result.Length;
                 result.Append(text, span.Start, span.End - span.Start);
                 literalSpans[i] = new Span(outputStart, result.Length, span.Protected);
                 start = span.End;
             }
-            return result.Append(TidyPart(text, start, text.Length)).ToString();
+            AppendTidyPart(result, text, start, text.Length, false);
+            return result.ToString();
+        }
+
+        private static void AppendTidyPart(StringBuilder result, string text, int start, int end, bool nextIsProtected)
+        {
+            if (start == 0) while (start < end && char.IsWhiteSpace(text[start])) start++;
+            if (end == text.Length) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
+            int copied = start;
+            int i = start;
+            while (i < end)
+            {
+                char c = text[i];
+                if (c != ' ' && c != '\t')
+                {
+                    i++;
+                    continue;
+                }
+                int runStart = i;
+                while (i < end && (text[i] == ' ' || text[i] == '\t')) i++;
+                bool drop = i < text.Length && (i < end || !nextIsProtected) && IsTidyPunct(text[i]);
+                if (drop)
+                {
+                    if (runStart > copied) result.Append(text, copied, runStart - copied);
+                    copied = i;
+                }
+                else if (i - runStart > 1)
+                {
+                    if (runStart > copied) result.Append(text, copied, runStart - copied);
+                    result.Append(' ');
+                    copied = i;
+                }
+            }
+            if (copied < end) result.Append(text, copied, end - copied);
+        }
+
+        private static bool IsTidyPunct(char c)
+        {
+            return c == ',' || c == '.' || c == '?' || c == '!' || c == ':' || c == ';';
         }
 
         private static string FormatTechnical(string text, List<Span> literalSpans)
         {
             StringBuilder result = null;
+            Regex anchored = null;
             int copied = 0;
             int spanIndex = 0;
-            foreach (Match match in TechnicalText.Matches(text))
+            int len = text.Length;
+            int search = 0;
+
+            while (search < len)
             {
+                int triggerEnd;
+                int candStart = FindNextTechnicalCandidate(text, search, out triggerEnd);
+                if (candStart < 0) break;
+                if (candStart < copied) candStart = copied;
+
+                if (anchored == null) anchored = GetTechnicalTextAnchoredRegex();
+                Match match = anchored.Match(text, candStart);
+                if (!match.Success)
+                {
+                    search = triggerEnd > search ? triggerEnd : search + 1;
+                    continue;
+                }
+
                 Group port = match.Groups["port"];
                 Group name = match.Groups["name"];
                 Group domain = match.Groups["domain"];
@@ -563,6 +1622,7 @@ namespace Murmur.App.Core
                     blocked = true;
                     break;
                 }
+                search = match.Index + match.Length;
                 if (blocked) continue;
 
                 if (result == null) result = new StringBuilder(text.Length);
@@ -570,9 +1630,65 @@ namespace Murmur.App.Core
                 if (port.Success) result.Append(match.Groups["host"].Value).Append(':').Append(port.Value);
                 else if (domain.Success) result.Append(name.Value).Append('@').Append(domain.Value);
                 else result.Append(match.Groups["label"].Value).Append('.').Append(match.Groups["tld"].Value.ToLowerInvariant());
-                copied = match.Index + match.Length;
+                copied = search;
             }
             return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        // Finds the start index of the next possible TechnicalText match (localhost <port>, <name> at <domain>, <label> dot <tld>).
+        private static int FindNextTechnicalCandidate(string text, int from, out int triggerEnd)
+        {
+            int len = text.Length;
+            triggerEnd = len;
+            for (int i = from; i < len; i++)
+            {
+                char c = text[i];
+                // 1. "localhost" followed by horizontal space and digit
+                if ((c == 'l' || c == 'L') && i + 10 < len &&
+                    (text[i + 9] == ' ' || text[i + 9] == '\t') &&
+                    EqualsAsciiIgnoreCase(text, i, "localhost"))
+                {
+                    triggerEnd = i + 9;
+                    return i;
+                }
+                // 2. Horizontal space followed by "at" or "dot" followed by horizontal space
+                if (c == ' ' || c == '\t')
+                {
+                    int kw = i + 1;
+                    while (kw < len && (text[kw] == ' ' || text[kw] == '\t')) kw++;
+                    if (kw + 2 < len)
+                    {
+                        char k0 = text[kw];
+                        bool isAt = (k0 == 'a' || k0 == 'A') && (text[kw + 1] == 't' || text[kw + 1] == 'T') &&
+                            (text[kw + 2] == ' ' || text[kw + 2] == '\t');
+                        bool isDot = !isAt && kw + 3 < len &&
+                            (k0 == 'd' || k0 == 'D') && (text[kw + 1] == 'o' || text[kw + 1] == 'O') &&
+                            (text[kw + 2] == 't' || text[kw + 2] == 'T') &&
+                            (text[kw + 3] == ' ' || text[kw + 3] == '\t');
+                        if (isAt || isDot)
+                        {
+                            // Walk back from i to the start of the preceding name/label token.
+                            int start = i;
+                            while (start > from)
+                            {
+                                char p = text[start - 1];
+                                if ((p >= 'a' && p <= 'z') || (p >= '0' && p <= '9') || p == '-' || (isAt && (p == '_' || p == '.')))
+                                    start--;
+                                else
+                                    break;
+                            }
+                            if (start < i)
+                            {
+                                triggerEnd = kw + (isAt ? 2 : 3);
+                                return start;
+                            }
+                            // Skip past the keyword if no valid preceding token existed.
+                            i = kw + (isAt ? 1 : 2);
+                        }
+                    }
+                }
+            }
+            return -1;
         }
 
         private static bool Covers(Span span, Group group)
@@ -580,71 +1696,212 @@ namespace Murmur.App.Core
             return group.Success && span.Start == group.Index && span.End == group.Index + group.Length;
         }
 
-        private static string TidyPart(string text, int start, int end, bool nextIsProtected = false)
-        {
-            if (start == 0) while (start < end && char.IsWhiteSpace(text[start])) start++;
-            if (end == text.Length) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
-            return Spaces.Replace(text.Substring(start, end - start), delegate(Match match) {
-                int next = start + match.Index + match.Length;
-                if (next < text.Length && (next < end || !nextIsProtected) && ",.?!:;".IndexOf(text[next]) >= 0) return "";
-                return match.Length == 1 ? match.Value : " ";
-            });
-        }
-
         private static string TrimTrigger(string text)
         {
             int end = text.Length;
             while (end > 0 && (char.IsWhiteSpace(text[end - 1]) || char.IsPunctuation(text[end - 1]))) end--;
-            return text.Substring(0, end).TrimStart();
+            int start = 0;
+            while (start < end && char.IsWhiteSpace(text[start])) start++;
+            return text.Substring(start, end - start);
         }
 
         private enum CorrectionKind { None, Number, Weekday, Month, Name }
 
         private static string FixCorrections(string text)
         {
-            Match first = Corrections.Match(text);
-            if (!first.Success) return text;
-            Match protectedMatch = ProtectedText.Match(text);
-            StringBuilder result = new StringBuilder(text.Length);
+            int len = text.Length;
+            Regex anchored = null;
+            List<ProtectedMatch> protectedMatches = null;
+            int protectedIdx = 0;
+            StringBuilder result = null;
             int copied = 0;
-            for (Match match = first; match.Success; match = match.NextMatch())
+            int i = 0;
+
+            while (i < len)
             {
+                char c = text[i];
+                if (c != ',' && c != '.' && c != '!')
+                {
+                    i++;
+                    continue;
+                }
+                int cueWord = i + 1;
+                while (cueWord < len && (text[cueWord] == ' ' || text[cueWord] == '\t')) cueWord++;
+                if ((c == '.' || c == '!') && cueWord == i + 1) { i++; continue; }
+                if (!StartsCorrectionCue(text, cueWord, c == ',')) { i++; continue; }
+
+                // Walk backward from i to collect candidate starts of <before> (up to 11 words back, same line).
+                int beforeEnd = i;
+                while (beforeEnd > copied && (text[beforeEnd - 1] == ' ' || text[beforeEnd - 1] == '\t')) beforeEnd--;
+                if (beforeEnd <= copied) { i++; continue; }
+
+                Match match = TryMatchCorrectionBefore(text, copied, beforeEnd, i, ref anchored);
+                if (match == null)
+                {
+                    i++;
+                    continue;
+                }
+
                 Group before = match.Groups["before"];
                 Group after = match.Groups["after"];
                 CorrectionKind kind = KindOf(before.Value);
-                if (kind == CorrectionKind.None || kind != KindOf(after.Value)) continue;
+                if (kind == CorrectionKind.None || kind != KindOf(after.Value))
+                {
+                    i = match.Index + match.Length;
+                    continue;
+                }
                 if (match.Groups["shortReply"].Success &&
-                    (after.Value == "I" || after.Value.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).Length > 3)) continue;
-                while (protectedMatch.Success && (protectedMatch.Index + protectedMatch.Length <= match.Index ||
-                    protectedMatch.Groups["integer"].Success))
-                    protectedMatch = protectedMatch.NextMatch();
-                if (protectedMatch.Success && protectedMatch.Index < after.Index + after.Length) continue;
+                    (after.Value == "I" || CountHorizontalWords(text, after.Index, after.Length) > 3))
+                {
+                    i = match.Index + match.Length;
+                    continue;
+                }
+
+                if (protectedMatches == null) protectedMatches = FindProtectedMatches(text);
+                while (protectedIdx < protectedMatches.Count &&
+                    (protectedMatches[protectedIdx].Index + protectedMatches[protectedIdx].Length <= match.Index ||
+                     protectedMatches[protectedIdx].IsInteger))
+                    protectedIdx++;
+                if (protectedIdx < protectedMatches.Count && protectedMatches[protectedIdx].Index < after.Index + after.Length)
+                {
+                    i = match.Index + match.Length;
+                    continue;
+                }
+
+                if (result == null) result = new StringBuilder(text.Length);
                 result.Append(text, copied, match.Index - copied);
                 copied = after.Index;
+                i = match.Index + match.Length;
             }
-            return result.Append(text, copied, text.Length - copied).ToString();
+            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        private static bool StartsCorrectionCue(string text, int pos, bool isComma)
+        {
+            int rem = text.Length - pos;
+            if (rem < 2) return false;
+            char c = AsciiLower(text[pos]);
+            if (c == 'n') return EqualsAsciiIgnoreCase(text, pos, "no");
+            if (c == 's') return rem >= 5 && EqualsAsciiIgnoreCase(text, pos, "sorry");
+            if (c == 'i') return rem >= 6 && (text[pos + 1] == ' ' || text[pos + 1] == '\t');
+            if (isComma && c == 'a') return rem >= 8 && EqualsAsciiIgnoreCase(text, pos, "actually");
+            return false;
+        }
+
+        private static Match TryMatchCorrectionBefore(string text, int minStart, int beforeEnd, int punctPos, ref Regex anchored)
+        {
+            // Collect up to 11 candidate token starts walking backward from beforeEnd.
+            // (Longest NumberPhrase is 6 number words + up to 5 "and"s = 11 tokens.)
+            int[] starts = new int[12];
+            int count = 0;
+            int p = beforeEnd;
+            while (p > minStart && count < 12)
+            {
+                // Walk back over one token (word chars, digits, apostrophes, +/-).
+                int tokEnd = p;
+                while (p > minStart)
+                {
+                    char ch = text[p - 1];
+                    if (ch == '+' || ch == '-')
+                    {
+                        if (p < tokEnd && count < 12) starts[count++] = p;
+                        p--;
+                        if (ch == '+') break;
+                        if (p == minStart || !IsLetterOrMarkChar(text[p - 1])) break;
+                        continue;
+                    }
+                    if (!IsRegexWordChar(ch) && ch != '\'' && ch != '’')
+                        break;
+                    p--;
+                }
+                if (p < tokEnd && count < 12) starts[count++] = p;
+                // Stop if we hit a non-horizontal-space separator.
+                if (p <= minStart) break;
+                char sep = text[p - 1];
+                if (sep != ' ' && sep != '\t') break;
+                while (p > minStart && (text[p - 1] == ' ' || text[p - 1] == '\t')) p--;
+            }
+
+            if (count == 0) return null;
+            if (anchored == null) anchored = GetCorrectionsAnchoredRegex();
+            // Try leftmost candidate first to match regex leftmost-longest semantics.
+            for (int k = count - 1; k >= 0; k--)
+            {
+                Match m = anchored.Match(text, starts[k]);
+                if (m.Success && m.Index + m.Length > punctPos) return m;
+            }
+            return null;
+        }
+
+        private static int CountHorizontalWords(string text, int start, int length)
+        {
+            int count = 0;
+            int end = start + length;
+            int i = start;
+            while (i < end)
+            {
+                while (i < end && (text[i] == ' ' || text[i] == '\t')) i++;
+                if (i < end)
+                {
+                    count++;
+                    while (i < end && text[i] != ' ' && text[i] != '\t') i++;
+                }
+            }
+            return count;
         }
 
         private static CorrectionKind KindOf(string item)
         {
             int first = item[0] == '-' || item[0] == '+' ? 1 : 0;
-            if (char.IsDigit(item[first]) || SpokenNumber.IsMatch(item)) return CorrectionKind.Number;
-            if (WeekdayNames.Contains(item)) return CorrectionKind.Weekday;
-            if (MonthNames.Contains(item)) return CorrectionKind.Month;
+            if (char.IsDigit(item[first]) || GetSpokenNumberRegex().IsMatch(item)) return CorrectionKind.Number;
+            if (IsWeekdaySlice(item, 0, item.Length)) return CorrectionKind.Weekday;
+            if (IsMonthSlice(item, 0, item.Length)) return CorrectionKind.Month;
             if (char.IsUpper(item[0])) return CorrectionKind.Name;
             return CorrectionKind.None;
         }
 
+        private static bool IsWeekdaySlice(string text, int start, int length)
+        {
+            if (length < 6 || length > 9) return false;
+            switch (AsciiLower(text[start]))
+            {
+                case 'm': return length == 6 && EqualsAsciiIgnoreCase(text, start, "monday");
+                case 't': return (length == 7 && EqualsAsciiIgnoreCase(text, start, "tuesday")) ||
+                                 (length == 8 && EqualsAsciiIgnoreCase(text, start, "thursday"));
+                case 'w': return length == 9 && EqualsAsciiIgnoreCase(text, start, "wednesday");
+                case 'f': return length == 6 && EqualsAsciiIgnoreCase(text, start, "friday");
+                case 's': return (length == 6 && EqualsAsciiIgnoreCase(text, start, "sunday")) ||
+                                 (length == 8 && EqualsAsciiIgnoreCase(text, start, "saturday"));
+                default: return false;
+            }
+        }
+
+        private static bool IsMonthSlice(string text, int start, int length)
+        {
+            if (length < 3 || length > 9) return false;
+            switch (AsciiLower(text[start]))
+            {
+                case 'j': return (length == 4 && (EqualsAsciiIgnoreCase(text, start, "june") || EqualsAsciiIgnoreCase(text, start, "july"))) ||
+                                 (length == 7 && EqualsAsciiIgnoreCase(text, start, "january"));
+                case 'f': return length == 8 && EqualsAsciiIgnoreCase(text, start, "february");
+                case 'm': return (length == 3 && EqualsAsciiIgnoreCase(text, start, "may")) ||
+                                 (length == 5 && EqualsAsciiIgnoreCase(text, start, "march"));
+                case 'a': return (length == 5 && EqualsAsciiIgnoreCase(text, start, "april")) ||
+                                 (length == 6 && EqualsAsciiIgnoreCase(text, start, "august"));
+                case 's': return length == 9 && EqualsAsciiIgnoreCase(text, start, "september");
+                case 'o': return length == 7 && EqualsAsciiIgnoreCase(text, start, "october");
+                case 'n': return length == 8 && EqualsAsciiIgnoreCase(text, start, "november");
+                case 'd': return length == 8 && EqualsAsciiIgnoreCase(text, start, "december");
+                default: return false;
+            }
+        }
+
         private static string CleanSpeech(string text, string originalStart)
         {
-            string clean = Fillers.Replace(text, "");
-            if (clean.Length != text.Length && clean.All(c => char.IsWhiteSpace(c) || char.IsPunctuation(c))) return "";
-            clean = HyphenStutters.Replace(clean, "");
-            clean = PhraseRepeats.Replace(clean, "${phrase}");
-            clean = Stutters.Replace(clean, delegate(Match match) {
-                string word = match.Groups["word"].Value;
-                return LegitimateDoubles.Contains(word) ? word + match.Groups["second"].Value : word;
-            });
+            string clean = RemoveFillersFast(text);
+            if (clean.Length != text.Length && IsOnlyWhitespaceOrPunctuation(clean)) return "";
+            if (HasHyphenSpace(clean)) clean = GetHyphenStuttersRegex().Replace(clean, "");
+            clean = CollapseRepeatsFast(clean);
             if (originalStart == null) return clean;
             int originalLetter = FirstLetter(originalStart);
             if (originalLetter < 0 || !char.IsUpper(originalStart[originalLetter])) return clean;
@@ -654,6 +1911,325 @@ namespace Murmur.App.Core
             return clean;
         }
 
+        private static bool IsOnlyWhitespaceOrPunctuation(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (!char.IsWhiteSpace(c) && !char.IsPunctuation(c)) return false;
+            }
+            return true;
+        }
+
+        private static bool HasHyphenSpace(string text)
+        {
+            int end = text.Length - 1;
+            for (int i = 0; i < end; i++)
+            {
+                if (text[i] == '-' && (text[i + 1] == ' ' || text[i + 1] == '\t')) return true;
+            }
+            return false;
+        }
+
+        // Exact equivalent of Fillers.Replace(text, "") for (?<![\w'’-])(?:um|uh|erm|er|ah|uhm|hmm|mm)(?![\w'’-]),?[ \t]*
+        private static string RemoveFillersFast(string text)
+        {
+            int len = text.Length;
+            StringBuilder sb = null;
+            int copied = 0;
+            int i = 0;
+            while (i < len)
+            {
+                char c = AsciiLower(text[i]);
+                if (c != 'u' && c != 'e' && c != 'a' && c != 'h' && c != 'm')
+                {
+                    i++;
+                    continue;
+                }
+                if (i > 0 && IsSpeechBoundaryChar(text[i - 1]))
+                {
+                    i++;
+                    continue;
+                }
+                int matchLen = MatchFillerWord(text, i, c);
+                if (matchLen == 0)
+                {
+                    i++;
+                    continue;
+                }
+                int end = i + matchLen;
+                if (end < len && IsSpeechBoundaryChar(text[end]))
+                {
+                    i = end;
+                    continue;
+                }
+                if (end < len && text[end] == ',') end++;
+                while (end < len && (text[end] == ' ' || text[end] == '\t')) end++;
+                if (sb == null) sb = new StringBuilder(len);
+                if (i > copied) sb.Append(text, copied, i - copied);
+                copied = end;
+                i = end;
+            }
+            return sb == null ? text : sb.Append(text, copied, len - copied).ToString();
+        }
+
+        private static int MatchFillerWord(string text, int i, char c0)
+        {
+            int rem = text.Length - i;
+            if (rem < 2) return 0;
+            char c1 = AsciiLower(text[i + 1]);
+            switch (c0)
+            {
+                case 'u':
+                    if (c1 == 'm') return 2;
+                    if (c1 == 'h') return (rem >= 3 && AsciiLower(text[i + 2]) == 'm') ? 3 : 2;
+                    return 0;
+                case 'e':
+                    if (c1 == 'r') return (rem >= 3 && AsciiLower(text[i + 2]) == 'm') ? 3 : 2;
+                    return 0;
+                case 'a':
+                    return c1 == 'h' ? 2 : 0;
+                case 'h':
+                    return (rem >= 3 && c1 == 'm' && AsciiLower(text[i + 2]) == 'm') ? 3 : 0;
+                case 'm':
+                    return c1 == 'm' ? 2 : 0;
+                default:
+                    return 0;
+            }
+        }
+
+        // Exact equivalent of PhraseRepeats.Replace(clean, "${phrase}") followed by Stutters.Replace(clean, ...).
+        private static string CollapseRepeatsFast(string text)
+        {
+            if (text.Length < 3) return text;
+            List<WordToken> tokens = TokenizeSpeechWords(text);
+            if (tokens.Count < 2) return text;
+
+            // Pass 1: PhraseRepeats (2- and 3-word phrases, 3-word tried first matching greedy regex).
+            string afterPhrases = CollapsePhraseRepeats(text, tokens);
+            if (!object.ReferenceEquals(afterPhrases, text))
+            {
+                text = afterPhrases;
+                tokens = TokenizeSpeechWords(text);
+                if (tokens.Count < 2) return text;
+            }
+
+            // Pass 2: Single-word Stutters (preserving legitimate doubles: that, had, is).
+            return CollapseWordStutters(text, tokens);
+        }
+
+        private static List<WordToken> TokenizeSpeechWords(string text)
+        {
+            List<WordToken> tokens = new List<WordToken>();
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
+            {
+                char c = text[i];
+                if (!IsLetterChar(c))
+                {
+                    i++;
+                    continue;
+                }
+                int start = i;
+                bool validLeft = start == 0 || !IsSpeechBoundaryChar(text[start - 1]);
+                i++;
+                while (i < len && IsLetterOrMarkChar(text[i])) i++;
+                while (i < len && (text[i] == '\'' || text[i] == '’'))
+                {
+                    int next = i + 1;
+                    if (next >= len || !IsLetterOrMarkChar(text[next])) break;
+                    i = next + 1;
+                    while (i < len && IsLetterOrMarkChar(text[i])) i++;
+                }
+                int end = i;
+                bool validRight = end == len || !IsSpeechBoundaryChar(text[end]);
+                tokens.Add(new WordToken { Start = start, End = end, ValidLeft = validLeft, ValidRight = validRight });
+            }
+            return tokens;
+        }
+
+        private static string CollapsePhraseRepeats(string text, List<WordToken> tokens)
+        {
+            StringBuilder sb = null;
+            int copied = 0;
+            int n = tokens.Count;
+            int i = 0;
+            while (i + 3 < n)
+            {
+                if (!tokens[i].ValidLeft || !IsHorizontalSpaceNonEmpty(text, tokens[i].End, tokens[i + 1].Start))
+                {
+                    i++;
+                    continue;
+                }
+
+                // Try 3-word phrase first (greedy third group in PhraseRepeats regex).
+                if (i + 5 < n && IsHorizontalSpaceNonEmpty(text, tokens[i + 1].End, tokens[i + 2].Start))
+                {
+                    int matchEnd = MatchPhraseCopies(text, tokens, i, 3);
+                    if (matchEnd >= 0)
+                    {
+                        if (sb == null) sb = new StringBuilder(text.Length);
+                        sb.Append(text, copied, tokens[i + 2].End - copied);
+                        copied = tokens[matchEnd - 1].End;
+                        i = matchEnd;
+                        continue;
+                    }
+                }
+
+                // Try 2-word phrase.
+                {
+                    int matchEnd = MatchPhraseCopies(text, tokens, i, 2);
+                    if (matchEnd >= 0)
+                    {
+                        if (sb == null) sb = new StringBuilder(text.Length);
+                        sb.Append(text, copied, tokens[i + 1].End - copied);
+                        copied = tokens[matchEnd - 1].End;
+                        i = matchEnd;
+                        continue;
+                    }
+                }
+
+                i++;
+            }
+            return sb == null ? text : sb.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        private static int MatchPhraseCopies(string text, List<WordToken> tokens, int startIdx, int phraseLen)
+        {
+            int n = tokens.Count;
+            int nextIdx = startIdx + phraseLen;
+            int copies = 0;
+            while (nextIdx + phraseLen <= n)
+            {
+                if (!IsRepeatSeparator(text, tokens[nextIdx - 1].End, tokens[nextIdx].Start)) break;
+                bool ok = true;
+                for (int k = 0; k < phraseLen; k++)
+                {
+                    if (k > 0 && !IsHorizontalSpaceNonEmpty(text, tokens[nextIdx + k - 1].End, tokens[nextIdx + k].Start))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    WordToken a = tokens[startIdx + k];
+                    WordToken b = tokens[nextIdx + k];
+                    int lenA = a.End - a.Start;
+                    if (lenA != b.End - b.Start ||
+                        string.Compare(text, a.Start, text, b.Start, lenA, StringComparison.OrdinalIgnoreCase) != 0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || !tokens[nextIdx + phraseLen - 1].ValidRight) break;
+                copies++;
+                nextIdx += phraseLen;
+            }
+            return copies > 0 ? nextIdx : -1;
+        }
+
+        private static string CollapseWordStutters(string text, List<WordToken> tokens)
+        {
+            StringBuilder sb = null;
+            int copied = 0;
+            int n = tokens.Count;
+            int i = 0;
+            while (i + 1 < n)
+            {
+                WordToken first = tokens[i];
+                if (!first.ValidLeft) { i++; continue; }
+                int firstLen = first.End - first.Start;
+                int j = i + 1;
+                while (j < n)
+                {
+                    WordToken next = tokens[j];
+                    if (!next.ValidRight) break;
+                    if (!IsRepeatSeparator(text, tokens[j - 1].End, next.Start)) break;
+                    if (next.End - next.Start != firstLen ||
+                        string.Compare(text, first.Start, text, next.Start, firstLen, StringComparison.OrdinalIgnoreCase) != 0)
+                        break;
+                    j++;
+                }
+                if (j == i + 1)
+                {
+                    i++;
+                    continue;
+                }
+                // Found a repeat run tokens[i .. j-1].
+                bool keepDouble = IsLegitimateDouble(text, first.Start, firstLen);
+                int keepEnd = keepDouble ? tokens[i + 1].End : first.End;
+                int runEnd = tokens[j - 1].End;
+                if (keepEnd < runEnd)
+                {
+                    if (sb == null) sb = new StringBuilder(text.Length);
+                    sb.Append(text, copied, keepEnd - copied);
+                    copied = runEnd;
+                }
+                i = j;
+            }
+            return sb == null ? text : sb.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        private static bool IsLegitimateDouble(string text, int start, int length)
+        {
+            if (length == 4) return EqualsAsciiIgnoreCase(text, start, "that");
+            if (length == 3) return EqualsAsciiIgnoreCase(text, start, "had");
+            if (length == 2) return EqualsAsciiIgnoreCase(text, start, "is");
+            return false;
+        }
+
+        private static bool IsHorizontalSpaceNonEmpty(string text, int start, int end)
+        {
+            if (start >= end) return false;
+            for (int i = start; i < end; i++)
+                if (text[i] != ' ' && text[i] != '\t') return false;
+            return true;
+        }
+
+        private static bool IsRepeatSeparator(string text, int start, int end)
+        {
+            if (start >= end) return false;
+            bool sawComma = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = text[i];
+                if (c == ' ' || c == '\t') continue;
+                if (c == ',' && !sawComma) { sawComma = true; continue; }
+                return false;
+            }
+            return true;
+        }
+
+        private static bool IsLetterChar(char c)
+        {
+            if (c < 128) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            return char.IsLetter(c);
+        }
+
+        private static bool IsLetterOrMarkChar(char c)
+        {
+            if (c < 128) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            if (char.IsLetter(c)) return true;
+            UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+            return cat == UnicodeCategory.NonSpacingMark || cat == UnicodeCategory.SpacingCombiningMark || cat == UnicodeCategory.EnclosingMark;
+        }
+
+        private static bool IsSpeechBoundaryChar(char c)
+        {
+            if (c == '\'' || c == '’' || c == '-') return true;
+            return IsRegexWordChar(c);
+        }
+
+        private static bool IsRegexWordChar(char c)
+        {
+            if (c < 128)
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+            if (char.IsLetterOrDigit(c)) return true;
+            UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+            return cat == UnicodeCategory.NonSpacingMark || cat == UnicodeCategory.ConnectorPunctuation ||
+                cat == UnicodeCategory.DecimalDigitNumber;
+        }
+
         private static int FirstLetter(string text)
         {
             for (int i = 0; i < text.Length; i++)
@@ -661,45 +2237,114 @@ namespace Murmur.App.Core
             return -1;
         }
 
-        private static Dictionary<char, Phrase[]> IndexPhrases(IEnumerable<Phrase> phrases)
+        private static string MatchWholeToken(string token, PhraseIndex index)
         {
-            return phrases.GroupBy(phrase => char.ToUpperInvariant(phrase.From[0])).ToDictionary(
-                group => group.Key, group => group.OrderByDescending(phrase => phrase.From.Length).ToArray());
-        }
-
-        private static string MatchWholeToken(string token, Dictionary<char, Phrase[]> index)
-        {
+            if (token.Length == 0 || index.IsEmpty) return null;
             Phrase[] phrases;
-            if (token.Length > 0 && index.TryGetValue(char.ToUpperInvariant(token[0]), out phrases))
-                foreach (Phrase phrase in phrases)
-                    if (string.Equals(token, phrase.From, StringComparison.OrdinalIgnoreCase)) return phrase.To;
+            if (IsWordCharAt(token, 0))
+            {
+                int keyLen = LeadingWordCharRun(token, 0);
+                phrases = index.FindWord(token, 0, keyLen);
+            }
+            else
+            {
+                phrases = index.FindNonWord(token[0]);
+            }
+            if (phrases == null) return null;
+            for (int i = 0; i < phrases.Length; i++)
+            {
+                Phrase phrase = phrases[i];
+                if (token.Length == phrase.From.Length &&
+                    string.Equals(token, phrase.From, StringComparison.OrdinalIgnoreCase))
+                    return phrase.To;
+            }
             return null;
         }
 
-        private static string RewritePhrases(string text, Dictionary<char, Phrase[]> index, List<Span> matches, int offset = 0)
+        private static string RewritePhrases(string text, PhraseIndex index, List<Span> matches, int offset = 0)
         {
-            if (index.Count == 0) return text;
+            if (index.IsEmpty) return text;
             StringBuilder result = null;
             int copied = 0;
-            for (int i = 0; i < text.Length; i++)
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
             {
-                Phrase[] phrases;
-                if (IsWordAt(text, i - 1) || !index.TryGetValue(char.ToUpperInvariant(text[i]), out phrases)) continue;
-                foreach (Phrase phrase in phrases)
+                if (IsWordCharAt(text, i))
                 {
-                    int end = i + phrase.From.Length;
-                    if (end > text.Length || IsWordAt(text, end)) continue;
-                    if (string.Compare(text, i, phrase.From, 0, phrase.From.Length, StringComparison.OrdinalIgnoreCase) != 0) continue;
-                    if (result == null) result = new StringBuilder(text.Length);
-                    result.Append(text, copied, i - copied);
-                    if (matches != null) matches.Add(new Span(offset + result.Length, offset + result.Length + phrase.To.Length));
-                    result.Append(phrase.To);
-                    copied = end;
-                    i = end - 1;
-                    break;
+                    int wordEnd = LeadingWordCharRunEnd(text, i);
+                    if (!IsWordAt(text, i - 1))
+                    {
+                        int wordLen = wordEnd - i;
+                        Phrase[] phrases = index.FindWord(text, i, wordLen);
+                        if (phrases != null)
+                        {
+                            bool matched = false;
+                            for (int p = 0; p < phrases.Length; p++)
+                            {
+                                Phrase phrase = phrases[p];
+                                int end = i + phrase.From.Length;
+                                if (end > len || IsWordAt(text, end)) continue;
+                                // First wordLen characters are already guaranteed to match OrdinalIgnoreCase.
+                                if (phrase.From.Length > wordLen &&
+                                    string.Compare(text, i + wordLen, phrase.From, wordLen, phrase.From.Length - wordLen, StringComparison.OrdinalIgnoreCase) != 0)
+                                    continue;
+                                if (result == null) result = new StringBuilder(len);
+                                result.Append(text, copied, i - copied);
+                                if (matches != null) matches.Add(new Span(offset + result.Length, offset + result.Length + phrase.To.Length));
+                                result.Append(phrase.To);
+                                copied = end;
+                                i = end;
+                                matched = true;
+                                break;
+                            }
+                            if (matched) continue;
+                        }
+                    }
+                    i = wordEnd;
+                    continue;
                 }
+
+                if (index.HasNonWord && !IsWordAt(text, i - 1))
+                {
+                    Phrase[] phrases = index.FindNonWord(text[i]);
+                    if (phrases != null)
+                    {
+                        bool matched = false;
+                        for (int p = 0; p < phrases.Length; p++)
+                        {
+                            Phrase phrase = phrases[p];
+                            int end = i + phrase.From.Length;
+                            if (end > len || IsWordAt(text, end)) continue;
+                            if (string.Compare(text, i, phrase.From, 0, phrase.From.Length, StringComparison.OrdinalIgnoreCase) != 0) continue;
+                            if (result == null) result = new StringBuilder(len);
+                            result.Append(text, copied, i - copied);
+                            if (matches != null) matches.Add(new Span(offset + result.Length, offset + result.Length + phrase.To.Length));
+                            result.Append(phrase.To);
+                            copied = end;
+                            i = end;
+                            matched = true;
+                            break;
+                        }
+                        if (matched) continue;
+                    }
+                }
+                i++;
             }
-            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+            return result == null ? text : result.Append(text, copied, len - copied).ToString();
+        }
+
+        private static int LeadingWordCharRun(string text, int start)
+        {
+            return LeadingWordCharRunEnd(text, start) - start;
+        }
+
+        private static int LeadingWordCharRunEnd(string text, int start)
+        {
+            int i = start + 1;
+            int len = text.Length;
+            while (i < len && IsWordCharAt(text, i)) i++;
+            return i;
         }
 
         private static bool IsWordAt(string text, int index)
@@ -714,6 +2359,8 @@ namespace Murmur.App.Core
         {
             if (index < 0 || index >= text.Length) return false;
             char c = text[index];
+            if (c < 128)
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
             if (char.IsLetterOrDigit(c)) return true;
             if (char.IsLowSurrogate(c) && index > 0 && char.IsHighSurrogate(text[index - 1])) index--;
             UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(text, index);
@@ -723,65 +2370,105 @@ namespace Murmur.App.Core
 
         private void AddFuzzyTerm(FuzzyTerm term)
         {
-            Dictionary<string, List<FuzzyTerm>> codes;
+            Dictionary<int, List<FuzzyTerm>> codes;
             if (!fuzzy.TryGetValue(term.Words.Length, out codes))
-                fuzzy.Add(term.Words.Length, codes = new Dictionary<string, List<FuzzyTerm>>(StringComparer.Ordinal));
-            string code = Soundex(term.Letters);
+                fuzzy.Add(term.Words.Length, codes = new Dictionary<int, List<FuzzyTerm>>());
+            int code = SoundexKey(term.Letters);
             List<FuzzyTerm> terms;
             if (!codes.TryGetValue(code, out terms)) codes.Add(code, terms = new List<FuzzyTerm>());
             terms.Add(term);
         }
 
-        private string RewriteFuzzy(string text, List<Span> exactTerms, ref int remaining)
+        private string RewriteFuzzy(string text, List<Span> exactTerms, ref int remaining, ref FuzzyWorkspace work)
         {
+            if (fuzzy == null) return text;
+            int len = text.Length;
             StringBuilder result = null;
-            StringBuilder letters = new StringBuilder();
-            List<string> words = new List<string>();
-            List<bool> exactWords = new List<bool>();
-            // A candidate can be at most 25% longer than the longest term at a 20% distance.
-            const int maxLetters = TextRules.MaxPhraseLength * 5 / 4;
-            int[] row = new int[maxLetters + 1];
             int exact = 0;
             int copied = 0;
-            for (Match first = AsciiWords.Match(text); first.Success && remaining > 0; first = first.NextMatch())
+            const int maxLetters = TextRules.MaxPhraseLength * 5 / 4;
+            HashSet<string> common = null;
+
+            int pos = 0;
+            while (pos < len && remaining > 0)
             {
-                if (first.Index < copied || IsWordAt(text, first.Index - 1)) continue;
-                while (exact < exactTerms.Count && exactTerms[exact].End <= first.Index) exact++;
-                letters.Clear();
-                words.Clear();
+                while (pos < len && !IsAsciiLetter(text[pos])) pos++;
+                if (pos >= len) break;
+                int firstStart = pos;
+                while (pos < len && IsAsciiLetter(text[pos])) pos++;
+                int firstEnd = pos;
+
+                if (firstStart < copied || IsWordAt(text, firstStart - 1)) continue;
+                while (exact < exactTerms.Count && exactTerms[exact].End <= firstStart) exact++;
+
+                if (work == null) work = new FuzzyWorkspace();
+                char[] letterBuf = work.Letters;
+                int letterLen = 0;
+                List<int> wordStarts = work.WordStarts;
+                List<int> wordLengths = work.WordLengths;
+                List<bool> exactWords = work.ExactWords;
+                wordStarts.Clear();
+                wordLengths.Clear();
                 exactWords.Clear();
+
                 int spanIndex = exact;
-                int end = first.Index;
+                int end = firstStart;
                 int bestEnd = end;
                 FuzzyTerm best = null;
-                for (Match word = first; word.Success && words.Count < maxFuzzyWords; word = word.NextMatch())
+
+                int wStart = firstStart;
+                int wEnd = firstEnd;
+                while (wordStarts.Count < maxFuzzyWords)
                 {
-                    if (!HorizontalSpace(text, end, word.Index)) break;
-                    end = word.Index + word.Length;
-                    if (IsWordAt(text, end) || letters.Length + word.Length > maxLetters) break;
-                    string value = word.Value;
-                    words.Add(value);
-                    letters.Append(value.ToLowerInvariant());
-                    while (spanIndex < exactTerms.Count && exactTerms[spanIndex].End <= word.Index) spanIndex++;
+                    if (!HorizontalSpace(text, end, wStart)) break;
+                    end = wEnd;
+                    int wLen = wEnd - wStart;
+                    if (IsWordAt(text, end) || letterLen + wLen > maxLetters) break;
+
+                    wordStarts.Add(wStart);
+                    wordLengths.Add(wLen);
+                    for (int k = 0; k < wLen; k++) letterBuf[letterLen++] = AsciiLower(text[wStart + k]);
+
+                    while (spanIndex < exactTerms.Count && exactTerms[spanIndex].End <= wStart) spanIndex++;
                     exactWords.Add(spanIndex < exactTerms.Count && exactTerms[spanIndex].Start < end);
-                    Dictionary<string, List<FuzzyTerm>> codes;
-                    if (letters.Length < 4 || !fuzzy.TryGetValue(words.Count, out codes)) continue;
-                    string joined = letters.ToString();
-                    if (CommonWords.Contains(joined)) continue;
+
+                    Dictionary<int, List<FuzzyTerm>> codes;
                     List<FuzzyTerm> terms;
-                    if (!codes.TryGetValue(Soundex(joined), out terms)) continue;
-                    FuzzyTerm match = NearestTerm(terms, words, exactWords, joined, row);
-                    if (match == null) continue;
-                    best = match;
-                    bestEnd = end;
+                    if (letterLen >= 4 &&
+                        fuzzy.TryGetValue(wordStarts.Count, out codes) &&
+                        codes.TryGetValue(SoundexKey(letterBuf, letterLen), out terms))
+                    {
+                        string joined = new string(letterBuf, 0, letterLen);
+                        if (common == null) common = GetCommonWords();
+                        if (!common.Contains(joined))
+                        {
+                            FuzzyTerm match = NearestTerm(terms, text, wordStarts, wordLengths, exactWords, joined, work.Row, common);
+                            if (match != null)
+                            {
+                                best = match;
+                                bestEnd = end;
+                            }
+                        }
+                    }
+
+                    if (wordStarts.Count >= maxFuzzyWords) break;
+                    // Find next ASCII word after wEnd
+                    int next = wEnd;
+                    while (next < len && !IsAsciiLetter(text[next])) next++;
+                    if (next >= len) break;
+                    wStart = next;
+                    while (next < len && IsAsciiLetter(text[next])) next++;
+                    wEnd = next;
                 }
+
                 if (best == null) continue;
-                if (result == null) result = new StringBuilder(text.Length);
-                result.Append(text, copied, first.Index - copied).Append(best.Term);
+                if (result == null) result = new StringBuilder(len);
+                result.Append(text, copied, firstStart - copied).Append(best.Term);
                 copied = bestEnd;
                 remaining--;
+                if (pos < copied) pos = copied;
             }
-            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+            return result == null ? text : result.Append(text, copied, len - copied).ToString();
         }
 
         private static bool HorizontalSpace(string text, int start, int end)
@@ -791,18 +2478,20 @@ namespace Murmur.App.Core
             return true;
         }
 
-        private static FuzzyTerm NearestTerm(List<FuzzyTerm> terms, List<string> words, List<bool> exactWords, string joined, int[] row)
+        private static FuzzyTerm NearestTerm(List<FuzzyTerm> terms, string text, List<int> wordStarts, List<int> wordLengths,
+            List<bool> exactWords, string joined, int[] row, HashSet<string> common)
         {
             FuzzyTerm best = null, second = null;
             int bestDistance = 0, bestLength = 1, secondDistance = 0, secondLength = 1;
-            foreach (FuzzyTerm term in terms)
+            for (int t = 0; t < terms.Count; t++)
             {
+                FuzzyTerm term = terms[t];
                 int length = Math.Max(term.Letters.Length, joined.Length);
                 int limit = length / 5;
                 if (Math.Abs(term.Letters.Length - joined.Length) > limit) continue;
                 if (joined.Length == term.Letters.Length + 1 && joined[joined.Length - 1] == 's' &&
                     joined.StartsWith(term.Letters, StringComparison.Ordinal)) continue;
-                if (ChangesKnownWord(term, words, exactWords)) continue;
+                if (ChangesKnownWord(term, text, wordStarts, wordLengths, exactWords, common)) continue;
                 int distance = Levenshtein(term.Letters, joined, limit, row);
                 if (distance > limit) continue;
                 if (best == null || distance * bestLength < bestDistance * length)
@@ -830,52 +2519,126 @@ namespace Murmur.App.Core
             return best;
         }
 
-        private static bool ChangesKnownWord(FuzzyTerm term, List<string> words, List<bool> exactWords)
+        private static bool ChangesKnownWord(FuzzyTerm term, string text, List<int> wordStarts, List<int> wordLengths,
+            List<bool> exactWords, HashSet<string> common)
         {
-            for (int i = 0; i < words.Count; i++)
+            for (int i = 0; i < wordStarts.Count; i++)
             {
-                if (exactWords[i] && words[i] != term.Words[i]) return true;
-                if (CommonWords.Contains(words[i]) && !string.Equals(words[i], term.Words[i], StringComparison.OrdinalIgnoreCase))
+                int wStart = wordStarts[i];
+                int wLen = wordLengths[i];
+                string targetWord = term.Words[i];
+                if (exactWords[i] && (wLen != targetWord.Length || string.Compare(text, wStart, targetWord, 0, wLen, StringComparison.Ordinal) != 0))
                     return true;
+                if (wLen != targetWord.Length || string.Compare(text, wStart, targetWord, 0, wLen, StringComparison.OrdinalIgnoreCase) != 0)
+                {
+                    if (common.Contains(text.Substring(wStart, wLen)))
+                        return true;
+                }
             }
             return false;
         }
 
-        private static string Soundex(string letters)
+        private static int SoundexKey(string letters)
         {
             const string codes = "01230120022455012623010202";
-            char[] result = { letters[0], '0', '0', '0' };
-            char previous = codes[letters[0] - 'a'];
+            char c0 = letters[0];
+            char c1 = '0', c2 = '0', c3 = '0';
+            char previous = codes[c0 - 'a'];
             int count = 1;
-            for (int i = 1; i < letters.Length && count < result.Length; i++)
+            for (int i = 1; i < letters.Length && count < 4; i++)
             {
                 char letter = letters[i];
                 if (letter == 'h' || letter == 'w') continue;
                 char code = codes[letter - 'a'];
-                if (code != '0' && code != previous) result[count++] = code;
+                if (code != '0' && code != previous)
+                {
+                    if (count == 1) c1 = code;
+                    else if (count == 2) c2 = code;
+                    else c3 = code;
+                    count++;
+                }
                 previous = code;
             }
-            return new string(result);
+            return (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
+        }
+
+        private static int SoundexKey(char[] letters, int length)
+        {
+            const string codes = "01230120022455012623010202";
+            char c0 = letters[0];
+            char c1 = '0', c2 = '0', c3 = '0';
+            char previous = codes[c0 - 'a'];
+            int count = 1;
+            for (int i = 1; i < length && count < 4; i++)
+            {
+                char letter = letters[i];
+                if (letter == 'h' || letter == 'w') continue;
+                char code = codes[letter - 'a'];
+                if (code != '0' && code != previous)
+                {
+                    if (count == 1) c1 = code;
+                    else if (count == 2) c2 = code;
+                    else c3 = code;
+                    count++;
+                }
+                previous = code;
+            }
+            return (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
         }
 
         private static int Levenshtein(string term, string input, int limit, int[] row)
         {
-            for (int j = 0; j <= input.Length; j++) row[j] = j;
-            for (int i = 1; i <= term.Length; i++)
+            int inputLen = input.Length;
+            int termLen = term.Length;
+            for (int j = 0; j <= inputLen; j++) row[j] = j;
+            for (int i = 1; i <= termLen; i++)
             {
+                char tc = term[i - 1];
                 int diagonal = row[0];
                 row[0] = i;
                 int minimum = i;
-                for (int j = 1; j <= input.Length; j++)
+                for (int j = 1; j <= inputLen; j++)
                 {
                     int above = row[j];
-                    row[j] = Math.Min(Math.Min(above, row[j - 1]) + 1, diagonal + (term[i - 1] == input[j - 1] ? 0 : 1));
-                    minimum = Math.Min(minimum, row[j]);
+                    int left = row[j - 1];
+                    int minInsDel = (above < left ? above : left) + 1;
+                    int sub = diagonal + (tc == input[j - 1] ? 0 : 1);
+                    int val = minInsDel < sub ? minInsDel : sub;
+                    row[j] = val;
+                    if (val < minimum) minimum = val;
                     diagonal = above;
                 }
                 if (minimum > limit) return limit + 1;
             }
-            return row[input.Length];
+            return row[inputLen];
+        }
+
+        private static bool IsAsciiLetter(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        }
+
+        private static bool IsAsciiLower(char c)
+        {
+            return c >= 'a' && c <= 'z';
+        }
+
+        private static char AsciiLower(char c)
+        {
+            return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        }
+
+        private static bool EqualsAsciiIgnoreCase(string text, int start, string lowerLiteral)
+        {
+            int len = lowerLiteral.Length;
+            if (start + len > text.Length) return false;
+            for (int i = 0; i < len; i++)
+            {
+                char c = text[start + i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                if (c != lowerLiteral[i]) return false;
+            }
+            return true;
         }
     }
 }

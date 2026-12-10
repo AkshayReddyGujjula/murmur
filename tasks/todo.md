@@ -80,6 +80,24 @@ Status: **APPROVED 2026-12-10**: Phases 0 to 7, plus the Phase 8 spike only; Pha
   - Every GPU backend is validated with a 5 s clip in a child process first.
 - Remaining errors on take1 are for the vocabulary and clean-up layer: "Wasapi" → WASAPI, "miclevermeter.cs" → MicLevelMeter.cs, "Sherpa Onyx", "localhost 3000" → localhost:3000, "Tuesday. Sorry, Wednesday." (self-correction across a sentence break), "which is, which is".
 
+### Phase 1 review findings to fix (Phase 1e: queued after Efficiency pass 1 and Phase 5b land)
+- **TextPipeline:**
+  - P1: self-corrections delete only the last word of multi-word names ("New York, actually, Boston" → "New Boston"), and "Well, sorry, John." → "John.". Capture full capitalised spans (2–3 words), add an opener stoplist for "sorry", and add tests.
+  - P1: filler removal leaves ",." / ",," and drops sentence punctuation around protected spans ("fine, uh." → "fine,."). Add a punctuation-normalisation pass, consume the preceding comma, and fix capitalisation after sentence boundaries.
+  - P2: drop "mm" and make "er/ah/hmm" filler removal lowercase-only and not adjacent to numbers ("5 mm", "HMM", "ER", "5 Ah").
+  - P2/P3: snippets should also match after cleanup ("um, my signature").
+  - P2/P3: the backtick protected-span regex is quadratic. Bound it and add a Regex timeout.
+  - P3: decouple FixSelfCorrections from RemoveFillers, or document the dependency.
+  - Empty snippet text should be rejected.
+- **Rules reload (Program):** a transient read failure (editor lock) silently disables all rules until the file changes. Keep the last good pipeline, don't cache a failed mtime, and open with FileShare.ReadWrite|Delete.
+- **Delivery:**
+  - P2: when the target integrity is unknown, don't report "Pasted"; go clipboard-only.
+  - P3: auto-paste deadline: write history before Deliver, or tolerate UI stalls.
+  - P3: baseline the clipboard sequence before our write, or add a GUID marker format.
+  - P3: Enter-after-paste into terminals: exclude terminals or wait longer, and re-check the focused control.
+  - Make PrivacyFormats read-only; remove or guard TrySendCtrlV; FlattenForTerminal should collapse spaces.
+- **Contracts:** document the System.Web.Extensions reference in APP-CONTRACTS.md (framework assembly; approved). Keep test output limited to the synthetic eval script (take1.md is a script written by the orchestrator, not a user transcript).
+
 ## Phase 0: Spikes. Throwaway code under `tools/spikes/`, results recorded in `docs/`
 
 1. **Local ASR from .NET 4.8:** P/Invoke `sherpa-onnx-c-api.dll` with Parakeet v2 int8. Measure load time, RTF on 10 s, 60 s and 5 min clips, peak private bytes, and private bytes after the worker exits.

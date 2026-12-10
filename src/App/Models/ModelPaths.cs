@@ -30,6 +30,11 @@ namespace Murmur.App.Models
         {
             string parent = Path.GetDirectoryName(path);
             if (parent != null) CheckPath(parent);
+            CheckLeaf(path);
+        }
+
+        internal static void CheckLeaf(string path)
+        {
             FileAttributes? attributes = Attributes(path);
             if ((attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
                 throw new IOException("The model store cannot use filesystem reparse points.");

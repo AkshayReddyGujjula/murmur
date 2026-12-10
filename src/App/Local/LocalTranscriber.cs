@@ -1,0 +1,359 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace Murmur.App.Local
+{
+    public sealed class LocalEngineConfig
+    {
+        public string WorkerPath;                                  // Murmur.exe (or a test host)
+        public string[] WorkerArguments = new[] { "--asr-worker" };
+        public string ModelsRoot;
+        public string RuntimeDirectory;   // setting value; empty = LocalRuntime default
+        public string ModelId;            // empty = recommended
+        public AsrBackend? Backend;       // null = auto
+        public AsrStyle Style = AsrStyle.Clean;
+        public int IdleMinutes = 5;
+        public byte MaxSystemRamPercent = 90;
+
+        // Settings whose change needs a fresh worker process.
+        internal string ProcessKey()
+        {
+            return (WorkerPath ?? "") + "|" + String.Join(" ", WorkerArguments ?? new string[0]) + "|"
+                + (LocalRuntime.Resolve(RuntimeDirectory, ModelsRoot) ?? "") + "|" + IdleMinutes.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public LocalEngineConfig Clone() { return (LocalEngineConfig)MemberwiseClone(); }
+    }
+
+    public sealed class LocalOutcome
+    {
+        public bool Ok;
+        public AsrError Error;
+        public string Message = "";
+        public string Text = "";
+        public string ModelId = "";
+        public string Backend = "";
+        public double LoadMs;
+        public double RunMs;
+        public double AudioSeconds;
+        public bool Suspect;
+        public bool RetriedOnCpu;
+    }
+
+    // The tray's local engine: resolves the model, owns the AsrClient (and so the worker
+    // process), loads on demand, transcribes, and demotes Vulkan to CPU for a model after two
+    // backend failures (recorded in bench.json). Every public call is thread-safe; Transcribe and
+    // Prewarm block, so the tray calls them on background threads.
+    public sealed class LocalTranscriber : IDisposable
+    {
+        public const int VulkanStrikes = 2;
+        private readonly object gate = new object();
+        private readonly Func<LocalHardwareFacts> factsProvider;
+        private readonly Dictionary<string, int> strikes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private LocalEngineConfig config;
+        private AsrClient client;
+        private string clientKey;
+        private string loadedKey;          // plan key of the last successful load
+        private AsrLoadResult lastLoad;
+        private volatile bool cancelRequested;
+        private bool disposed;
+
+        public LocalTranscriber(Func<LocalHardwareFacts> factsProvider)
+        {
+            this.factsProvider = factsProvider;
+        }
+
+        public event Action<string> Diagnostic;
+
+        public void Configure(LocalEngineConfig value)
+        {
+            AsrClient stale = null;
+            lock (gate)
+            {
+                config = value == null ? null : value.Clone();
+                string key = config == null ? null : config.ProcessKey();
+                if (client != null && key != clientKey) { stale = client; client = null; loadedKey = null; }
+            }
+            if (stale != null) ThreadPool.QueueUserWorkItem(delegate { stale.Dispose(); });
+        }
+
+        // Cheap file checks for take routing (UI thread): a runtime and at least one model.
+        public bool IsReady(out string reason)
+        {
+            LocalEngineConfig c = config;
+            if (c == null) { reason = "The local engine is not configured."; return false; }
+            if (LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot) == null) { reason = "Local engine runtime not found - see Settings > Engine"; return false; }
+            if (LocalModels.Scan(c.ModelsRoot).Count == 0) { reason = "No local model installed - see Settings > Models"; return false; }
+            reason = null;
+            return true;
+        }
+
+        public bool IsWorkerRunning { get { AsrClient c = client; return c != null && c.IsRunning; } }
+
+        public void Prewarm()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    lock (gate)
+                    {
+                        if (disposed) return;
+                        LocalPlan plan;
+                        string message;
+                        if (!Plan(out plan, out message)) return;
+                        EnsureLoaded(plan, plan.Backend);
+                    }
+                }
+                catch (Exception error) { Log("Local prewarm failed: " + error.GetType().Name); }
+            });
+        }
+
+        public LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        {
+            cancelRequested = false;
+            lock (gate)
+            {
+                LocalOutcome outcome = new LocalOutcome();
+                outcome.AudioSeconds = pcm16k == null ? 0 : pcm16k.Length / (double)TranscribeRequest.SampleRate;
+                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
+                if (cancelRequested) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
+                LocalPlan plan;
+                string message;
+                if (!Plan(out plan, out message)) return Fail(outcome, AsrError.ModelNotFound, message);
+                outcome.ModelId = plan.Model.Id;
+                bool hasSound = TranscriberPolicy.HasSound(pcm16k);
+
+                AsrBackend backend = plan.Backend;
+                RunOnce(plan, backend, pcm16k, vocabulary, outcome);
+                if (backend == AsrBackend.Vulkan && !cancelRequested)
+                {
+                    bool backendFailed = (!outcome.Ok && (outcome.Error == AsrError.RunFailed || outcome.Error == AsrError.BackendUnavailable
+                                                          || outcome.Error == AsrError.LoadFailed || outcome.Error == AsrError.WorkerCrashed))
+                                         || (outcome.Ok && hasSound && String.IsNullOrWhiteSpace(outcome.Text))
+                                         || (outcome.Ok && String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase));
+                    if (backendFailed)
+                    {
+                        Strike(plan.Model.Id, outcome.Ok ? "Vulkan produced no text or fell back to CPU" : outcome.Error + ": " + outcome.Message);
+                        if (!String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase) || !outcome.Ok)
+                        {
+                            LocalOutcome retry = new LocalOutcome();
+                            retry.AudioSeconds = outcome.AudioSeconds;
+                            retry.ModelId = plan.Model.Id;
+                            RunOnce(plan, AsrBackend.Cpu, pcm16k, vocabulary, retry);
+                            retry.RetriedOnCpu = true;
+                            outcome = retry;
+                        }
+                    }
+                    else if (outcome.Ok) Succeeded(plan.Model.Id);
+                }
+                return outcome;
+            }
+        }
+
+        public void Cancel()
+        {
+            cancelRequested = true;
+            AsrClient c = client;
+            if (c != null) c.Cancel();
+        }
+
+        // Stops the worker now; the next take starts it again.
+        public void Stop()
+        {
+            AsrClient stale;
+            lock (gate) { stale = client; client = null; loadedKey = null; }
+            if (stale != null) stale.Dispose();
+        }
+
+        public void Dispose()
+        {
+            lock (gate) disposed = true;
+            Cancel();
+            Stop();
+        }
+
+        // Load + transcribe a generated 1 s tone (no user audio); reports the load and run times.
+        public static LocalOutcome SelfTest(LocalEngineConfig config, LocalHardwareFacts facts)
+        {
+            using (LocalTranscriber local = new LocalTranscriber(delegate { return facts ?? LocalHardwareFacts.Unknown(); }))
+            {
+                local.Configure(config);
+                LocalOutcome outcome = new LocalOutcome();
+                lock (local.gate)
+                {
+                    LocalPlan plan;
+                    string message;
+                    if (!local.Plan(out plan, out message)) return Fail(outcome, AsrError.ModelNotFound, message);
+                    float[] tone = new float[TranscribeRequest.SampleRate];
+                    for (int i = 0; i < tone.Length; i++) tone[i] = (float)(0.1 * Math.Sin(2 * Math.PI * 440 * i / TranscribeRequest.SampleRate));
+                    outcome.ModelId = plan.Model.Id;
+                    local.RunOnce(plan, plan.Backend, tone, null, outcome);
+                }
+                return outcome;
+            }
+        }
+
+        private bool Plan(out LocalPlan plan, out string message)
+        {
+            plan = null;
+            LocalEngineConfig c = config;
+            if (c == null) { message = "The local engine is not configured."; return false; }
+            if (LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot) == null) { message = "Local engine runtime not found."; return false; }
+            IList<LocalModelInfo> installed = LocalModels.Scan(c.ModelsRoot);
+            if (installed.Count == 0) { message = "No local model is installed."; return false; }
+            LocalHardwareFacts facts = Facts();
+            BenchStore bench = null;
+            try { bench = new BenchStore(c.ModelsRoot); }
+            catch (ArgumentException) { }
+            catch (IOException) { }
+            catch (NotSupportedException) { }
+            string key = facts.Key;
+            plan = LocalModelResolver.Resolve(installed, c.ModelId, c.Backend, facts, delegate(string id)
+            {
+                BenchRecord record = bench == null ? null : bench.Get(key, id, AsrBackend.Vulkan);
+                return record != null && record.Status == "bad";
+            });
+            message = plan == null ? "No usable local model." : "";
+            return plan != null;
+        }
+
+        private LocalHardwareFacts Facts()
+        {
+            try { return (factsProvider == null ? null : factsProvider()) ?? LocalHardwareFacts.Unknown(); }
+            catch (Exception) { return LocalHardwareFacts.Unknown(); }
+        }
+
+        private AsrClient Client()
+        {
+            LocalEngineConfig c = config;
+            string key = c.ProcessKey();
+            if (client != null && clientKey == key) return client;
+            if (client != null) client.Dispose();
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = c.WorkerPath;
+            options.WorkerArguments = c.WorkerArguments;
+            options.RuntimeDirectory = LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot);
+            options.IdleUnload = TimeSpan.FromMinutes(Math.Max(1, Math.Min(240, c.IdleMinutes)));
+            client = new AsrClient(options);
+            clientKey = key;
+            loadedKey = null;
+            return client;
+        }
+
+        private AsrLoadResult EnsureLoaded(LocalPlan plan, AsrBackend backend)
+        {
+            AsrClient c = Client();
+            AsrLoadRequest request = new AsrLoadRequest();
+            request.ModelPath = plan.Model.FilePath;
+            request.Backend = backend;
+            request.Style = config.Style;
+            request.Timestamps = AsrTimestamps.None;
+            request.MaxSystemRamPercent = config.MaxSystemRamPercent;
+            request.AllowCpuFallback = true;
+            string key = request.ModelPath + "|" + backend + "|" + request.Style;
+            if (loadedKey == key && c.IsRunning && lastLoad != null && lastLoad.Ok) return lastLoad;
+            AsrLoadResult result = c.Load(request);
+            lastLoad = result;
+            loadedKey = result.Ok ? key : null;
+            Log("Local model " + plan.Model.Id + " load on " + BenchStore.Name(backend) + ": " + result.Error
+                + (result.Ok ? " (" + result.BackendUsed + ", " + Math.Round(result.LoadMs) + " ms)" : " " + result.Message));
+            return result;
+        }
+
+        private void RunOnce(LocalPlan plan, AsrBackend backend, float[] pcm, string[] vocabulary, LocalOutcome outcome)
+        {
+            outcome.Backend = BenchStore.Name(backend);
+            AsrLoadResult load = EnsureLoaded(plan, backend);
+            outcome.LoadMs = load.LoadMs;
+            if (!load.Ok) { Fail(outcome, load.Error, load.Message); return; }
+            outcome.Backend = load.BackendUsed ?? outcome.Backend;   // "cpu" after a Vulkan fallback counts as a strike in Transcribe
+            if (pcm == null || pcm.Length == 0) { Fail(outcome, AsrError.BadAudio, "No audio was recorded."); return; }
+            StringBuilder text = new StringBuilder();
+            for (int offset = 0; offset < pcm.Length; offset += TranscribeRequest.MaxSamples)
+            {
+                if (cancelRequested) { Fail(outcome, AsrError.Cancelled, "Cancelled."); return; }
+                int count = Math.Min(TranscribeRequest.MaxSamples, pcm.Length - offset);
+                float[] piece = pcm;
+                if (offset != 0 || count != pcm.Length)
+                {
+                    piece = new float[count];
+                    Array.Copy(pcm, offset, piece, 0, count);
+                }
+                AsrTranscription result = client.Transcribe(piece, vocabulary);
+                if (!result.Ok) { Fail(outcome, result.Error, result.Message); return; }
+                outcome.RunMs += result.RunMs;
+                outcome.Suspect |= result.Suspect;
+                if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
+                string part = (result.Text ?? "").Trim();
+                if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
+            }
+            outcome.Ok = true;
+            outcome.Error = AsrError.Ok;
+            outcome.Text = text.ToString();
+        }
+
+        private void Strike(string modelId, string reason)
+        {
+            string key = Facts().Key + "|" + modelId;
+            int count;
+            strikes.TryGetValue(key, out count);
+            strikes[key] = ++count;
+            Log("Vulkan problem with " + modelId + " (" + count + "/" + VulkanStrikes + "): " + reason);
+            if (count < VulkanStrikes) return;
+            PutBench(modelId, "bad", reason);
+            Log("Vulkan marked bad for " + modelId + "; using CPU from now on.");
+        }
+
+        private void Succeeded(string modelId)
+        {
+            string key = Facts().Key + "|" + modelId;
+            strikes.Remove(key);
+            try
+            {
+                BenchStore bench = new BenchStore(config.ModelsRoot);
+                if (bench.Get(Facts().Key, modelId, AsrBackend.Vulkan) == null) PutBench(modelId, "ok", "");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+        }
+
+        private void PutBench(string modelId, string status, string reason)
+        {
+            try
+            {
+                BenchRecord record = new BenchRecord();
+                record.Status = status;
+                record.Reason = reason;
+                record.Wer = status == "ok" ? 0 : 1;
+                record.CheckedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                new BenchStore(config.ModelsRoot).Put(Facts().Key, modelId, AsrBackend.Vulkan, record);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+        }
+
+        private static LocalOutcome Fail(LocalOutcome outcome, AsrError error, string message)
+        {
+            outcome.Ok = false;
+            outcome.Error = error;
+            outcome.Message = message ?? "";
+            outcome.Text = "";
+            return outcome;
+        }
+
+        private void Log(string line)
+        {
+            Action<string> handler = Diagnostic;
+            if (handler == null) return;
+            try { handler(line); }
+            catch (Exception) { }
+        }
+    }
+}

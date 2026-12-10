@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -41,15 +40,16 @@ namespace Murmur.App.Hardware
             List<GpuProfile> initialDxgi = Available(dxgi);
             CudaDevices initialCuda = Available(cuda);
             List<GpuProfile> initialVulkan = Available(vulkan);
-            bool nvidiaPossible = initialDxgi == null || initialDxgi.Any(gpu => gpu.VendorId == Nvidia)
+            bool nvidiaPossible = initialDxgi == null || HasVendor(initialDxgi, Nvidia)
                 || initialCuda != null && initialCuda.Count > 0 || initialNvml != null && initialNvml.Count > 0
-                || initialVulkan != null && initialVulkan.Any(gpu => gpu.VendorId == Nvidia);
+                || initialVulkan != null && HasVendor(initialVulkan, Nvidia);
             Task<ProbeResult<List<GpuProfile>>> smi = nvidiaPossible && !CompleteNvml(initialNvml)
                 ? sources.Smi.Start() : null;
 
-            var pending = new List<Task> { features, processor, memory, power, npu, dxgi, vulkan, cuda, nvml };
-            if (smi != null) pending.Add(smi);
-            Task.WaitAll(pending.ToArray(), Remaining(clock, DeadlineMs));
+            Task[] pending = smi != null
+                ? new Task[] { features, processor, memory, power, npu, dxgi, vulkan, cuda, nvml, smi }
+                : new Task[] { features, processor, memory, power, npu, dxgi, vulkan, cuda, nvml };
+            Task.WaitAll(pending, Remaining(clock, DeadlineMs));
 
             var profile = new HardwareProfile();
             CpuProfile cpuFeatures = Read(features, "CPU features", profile) ?? new CpuProfile();
@@ -70,7 +70,10 @@ namespace Murmur.App.Hardware
                 profile.ProbeErrors.Add("Intel NPU driver version: unavailable.");
 
             List<GpuProfile> dxgiGpus = Read(dxgi, "DXGI", profile);
-            if (dxgiGpus != null) profile.Gpus.AddRange(dxgiGpus.Select(gpu => gpu.Copy()));
+            if (dxgiGpus != null)
+            {
+                for (int i = 0; i < dxgiGpus.Count; i++) profile.Gpus.Add(dxgiGpus[i].Copy());
+            }
             Merge(profile, Read(vulkan, "Vulkan", profile));
             CudaDevices cudaDevices = Read(cuda, "CUDA", profile);
             if (cudaDevices != null)
@@ -82,7 +85,7 @@ namespace Murmur.App.Hardware
                     profile.ProbeErrors.Add("CUDA: some devices could not be inspected.");
             }
 
-            if (profile.Gpus.Any(gpu => gpu.VendorId == Nvidia) || nvidiaPossible && smi != null)
+            if (HasVendor(profile.Gpus, Nvidia) || nvidiaPossible && smi != null)
             {
                 List<GpuProfile> telemetry = Read(nvml, "NVML", profile);
                 if (nvml.IsCompleted && !CompleteNvml(telemetry) && nvml.Result.Error == null)
@@ -96,10 +99,24 @@ namespace Murmur.App.Hardware
                     Merge(profile, fallback);
                 }
             }
-            profile.Backends.VulkanUsable = profile.Gpus.Any(gpu => gpu.VulkanUsable);
-            foreach (GpuProfile gpu in profile.Gpus.Where(gpu => gpu.VendorId == Nvidia))
-                gpu.TensorCores = NvidiaHardware.HasTensorCores(gpu.DeviceId, gpu.Name, gpu.ComputeMajor, gpu.ComputeMinor);
+            bool vulkanUsable = false;
+            for (int i = 0; i < profile.Gpus.Count; i++)
+            {
+                GpuProfile gpu = profile.Gpus[i];
+                if (gpu.VulkanUsable) vulkanUsable = true;
+                if (gpu.VendorId == Nvidia)
+                    gpu.TensorCores = NvidiaHardware.HasTensorCores(gpu.DeviceId, gpu.Name, gpu.ComputeMajor, gpu.ComputeMinor);
+            }
+            profile.Backends.VulkanUsable = vulkanUsable;
             return profile;
+        }
+
+        private static bool HasVendor(List<GpuProfile> gpus, uint vendorId)
+        {
+            if (gpus == null) return false;
+            for (int i = 0; i < gpus.Count; i++)
+                if (gpus[i].VendorId == vendorId) return true;
+            return false;
         }
 
         private static void Merge(HardwareProfile profile, List<GpuProfile> devices)
@@ -149,20 +166,56 @@ namespace Murmur.App.Hardware
 
         private static bool TryMatch(List<GpuProfile> devices, GpuProfile source, out GpuProfile match)
         {
-            var compatible = devices.Where(device => device.VendorId == source.VendorId
-                && !(device.Luid.HasValue && source.Luid.HasValue && device.Luid != source.Luid)
-                && !(device.PciBus != null && source.PciBus != null && device.PciBus != source.PciBus)).ToList();
-            match = compatible.FirstOrDefault(device => source.Luid.HasValue && device.Luid == source.Luid
-                || source.PciBus != null && device.PciBus == source.PciBus);
-            if (match != null) return true;
+            List<GpuProfile> compatible = null;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                GpuProfile device = devices[i];
+                if (device.VendorId != source.VendorId) continue;
+                if (device.Luid.HasValue && source.Luid.HasValue && device.Luid != source.Luid) continue;
+                if (device.PciBus != null && source.PciBus != null && device.PciBus != source.PciBus) continue;
+                if ((source.Luid.HasValue && device.Luid == source.Luid)
+                    || (source.PciBus != null && device.PciBus == source.PciBus))
+                {
+                    match = device;
+                    return true;
+                }
+                if (compatible == null) compatible = new List<GpuProfile>(2);
+                compatible.Add(device);
+            }
+            if (compatible == null)
+            {
+                match = null;
+                return true;
+            }
 
-            var candidates = compatible.Where(device => device.DeviceId != 0 && source.DeviceId != 0
-                ? device.DeviceId == source.DeviceId
-                : String.Equals(device.Name, source.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+            List<GpuProfile> candidates = null;
+            for (int i = 0; i < compatible.Count; i++)
+            {
+                GpuProfile device = compatible[i];
+                bool ok = device.DeviceId != 0 && source.DeviceId != 0
+                    ? device.DeviceId == source.DeviceId
+                    : String.Equals(device.Name, source.Name, StringComparison.OrdinalIgnoreCase);
+                if (!ok) continue;
+                if (candidates == null) candidates = new List<GpuProfile>(2);
+                candidates.Add(device);
+            }
+            if (candidates == null)
+            {
+                match = null;
+                return true;
+            }
             if (candidates.Count > 1 && source.Name != null)
             {
-                var names = candidates.Where(device => String.Equals(device.Name, source.Name, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (names.Count > 0) candidates = names;
+                List<GpuProfile> names = null;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (String.Equals(candidates[i].Name, source.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (names == null) names = new List<GpuProfile>(2);
+                        names.Add(candidates[i]);
+                    }
+                }
+                if (names != null && names.Count > 0) candidates = names;
             }
             match = candidates.Count == 1 ? candidates[0] : null;
             return candidates.Count <= 1;
@@ -170,8 +223,15 @@ namespace Murmur.App.Hardware
 
         private static bool CompleteNvml(List<GpuProfile> devices)
         {
-            return devices != null && devices.Count > 0 && devices.All(gpu => gpu.FreeVideoMiB.HasValue
-                && gpu.ComputeMajor.HasValue && (gpu.PciBus != null || !String.IsNullOrWhiteSpace(gpu.Name)));
+            if (devices == null || devices.Count == 0) return false;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                GpuProfile gpu = devices[i];
+                if (!(gpu.FreeVideoMiB.HasValue && gpu.ComputeMajor.HasValue
+                    && (gpu.PciBus != null || !String.IsNullOrWhiteSpace(gpu.Name))))
+                    return false;
+            }
+            return true;
         }
 
         private static int Remaining(Stopwatch clock, int budgetMs)

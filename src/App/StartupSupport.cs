@@ -40,6 +40,24 @@ namespace Murmur.App
             return args != null && args.Length == 1 && args[0] == HardwareSummarySwitch;
         }
 
+        // The local speech worker: `Murmur.exe --asr-worker <pipe-name>`, started by the tray (or the
+        // settings window's self-test). Handled first in Main: no tray, mutex, self-install, window
+        // or COM UI. AsrWorkerMain validates the pipe name itself.
+        internal const string AsrWorkerSwitch = "--asr-worker";
+
+        public static bool IsAsrWorker(string[] args)
+        {
+            return args != null && args.Length == 2 && args[0] == AsrWorkerSwitch && !String.IsNullOrEmpty(args[1]);
+        }
+
+        // Prints LocalHardwareFacts (Vulkan, free VRAM, bench key) for the tray's model resolver.
+        internal const string HardwareFactsSwitch = "--hardware-facts";
+
+        public static bool IsHardwareFacts(string[] args)
+        {
+            return args != null && args.Length == 1 && args[0] == HardwareFactsSwitch;
+        }
+
         public static bool IsValidLaunch(string[] args)
         {
             return args != null && (args.Length == 0 || IsBackground(args));

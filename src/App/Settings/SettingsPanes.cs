@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
 using Murmur.App.Core;
+using Murmur.App.Local;
 using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
@@ -497,13 +499,29 @@ namespace Murmur.App.Settings
 
     internal sealed class EnginePane : SettingsPane
     {
+        internal static readonly string[] TranscriberNotes = {
+            "Uses Claude. If Claude is unavailable (not installed, signed out, offline) or a take fails, this PC transcribes it instead.",
+            "Only Claude transcribes. A failed take is kept for 10 minutes but never transcribed on this PC.",
+            "Everything stays on this PC. Claude is never started.",
+        };
         private RadioButton _always, _sleep, _demand;
-        private NumericUpDown _minutes;
+        private NumericUpDown _minutes, _localIdle;
+        private ComboBox _transcriber, _model, _backend, _style;
+        private Label _transcriberNote, _runtime, _testResult;
+        private Button _test;
+        private readonly List<string> _modelIds = new List<string>();
+        private bool _testing;
 
         public EnginePane(SettingsForm host) : base(host) { }
 
         public override void Build()
         {
+            Section("Transcriber");
+            _transcriber = Combo("Transcriber", new string[] { "Auto (Claude, local fallback)", "Claude only", "Local only" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Transcriber = (TranscriberMode)index; }); _transcriberNote.Text = TranscriberNotes[index]; });
+            Row("Transcribe with", _transcriber);
+            _transcriberNote = Note(TranscriberNotes[0]);
+
             Section("Claude lifetime");
             _always = Radio("Always ready", EngineMode.AlwaysReady);
             Add(_always);
@@ -522,13 +540,38 @@ namespace Murmur.App.Settings
             Add(_demand);
             Note("Least memory: Claude starts for each take and closes afterwards.");
 
-            Section("Transcriber");
-            GroupBox group = new GroupBox { Text = "Transcriber: Auto (Claude, local fallback)", Enabled = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-            group.Padding = new Padding(Host.Px(10), Host.Px(6), Host.Px(10), Host.Px(8));
-            Label later = new Label { Text = "Local engine arrives in a later update.", AutoSize = true, Dock = DockStyle.Top };
-            group.Controls.Add(later);
-            group.MinimumSize = new Size(Host.Px(420), 0);
-            Add(group);
+            Section("Local engine");
+            _model = Combo("Local model", new string[0], delegate(int index)
+            {
+                string id = index <= 0 || index > _modelIds.Count ? null : _modelIds[index - 1];
+                Host.UpdateSettings(delegate(AppSettings s) { s.LocalModelId = id; });
+            });
+            Row("Model", _model);
+            Note("Recommended picks Cohere Transcribe 2B on a GPU with 4 GB free, otherwise Nano. Add models in Models.");
+            _backend = Combo("Backend", new string[] { "Auto", "GPU (Vulkan)", "CPU" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalBackend = (LocalBackendMode)index; }); });
+            Row("Backend", _backend);
+            _style = Combo("Style", new string[] { "Clean (drops um, uh and false starts)", "Verbatim" },
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalStyle = (LocalStyleMode)index; }); });
+            Row("Style", _style);
+            Note("Verbatim in Text also makes the local engine verbatim.");
+            _localIdle = Number("Minutes the local engine stays loaded", 1, 240, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalIdleMinutes = value; }); });
+            Row("Keep loaded for", _localIdle, Inline("minutes after the last take"));
+            Note("Then the engine process exits and all its memory returns to Windows.");
+            _runtime = new Label { AutoSize = true, MaximumSize = new Size(Host.Px(560), 0), ForeColor = SettingsForm.Ink, AccessibleName = "Runtime folder" };
+            Row("Runtime folder", _runtime);
+            FlowLayoutPanel runtimeButtons = Flow();
+            runtimeButtons.Controls.Add(MakeButton("Change…", delegate { ChangeRuntime(); }));
+            runtimeButtons.Controls.Add(MakeButton("Use default", delegate { Host.UpdateSettings(delegate(AppSettings s) { s.RuntimeDirectory = null; }); Reload(); }));
+            Add(runtimeButtons);
+            _test = MakeButton("Test local engine", delegate { RunTest(); });
+            _testResult = new Label { AutoSize = true, MaximumSize = new Size(Host.Px(560), 0), ForeColor = SettingsForm.Muted };
+            FlowLayoutPanel testRow = Flow();
+            testRow.Controls.Add(_test);
+            _testResult.Padding = new Padding(0, Host.Px(6), 0, 0);
+            testRow.Controls.Add(_testResult);
+            Add(testRow);
+            Note("Loads the model and transcribes one second of a test tone. No microphone audio is used.");
         }
 
         private RadioButton Radio(string text, EngineMode mode)
@@ -546,11 +589,115 @@ namespace Murmur.App.Settings
         public override void Reload()
         {
             AppSettings s = Host.Current;
-            _always.Checked = s.Engine == EngineMode.AlwaysReady;
-            _sleep.Checked = s.Engine == EngineMode.UnloadWhenIdle;
-            _demand.Checked = s.Engine == EngineMode.OnDemand;
-            SetNumber(_minutes, s.IdleUnloadMinutes);
-            _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
+            bool loading = Host.Loading;
+            Host.Loading = true;
+            try
+            {
+                _always.Checked = s.Engine == EngineMode.AlwaysReady;
+                _sleep.Checked = s.Engine == EngineMode.UnloadWhenIdle;
+                _demand.Checked = s.Engine == EngineMode.OnDemand;
+                SetNumber(_minutes, s.IdleUnloadMinutes);
+                _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
+                Select(_transcriber, (int)s.Transcriber);
+                _transcriberNote.Text = TranscriberNotes[(int)s.Transcriber];
+                Select(_backend, (int)s.LocalBackend);
+                Select(_style, (int)s.LocalStyle);
+                SetNumber(_localIdle, s.LocalIdleMinutes);
+
+                string root = ModelsPane.StoreRoot(s);
+                _modelIds.Clear();
+                _model.Items.Clear();
+                _model.Items.Add("Recommended (auto)");
+                int selected = 0;
+                foreach (LocalModelInfo model in LocalModels.Scan(root))
+                {
+                    _modelIds.Add(model.Id);
+                    _model.Items.Add(LocalModels.Describe(model));
+                    if (String.Equals(model.Id, s.LocalModelId, StringComparison.OrdinalIgnoreCase)) selected = _modelIds.Count;
+                }
+                if (!String.IsNullOrEmpty(s.LocalModelId) && selected == 0)
+                {
+                    _modelIds.Add(s.LocalModelId);
+                    _model.Items.Add(s.LocalModelId + " (not found)");
+                    selected = _modelIds.Count;
+                }
+                _model.SelectedIndex = selected;
+
+                string resolved = LocalRuntime.Resolve(s.RuntimeDirectory, root);
+                string shown = String.IsNullOrEmpty(s.RuntimeDirectory) ? "Default (" + LocalRuntime.DefaultFolder(root) + ")" : s.RuntimeDirectory;
+                _runtime.Text = shown + (resolved == null ? "\r\nNot found: put transcribe.cpp 0.6.0 (transcribe.dll) here." : "");
+                _runtime.ForeColor = resolved == null ? SettingsForm.ErrorRed : SettingsForm.Ink;
+                _test.Enabled = !_testing;
+            }
+            finally { Host.Loading = loading; }
+        }
+
+        private void ChangeRuntime()
+        {
+            AppSettings s = Host.Current;
+            string start = s.RuntimeDirectory ?? LocalRuntime.DefaultFolder(ModelsPane.StoreRoot(s));
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog { Description = "Choose the transcribe.cpp 0.6.0 runtime folder (it holds transcribe.dll).", ShowNewFolderButton = false })
+            {
+                if (!String.IsNullOrEmpty(start) && Directory.Exists(start)) dialog.SelectedPath = start;
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+                string chosen = dialog.SelectedPath;
+                if (LocalRuntime.Resolve(chosen, null) == null) { Host.ShowError("That folder has no transcribe.dll (directly or in one subfolder)."); return; }
+                Host.UpdateSettings(delegate(AppSettings x) { x.RuntimeDirectory = chosen; });
+                Reload();
+            }
+        }
+
+        // Runs in the background: probe the GPU in a child, then load and transcribe a tone in a
+        // worker child of this settings process. The worker exits when the test finishes.
+        private void RunTest()
+        {
+            if (_testing) return;
+            _testing = true;
+            _test.Enabled = false;
+            _testResult.ForeColor = SettingsForm.Muted;
+            _testResult.Text = "Testing… (loading a model can take a few seconds)";
+            AppSettings s = Host.Current;
+            LocalEngineConfig config = new LocalEngineConfig();
+            config.WorkerPath = Host.ExecutablePath;
+            config.ModelsRoot = ModelsPane.StoreRoot(s);
+            config.RuntimeDirectory = s.RuntimeDirectory;
+            config.ModelId = s.LocalModelId;
+            config.Backend = s.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan : s.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
+            config.Style = s.LocalStyle == LocalStyleMode.Verbatim ? AsrStyle.Verbatim : AsrStyle.Clean;
+            config.IdleMinutes = 1;
+            string executable = Host.ExecutablePath, directory = Host.DataDirectory;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string text;
+                bool ok = false;
+                try
+                {
+                    LocalOutcome outcome = LocalTranscriber.SelfTest(config, HardwareFactsMapping.ProbeChild(executable, directory));
+                    ok = outcome.Ok;
+                    text = DescribeTest(outcome);
+                }
+                catch (Exception error) { text = "Test failed: " + error.Message; }
+                PostUi(delegate
+                {
+                    _testing = false;
+                    _test.Enabled = true;
+                    _testResult.ForeColor = ok ? SettingsForm.SavedGreen : SettingsForm.ErrorRed;
+                    _testResult.Text = text;
+                });
+            });
+        }
+
+        internal static string DescribeTest(LocalOutcome outcome)
+        {
+            if (!outcome.Ok) return "Failed" + (String.IsNullOrEmpty(outcome.ModelId) ? "" : " (" + outcome.ModelId + ")") + ": " + outcome.Error + ". " + outcome.Message;
+            return "OK: " + outcome.ModelId + " on " + (outcome.Backend == "vulkan" ? "GPU (Vulkan)" : "CPU")
+                + ", loaded in " + Math.Round(outcome.LoadMs) + " ms, 1 s of audio in " + Math.Round(outcome.RunMs) + " ms.";
+        }
+
+        private void PostUi(MethodInvoker action)
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(action); }
+            catch (InvalidOperationException) { }
         }
     }
 

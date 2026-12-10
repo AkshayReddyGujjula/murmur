@@ -10,6 +10,7 @@ using System.Windows.Forms;
 using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Engine;
+using Murmur.App.Local;
 using Murmur.App.Ui;
 using Murmur.Handoff;
 
@@ -23,6 +24,9 @@ namespace Murmur.App
         [STAThread]
         public static int Main(string[] args)
         {
+            // The local speech worker child: no tray, mutex, self-install, window or COM UI.
+            if (StartupArguments.IsAsrWorker(args)) return AsrWorkerMain.Run(args);
+            if (StartupArguments.IsHardwareFacts(args)) return PrintHardwareFacts();
             // Invoked by the owned Claude child as VISUAL/EDITOR on Ctrl+G. Copies the unsent
             // prompt to the session handoff file, then empties the prompt so the composer is
             // clean for the next take. Must run before any single-instance or UI logic.
@@ -165,6 +169,23 @@ namespace Murmur.App
             try { SetProcessDPIAware(); } catch (EntryPointNotFoundException) { }
         }
 
+        // Murmur.exe --hardware-facts: the tray's model resolver runs this as a short-lived child so
+        // WMI and GPU driver libraries never load in the tray.
+        private static int PrintHardwareFacts()
+        {
+            try
+            {
+                string facts = HardwareFactsMapping.From(Murmur.App.Hardware.HardwareProbe.Run()).Format();
+                using (Stream output = Console.OpenStandardOutput())
+                {
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(facts);
+                    output.Write(bytes, 0, bytes.Length);
+                }
+                return 0;
+            }
+            catch (Exception) { return 1; }
+        }
+
         private static int ExportPrompt(string promptPath)
         {
             int code = PromptHandoff.Export(promptPath,
@@ -177,6 +198,67 @@ namespace Murmur.App
                 catch (UnauthorizedAccessException) { }
             }
             return code;
+        }
+    }
+
+    // Paste-last is an explicit request to paste, so it pastes even with auto paste off (same
+    // password, elevation, terminal and clipboard guards). Takes paste only with auto paste on.
+    internal static class DeliveryRules
+    {
+        public static bool ShouldPaste(bool autoPaste, bool explicitPaste)
+        {
+            return autoPaste || explicitPaste;
+        }
+    }
+
+    internal static class HardwareFactsMapping
+    {
+        // Runs `Murmur.exe --hardware-facts` and parses its output; Unknown on any failure.
+        public static LocalHardwareFacts ProbeChild(string executable, string workingDirectory)
+        {
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(executable, StartupArguments.HardwareFactsSwitch);
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardOutput = true;
+                if (!String.IsNullOrEmpty(workingDirectory)) info.WorkingDirectory = workingDirectory;
+                using (Process child = Process.Start(info))
+                {
+                    System.Threading.Tasks.Task<string> output = child.StandardOutput.ReadToEndAsync();
+                    if (!child.WaitForExit(15000)) { try { child.Kill(); } catch (Exception) { } return LocalHardwareFacts.Unknown(); }
+                    return output.Wait(2000) ? LocalHardwareFacts.Parse(output.Result) : LocalHardwareFacts.Unknown();
+                }
+            }
+            catch (Exception) { return LocalHardwareFacts.Unknown(); }
+        }
+
+        // The Vulkan GPU the local engine would use (discrete first, then the most memory).
+        // Integrated GPUs report less than the 2B threshold so they get Nano, per the tiers.
+        public static LocalHardwareFacts From(Murmur.App.Hardware.HardwareProfile profile)
+        {
+            LocalHardwareFacts facts = new LocalHardwareFacts();
+            facts.Known = true;
+            Murmur.App.Hardware.GpuProfile best = null;
+            if (profile != null)
+                foreach (Murmur.App.Hardware.GpuProfile gpu in profile.Gpus)
+                {
+                    if (gpu == null || !gpu.VulkanUsable) continue;
+                    if (best == null || (best.Integrated && !gpu.Integrated)
+                        || (best.Integrated == gpu.Integrated && gpu.DedicatedVideoMiB > best.DedicatedVideoMiB)) best = gpu;
+                }
+            facts.VulkanUsable = profile != null && profile.Backends.VulkanUsable && best != null;
+            if (best == null)
+            {
+                facts.FreeVramMiB = -1;
+                string cpu = profile == null || profile.Cpu == null ? null : profile.Cpu.Name;
+                facts.Key = "cpu|" + (String.IsNullOrEmpty(cpu) ? "unknown" : cpu.Trim());
+                return facts;
+            }
+            long budget = Murmur.App.Hardware.ModelRecommender.GpuMemoryBudgetMiB(profile.Ram, best);
+            facts.FreeVramMiB = best.Integrated ? Math.Min(budget, LocalModelResolver.Min2BVramMiB - 1) : budget;
+            facts.Key = (best.Name ?? "gpu").Trim() + "|" + best.VendorId.ToString("x4") + ":" + best.DeviceId.ToString("x4");
+            return facts;
         }
     }
 
@@ -223,6 +305,20 @@ namespace Murmur.App
         private DateTime _lastActivityUtc = DateTime.UtcNow;
         private Process _accountProcess;
         private string _lastTranscript; // in-memory fallback when copying fails and history is off
+        // Local engine (Phase 5). Local takes get ids from LocalTakeIdBase so they never match an
+        // engine id. _takeLocal: the active take runs (or now continues) on the local engine;
+        // _takeRescued: Auto fell back from Claude, so the result says "transcribed locally".
+        private const int LocalTakeIdBase = 1000000000;
+        private readonly LocalTranscriber _local;
+        private readonly ClaudeHealth _claudeHealth = new ClaudeHealth();
+        private readonly ShortcutDeduper _dedup = new ShortcutDeduper();
+        private readonly object _factsLock = new object();
+        private LocalHardwareFacts _facts;
+        private DateTime _factsAtUtc;
+        private int _nextLocalTakeId = LocalTakeIdBase;
+        private bool _takeLocal, _takeRescued, _rescueNoticeShown;
+        private string _rescueReason;
+        private string _resultNote;     // appended to "Copied"/"Pasted" for a rescued take
 
         public TrayApp()
         {
@@ -262,9 +358,17 @@ namespace Murmur.App
                 });
             };
             _hotkeys = new GlobalHotkeys();
-            _hotkeys.Pressed += OnHotkey;
+            // Beside the hook these only fire where the hook is blind (elevated windows): toggle only.
+            _hotkeys.Pressed += delegate {
+                if (_dedup.Accept(ShortcutSource.HotKey, _takeId == 0 ? ShortcutAction.Start : ShortcutAction.Stop, Environment.TickCount)) OnHotkey();
+            };
             _hotkeys.CancelPressed += OnCancel;
-            _hotkeys.PasteLastPressed += PasteLast;
+            _hotkeys.PasteLastPressed += delegate {
+                if (_dedup.Accept(ShortcutSource.HotKey, ShortcutAction.PasteLast, Environment.TickCount)) PasteLast();
+            };
+            _local = new LocalTranscriber(HardwareFacts);
+            _local.Diagnostic += delegate(string line) { _log.Info(line); };
+            ConfigureLocal();
             _idleTimer = new System.Windows.Forms.Timer();
             _idleTimer.Interval = 60000;
             _idleTimer.Tick += delegate { CheckIdle(); };
@@ -295,7 +399,8 @@ namespace Murmur.App
             _trayRetry.Start();
             StartShortcuts(background);
             StartSettingsMessages();
-            if (!File.Exists(_claudePath))
+            if (!ClaudeAllowed) _log.Info("Transcriber: local only; Claude is not started.");
+            else if (!File.Exists(_claudePath))
             {
                 if (background) _tray.Notify("Claude Code not found", "Expected " + _claudePath);
                 _log.Info("claude.exe not found at the default path.");
@@ -319,7 +424,7 @@ namespace Murmur.App
 
         private string LaunchHint()
         {
-            if (!File.Exists(_claudePath)) return "Claude Code not found - open tray menu";
+            if (!CanDictate()) return ClaudeAllowed ? "Claude Code not found - open tray menu" : "No local model - open Settings";
             return _hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - use tray menu";
         }
 
@@ -334,6 +439,7 @@ namespace Murmur.App
                 _input = hook;
                 _hotkeyReady = true;
                 _log.Info("Keyboard hook installed (" + _settings.ShortcutMode + ", " + _settings.DictationShortcut + ").");
+                RegisterHotKeysBesideHook();
                 return;
             }
             hook.Dispose();
@@ -348,6 +454,19 @@ namespace Murmur.App
             else if (background) _tray.Notify("Hold-to-talk unavailable", "Using " + ShortcutLabel() + " to start and stop.");
             if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                 _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
+        }
+
+        // A non-elevated hook sees no input while an elevated window is focused (UIPI), but
+        // RegisterHotKey still fires there. Keep the dictation (toggle only) and paste-last keys
+        // registered too; the hook swallows the key when it sees it, and ShortcutDeduper drops a
+        // second report of the same action from the other source.
+        private void RegisterHotKeysBesideHook()
+        {
+            _hotkeys.Unregister();
+            if (!_settings.DictationShortcut.IsModifierOnly && !_hotkeys.Register(_settings.DictationShortcut))
+                _log.Info("RegisterHotKey unavailable for " + _settings.DictationShortcut.Label + "; it won't work while an administrator window is focused.");
+            if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
+                _log.Info("RegisterHotKey unavailable for paste-last " + _settings.PasteLastShortcut.Label + ".");
         }
 
         // RegisterHotKey cannot express modifier-only bindings; those fall back to Ctrl+Space.
@@ -375,6 +494,7 @@ namespace Murmur.App
         private void OnShortcut(ShortcutAction action)
         {
             if (_disposed) return;
+            if (!_dedup.Accept(ShortcutSource.Hook, action, Environment.TickCount)) return;
             switch (action)
             {
                 case ShortcutAction.Start:
@@ -409,7 +529,11 @@ namespace Murmur.App
         private void ApplyShortcutSettings()
         {
             _settings.NormalizeShortcuts();
-            if (_input != null && !_shortcutsSuspended) _input.Configure(ShortcutConfig.From(_settings));
+            if (_input != null && !_shortcutsSuspended)
+            {
+                _input.Configure(ShortcutConfig.From(_settings));
+                RegisterHotKeysBesideHook();
+            }
         }
 
         // ---- Settings window: Murmur.exe --settings runs as its own short-lived process. ----
@@ -464,6 +588,7 @@ namespace Murmur.App
             AppSettings fresh = AppSettings.Load(_settingsPath);
             Murmur.App.Settings.SettingsChange change = Murmur.App.Settings.SettingsDiff.Compare(_settings, fresh);
             if (change == Murmur.App.Settings.SettingsChange.None) return;
+            bool transcriberChanged = _settings.Transcriber != fresh.Transcriber;
             _settings = fresh;
             _log.Info("Settings changed in the settings window (" + change + ").");
             if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
@@ -472,6 +597,20 @@ namespace Murmur.App
             if ((change & Murmur.App.Settings.SettingsChange.HistoryLimit) != 0) _history.Limit = _settings.HistoryLimit;
             if ((change & Murmur.App.Settings.SettingsChange.Engine) != 0) ApplyEngineMode();
             if ((change & Murmur.App.Settings.SettingsChange.Shortcuts) != 0) ReapplyShortcuts();
+            if ((change & (Murmur.App.Settings.SettingsChange.Local | Murmur.App.Settings.SettingsChange.Models)) != 0) ApplyTranscriber(transcriberChanged);
+        }
+
+        // Local options are re-read on every local take; the transcriber choice also decides
+        // whether Claude may run (Local only unloads it) and whether the local worker may.
+        private void ApplyTranscriber(bool transcriberChanged)
+        {
+            ConfigureLocal();
+            if (!transcriberChanged) return;
+            _log.Info("Transcriber: " + _settings.Transcriber + ".");
+            bool claudeTake = _takeId != 0 && !_takeLocal;
+            if (!ClaudeAllowed) { if (!claudeTake) _engine.Unload(); }
+            else if (_settings.Engine != EngineMode.OnDemand) WarmEngine();   // as at startup
+            if (!LocalAllowed && !(_takeId != 0 && _takeLocal)) _local.Stop();
         }
 
         private void ReapplyShortcuts()
@@ -532,7 +671,7 @@ namespace Murmur.App
                 paused.Mouse = MouseTrigger.None;
                 _input.Configure(paused);
             }
-            else _hotkeys.Unregister();
+            _hotkeys.Unregister();
             _log.Info("Shortcuts paused while Settings records a shortcut.");
         }
 
@@ -551,7 +690,7 @@ namespace Murmur.App
             // Notification banners can be disabled in Windows. The tiny no-activate
             // pill still confirms an explicit launch without opening the microphone.
             if (!_overlayFailed && _takeId == 0 && !_overlay.IsShowing)
-                _overlay.ShowMode(_hotkeyReady && File.Exists(_claudePath) ? OverlayMode.Done : OverlayMode.Error, hint);
+                _overlay.ShowMode(_hotkeyReady && CanDictate() ? OverlayMode.Done : OverlayMode.Error, hint);
         }
 
         private void CheckReveal()
@@ -594,7 +733,7 @@ namespace Murmur.App
 
         private void WarmEngine()
         {
-            if (AccountBusy()) return;
+            if (AccountBusy() || !ClaudeAllowed) return;
             _lastActivityUtc = DateTime.UtcNow;
             _engine.Warm();
         }
@@ -619,25 +758,54 @@ namespace Murmur.App
             _lastActivityUtc = DateTime.UtcNow;
             if (_takeId == 0)
             {
-                if (AccountBusy()) { _overlay.ShowMode(OverlayMode.Error, "Finish the Claude sign-in window first"); return; }
-                if (!File.Exists(_claudePath)) { _overlay.ShowMode(OverlayMode.Error, "Claude Code not found"); return; }
+                string localWhy = null, claudeWhy;
+                bool localReady = LocalAllowed && _local.IsReady(out localWhy);
+                bool claudeUsable = ClaudeUsable(out claudeWhy);
+                TakeRoute route = TranscriberPolicy.RouteAtStart(ClaudeAllowed, LocalAllowed, claudeUsable, localReady);
+                if (route == TakeRoute.None) { _overlay.ShowMode(OverlayMode.Error, localWhy ?? "Local engine unavailable"); return; }
+                if (route == TakeRoute.Claude)
+                {
+                    if (AccountBusy()) { _overlay.ShowMode(OverlayMode.Error, "Finish the Claude sign-in window first"); return; }
+                    if (!File.Exists(_claudePath)) { _overlay.ShowMode(OverlayMode.Error, "Claude Code not found"); return; }
+                }
                 _takeRecording = false;
                 _lastResultNotice = null;
+                _resultNote = null;
                 _stopping = false;
+                _takeLocal = route == TakeRoute.Local;
+                _takeRescued = _takeLocal && ClaudeAllowed;
+                _rescueReason = claudeWhy;
                 _pasteWindow = AutoPaste.CaptureTarget().WindowHandle;
-                _overlay.ShowMode(OverlayMode.Starting, "");
+                _overlay.ShowMode(_takeLocal ? OverlayMode.Recording : OverlayMode.Starting, "");
                 if (_overlayFailed) return;
                 SetCancelKey(true);
-                _takeId = _engine.BeginTake();
+                if (_takeLocal)
+                {
+                    _takeId = ++_nextLocalTakeId;
+                    _takeRecording = true;
+                    ConfigureLocal();
+                    _local.Prewarm();
+                    if (_tray != null) _tray.SetState(true, "Murmur - Listening (local engine)");
+                    _log.Info("Take " + _takeId + " runs on the local engine" + (claudeWhy != null && ClaudeAllowed ? " (Claude: " + claudeWhy + ")." : "."));
+                }
+                else
+                {
+                    _takeId = _engine.BeginTake();
+                    _log.Info("Take " + _takeId + " requested (engine " + _engine.State + ").");
+                }
+                // Murmur's own capture runs from the press, so a rescue copy has the whole take.
                 _takeAudio.Begin(_takeId);
-                _log.Info("Take " + _takeId + " requested (engine " + _engine.State + ").");
+                _mic.Start();
                 return;
             }
             if (_stopping) return; // already finishing; Esc still cancels
+            if (_takeLocal) { FinishLocalTake(null); return; }
             EngineState state = _engine.State;
             if (!_takeRecording && (state == EngineState.Starting || state == EngineState.Stopped || state == EngineState.Faulted))
             {
-                OnCancel(); // Claude never started listening; nothing was said
+                // Claude never started listening. In Auto, what Murmur's mic heard still counts.
+                if (RescueBeforeClaudeListened(state)) return;
+                OnCancel();
                 return;
             }
             // Recording, or hold already started but "listening" not yet seen: finalize normally.
@@ -654,7 +822,7 @@ namespace Murmur.App
         {
             if (_takeId == 0) return;
             int id = _takeId;
-            _engine.CancelTake(id);
+            CancelTakeEngines(id);
             EndTakeUi(true);
             _takeAudio.Discard();
             _log.Info("Take " + id + " cancelled.");
@@ -668,9 +836,20 @@ namespace Murmur.App
             _takeId = 0;
             _takeRecording = false;
             _stopping = false;
+            bool wasLocal = _takeLocal;
+            _takeLocal = false;
+            _takeRescued = false;
             _mic.Stop();
             SetCancelKey(false);
             if (hideOverlay) _overlay.ShowMode(OverlayMode.Hidden, "");
+            if (wasLocal && _tray != null) _tray.SetState(_engine.State == EngineState.Recording, "Murmur - " + StatusText(_engine.State));
+        }
+
+        // Cancels whichever engine owns the take: the local run in flight and/or the Claude take.
+        private void CancelTakeEngines(int id)
+        {
+            if (_takeLocal) _local.Cancel();
+            if (id < LocalTakeIdBase) _engine.CancelTake(id);
         }
 
         private void SetCancelKey(bool active)
@@ -692,8 +871,8 @@ namespace Murmur.App
         private void OnEngineState(EngineState state)
         {
             _log.Info("Engine " + state + ".");
-            if (_tray != null) _tray.SetState(state == EngineState.Recording, "Murmur - " + StatusText(state));
-            if (state != EngineState.Recording) _mic.Stop();
+            if (_tray != null && !_takeLocal) _tray.SetState(state == EngineState.Recording, "Murmur - " + StatusText(state));
+            if (state != EngineState.Recording && _takeId == 0) _mic.Stop(); // a take's capture runs from press to stop
             if (state == EngineState.Ready && _welcomePending && _tray != null)
             {
                 _welcomePending = false;
@@ -708,11 +887,9 @@ namespace Murmur.App
 
         private void OnTakeRecording(int id)
         {
-            if (id != _takeId || _stopping) return;
+            if (id != _takeId || _stopping || _takeLocal) return;
             _takeRecording = true;
-            _overlay.ShowMode(OverlayMode.Recording, "");
-            if (_overlayFailed) return;
-            _mic.Start(); // the meter only runs while Claude is actually listening
+            _overlay.ShowMode(OverlayMode.Recording, ""); // the mic already runs since the press
         }
 
         private void OnOverlayFault(string message)
@@ -732,7 +909,18 @@ namespace Murmur.App
             // A completion can already be queued on the UI thread when Esc or
             // Restart cancels the take. Reject it before history/clipboard work.
             if (id <= 0 || id != _takeId) return;
+            if (_takeLocal) return; // the take already moved to the local engine
+            if (String.IsNullOrWhiteSpace(text) && RescueAfterClaude(id, "Claude returned no text", false)) return;
+            if (!String.IsNullOrWhiteSpace(text)) _claudeHealth.Clear();
+            DeliverTake(id, text);
+        }
+
+        // The shared delivery path for Claude and local transcripts: text rules, clipboard,
+        // auto paste, history, then the take's audio is discarded.
+        private void DeliverTake(int id, string text)
+        {
             IntPtr pasteWindow = _pasteWindow;
+            bool rescued = _takeLocal && _takeRescued;
             _lastActivityUtc = DateTime.UtcNow;
             try
             {
@@ -742,14 +930,18 @@ namespace Murmur.App
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
             if (string.IsNullOrEmpty(text))
             {
-                OnTakeFailed(id, "No text to copy");
+                // Text rules removed everything (e.g. only "um"): a plain failure, no rescue.
+                if (_takeLocal) FailLocalTake(id, "No text to copy");
+                else TakeFailed(id, "No text to copy", false);
                 return;
             }
             EndTakeUi(false);
+            _resultNote = rescued ? " · transcribed locally" : null;
+            if (rescued) NoteRescue();
             // Keep the in-memory recovery text immediately. Persist encrypted
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
-            try { Deliver(text, pasteWindow, "take " + id); }
+            try { Deliver(text, pasteWindow, "take " + id, false); }
             finally
             {
                 // Clipboard failure still leaves the take available in Recent.
@@ -773,10 +965,12 @@ namespace Murmur.App
             }
             else text = _lastTranscript;
             if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
-            Deliver(text, AutoPaste.CaptureTarget().WindowHandle, "last transcript");
+            _resultNote = null;
+            Deliver(text, AutoPaste.CaptureTarget().WindowHandle, "last transcript", true);
         }
 
-        private void Deliver(string text, IntPtr pasteWindow, string what)
+        // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
+        private void Deliver(string text, IntPtr pasteWindow, string what, bool explicitPaste)
         {
             string error;
             // With auto paste the destination is known before copying, so a
@@ -785,7 +979,7 @@ namespace Murmur.App
             IntPtr window = IntPtr.Zero;
             PasteDecision decision = null;
             string clipboardText = text;
-            if (_settings.AutoPaste)
+            if (DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste))
             {
                 window = AutoPaste.SelectTarget(_settings.PasteInto, pasteWindow, AutoPaste.CaptureTarget()).WindowHandle;
                 decision = AutoPaste.Decide(AutoPaste.Inspect(window));
@@ -802,8 +996,8 @@ namespace Murmur.App
                 _log.Info("Copied " + what + " (" + clipboardText.Length + " chars).");
                 _lastResultNotice = null;
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence), decision);
-                else _overlay.ShowResult(true, "Copied");
+                    BeginAutoPaste(new AutoPasteTarget(window, AutoPaste.CaptureTarget().ClipboardSequence), decision, explicitPaste);
+                else _overlay.ShowResult(true, "Copied" + _resultNote);
             }
             else
             {
@@ -844,7 +1038,7 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste)
         {
             CancelPendingPaste();
             string chord = AutoPaste.ChordLabel(decision.Chord);
@@ -864,7 +1058,7 @@ namespace Murmur.App
             AutoPasteDelivery delivery = new AutoPasteDelivery();
             EventHandler attempt = delegate {
                 if (_disposed || _pasteTimer != paste) return;
-                if (_takeId != 0 || !_settings.AutoPaste) { CancelPendingPaste(); return; }
+                if (_takeId != 0 || !DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste)) { CancelPendingPaste(); return; }
                 string error;
                 PasteProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
                     delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, false, out message); },
@@ -873,7 +1067,7 @@ namespace Murmur.App
                 CancelPendingPaste();
                 if (progress == PasteProgress.Sent)
                 {
-                    _overlay.ShowResult(true, "Pasted");
+                    _overlay.ShowResult(true, "Pasted" + _resultNote);
                     if (_settings.SendEnterAfterPaste) BeginEnterAfterPaste(target);
                 }
                 else
@@ -916,9 +1110,16 @@ namespace Murmur.App
 
         private void OnTakeFailed(int id, string message)
         {
+            TakeFailed(id, message, true);
+        }
+
+        private void TakeFailed(int id, string message, bool allowRescue)
+        {
             _lastTakeFailure = message;
             _log.Info("Take " + id + " failed: " + message);
-            if (id != _takeId) return;
+            if (id != _takeId || _takeLocal) return;
+            if (message == DictationEngine.SignInMessage || message == DictationEngine.SetupMessage) _claudeHealth.Block(message);
+            if (allowRescue && RescueAfterClaude(id, message, true)) return;
             _lastResultNotice = message;
             EndTakeUi(false);
             _takeAudio.KeepForRescue(id);
@@ -931,7 +1132,9 @@ namespace Murmur.App
         private void OnTakeDiscarded(int id)
         {
             _log.Info("Take " + id + " discarded.");
-            if (id != _takeId) return;
+            if (id != _takeId || _takeLocal) return;
+            // Claude heard nothing after the stop; Murmur's own copy may still hold speech.
+            if (_stopping && RescueAfterClaude(id, "Claude heard no speech", false)) return;
             EndTakeUi(true);
             _takeAudio.Discard();
             UnloadIfOnDemand();
@@ -940,6 +1143,7 @@ namespace Murmur.App
         // Engine failures not tied to a take (e.g. sign-in needed during warm-up).
         private void OnEngineFailed(string message)
         {
+            if (message == DictationEngine.SignInMessage || message == DictationEngine.SetupMessage) _claudeHealth.Block(message);
             if (_takeId != 0) return; // reported through TakeFailed
             if (_lastTakeFailure == message) { _lastTakeFailure = null; return; }
             _log.Info("Engine failed: " + message);
@@ -964,6 +1168,223 @@ namespace Murmur.App
             return _takeAudio.TryGetRescueAudio(out snapshot);
         }
 
+        // ---- Local engine: Local takes, Auto fallback and failed-take rescue ----
+
+        private bool ClaudeAllowed { get { return _settings.Transcriber != TranscriberMode.Local; } }
+        private bool LocalAllowed { get { return _settings.Transcriber != TranscriberMode.Claude; } }
+
+        private bool CanDictate()
+        {
+            string why;
+            return (ClaudeAllowed && File.Exists(_claudePath)) || (LocalAllowed && _local.IsReady(out why));
+        }
+
+        // Whether a new take should try Claude first. Auto routes known-unavailable cases to the
+        // local engine at the press, so the whole take is recorded locally from the start.
+        private bool ClaudeUsable(out string why)
+        {
+            why = null;
+            if (!ClaudeAllowed) { why = "not used"; return false; }
+            if (!File.Exists(_claudePath)) { why = "Claude Code not found"; return false; }
+            if (AccountBusy()) { why = "Claude sign-in window is open"; return false; }
+            bool online = true;
+            try { online = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable(); }
+            catch (Exception) { }
+            if (!online) { why = "offline"; return false; }
+            return _claudeHealth.IsUsable(DateTime.UtcNow, out why);
+        }
+
+        private string ModelsRoot()
+        {
+            return String.IsNullOrEmpty(_settings.ModelsDirectory)
+                ? Murmur.App.Models.ModelPaths.DefaultRoot(AppDataLocation.Root) : _settings.ModelsDirectory;
+        }
+
+        private void ConfigureLocal()
+        {
+            LocalEngineConfig config = new LocalEngineConfig();
+            config.WorkerPath = Assembly.GetExecutingAssembly().Location;
+            config.ModelsRoot = ModelsRoot();
+            config.RuntimeDirectory = _settings.RuntimeDirectory;
+            config.ModelId = _settings.LocalModelId;
+            config.Backend = _settings.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan
+                : _settings.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
+            config.Style = _settings.LocalStyle == LocalStyleMode.Verbatim || (_textRules != null && _textRules.Verbatim) ? AsrStyle.Verbatim : AsrStyle.Clean;
+            config.IdleMinutes = _settings.LocalIdleMinutes;
+            _local.Configure(config);
+        }
+
+        // Runs on a background thread (inside LocalTranscriber); cached for 30 minutes.
+        private LocalHardwareFacts HardwareFacts()
+        {
+            lock (_factsLock)
+            {
+                if (_facts != null && DateTime.UtcNow - _factsAtUtc < TimeSpan.FromMinutes(30)) return _facts;
+                _facts = ProbeHardwareFacts();
+                _factsAtUtc = DateTime.UtcNow;
+                return _facts;
+            }
+        }
+
+        private LocalHardwareFacts ProbeHardwareFacts()
+        {
+            LocalHardwareFacts facts = HardwareFactsMapping.ProbeChild(Assembly.GetExecutingAssembly().Location, _dataDir);
+            _log.Info("Hardware for the local engine: " + (facts.Known ? "" : "probe failed; ") + "vulkan=" + facts.VulkanUsable
+                + ", free VRAM " + facts.FreeVramMiB + " MiB, key " + facts.Key + ".");
+            return facts;
+        }
+
+        private string[] VocabularyTerms()
+        {
+            List<string> terms = new List<string>();
+            TextRules rules = _textRules;
+            if (rules != null && rules.Vocabulary != null)
+                foreach (VocabularyRule rule in rules.Vocabulary)
+                    if (rule != null && rule.Enabled && !String.IsNullOrWhiteSpace(rule.Term) && terms.Count < 1024) terms.Add(rule.Term.Trim());
+            return terms.ToArray();
+        }
+
+        // Stop pressed on a local take (or a take that moved to the local engine).
+        private void FinishLocalTake(float[] pcm)
+        {
+            int id = _takeId;
+            _stopping = true;
+            _mic.Stop();
+            _takeAudio.End();
+            _overlay.ShowMode(OverlayMode.Working, "");
+            if (_overlayFailed) return;
+            if (pcm == null)
+            {
+                TakeAudioSnapshot snapshot = _takeAudio.Snapshot();
+                if (snapshot != null) { pcm = snapshot.ToFloat32(); snapshot.Clear(); }
+            }
+            _log.Info("Take " + id + " stopped by shortcut (local engine).");
+            StartLocalTranscription(id, pcm);
+        }
+
+        // All AsrClient work happens on a pool thread; the result is posted back to the UI thread.
+        private void StartLocalTranscription(int id, float[] pcm)
+        {
+            if (pcm == null || pcm.Length == 0)
+            {
+                FailLocalTake(id, _takeAudio.IsAvailable ? "No audio was captured" : "Microphone capture unavailable");
+                return;
+            }
+            if (!TranscriberPolicy.HasSound(pcm)) { FailLocalTake(id, "No speech heard"); return; }
+            if (pcm.Length > 120 * TranscribeRequest.SampleRate && _tray != null) _tray.SetState(false, "Murmur - Transcribing locally...");
+            ConfigureLocal();
+            string[] vocabulary = VocabularyTerms();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                LocalOutcome outcome;
+                try { outcome = _local.Transcribe(pcm, vocabulary); }
+                catch (Exception error)
+                {
+                    outcome = new LocalOutcome();
+                    outcome.Error = AsrError.RunFailed;
+                    outcome.Message = error.GetType().Name;
+                }
+                Post(delegate { OnLocalResult(id, outcome); });
+            });
+        }
+
+        private void OnLocalResult(int id, LocalOutcome outcome)
+        {
+            // Never log transcript text.
+            _log.Info("Local take " + id + ": " + outcome.Error + " model=" + outcome.ModelId + " backend=" + outcome.Backend
+                + " load=" + Math.Round(outcome.LoadMs) + " ms run=" + Math.Round(outcome.RunMs) + " ms audio=" + Math.Round(outcome.AudioSeconds, 1) + " s"
+                + (outcome.Suspect ? " (repetition guard)" : "") + (outcome.RetriedOnCpu ? " (retried on CPU)" : "")
+                + (outcome.Ok ? "" : " - " + outcome.Message));
+            if (id != _takeId || !_takeLocal) return; // cancelled or superseded
+            if (outcome.Ok && !String.IsNullOrWhiteSpace(outcome.Text)) { DeliverTake(id, outcome.Text); return; }
+            if (outcome.Error == AsrError.Cancelled) return;
+            FailLocalTake(id, outcome.Ok ? "No speech heard" : "Local transcription failed: " + Shorten(outcome.Message));
+        }
+
+        private void FailLocalTake(int id, string message)
+        {
+            _log.Info("Take " + id + " failed (local engine): " + message);
+            if (id != _takeId) return;
+            _lastResultNotice = message;
+            EndTakeUi(false);
+            _takeAudio.KeepForRescue(id);
+            _overlay.ShowResult(false, message);
+            if (_tray != null && message != "No speech heard") _tray.Notify("Dictation failed", message);
+            UnloadIfOnDemand();
+        }
+
+        // Claude never reached "listening" and the user stopped. Rescue what Murmur recorded.
+        private bool RescueBeforeClaudeListened(EngineState state)
+        {
+            string why;
+            if (!LocalAllowed || !_local.IsReady(out why)) return false;
+            TakeAudioSnapshot snapshot = _takeAudio.Snapshot();
+            if (snapshot == null) return false;
+            float[] pcm = snapshot.ToFloat32();
+            snapshot.Clear();
+            if (!TranscriberPolicy.ShouldRescue(true, true, false, pcm.Length / (double)TranscribeRequest.SampleRate, TranscriberPolicy.HasSound(pcm))) return false;
+            int id = _takeId;
+            _engine.CancelTake(id);
+            string reason = state == EngineState.Starting ? "Claude was still starting" : "Claude engine did not start";
+            if (state != EngineState.Starting) _claudeHealth.Suspect(reason, DateTime.UtcNow);
+            _takeLocal = true;
+            _takeRescued = true;
+            _rescueReason = reason;
+            _log.Info("Take " + id + " moves to the local engine: " + reason + ".");
+            FinishLocalTake(pcm);
+            return true;
+        }
+
+        // Auto fallback for a Claude take that failed or came back empty. While the user is
+        // still speaking the take simply continues on the local engine; after the stop, the
+        // retained audio (TryGetRescueAudio) is transcribed locally.
+        private bool RescueAfterClaude(int id, string reason, bool claudeFailed)
+        {
+            string why;
+            if (!LocalAllowed || !_local.IsReady(out why)) return false;
+            if (claudeFailed) _claudeHealth.Suspect(reason, DateTime.UtcNow);
+            _rescueReason = reason;
+            if (!_stopping)
+            {
+                _takeLocal = true;
+                _takeRescued = true;
+                _takeRecording = true;
+                _overlay.ShowMode(OverlayMode.Recording, "");
+                ConfigureLocal();
+                _local.Prewarm();
+                if (_tray != null) _tray.SetState(true, "Murmur - Listening (local engine)");
+                _log.Info("Take " + id + " continues on the local engine: " + reason + ".");
+                return true;
+            }
+            _takeAudio.KeepForRescue(id);
+            TakeAudioSnapshot snapshot;
+            if (!TryGetRescueAudio(out snapshot)) return false;
+            float[] pcm = snapshot.ToFloat32();
+            snapshot.Clear();
+            if (!TranscriberPolicy.ShouldRescue(true, true, false, pcm.Length / (double)TranscribeRequest.SampleRate, TranscriberPolicy.HasSound(pcm))) return false;
+            _takeLocal = true;
+            _takeRescued = true;
+            _overlay.ShowMode(OverlayMode.Working, "");
+            _log.Info("Take " + id + " rescued on the local engine: " + reason + ".");
+            StartLocalTranscription(id, pcm);
+            return true;
+        }
+
+        private void NoteRescue()
+        {
+            _log.Info("Transcribed locally" + (_rescueReason == null ? "." : " (Claude: " + _rescueReason + ")."));
+            if (_rescueNoticeShown || _tray == null) return;
+            _rescueNoticeShown = true;
+            _tray.Notify("Transcribed locally", "Claude was unavailable" + (_rescueReason == null ? "" : " (" + Shorten(_rescueReason) + ")")
+                + ", so Murmur used the local engine. Change this in Settings > Engine.");
+        }
+
+        private static string Shorten(string text)
+        {
+            string flat = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            return flat.Length <= 120 ? flat : flat.Substring(0, 119) + "…";
+        }
+
         private static string StatusText(EngineState state)
         {
             switch (state)
@@ -982,7 +1403,7 @@ namespace Murmur.App
         private List<TrayItem> BuildMenu()
         {
             List<TrayItem> menu = new List<TrayItem>();
-            menu.Add(Header("Murmur  ·  " + StatusText(_engine.State)));
+            menu.Add(Header("Murmur  ·  " + (ClaudeAllowed ? StatusText(_engine.State) : "Local engine")));
             menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - change it in Settings"));
             if (_hookFallback) menu.Add(Header("Hold-to-talk unavailable; using toggle"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
@@ -1016,7 +1437,7 @@ namespace Murmur.App
             menu.Add(Separator());
 
             menu.Add(Item("Settings…", OpenSettings));
-            if (!File.Exists(_claudePath) && _installProcess == null)
+            if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
             TrayItem account = Item("Account", null);
             account.Children.Add(Item("Sign in to Claude...", delegate { RequestAccount(true); }));
@@ -1058,7 +1479,7 @@ namespace Murmur.App
         {
             if (AccountBusy()) return;
             int cancelled = _takeId;
-            if (cancelled != 0) _engine.CancelTake(cancelled);
+            if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
             if (cancelled != 0) _takeAudio.Discard();
             _engine.Unload();
@@ -1134,6 +1555,7 @@ namespace Murmur.App
                 catch (Exception error) { _log.Error("Sign-in check failed.", error); return; }
                 if (signedOut) Post(delegate {
                     _log.Info("Claude sign-in needed.");
+                    _claudeHealth.Block(DictationEngine.SignInMessage);
                     if (!GuideAccountStep(DictationEngine.SignInMessage) && _tray != null)
                         _tray.Notify("Murmur", DictationEngine.SignInMessage);
                 });
@@ -1176,6 +1598,7 @@ namespace Murmur.App
             if (File.Exists(_claudePath))
             {
                 _log.Info("Claude Code installed.");
+                _claudeHealth.Clear();
                 CheckSignIn();
                 WarmEngine();
                 return;
@@ -1189,7 +1612,7 @@ namespace Murmur.App
             if (AccountBusy()) return;
             if (!File.Exists(_claudePath)) { _tray.Notify("Claude Code not found", _claudePath); return; }
             int cancelled = _takeId;
-            if (cancelled != 0) _engine.CancelTake(cancelled);
+            if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
             if (cancelled != 0) _takeAudio.Discard();
             _accountPending = true;
@@ -1230,6 +1653,7 @@ namespace Murmur.App
                     owned.Dispose();
                     Post(delegate {
                         _log.Info("Claude account window closed.");
+                        _claudeHealth.Clear();
                         _engine.Resume();
                         if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
                     });
@@ -1317,6 +1741,7 @@ namespace Murmur.App
             _mic.Dispose();
             _takeAudio.Discard();
             if (_tray != null) _tray.Dispose(); // icon disappears immediately
+            if (_local != null) _local.Dispose(); // stops the local worker; all its memory returns
             if (_engine != null) _engine.Dispose(); // closes the owned Claude child (bounded wait)
             if (_accountProcess != null)
             {

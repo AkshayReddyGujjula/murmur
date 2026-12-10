@@ -32,6 +32,12 @@ namespace Murmur.Tests.App
                 TestIdlePolicy();
                 TestVocabularyAndContract();
                 TestBenchStore();
+                TestTranscriberPolicy();
+                TestClaudeHealth();
+                TestModelScanAndRuntime();
+                TestModelResolver();
+                TestHardwareFacts();
+                TestLocalTranscriber();
                 TestClientHappyPath();
                 TestClientFallbackAndLocked();
                 TestClientHangRestart();
@@ -289,6 +295,205 @@ namespace Murmur.Tests.App
                 Check(new BenchStore(root).Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu) == null, "corrupt bench.json is ignored");
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        // ---- Transcriber selection, model resolution and the tray-side controller ---------------
+
+        private static void TestTranscriberPolicy()
+        {
+            // RouteAtStart(claudeAllowed, localAllowed, claudeUsable, localReady)
+            Check(TranscriberPolicy.RouteAtStart(true, true, true, true) == TakeRoute.Claude, "Auto + healthy Claude -> Claude");
+            Check(TranscriberPolicy.RouteAtStart(true, true, false, true) == TakeRoute.Local, "Auto + Claude missing/offline -> Local");
+            Check(TranscriberPolicy.RouteAtStart(true, true, false, false) == TakeRoute.Claude, "Auto + nothing local -> Claude reports its own problem");
+            Check(TranscriberPolicy.RouteAtStart(false, true, true, true) == TakeRoute.Local, "Local only never starts Claude");
+            Check(TranscriberPolicy.RouteAtStart(false, true, true, false) == TakeRoute.None, "Local only without a model -> None (not Claude)");
+            Check(TranscriberPolicy.RouteAtStart(true, false, false, true) == TakeRoute.Claude, "Claude only ignores a ready local engine");
+            Check(TranscriberPolicy.RouteAtStart(true, false, true, true) == TakeRoute.Claude, "Claude only + healthy -> Claude");
+            // ShouldRescue(localAllowed, localReady, cancelledByUser, audioSeconds, hasSound)
+            Check(TranscriberPolicy.ShouldRescue(true, true, false, 4, true), "Auto + failed take -> rescue");
+            Check(!TranscriberPolicy.ShouldRescue(false, true, false, 4, true), "Claude only -> no fallback");
+            Check(!TranscriberPolicy.ShouldRescue(true, false, false, 4, true), "no local model -> no rescue");
+            Check(!TranscriberPolicy.ShouldRescue(true, true, true, 4, true), "user cancel -> no rescue");
+            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 0.1, true), "a tap -> no rescue");
+            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 4, false), "silence -> no rescue");
+            float[] quiet = new float[16000];
+            for (int i = 0; i < quiet.Length; i++) quiet[i] = 0.001f * (i % 2 == 0 ? 1 : -1);
+            Check(!TranscriberPolicy.HasSound(quiet), "-60 dBFS is silence");
+            Check(!TranscriberPolicy.HasSound(null) && !TranscriberPolicy.HasSound(new float[0]), "no audio is silence");
+            quiet[8000] = 0.9f; quiet[8001] = -0.9f; quiet[8002] = 0.9f;
+            Check(TranscriberPolicy.HasSound(quiet), "a loud 100 ms window counts");
+        }
+
+        private static void TestClaudeHealth()
+        {
+            ClaudeHealth health = new ClaudeHealth();
+            DateTime now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+            string why;
+            Check(health.IsUsable(now, out why) && why == null, "healthy by default");
+            health.Suspect("offline", now);
+            Check(!health.IsUsable(now.AddMinutes(1), out why) && why == "offline", "cooldown after a failed start");
+            Check(health.IsUsable(now + ClaudeHealth.Cooldown, out why), "cooldown expires");
+            health.Block("sign in");
+            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a block is sticky");
+            health.Suspect("offline", now);
+            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a cooldown never shortens a block");
+            health.Clear();
+            Check(health.IsUsable(now, out why), "clear restores Claude");
+        }
+
+        private static string LocalScratch()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-local-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            return root;
+        }
+
+        private static void Touch(string path, int bytes)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllBytes(path, new byte[bytes]);
+        }
+
+        private static void TestModelScanAndRuntime()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                Touch(Path.Combine(models, "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf"), 300);
+                Touch(Path.Combine(models, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf"), 200);
+                Touch(Path.Combine(models, "parakeet-unified-en-0.6b", "parakeet-unified-en-0.6b-Q8_0.gguf"), 100);
+                Touch(Path.Combine(models, "two", "a.gguf"), 10);
+                Touch(Path.Combine(models, "two", "b.gguf"), 10);
+                Touch(Path.Combine(models, "nested", "deeper", "c.gguf"), 10);
+                Touch(Path.Combine(models, "onnx", "encoder.onnx"), 10);
+                IList<LocalModelInfo> found = LocalModels.Scan(models);
+                Check(found.Count == 3, "one-gguf folders are models (imported, no .complete marker); others are skipped");
+                Check(found[0].Id == "cohere-transcribe-2.0-nano-Q8_0" && found[0].Tier == LocalModelTier.CohereNano && found[0].SizeBytes == 200, "nano id, tier, size");
+                Check(found[1].Tier == LocalModelTier.Cohere2B && found[2].Tier == LocalModelTier.Parakeet, "2B and Parakeet tiers");
+                Check(LocalModels.TierOf("whisper-small") == LocalModelTier.Other, "unknown family");
+                Check(LocalModels.Scan(Path.Combine(root, "missing")).Count == 0 && LocalModels.Scan(null).Count == 0, "missing root is empty");
+
+                Check(LocalRuntime.Resolve(null, models) == null, "no runtime anywhere");
+                // Developer layout: D:\murmur-dev\models + D:\murmur-dev\runtime\transcribe-cpp-0.6.0\<platform>\transcribe.dll
+                string platform = Path.Combine(root, "runtime", LocalRuntime.FolderName, "transcribe-native-windows-x86_64-cpu-vulkan");
+                Touch(Path.Combine(platform, "transcribe.dll"), 1);
+                Directory.CreateDirectory(Path.Combine(root, "runtime", LocalRuntime.FolderName, "ref"));
+                Check(LocalRuntime.Resolve(null, models) == platform, "runtime beside the models root, in its platform subfolder");
+                string inside = Path.Combine(models, "runtime", LocalRuntime.FolderName);
+                Touch(Path.Combine(inside, "transcribe.dll"), 1);
+                Check(LocalRuntime.Resolve(null, models) == inside, "default <models>\\runtime\\transcribe-cpp-0.6.0 wins");
+                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), models) == platform, "configured folder is used");
+                Check(LocalRuntime.Resolve(Path.Combine(root, "nowhere"), models) == null, "a configured folder never falls back");
+                Check(LocalRuntime.Resolve("relative\\path", models) == null, "relative runtime refused");
+                Touch(Path.Combine(root, "runtime", LocalRuntime.FolderName, "second", "transcribe.dll"), 1);
+                Check(LocalRuntime.Resolve(Path.Combine(root, "runtime", LocalRuntime.FolderName), null) == null, "two candidate subfolders are ambiguous");
+                Check(LocalModels.Scan(models).Count == 3, "the runtime folder is not a model");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static LocalModelInfo Model(string id, long size)
+        {
+            return new LocalModelInfo { Id = id, FilePath = "C:\\m\\" + id + ".gguf", SizeBytes = size, Tier = LocalModels.TierOf(id) };
+        }
+
+        private static LocalHardwareFacts Gpu(bool vulkan, long freeMiB)
+        {
+            return new LocalHardwareFacts { Known = true, VulkanUsable = vulkan, FreeVramMiB = freeMiB, Key = "test" };
+        }
+
+        private static void TestModelResolver()
+        {
+            LocalModelInfo big = Model("cohere-transcribe-2.0-Q8_0", 2400), nano = Model("cohere-transcribe-2.0-nano-Q8_0", 530),
+                nanoQ4 = Model("cohere-transcribe-2.0-nano-Q4_K_M", 335), para = Model("parakeet-unified-en-0.6b-Q8_0", 730);
+            List<LocalModelInfo> all = new List<LocalModelInfo> { para, nanoQ4, big, nano };
+            Func<LocalPlan, string, AsrBackend, bool> is_ = delegate(LocalPlan p, string id, AsrBackend b) { return p != null && p.Model.Id == id && p.Backend == b; };
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), null), big.Id, AsrBackend.Vulkan), "dGPU >= 4 GB free -> 2B on Vulkan");
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 3000), null), nano.Id, AsrBackend.Vulkan), "1.5-3.9 GB -> Nano on Vulkan (Q8_0 before Q4)");
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 1000), null), nano.Id, AsrBackend.Cpu), "< 1.5 GB -> Nano on CPU");
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(false, -1), null), nano.Id, AsrBackend.Cpu), "CPU only -> Nano on CPU");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, null, null), nano.Id, AsrBackend.Vulkan), "unknown hardware -> Nano, try Vulkan (worker falls back)");
+            Func<string, bool> bigBad = delegate(string id) { return id == big.Id; };
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), bigBad), nano.Id, AsrBackend.Vulkan), "2B Vulkan marked bad -> Nano");
+            Func<string, bool> allBad = delegate(string id) { return true; };
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), allBad), nano.Id, AsrBackend.Cpu), "Vulkan bad everywhere -> CPU");
+            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Cpu, Gpu(true, 6000), null), nano.Id, AsrBackend.Cpu), "forced CPU never picks 2B");
+            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Vulkan, Gpu(true, 6000), allBad), big.Id, AsrBackend.Vulkan), "forced Vulkan ignores bench");
+            Check(is_(LocalModelResolver.Resolve(new List<LocalModelInfo> { para }, null, null, Gpu(true, 6000), null), para.Id, AsrBackend.Vulkan), "only Parakeet installed");
+            Check(is_(LocalModelResolver.Resolve(new List<LocalModelInfo> { big }, null, null, Gpu(false, -1), null), big.Id, AsrBackend.Cpu), "only 2B, no GPU -> 2B on CPU");
+            LocalPlan chosen = LocalModelResolver.Resolve(all, "PARAKEET-unified-en-0.6b-Q8_0", null, Gpu(false, -1), null);
+            Check(is_(chosen, para.Id, AsrBackend.Cpu) && chosen.Reason == "chosen in Settings", "chosen model wins (case-insensitive)");
+            Check(is_(LocalModelResolver.Resolve(all, big.Id, AsrBackend.Cpu, Gpu(true, 6000), null), big.Id, AsrBackend.Cpu), "chosen model + forced backend");
+            LocalPlan missing = LocalModelResolver.Resolve(all, "deleted-model", null, Gpu(true, 6000), null);
+            Check(is_(missing, big.Id, AsrBackend.Vulkan) && missing.Reason.StartsWith("chosen model not found"), "missing chosen model falls back to the recommendation");
+            Check(LocalModelResolver.Resolve(new List<LocalModelInfo>(), null, null, null, null) == null && LocalModelResolver.Resolve(null, null, null, null, null) == null, "nothing installed");
+        }
+
+        private static void TestHardwareFacts()
+        {
+            LocalHardwareFacts facts = new LocalHardwareFacts { Known = true, VulkanUsable = true, FreeVramMiB = 5021, Key = "NVIDIA GeForce GTX 1660 Ti|10de:2182" };
+            LocalHardwareFacts parsed = LocalHardwareFacts.Parse(facts.Format());
+            Check(parsed.Known && parsed.VulkanUsable && parsed.FreeVramMiB == 5021 && parsed.Key == facts.Key, "facts round-trip");
+            Check(!LocalHardwareFacts.Parse("vulkan=1\nkey=x\n").Known, "partial output is unknown");
+            LocalHardwareFacts unknown = LocalHardwareFacts.Parse("garbage");
+            Check(!unknown.Known && unknown.VulkanUsable && unknown.FreeVramMiB == -1 && unknown.Key == "unknown", "unknown defaults");
+            Check(LocalHardwareFacts.Parse("vulkan=0\r\nfreeVramMiB=-1\r\nkey=cpu|x\r\n").Known, "CRLF output parses");
+            Check(LocalHardwareFacts.Parse(new LocalHardwareFacts { Key = "a\nb" }.Format()).Key == "a b", "key stays one line");
+        }
+
+        private static void TestLocalTranscriber()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                Touch(Path.Combine(models, "broken", "fake-vulkan-broken-model.gguf"), 1024);
+                Touch(Path.Combine(root, "runtime", LocalRuntime.FolderName, "win-x64", "transcribe.dll"), 1);
+                LocalEngineConfig config = new LocalEngineConfig();
+                config.WorkerPath = self;
+                config.WorkerArguments = new[] { "--fake-worker", "ok" };
+                config.ModelsRoot = models;
+                config.IdleMinutes = 1;
+                LocalHardwareFacts facts = Gpu(true, 2000);
+                List<string> log = new List<string>();
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return facts; }))
+                {
+                    local.Diagnostic += delegate(string line) { lock (log) log.Add(line); };
+                    string why;
+                    Check(!local.IsReady(out why), "unconfigured engine is not ready");
+                    local.Configure(config);
+                    Check(local.IsReady(out why), "ready with a runtime and an imported model: " + why);
+                    float[] speech = new float[16000];
+                    for (int i = 0; i < speech.Length; i++) speech[i] = (float)(0.2 * Math.Sin(i * 0.05));
+                    LocalOutcome first = local.Transcribe(speech, new[] { "Kubernetes" });
+                    Check(first.Ok && first.Text.StartsWith("chunk") && first.Backend == "cpu", "Vulkan load fell back to CPU and still transcribed: " + first.Message);
+                    BenchStore bench = new BenchStore(models);
+                    Check(bench.Get("test", "fake-vulkan-broken-model", AsrBackend.Vulkan) == null, "one strike does not mark Vulkan bad");
+                    LocalOutcome second = local.Transcribe(speech, null);
+                    Check(second.Ok, "second take ok");
+                    BenchRecord record = new BenchStore(models).Get("test", "fake-vulkan-broken-model", AsrBackend.Vulkan);
+                    Check(record != null && record.Status == "bad", "two strikes mark Vulkan bad in bench.json");
+                    LocalOutcome third = local.Transcribe(speech, null);
+                    Check(third.Ok && third.Backend == "cpu" && !third.RetriedOnCpu, "later takes plan CPU directly");
+                    Check(local.IsWorkerRunning, "worker stays warm between takes");
+                    local.Stop();
+                    Check(!local.IsWorkerRunning, "Stop ends the worker");
+                    LocalOutcome restarted = local.Transcribe(speech, null);
+                    Check(restarted.Ok, "next take restarts the worker");
+                    config.ModelsRoot = Path.Combine(root, "empty");
+                    local.Configure(config);
+                    LocalOutcome none = local.Transcribe(speech, null);
+                    Check(!none.Ok && none.Error == AsrError.ModelNotFound, "no model -> clear failure, no throw");
+                }
+                config.ModelsRoot = models;
+                LocalOutcome test = LocalTranscriber.SelfTest(config, Gpu(false, -1));
+                Check(test.Ok && test.Backend == "cpu" && test.ModelId == "fake-vulkan-broken-model", "self-test loads and runs a tone: " + test.Message);
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
 
         // ---- Client against fake workers (real process boundary) ---------------------------------
@@ -612,6 +817,30 @@ namespace Murmur.Tests.App
                 ulong t2, a2;
                 LocalMemory.TryGetSystem(out t2, out a2);
                 Console.WriteLine("LIVE: system RAM after worker exit {0:F1}% used", 100.0 * (t2 - a2) / t2);
+            }
+
+            // The tray's controller on the real developer layout: runtime found beside the models
+            // folder, recommended model (hardware unknown -> Nano, Vulkan with CPU fallback).
+            LocalEngineConfig config = new LocalEngineConfig();
+            config.WorkerPath = self;
+            config.ModelsRoot = models;
+            config.IdleMinutes = 1;
+            Console.WriteLine("LIVE CONTROLLER: runtime resolved to " + LocalRuntime.Resolve(null, models));
+            LocalOutcome selfTest = LocalTranscriber.SelfTest(config, null);
+            Console.WriteLine("LIVE CONTROLLER self-test: ok={0} {1} model={2} backend={3} load={4:F0} ms run={5:F0} ms",
+                selfTest.Ok, selfTest.Error, selfTest.ModelId, selfTest.Backend, selfTest.LoadMs, selfTest.RunMs);
+            Check(selfTest.Ok, "live self-test: " + selfTest.Message);
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                local.Diagnostic += delegate(string line) { Console.WriteLine("LIVE CONTROLLER log: " + line); };
+                local.Configure(config);
+                string why;
+                Check(local.IsReady(out why), "live controller ready: " + why);
+                LocalOutcome outcome = local.Transcribe(take, new[] { "Kubernetes", "PyTorch" });
+                Console.WriteLine("LIVE CONTROLLER take: ok={0} model={1} backend={2} run={3:F0} ms audio={4:F1} s cpuRetry={5}",
+                    outcome.Ok, outcome.ModelId, outcome.Backend, outcome.RunMs, outcome.AudioSeconds, outcome.RetriedOnCpu);
+                Console.WriteLine("LIVE CONTROLLER TEXT: " + outcome.Text);
+                Check(outcome.Ok && outcome.Text.Length > 20, "live controller transcribe");
             }
 
             if (Environment.GetEnvironmentVariable("MURMUR_LIVE_VALIDATE") == "1")

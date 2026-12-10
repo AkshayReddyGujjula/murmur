@@ -202,6 +202,11 @@ namespace Murmur.App.Audio
 
     public static class PcmConverter
     {
+        private const int MaxScratchFloats = 16384; // 64 KB, stays below LOH
+
+        [ThreadStatic]
+        private static float[] threadFloatScratch;
+
         // Decodes interleaved PCM/float frames and averages all channels into mono floats in [-1, 1].
         public static int DecodeAndDownmixToMono(AudioFormat format, byte[] raw, int byteCount, float[] monoOut, int maxFrames)
         {
@@ -213,7 +218,8 @@ namespace Murmur.App.Audio
             {
                 byteCount = raw.Length;
             }
-            int frames = byteCount / format.BlockAlign;
+            int blockAlign = format.BlockAlign;
+            int frames = byteCount / blockAlign;
             if (frames > maxFrames)
             {
                 frames = maxFrames;
@@ -228,14 +234,49 @@ namespace Murmur.App.Audio
             }
 
             int channels = format.Channels;
-            int blockAlign = format.BlockAlign;
-            int bytesPerSample = format.BitsPerSample / 8;
             double invChannels = 1.0 / (double)channels;
 
             if (format.Encoding == AudioSampleEncoding.IeeeFloat)
             {
                 if (format.BitsPerSample == 32)
                 {
+                    if (channels == 1 && blockAlign == 4)
+                    {
+                        Buffer.BlockCopy(raw, 0, monoOut, 0, frames * 4);
+                        for (int f = 0; f < frames; f++)
+                        {
+                            float sample = monoOut[f];
+                            if (!(sample - sample == 0f)) monoOut[f] = 0f;
+                        }
+                        return frames;
+                    }
+                    if (channels == 2 && blockAlign == 8)
+                    {
+                        int totalFloats = frames * 2;
+                        if (totalFloats <= MaxScratchFloats)
+                        {
+                            float[] scratch = threadFloatScratch;
+                            if (scratch == null || scratch.Length < totalFloats)
+                            {
+                                int cap = totalFloats < 2048 ? 2048 : totalFloats;
+                                if (cap > MaxScratchFloats) cap = MaxScratchFloats;
+                                scratch = new float[cap];
+                                threadFloatScratch = scratch;
+                            }
+                            Buffer.BlockCopy(raw, 0, scratch, 0, frames * 8);
+                            for (int f = 0, s = 0; f < frames; f++, s += 2)
+                            {
+                                float a = scratch[s];
+                                float b = scratch[s + 1];
+                                double sum = 0.0;
+                                if (a - a == 0f) sum += (double)a;
+                                if (b - b == 0f) sum += (double)b;
+                                monoOut[f] = (float)(sum * 0.5);
+                            }
+                            return frames;
+                        }
+                    }
+
                     for (int f = 0; f < frames; f++)
                     {
                         int baseOffset = f * blockAlign;
@@ -243,7 +284,7 @@ namespace Murmur.App.Audio
                         for (int c = 0; c < channels; c++)
                         {
                             float sample = BitConverter.ToSingle(raw, baseOffset + c * 4);
-                            if (!float.IsNaN(sample) && !float.IsInfinity(sample))
+                            if (sample - sample == 0f)
                             {
                                 sum += (double)sample;
                             }
@@ -260,7 +301,7 @@ namespace Murmur.App.Audio
                     for (int c = 0; c < channels; c++)
                     {
                         double sample = BitConverter.ToDouble(raw, baseOffset + c * 8);
-                        if (!double.IsNaN(sample) && !double.IsInfinity(sample))
+                        if (sample - sample == 0.0)
                         {
                             sum += sample;
                         }
@@ -272,40 +313,60 @@ namespace Murmur.App.Audio
 
             if (format.BitsPerSample == 16)
             {
+                double scale = invChannels * (1.0 / 32768.0);
+                if (channels == 1 && blockAlign == 2)
+                {
+                    for (int f = 0, o = 0; f < frames; f++, o += 2)
+                    {
+                        short s = (short)(raw[o] | (raw[o + 1] << 8));
+                        monoOut[f] = (float)((double)s * (1.0 / 32768.0));
+                    }
+                    return frames;
+                }
+                if (channels == 2 && blockAlign == 4)
+                {
+                    for (int f = 0, o = 0; f < frames; f++, o += 4)
+                    {
+                        short s0 = (short)(raw[o] | (raw[o + 1] << 8));
+                        short s1 = (short)(raw[o + 2] | (raw[o + 3] << 8));
+                        monoOut[f] = (float)((double)(s0 + s1) * scale);
+                    }
+                    return frames;
+                }
                 for (int f = 0; f < frames; f++)
                 {
                     int baseOffset = f * blockAlign;
-                    double sum = 0.0;
+                    long sum = 0;
                     for (int c = 0; c < channels; c++)
                     {
                         int o = baseOffset + c * 2;
-                        short s = (short)(raw[o] | (raw[o + 1] << 8));
-                        sum += (double)s / 32768.0;
+                        sum += (short)(raw[o] | (raw[o + 1] << 8));
                     }
-                    monoOut[f] = (float)(sum * invChannels);
+                    monoOut[f] = (float)((double)sum * scale);
                 }
                 return frames;
             }
 
             if (format.BitsPerSample == 24)
             {
+                double scale = invChannels * (1.0 / 8388608.0);
                 for (int f = 0; f < frames; f++)
                 {
                     int baseOffset = f * blockAlign;
-                    double sum = 0.0;
+                    long sum = 0;
                     for (int c = 0; c < channels; c++)
                     {
                         int o = baseOffset + c * 3;
-                        int s = (int)raw[o] | ((int)raw[o + 1] << 8) | ((int)(sbyte)raw[o + 2] << 16);
-                        sum += (double)s / 8388608.0;
+                        sum += (int)raw[o] | ((int)raw[o + 1] << 8) | ((int)(sbyte)raw[o + 2] << 16);
                     }
-                    monoOut[f] = (float)(sum * invChannels);
+                    monoOut[f] = (float)((double)sum * scale);
                 }
                 return frames;
             }
 
             if (format.BitsPerSample == 32)
             {
+                double scale = invChannels * (1.0 / 2147483648.0);
                 uint mask = format.ValidBitsPerSample < 32
                     ? (~0u << (32 - format.ValidBitsPerSample))
                     : 0xFFFFFFFFu;
@@ -321,24 +382,25 @@ namespace Murmur.App.Audio
                             | ((uint)raw[o + 2] << 16)
                             | ((uint)raw[o + 3] << 24);
                         int s = unchecked((int)(rawBits & mask));
-                        sum += (double)s / 2147483648.0;
+                        sum += (double)s;
                     }
-                    monoOut[f] = (float)(sum * invChannels);
+                    monoOut[f] = (float)(sum * scale);
                 }
                 return frames;
             }
 
             // 8-bit unsigned PCM
+            int bytesPerSample = format.BitsPerSample / 8;
+            double scale8 = invChannels * (1.0 / 128.0);
             for (int f = 0; f < frames; f++)
             {
                 int baseOffset = f * blockAlign;
-                double sum = 0.0;
+                int sum = 0;
                 for (int c = 0; c < channels; c++)
                 {
-                    int o = baseOffset + c * bytesPerSample;
-                    sum += ((double)raw[o] - 128.0) / 128.0;
+                    sum += (int)raw[baseOffset + c * bytesPerSample] - 128;
                 }
-                monoOut[f] = (float)(sum * invChannels);
+                monoOut[f] = (float)((double)sum * scale8);
             }
             return frames;
         }

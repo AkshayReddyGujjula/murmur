@@ -50,17 +50,23 @@ namespace Murmur.App.Hardware
                     if (count == 0) return result;
                     count = Math.Min(count, HardwareProbe.MaximumDevices);
                     IntPtr devices = Marshal.AllocHGlobal(checked((int)count * IntPtr.Size));
+                    IntPtr scratch = Marshal.AllocHGlobal(PropertiesBufferSize);
+                    byte[] nameBytes = new byte[256];
                     try
                     {
                         CheckResult(enumerate(instance, ref count, devices), allowIncomplete: true);
                         for (int i = 0; i < count; i++)
                         {
                             IntPtr device = Marshal.ReadIntPtr(devices, i * IntPtr.Size);
-                            GpuProfile gpu = ReadDevice(device, getProperties, getProperties2, getMemory, getQueues);
+                            GpuProfile gpu = ReadDevice(device, getProperties, getProperties2, getMemory, getQueues, scratch, nameBytes);
                             if (gpu != null) result.Add(gpu);
                         }
                     }
-                    finally { Marshal.FreeHGlobal(devices); }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(scratch);
+                        Marshal.FreeHGlobal(devices);
+                    }
                 }
                 finally { destroy(instance, IntPtr.Zero); }
             }
@@ -75,46 +81,40 @@ namespace Murmur.App.Hardware
         }
 
         private static GpuProfile ReadDevice(IntPtr device, GetProperties properties, GetProperties properties2,
-            GetProperties memory, GetQueues queues)
+            GetProperties memory, GetQueues queues, IntPtr buffer, byte[] nameBytes)
         {
-            IntPtr buffer = Marshal.AllocHGlobal(PropertiesBufferSize);
-            try
+            properties(device, buffer);
+            uint apiVersion = (uint)Marshal.ReadInt32(buffer);
+            uint vendorId = (uint)Marshal.ReadInt32(buffer, 8);
+            uint deviceId = (uint)Marshal.ReadInt32(buffer, 12);
+            int type = Marshal.ReadInt32(buffer, 16);
+            if (type == 4) return null; // VK_PHYSICAL_DEVICE_TYPE_CPU, e.g. software rendering.
+
+            // deviceName follows five 32-bit fields and is a fixed UTF-8 char[256].
+            Marshal.Copy(IntPtr.Add(buffer, 20), nameBytes, 0, nameBytes.Length);
+            int length = Array.IndexOf(nameBytes, (byte)0);
+            string name = Encoding.UTF8.GetString(nameBytes, 0, length < 0 ? nameBytes.Length : length);
+            long? luid = properties2 != null && apiVersion >= ApiVersion11 ? ReadLuid(device, properties2, buffer) : null;
+
+            memory(device, buffer);
+            long local = LocalMemoryMiB(buffer);
+            bool integrated = type == 1;
+            return new GpuProfile
             {
-                properties(device, buffer);
-                uint apiVersion = (uint)Marshal.ReadInt32(buffer);
-                uint vendorId = (uint)Marshal.ReadInt32(buffer, 8);
-                uint deviceId = (uint)Marshal.ReadInt32(buffer, 12);
-                int type = Marshal.ReadInt32(buffer, 16);
-                if (type == 4) return null; // VK_PHYSICAL_DEVICE_TYPE_CPU, e.g. software rendering.
-
-                // deviceName follows five 32-bit fields and is a fixed UTF-8 char[256].
-                byte[] nameBytes = new byte[256];
-                Marshal.Copy(IntPtr.Add(buffer, 20), nameBytes, 0, nameBytes.Length);
-                int length = Array.IndexOf(nameBytes, (byte)0);
-                string name = Encoding.UTF8.GetString(nameBytes, 0, length < 0 ? nameBytes.Length : length);
-                long? luid = properties2 != null && apiVersion >= ApiVersion11 ? ReadLuid(device, properties2, buffer) : null;
-
-                memory(device, buffer);
-                long local = LocalMemoryMiB(buffer);
-                bool integrated = type == 1;
-                return new GpuProfile
-                {
-                    Name = name,
-                    VendorId = vendorId,
-                    DeviceId = deviceId,
-                    Luid = luid,
-                    Integrated = integrated,
-                    VulkanApiVersion = String.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}.{1}.{2}",
-                        (apiVersion >> 22) & 0x7f, (apiVersion >> 12) & 0x3ff, apiVersion & 0xfff),
-                    VulkanDeviceType = type == 1 ? "Integrated" : type == 2 ? "Discrete" : type == 3 ? "Virtual" : "Other",
-                    VulkanDeviceLocalMiB = local,
-                    VulkanUsable = local > 0 && HasComputeQueue(device, queues, buffer),
-                    DedicatedVideoMiB = integrated ? 0 : local,
-                    SharedSystemMiB = integrated ? local : 0,
-                    MemorySource = "Vulkan"
-                };
-            }
-            finally { Marshal.FreeHGlobal(buffer); }
+                Name = name,
+                VendorId = vendorId,
+                DeviceId = deviceId,
+                Luid = luid,
+                Integrated = integrated,
+                VulkanApiVersion = String.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}.{1}.{2}",
+                    (apiVersion >> 22) & 0x7f, (apiVersion >> 12) & 0x3ff, apiVersion & 0xfff),
+                VulkanDeviceType = type == 1 ? "Integrated" : type == 2 ? "Discrete" : type == 3 ? "Virtual" : "Other",
+                VulkanDeviceLocalMiB = local,
+                VulkanUsable = local > 0 && HasComputeQueue(device, queues, buffer),
+                DedicatedVideoMiB = integrated ? 0 : local,
+                SharedSystemMiB = integrated ? local : 0,
+                MemorySource = "Vulkan"
+            };
         }
 
         private static long? ReadLuid(IntPtr device, GetProperties properties2, IntPtr buffer)

@@ -57,22 +57,31 @@ namespace Murmur.App.Models
             ModelCatalog.ValidateEntry(entry, allowLoopbackHttpForTests);
             if (entry.Placeholder) throw new InvalidOperationException("The placeholder model is unavailable for download.");
 
+            var installedFiles = new InstalledFile[entry.Files.Length];
+            var urls = new Uri[entry.Files.Length];
+            long totalPlanned = 0;
+            for (int i = 0; i < entry.Files.Length; i++)
+            {
+                ModelFile f = entry.Files[i];
+                installedFiles[i] = new InstalledFile
+                {
+                    fileName = f.FileName, sizeBytes = f.SizeBytes, sha256 = f.Sha256.ToLowerInvariant()
+                };
+                urls[i] = ModelCatalog.DownloadUri(f.Url, allowLoopbackHttpForTests);
+                totalPlanned += f.SizeBytes;
+            }
             var record = new InstallRecord
             {
                 id = entry.Id, displayName = entry.DisplayName, family = entry.Family, kind = entry.Kind ?? "model",
-                runtime = entry.Runtime, catalogVersion = catalogVersion,
-                files = entry.Files.Select(file => new InstalledFile
-                {
-                    fileName = file.FileName, sizeBytes = file.SizeBytes, sha256 = file.Sha256.ToLowerInvariant()
-                }).ToArray()
+                runtime = entry.Runtime, catalogVersion = catalogVersion, files = installedFiles
             };
-            Uri[] urls = entry.Files.Select(file => ModelCatalog.DownloadUri(file.Url, allowLoopbackHttpForTests)).ToArray();
             cancellation.ThrowIfCancellationRequested();
             using (store.LockForWrite())
             {
                 string directory = store.ModelDirectory(record.id);
                 Directory.CreateDirectory(directory);
                 var needed = new bool[record.files.Length];
+                bool needsTransfer = false;
                 long remaining = 0;
                 for (int index = 0; index < record.files.Length; index++)
                 {
@@ -81,14 +90,14 @@ namespace Murmur.App.Models
                     string destination = Path.Combine(directory, file.fileName);
                     if (ModelStore.MatchesFile(destination, file, true, cancellation)) continue;
                     needed[index] = true;
+                    needsTransfer = true;
                     string partial = destination + ".partial";
                     ModelPaths.CheckPath(partial);
                     long existing = File.Exists(partial) ? new FileInfo(partial).Length : 0;
                     remaining += file.sizeBytes - (existing <= file.sizeBytes ? existing : 0);
                 }
 
-                bool needsTransfer = needed.Any(value => value);
-                ModelPaths.RequireFreeSpace(store.Root, remaining, needsTransfer ? record.files.Sum(file => file.sizeBytes) : 0);
+                ModelPaths.RequireFreeSpace(store.Root, remaining, needsTransfer ? totalPlanned : 0);
                 if (needsTransfer) ModelStore.RemoveMarker(directory);
                 for (int index = 0; index < record.files.Length; index++)
                 {
@@ -257,13 +266,14 @@ namespace Murmur.App.Models
 
         private int Read(Stream input, byte[] buffer, int count, CancellationToken cancellation)
         {
-            Stopwatch elapsed = Stopwatch.StartNew();
+            long startTicks = Stopwatch.GetTimestamp();
             try { return input.Read(buffer, 0, count); }
             catch (IOException error)
             {
                 cancellation.ThrowIfCancellationRequested();
                 var networkError = error.InnerException as WebException;
-                if (elapsed.ElapsedMilliseconds >= stallTimeoutMs || (networkError != null && networkError.Status == WebExceptionStatus.Timeout))
+                long elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000L / Stopwatch.Frequency;
+                if (elapsedMs >= stallTimeoutMs || (networkError != null && networkError.Status == WebExceptionStatus.Timeout))
                     throw new RetryableDownloadException("The model download stalled.", error);
                 throw new RetryableDownloadException("The model connection closed while reading the file.", error);
             }

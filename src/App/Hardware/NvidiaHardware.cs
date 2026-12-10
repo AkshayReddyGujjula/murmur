@@ -36,13 +36,14 @@ namespace Murmur.App.Hardware
                 var busId = library.Find<CudaText>("cuDeviceGetPCIBusId");
                 var luid = library.Find<CudaLuid>("cuDeviceGetLuid");
                 var total = library.Find<CudaMemory>("cuDeviceTotalMem_v2");
+                var text = new StringBuilder(256);
                 for (int i = 0; i < Math.Min(result.Count, HardwareProbe.MaximumDevices); i++)
                 {
                     int device, major, minor;
                     if (get(out device, i) != 0 || attribute(out major, 75, device) != 0
                         || attribute(out minor, 76, device) != 0) continue;
 
-                    var text = new StringBuilder(256);
+                    text.Clear();
                     var gpu = new GpuProfile
                     {
                         VendorId = HardwareProbe.Nvidia,
@@ -95,6 +96,7 @@ namespace Murmur.App.Hardware
                 var memory = library.Require<NvmlMemory>("nvmlDeviceGetMemoryInfo");
                 var capability = library.Find<NvmlCapability>("nvmlDeviceGetCudaComputeCapability");
                 var pci = library.Find<NvmlPci>("nvmlDeviceGetPciInfo_v3");
+                var text = new StringBuilder(256);
                 for (uint i = 0; i < Math.Min(count, HardwareProbe.MaximumDevices); i++)
                 {
                     var gpu = new GpuProfile { VendorId = HardwareProbe.Nvidia };
@@ -102,7 +104,7 @@ namespace Murmur.App.Hardware
                     IntPtr device;
                     if (get(i, out device) != 0) continue;
 
-                    var text = new StringBuilder(256);
+                    text.Clear();
                     if (name(device, text, (uint)text.Capacity) == 0) gpu.Name = text.ToString();
                     NvmlMemoryInfo info;
                     if (memory(device, out info) == 0)

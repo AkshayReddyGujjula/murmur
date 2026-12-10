@@ -32,6 +32,27 @@ namespace Murmur.App.Core
         OriginalWindow
     }
 
+    // Auto: Claude first, local engine when Claude is unavailable or a take fails.
+    public enum TranscriberMode
+    {
+        Auto,
+        Claude,
+        Local
+    }
+
+    public enum LocalBackendMode
+    {
+        Auto,
+        Vulkan,
+        Cpu
+    }
+
+    public enum LocalStyleMode
+    {
+        Clean,
+        Verbatim
+    }
+
     public sealed class AppSettings
     {
         public ShortcutBinding DictationShortcut = ShortcutBinding.Parse("Ctrl+Space");
@@ -51,6 +72,12 @@ namespace Murmur.App.Core
         public bool PrivateClipboard = true;
         public bool SendEnterAfterPaste = false;
         public string ModelsDirectory = null;   // null = the default model store under the data folder
+        public TranscriberMode Transcriber = TranscriberMode.Auto;   // new installs and existing files alike
+        public string LocalModelId = null;      // null = the recommended installed model
+        public LocalBackendMode LocalBackend = LocalBackendMode.Auto;
+        public int LocalIdleMinutes = 5;        // the local worker exits after this long idle (1..240)
+        public LocalStyleMode LocalStyle = LocalStyleMode.Clean;   // text-rules Verbatim forces Verbatim
+        public string RuntimeDirectory = null;  // null = <models root>\runtime\transcribe-cpp-0.6.0
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -219,6 +246,34 @@ namespace Murmur.App.Core
                         {
                             result.ModelsDirectory = CleanDirectory(value);
                         }
+                        else if (string.Equals(key, "Transcriber", StringComparison.OrdinalIgnoreCase))
+                        {
+                            TranscriberMode parsedTranscriber = (TranscriberMode)Enum.Parse(typeof(TranscriberMode), value, true);
+                            if (Enum.IsDefined(typeof(TranscriberMode), parsedTranscriber)) result.Transcriber = parsedTranscriber;
+                        }
+                        else if (string.Equals(key, "LocalModelId", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.LocalModelId = CleanModelId(value);
+                        }
+                        else if (string.Equals(key, "LocalBackend", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LocalBackendMode parsedBackend = (LocalBackendMode)Enum.Parse(typeof(LocalBackendMode), value, true);
+                            if (Enum.IsDefined(typeof(LocalBackendMode), parsedBackend)) result.LocalBackend = parsedBackend;
+                        }
+                        else if (string.Equals(key, "LocalIdleMinutes", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedLocalIdle;
+                            if (int.TryParse(value, out parsedLocalIdle)) result.LocalIdleMinutes = parsedLocalIdle;
+                        }
+                        else if (string.Equals(key, "LocalStyle", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LocalStyleMode parsedStyle = (LocalStyleMode)Enum.Parse(typeof(LocalStyleMode), value, true);
+                            if (Enum.IsDefined(typeof(LocalStyleMode), parsedStyle)) result.LocalStyle = parsedStyle;
+                        }
+                        else if (string.Equals(key, "RuntimeDirectory", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.RuntimeDirectory = CleanDirectory(value);
+                        }
                     }
                     catch
                     {
@@ -228,6 +283,7 @@ namespace Murmur.App.Core
                 if (dictation != null) result.DictationShortcut = dictation;
                 result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
+                result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -243,6 +299,7 @@ namespace Murmur.App.Core
         {
             IdleUnloadMinutes = Clamp(IdleUnloadMinutes, 1, 240);
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
+            LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -266,6 +323,14 @@ namespace Murmur.App.Core
             lines.Add("SendEnterAfterPaste=" + SendEnterAfterPaste.ToString());
             ModelsDirectory = CleanDirectory(ModelsDirectory);
             lines.Add("ModelsDirectory=" + (ModelsDirectory ?? ""));
+            lines.Add("Transcriber=" + Transcriber.ToString());
+            LocalModelId = CleanModelId(LocalModelId);
+            lines.Add("LocalModelId=" + (LocalModelId ?? ""));
+            lines.Add("LocalBackend=" + LocalBackend.ToString());
+            lines.Add("LocalIdleMinutes=" + LocalIdleMinutes.ToString());
+            lines.Add("LocalStyle=" + LocalStyle.ToString());
+            RuntimeDirectory = CleanDirectory(RuntimeDirectory);
+            lines.Add("RuntimeDirectory=" + (RuntimeDirectory ?? ""));
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -336,6 +401,15 @@ namespace Murmur.App.Core
                 return root.Length > 1 && (root.EndsWith("\\") || root.StartsWith("\\\\")) ? trimmed : null;
             }
             catch (ArgumentException) { return null; }
+        }
+
+        // A model id is a file name without extension; anything else means "recommended".
+        private static string CleanModelId(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            string trimmed = value.Trim();
+            if (trimmed.Length > 128 || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || trimmed.StartsWith(".")) return null;
+            return trimmed;
         }
 
         private static int Clamp(int value, int min, int max)

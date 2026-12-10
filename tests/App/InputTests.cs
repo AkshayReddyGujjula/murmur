@@ -33,7 +33,8 @@ namespace Murmur.Tests.App
                 TestEscape();
                 TestExtrasAndMouse();
                 TestTakeSync();
-                Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse.");
+                TestDeduper();
+                Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse, hook/RegisterHotKey de-dup.");
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-input-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
@@ -301,6 +302,23 @@ namespace Murmur.Tests.App
             Check(Down(h, Space, 110).Action == ShortcutAction.Start, "hold start");
             h.SetTakeActive(false); // Program refused the start (e.g. sign-in window open)
             Check(Up(h, Space, 900).Action == ShortcutAction.None, "no stop for a refused take");
+        }
+
+        private static void TestDeduper()
+        {
+            ShortcutDeduper d = new ShortcutDeduper();
+            Check(d.Accept(ShortcutSource.Hook, ShortcutAction.Start, 1000), "dedup: first hook start");
+            Check(!d.Accept(ShortcutSource.HotKey, ShortcutAction.Start, 1050), "dedup: WM_HOTKEY right after the hook is dropped");
+            Check(!d.Accept(ShortcutSource.HotKey, ShortcutAction.Stop, 1100), "dedup: same dictation group, other source, still dropped");
+            Check(d.Accept(ShortcutSource.Hook, ShortcutAction.Lock, 1150), "dedup: the hook's own release (Lock) passes");
+            Check(d.Accept(ShortcutSource.Hook, ShortcutAction.Stop, 1200), "dedup: same source repeats pass (quick double tap)");
+            Check(d.Accept(ShortcutSource.HotKey, ShortcutAction.Start, 1200 + ShortcutDeduper.WindowMs), "dedup: other source after the window passes");
+            Check(!d.Accept(ShortcutSource.Hook, ShortcutAction.Start, 1210 + ShortcutDeduper.WindowMs), "dedup: hook right after WM_HOTKEY is dropped");
+            Check(d.Accept(ShortcutSource.HotKey, ShortcutAction.PasteLast, 1220 + ShortcutDeduper.WindowMs), "dedup: paste-last is its own group");
+            Check(!d.Accept(ShortcutSource.Hook, ShortcutAction.PasteLast, 1230 + ShortcutDeduper.WindowMs), "dedup: paste-last double report dropped");
+            Check(d.Accept(ShortcutSource.Hook, ShortcutAction.Cancel, 1240 + ShortcutDeduper.WindowMs) && d.Accept(ShortcutSource.HotKey, ShortcutAction.Cancel, 1241 + ShortcutDeduper.WindowMs), "dedup: Esc is never de-duplicated");
+            ShortcutDeduper wrap = new ShortcutDeduper();
+            Check(wrap.Accept(ShortcutSource.Hook, ShortcutAction.Start, 5000) && wrap.Accept(ShortcutSource.HotKey, ShortcutAction.Start, 100), "dedup: a clock that went backwards never blocks");
         }
 
         private static void TestSettings(string baseDir)

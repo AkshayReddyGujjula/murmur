@@ -17,7 +17,8 @@ namespace Murmur.App.Settings
         KeepHistory = 8,    // history on/off (off clears and deletes the file)
         HistoryLimit = 16,  // trim the in-memory history
         Paste = 32,         // auto paste or destination: cancel a pending paste
-        Models = 64         // models folder (nothing loads models yet)
+        Models = 64,        // models folder: reconfigure the local engine
+        Local = 128         // transcriber or local engine options: reconfigure, apply Claude lifetime
     }
 
     internal static class SettingsDiff
@@ -37,6 +38,11 @@ namespace Murmur.App.Settings
             if (before.HistoryLimit != after.HistoryLimit) change |= SettingsChange.HistoryLimit;
             if (before.AutoPaste != after.AutoPaste || before.PasteInto != after.PasteInto) change |= SettingsChange.Paste;
             if (!String.Equals(before.ModelsDirectory, after.ModelsDirectory, StringComparison.OrdinalIgnoreCase)) change |= SettingsChange.Models;
+            if (before.Transcriber != after.Transcriber || before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
+                || before.LocalIdleMinutes != after.LocalIdleMinutes
+                || !String.Equals(before.LocalModelId, after.LocalModelId, StringComparison.OrdinalIgnoreCase)
+                || !String.Equals(before.RuntimeDirectory, after.RuntimeDirectory, StringComparison.OrdinalIgnoreCase))
+                change |= SettingsChange.Local;
             return change;
         }
     }

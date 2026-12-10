@@ -19,11 +19,20 @@ namespace Murmur.App.Audio
         private const int BufferBytes = 1024;
         private const int CallbackWaitMs = 200;
 
+        private static readonly int WaveHdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        private static readonly int WaveHdrOffsetLpData = Marshal.OffsetOf(typeof(WAVEHDR), "lpData").ToInt32();
+        private static readonly int WaveHdrOffsetBytesRecorded = Marshal.OffsetOf(typeof(WAVEHDR), "dwBytesRecorded").ToInt32();
+        private static readonly int WaveHdrOffsetFlags = Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags").ToInt32();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForMultipleObjects(uint nCount, IntPtr[] lpHandles, [MarshalAs(UnmanagedType.Bool)] bool bWaitAll, uint dwMilliseconds);
+
         // One physical worker and at most one replaceable pending request. A
         // hung driver must never accumulate waiting threads on repeated takes.
         private sealed class Session
         {
             public readonly ManualResetEvent Cancel = new ManualResetEvent(false);
+            public volatile bool Cancelled;
             public Thread Worker;
             public bool ReleaseFailed;
             public bool FaultReported;
@@ -44,7 +53,6 @@ namespace Murmur.App.Audio
         private Session current;
         private Session active;
         private Session blocked;
-        private int lastLevelTick;
 
         public MicLevelMeter() : this((TakeAudioBuffer)null)
         {
@@ -119,7 +127,6 @@ namespace Murmur.App.Audio
                 if (blocked == null)
                 {
                     running = true;
-                    lastLevelTick = unchecked(ticks() - 33);
                     if (current != null && current != active) current.Cancel.Close();
                     session = new Session();
                     current = session;
@@ -156,7 +163,11 @@ namespace Murmur.App.Audio
                 if (running)
                 {
                     running = false;
-                    if (current != null) current.Cancel.Set();
+                    if (current != null)
+                    {
+                        current.Cancelled = true;
+                        current.Cancel.Set();
+                    }
                 }
             }
 
@@ -175,9 +186,14 @@ namespace Murmur.App.Audio
                 {
                     disposed = true;
                     running = false;
-                    if (active != null) active.Cancel.Set();
+                    if (active != null)
+                    {
+                        active.Cancelled = true;
+                        active.Cancel.Set();
+                    }
                     if (current != null && current != active)
                     {
+                        current.Cancelled = true;
                         current.Cancel.Close();
                         current = active;
                     }
@@ -309,10 +325,6 @@ namespace Murmur.App.Audio
                 }
 
                 RaiseDiagnostic("WASAPI capture started (" + format.ToString() + ").");
-                lock (gate)
-                {
-                    lastLevelTick = unchecked(ticks() - 33);
-                }
 
                 if (WasapiCaptureLoop(session, wasapi, format, ready))
                 {
@@ -353,115 +365,137 @@ namespace Murmur.App.Audio
 
         private bool WasapiCaptureLoop(Session session, IWasapiCapture wasapi, AudioFormat format, AutoResetEvent ready)
         {
-            WaitHandle[] waits = new WaitHandle[] { session.Cancel, ready };
             PcmResampler resampler = new PcmResampler(format.SampleRate, TakeAudioBuffer.SampleRate);
-            byte[] raw = null;
+            int initialRawBytes = format.BlockAlign * Math.Max(format.SampleRate / 50, 256);
+            if (initialRawBytes < 4096) initialRawBytes = 4096;
+            byte[] raw = new byte[initialRawBytes];
             float[] mono = new float[2048];
             short[] resampled = new short[2048];
             double levelSumSq = 0.0;
             int levelSamples = 0;
+            int localLastLevelTick = unchecked(ticks() - 33);
 
-            while (!IsCancelled(session))
+            bool cancelRef = false;
+            bool readyRef = false;
+            try
             {
-                try
+                session.Cancel.SafeWaitHandle.DangerousAddRef(ref cancelRef);
+                ready.SafeWaitHandle.DangerousAddRef(ref readyRef);
+                IntPtr[] nativeHandles = new IntPtr[]
                 {
-                    WaitHandle.WaitAny(waits, CallbackWaitMs);
-                }
-                catch (Exception)
-                {
-                    return false;
-                }
-                if (IsCancelled(session))
-                {
-                    break;
-                }
+                    session.Cancel.SafeWaitHandle.DangerousGetHandle(),
+                    ready.SafeWaitHandle.DangerousGetHandle()
+                };
 
                 while (!IsCancelled(session))
                 {
-                    int byteCount;
-                    int frameCount;
-                    bool silent;
-                    int hr;
-                    WasapiPacketStatus status;
-                    try
-                    {
-                        status = wasapi.ReadNextPacket(ref raw, out byteCount, out frameCount, out silent, out hr);
-                    }
-                    catch (Exception)
-                    {
-                        RaiseErrorIfLive(session, "Microphone capture stopped unexpectedly.");
-                        MarkStartFailed(session);
-                        return true;
-                    }
-
-                    if (status == WasapiPacketStatus.Empty)
-                    {
-                        break;
-                    }
-                    if (status == WasapiPacketStatus.DeviceInvalidated)
-                    {
-                        RaiseDiagnostic("WASAPI capture device invalidated (" + WasapiNative.FormatHr(hr) + ").");
-                        RaiseErrorIfLive(session, "Microphone disconnected or changed.");
-                        MarkStartFailed(session);
-                        return true;
-                    }
-                    if (status == WasapiPacketStatus.Error)
-                    {
-                        RaiseErrorIfLive(session, "Microphone capture stopped (" + WasapiNative.FormatHr(hr) + ").");
-                        MarkStartFailed(session);
-                        return true;
-                    }
-                    if (frameCount <= 0)
-                    {
-                        continue;
-                    }
-
-                    if (mono.Length < frameCount)
-                    {
-                        mono = new float[frameCount];
-                    }
-
-                    int monoFrames;
-                    if (silent)
-                    {
-                        Array.Clear(mono, 0, frameCount);
-                        monoFrames = frameCount;
-                    }
-                    else
-                    {
-                        monoFrames = PcmConverter.DecodeAndDownmixToMono(format, raw, byteCount, mono, frameCount);
-                    }
-                    if (monoFrames <= 0)
-                    {
-                        continue;
-                    }
-
-                    for (int i = 0; i < monoFrames; i++)
-                    {
-                        double v = (double)mono[i];
-                        levelSumSq += v * v;
-                    }
-                    levelSamples += monoFrames;
-
-                    int maxOut = resampler.MaxOutputSamples(monoFrames);
-                    if (resampled.Length < maxOut)
-                    {
-                        resampled = new short[maxOut];
-                    }
-                    int outSamples = resampler.Process(mono, 0, monoFrames, resampled, 0);
-
+                    WaitForMultipleObjects(2u, nativeHandles, false, (uint)CallbackWaitMs);
                     if (IsCancelled(session))
                     {
                         break;
                     }
 
-                    PublishWasapiPacket(session, resampled, outSamples, ref levelSumSq, ref levelSamples);
+                    while (!IsCancelled(session))
+                    {
+                        int byteCount;
+                        int frameCount;
+                        bool silent;
+                        int hr;
+                        WasapiPacketStatus status;
+                        try
+                        {
+                            status = wasapi.ReadNextPacket(ref raw, out byteCount, out frameCount, out silent, out hr);
+                        }
+                        catch (Exception)
+                        {
+                            RaiseErrorIfLive(session, "Microphone capture stopped unexpectedly.");
+                            MarkStartFailed(session);
+                            return true;
+                        }
+
+                        if (status == WasapiPacketStatus.Empty)
+                        {
+                            break;
+                        }
+                        if (status == WasapiPacketStatus.DeviceInvalidated)
+                        {
+                            RaiseDiagnostic("WASAPI capture device invalidated (" + WasapiNative.FormatHr(hr) + ").");
+                            RaiseErrorIfLive(session, "Microphone disconnected or changed.");
+                            MarkStartFailed(session);
+                            return true;
+                        }
+                        if (status == WasapiPacketStatus.Error)
+                        {
+                            RaiseErrorIfLive(session, "Microphone capture stopped (" + WasapiNative.FormatHr(hr) + ").");
+                            MarkStartFailed(session);
+                            return true;
+                        }
+                        if (frameCount <= 0)
+                        {
+                            continue;
+                        }
+
+                        if (mono.Length < frameCount)
+                        {
+                            mono = new float[frameCount];
+                        }
+
+                        int monoFrames;
+                        if (silent)
+                        {
+                            Array.Clear(mono, 0, frameCount);
+                            monoFrames = frameCount;
+                        }
+                        else
+                        {
+                            monoFrames = PcmConverter.DecodeAndDownmixToMono(format, raw, byteCount, mono, frameCount);
+                        }
+                        if (monoFrames <= 0)
+                        {
+                            continue;
+                        }
+
+                        if (!silent)
+                        {
+                            double sumSq = levelSumSq;
+                            for (int i = 0; i < monoFrames; i++)
+                            {
+                                double v = (double)mono[i];
+                                sumSq += v * v;
+                            }
+                            levelSumSq = sumSq;
+                        }
+                        levelSamples += monoFrames;
+
+                        int maxOut = resampler.MaxOutputSamples(monoFrames);
+                        if (resampled.Length < maxOut)
+                        {
+                            resampled = new short[maxOut];
+                        }
+                        int outSamples = resampler.Process(mono, 0, monoFrames, resampled, 0);
+
+                        if (IsCancelled(session))
+                        {
+                            break;
+                        }
+
+                        PublishWasapiPacket(session, resampled, outSamples, ref levelSumSq, ref levelSamples, ref localLastLevelTick);
+                    }
                 }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (readyRef) ready.SafeWaitHandle.DangerousRelease();
+                if (cancelRef) session.Cancel.SafeWaitHandle.DangerousRelease();
             }
             return false;
         }
 
-        private void PublishWasapiPacket(Session session, short[] pcm16, int sampleCount, ref double levelSumSq, ref int levelSamples)
+        private void PublishWasapiPacket(Session session, short[] pcm16, int sampleCount, ref double levelSumSq, ref int levelSamples, ref int localLastLevelTick)
         {
             lock (emitGate)
             {
@@ -487,19 +521,11 @@ namespace Murmur.App.Audio
                 }
 
                 int now = ticks();
-                int last;
-                lock (gate)
-                {
-                    last = lastLevelTick;
-                }
-                if (unchecked(now - last) < 33)
+                if (unchecked(now - localLastLevelTick) < 33)
                 {
                     return;
                 }
-                lock (gate)
-                {
-                    lastLevelTick = now;
-                }
+                localLastLevelTick = now;
 
                 double rms = Math.Sqrt(levelSumSq / (double)levelSamples);
                 levelSumSq = 0.0;
@@ -530,7 +556,7 @@ namespace Murmur.App.Audio
             IntPtr[] headers = new IntPtr[BufferCount];
             IntPtr[] data = new IntPtr[BufferCount];
             bool[] prepared = new bool[BufferCount];
-            int headerSize = Marshal.SizeOf(typeof(WAVEHDR));
+            int headerSize = WaveHdrSize;
 
             try
             {
@@ -627,11 +653,6 @@ namespace Murmur.App.Audio
                     return;
                 }
 
-                lock (gate)
-                {
-                    lastLevelTick = unchecked(ticks() - 33);
-                }
-
                 if (WaveInCaptureLoop(session, native, handle, ready, headers))
                 {
                     faultReported = true;
@@ -652,84 +673,100 @@ namespace Murmur.App.Audio
         private bool WaveInCaptureLoop(Session session, IMicNative native, IntPtr handle, AutoResetEvent ready, IntPtr[] headers)
         {
             byte[] copy = new byte[BufferBytes];
-            int headerSize = Marshal.SizeOf(typeof(WAVEHDR));
-            WaitHandle[] waits = new WaitHandle[] { session.Cancel, ready };
+            int headerSize = WaveHdrSize;
+            int localLastLevelTick = unchecked(ticks() - 33);
 
-            while (!IsCancelled(session))
+            bool cancelRef = false;
+            bool readyRef = false;
+            try
             {
-                try
+                session.Cancel.SafeWaitHandle.DangerousAddRef(ref cancelRef);
+                ready.SafeWaitHandle.DangerousAddRef(ref readyRef);
+                IntPtr[] nativeHandles = new IntPtr[]
                 {
-                    WaitHandle.WaitAny(waits, CallbackWaitMs);
-                }
-                catch (Exception)
-                {
-                    return false;
-                }
-                if (IsCancelled(session))
-                {
-                    break;
-                }
+                    session.Cancel.SafeWaitHandle.DangerousGetHandle(),
+                    ready.SafeWaitHandle.DangerousGetHandle()
+                };
 
-                for (int i = 0; i < headers.Length; i++)
+                while (!IsCancelled(session))
                 {
+                    WaitForMultipleObjects(2u, nativeHandles, false, (uint)CallbackWaitMs);
                     if (IsCancelled(session))
                     {
                         break;
                     }
-                    IntPtr headerPtr = headers[i];
-                    if (headerPtr == IntPtr.Zero)
-                    {
-                        continue;
-                    }
 
-                    WAVEHDR header = (WAVEHDR)Marshal.PtrToStructure(headerPtr, typeof(WAVEHDR));
-                    if ((header.dwFlags & WhdrDone) == 0)
+                    for (int i = 0; i < headers.Length; i++)
                     {
-                        continue;
-                    }
-
-                    uint recorded = header.dwBytesRecorded;
-                    if (recorded > 0)
-                    {
-                        uint toCopy = recorded;
-                        if (toCopy > (uint)BufferBytes)
+                        if (IsCancelled(session))
                         {
-                            toCopy = (uint)BufferBytes;
+                            break;
                         }
-                        try
-                        {
-                            Marshal.Copy(header.lpData, copy, 0, (int)toCopy);
-                        }
-                        catch (Exception)
+                        IntPtr headerPtr = headers[i];
+                        if (headerPtr == IntPtr.Zero)
                         {
                             continue;
                         }
-                        float rms = LevelMath.Rms16(copy, (int)toCopy);
-                        EmitLevel(session, LevelMath.ToMeter(rms));
-                    }
 
-                    if (IsCancelled(session))
-                    {
-                        break;
-                    }
+                        uint flags = unchecked((uint)Marshal.ReadInt32(headerPtr, WaveHdrOffsetFlags));
+                        if ((flags & WhdrDone) == 0)
+                        {
+                            continue;
+                        }
 
-                    int addResult = native.AddBuffer(handle, headerPtr, headerSize);
-                    if (addResult != 0)
-                    {
-                        // One rearm failure ends this capture session; the finally
-                        // block still resets, unprepares and closes the device.
-                        RaiseErrorIfLive(session, "Microphone level meter stopped (error " + addResult + ").");
-                        MarkStartFailed(session);
-                        return true;
+                        uint recorded = unchecked((uint)Marshal.ReadInt32(headerPtr, WaveHdrOffsetBytesRecorded));
+                        if (recorded > 0)
+                        {
+                            uint toCopy = recorded;
+                            if (toCopy > (uint)BufferBytes)
+                            {
+                                toCopy = (uint)BufferBytes;
+                            }
+                            try
+                            {
+                                IntPtr dataPtr = Marshal.ReadIntPtr(headerPtr, WaveHdrOffsetLpData);
+                                Marshal.Copy(dataPtr, copy, 0, (int)toCopy);
+                            }
+                            catch (Exception)
+                            {
+                                continue;
+                            }
+                            float rms = LevelMath.Rms16(copy, (int)toCopy);
+                            EmitLevel(session, LevelMath.ToMeter(rms), ref localLastLevelTick);
+                        }
+
+                        if (IsCancelled(session))
+                        {
+                            break;
+                        }
+
+                        int addResult = native.AddBuffer(handle, headerPtr, headerSize);
+                        if (addResult != 0)
+                        {
+                            // One rearm failure ends this capture session; the finally
+                            // block still resets, unprepares and closes the device.
+                            RaiseErrorIfLive(session, "Microphone level meter stopped (error " + addResult + ").");
+                            MarkStartFailed(session);
+                            return true;
+                        }
                     }
                 }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (readyRef) ready.SafeWaitHandle.DangerousRelease();
+                if (cancelRef) session.Cancel.SafeWaitHandle.DangerousRelease();
             }
             return false;
         }
 
         private void CleanupDevice(Session session, IMicNative native, IntPtr handle, AutoResetEvent ready, IntPtr[] headers, IntPtr[] data, bool[] prepared)
         {
-            int headerSize = Marshal.SizeOf(typeof(WAVEHDR));
+            int headerSize = WaveHdrSize;
 
             if (native != null && handle != IntPtr.Zero)
             {
@@ -849,7 +886,7 @@ namespace Murmur.App.Audio
             }
         }
 
-        private void EmitLevel(Session session, float value)
+        private void EmitLevel(Session session, float value, ref int localLastLevelTick)
         {
             lock (emitGate)
             {
@@ -859,19 +896,11 @@ namespace Murmur.App.Audio
                 }
 
                 int now = ticks();
-                int last;
-                lock (gate)
-                {
-                    last = lastLevelTick;
-                }
-                if (unchecked(now - last) < 33)
+                if (unchecked(now - localLastLevelTick) < 33)
                 {
                     return;
                 }
-                lock (gate)
-                {
-                    lastLevelTick = now;
-                }
+                localLastLevelTick = now;
 
                 Action<float> handler = Level;
                 if (handler == null)
@@ -948,7 +977,7 @@ namespace Murmur.App.Audio
 
         private bool IsCancelled(Session session)
         {
-            return session.Cancel.WaitOne(0);
+            return session.Cancelled;
         }
 
         private void FinishSession(Session session)

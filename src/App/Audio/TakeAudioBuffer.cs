@@ -43,6 +43,7 @@ namespace Murmur.App.Audio
 
         public float[] ToFloat32()
         {
+            const float inv32768 = 1.0f / 32768.0f;
             float[] result = new float[SampleCount];
             int copied = 0;
             for (int i = 0; i < segments.Count && copied < SampleCount; i++)
@@ -51,7 +52,7 @@ namespace Murmur.App.Audio
                 int chunk = Math.Min(segmentSamples, SampleCount - copied);
                 for (int j = 0; j < chunk; j++)
                 {
-                    result[copied + j] = (float)((double)seg[j] / 32768.0);
+                    result[copied + j] = seg[j] * inv32768;
                 }
                 copied += chunk;
             }
@@ -81,6 +82,8 @@ namespace Murmur.App.Audio
         public const int MaxDurationSeconds = 15 * 60;
         public const int MaxSamples = SampleRate * MaxDurationSeconds; // 14,400,000 samples = 28.8 MB
         public static readonly TimeSpan DefaultRescueRetention = TimeSpan.FromMinutes(10);
+        private static readonly short[] EmptyInt16 = new short[0];
+        private static readonly float[] EmptyFloat32 = new float[0];
 
         private enum BufferState
         {
@@ -326,14 +329,51 @@ namespace Murmur.App.Audio
 
         public short[] SnapshotInt16()
         {
-            TakeAudioSnapshot snap = Snapshot();
-            return snap != null ? snap.ToInt16() : new short[0];
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0)
+                {
+                    return EmptyInt16;
+                }
+                short[] result = new short[totalSamples];
+                int copied = 0;
+                for (int i = 0; i < segments.Count && copied < totalSamples; i++)
+                {
+                    int chunk = totalSamples - copied;
+                    if (chunk > segmentSamples) chunk = segmentSamples;
+                    Array.Copy(segments[i], 0, result, copied, chunk);
+                    copied += chunk;
+                }
+                return result;
+            }
         }
 
         public float[] SnapshotFloat32()
         {
-            TakeAudioSnapshot snap = Snapshot();
-            return snap != null ? snap.ToFloat32() : new float[0];
+            const float inv32768 = 1.0f / 32768.0f;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0)
+                {
+                    return EmptyFloat32;
+                }
+                float[] result = new float[totalSamples];
+                int copied = 0;
+                for (int i = 0; i < segments.Count && copied < totalSamples; i++)
+                {
+                    short[] seg = segments[i];
+                    int chunk = totalSamples - copied;
+                    if (chunk > segmentSamples) chunk = segmentSamples;
+                    for (int j = 0; j < chunk; j++)
+                    {
+                        result[copied + j] = seg[j] * inv32768;
+                    }
+                    copied += chunk;
+                }
+                return result;
+            }
         }
 
         public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot)

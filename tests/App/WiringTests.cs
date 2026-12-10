@@ -17,7 +17,8 @@ namespace Murmur.Tests.App
                 RejectLateTranscript(8, 7, "superseded take");
                 RejectLateTranscript(0, 0, "invalid take");
                 CancelDelayedPaste();
-                Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects.");
+                PasteRules();
+                Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes.");
                 return 0;
             }
             catch (Exception error)
@@ -42,6 +43,14 @@ namespace Murmur.Tests.App
             }
             int remaining = (int)typeof(TrayApp).GetField("_takeId", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(app);
             if (remaining != current) throw new Exception(scenario + " changed the active take");
+        }
+
+        private static void PasteRules()
+        {
+            if (!DeliveryRules.ShouldPaste(false, true)) throw new Exception("paste-last must paste with auto paste off");
+            if (!DeliveryRules.ShouldPaste(true, true)) throw new Exception("paste-last pastes with auto paste on");
+            if (DeliveryRules.ShouldPaste(false, false)) throw new Exception("a take must not paste with auto paste off");
+            if (!DeliveryRules.ShouldPaste(true, false)) throw new Exception("a take pastes with auto paste on");
         }
 
         private static void CancelDelayedPaste()

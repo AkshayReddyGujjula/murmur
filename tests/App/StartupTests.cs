@@ -96,6 +96,20 @@ namespace Murmur.Tests.App
             Check(StartupArguments.IsValidLaunch(new string[] { "--background" }), "quiet launch accepted");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--other" }), "unknown switches rejected before startup");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--export-prompt" }), "malformed export cannot launch app");
+
+            // --asr-worker <pipe>: handled first in Main, never reaches the tray.
+            Check(StartupArguments.IsAsrWorker(new string[] { "--asr-worker", "murmur-asr-0123abcd" }), "worker switch with a pipe name");
+            Check(!StartupArguments.IsAsrWorker(null) && !StartupArguments.IsAsrWorker(new string[0]), "worker rejects no args");
+            Check(!StartupArguments.IsAsrWorker(new string[] { "--asr-worker" }), "worker needs a pipe name");
+            Check(!StartupArguments.IsAsrWorker(new string[] { "--asr-worker", "" }), "worker rejects an empty pipe name");
+            Check(!StartupArguments.IsAsrWorker(new string[] { "--asr-worker", "a", "b" }), "worker rejects extra args");
+            Check(!StartupArguments.IsAsrWorker(new string[] { "--ASR-worker", "pipe" }), "worker switch is case-sensitive");
+            Check(!StartupArguments.IsAsrWorker(new string[] { "pipe", "--asr-worker" }), "worker switch must be first");
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--asr-worker", "pipe" }), "worker never starts the tray");
+            Check(!StartupArguments.IsPromptExport(new string[] { "--asr-worker", "pipe" }) && !StartupArguments.IsSettings(new string[] { "--asr-worker" }), "worker is distinct from the other switches");
+            Check(StartupArguments.IsHardwareFacts(new string[] { "--hardware-facts" }), "hardware facts child switch");
+            Check(!StartupArguments.IsHardwareFacts(new string[] { "--hardware-facts", "x" }) && !StartupArguments.IsHardwareFacts(new string[] { "--hardware-summary" }), "hardware facts is exact");
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--hardware-facts" }), "hardware facts never starts the tray");
         }
 
         private static void CheckInstanceSignal()

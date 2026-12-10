@@ -59,11 +59,11 @@ namespace Murmur.App.Models
         internal const int MaxFiles = 64;
         internal const long MaxFileBytes = 64L * 1024 * 1024 * 1024;
         internal const long MaxEntryBytes = 2 * MaxFileBytes;
-        private static readonly Regex SafeId = new Regex(@"\A[a-z0-9][a-z0-9-]{0,63}\z", RegexOptions.CultureInvariant);
+        private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly Regex ReservedName = new Regex(
             @"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|\z)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        private static readonly Regex Hash = new Regex(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
 
         public int Version { get; set; }
         public ModelEntry[] Entries { get; set; }
@@ -136,21 +136,37 @@ namespace Murmur.App.Models
 
         internal static bool IsSafeId(string id)
         {
-            return IsSafeFileName(id) && SafeId.IsMatch(id);
+            if (id == null || id.Length < 1 || id.Length > 64) return false;
+            char c0 = id[0];
+            if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9'))) return false;
+            for (int i = 1; i < id.Length; i++)
+            {
+                char c = id[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+            }
+            return IsSafeFileName(id);
         }
 
         internal static bool IsSafeFileName(string name)
         {
-            return !String.IsNullOrWhiteSpace(name) && name.Length <= 120 && name == name.Trim()
-                && name[0] != '.' && !name.EndsWith(".", StringComparison.Ordinal)
+            if (String.IsNullOrWhiteSpace(name) || name.Length > 120) return false;
+            if (char.IsWhiteSpace(name[0]) || char.IsWhiteSpace(name[name.Length - 1])) return false;
+            return name[0] != '.' && !name.EndsWith(".", StringComparison.Ordinal)
                 && !name.EndsWith(".partial", StringComparison.OrdinalIgnoreCase)
                 && name.IndexOf("..", StringComparison.Ordinal) < 0
-                && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 && !ReservedName.IsMatch(name);
+                && name.IndexOfAny(InvalidFileNameChars) < 0 && !ReservedName.IsMatch(name);
         }
 
         internal static bool IsHash(string value)
         {
-            return value != null && Hash.IsMatch(value);
+            if (value == null || value.Length != 64) return false;
+            for (int i = 0; i < 64; i++)
+            {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    return false;
+            }
+            return true;
         }
 
         internal static string ReadJson(string path)
@@ -158,7 +174,7 @@ namespace Murmur.App.Models
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 if (stream.Length > MaxJsonBytes) throw new InvalidDataException("Model JSON exceeds the size limit.");
-                using (var reader = new StreamReader(stream, new UTF8Encoding(false, true)))
+                using (var reader = new StreamReader(stream, Utf8))
                     return reader.ReadToEnd();
             }
         }

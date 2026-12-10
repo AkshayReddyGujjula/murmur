@@ -17,12 +17,35 @@ namespace Murmur.App.Audio
         private const int MaxExactPhases = 512;
         private const int InterpPhases = 256;
 
+        private sealed class CachedTable
+        {
+            public readonly int InputRate, OutputRate, HalfTaps, StepL, StepM;
+            public readonly bool ExactPolyphase;
+            public readonly float[][] PhaseTaps;
+            public CachedTable(int inputRate, int outputRate, int halfTaps, int stepL, int stepM, bool exactPolyphase, float[][] phaseTaps)
+            {
+                InputRate = inputRate;
+                OutputRate = outputRate;
+                HalfTaps = halfTaps;
+                StepL = stepL;
+                StepM = stepM;
+                ExactPolyphase = exactPolyphase;
+                PhaseTaps = phaseTaps;
+            }
+        }
+
+        private static readonly object TableCacheLock = new object();
+        private static CachedTable cachedTable0;
+        private static CachedTable cachedTable1;
+
         private readonly int inputRate;
         private readonly int outputRate;
         private readonly bool passthrough;
         private readonly bool exactPolyphase;
         private readonly int stepL;
         private readonly int stepM;
+        private readonly int stepQuot;
+        private readonly int stepRem;
         private readonly double stepDouble;
         private readonly int halfTaps;
         private readonly int tapsPerPhase;
@@ -52,33 +75,62 @@ namespace Murmur.App.Audio
                 return;
             }
 
+            CachedTable table = GetOrBuildTable(inputRate, outputRate);
+            halfTaps = table.HalfTaps;
+            tapsPerPhase = 2 * halfTaps + 1;
+            exactPolyphase = table.ExactPolyphase;
+            phaseTaps = table.PhaseTaps;
+            if (exactPolyphase)
+            {
+                stepL = table.StepL;
+                stepM = table.StepM;
+                stepQuot = stepM / stepL;
+                stepRem = stepM % stepL;
+            }
+            else
+            {
+                stepDouble = (double)inputRate / (double)outputRate;
+            }
+
+            Reset();
+        }
+
+        private static CachedTable GetOrBuildTable(int inputRate, int outputRate)
+        {
+            lock (TableCacheLock)
+            {
+                if (cachedTable0 != null && cachedTable0.InputRate == inputRate && cachedTable0.OutputRate == outputRate)
+                    return cachedTable0;
+                if (cachedTable1 != null && cachedTable1.InputRate == inputRate && cachedTable1.OutputRate == outputRate)
+                    return cachedTable1;
+            }
+
             double scale = Math.Min(1.0, (double)outputRate / (double)inputRate);
             double cutoff = CutoffRatio * scale;
-            halfTaps = (int)Math.Ceiling((double)BaseHalfLobes / scale);
+            int halfTaps = (int)Math.Ceiling((double)BaseHalfLobes / scale);
             if (halfTaps < 16) halfTaps = 16;
             if (halfTaps > 256) halfTaps = 256;
-            tapsPerPhase = 2 * halfTaps + 1;
 
             int g = Gcd(inputRate, outputRate);
             int l = outputRate / g;
             int m = inputRate / g;
 
+            CachedTable built;
             if (l <= MaxExactPhases)
             {
-                exactPolyphase = true;
-                stepL = l;
-                stepM = m;
-                phaseTaps = BuildPhaseTable(l, halfTaps, cutoff);
+                built = new CachedTable(inputRate, outputRate, halfTaps, l, m, true, BuildPhaseTable(l, halfTaps, cutoff));
             }
             else
             {
-                exactPolyphase = false;
-                stepDouble = (double)inputRate / (double)outputRate;
-                // Build InterpPhases + 1 entries so frac near 1.0 interpolates cleanly between phase[N-1] and phase[N].
-                phaseTaps = BuildInterpolatedPhaseTable(InterpPhases, halfTaps, cutoff);
+                built = new CachedTable(inputRate, outputRate, halfTaps, 0, 0, false, BuildInterpolatedPhaseTable(InterpPhases, halfTaps, cutoff));
             }
 
-            Reset();
+            lock (TableCacheLock)
+            {
+                cachedTable1 = cachedTable0;
+                cachedTable0 = built;
+            }
+            return built;
         }
 
         public int InputRate { get { return inputRate; } }
@@ -158,13 +210,14 @@ namespace Murmur.App.Audio
 
         public static short FloatToInt16(float sample)
         {
+            if (sample > -1.0f && sample < 1.0f)
+            {
+                double scaled = (double)sample * 32768.0;
+                if (scaled >= 32767.0) return short.MaxValue;
+                return (short)Math.Round(scaled);
+            }
             if (float.IsNaN(sample) || float.IsInfinity(sample)) return 0;
-            if (sample >= 1.0f) return short.MaxValue;
-            if (sample <= -1.0f) return short.MinValue;
-            double scaled = (double)sample * 32768.0;
-            if (scaled >= 32767.0) return short.MaxValue;
-            if (scaled <= -32768.0) return short.MinValue;
-            return (short)Math.Round(scaled);
+            return sample >= 1.0f ? short.MaxValue : short.MinValue;
         }
 
         private void AppendHistory(float[] input, int inputOffset, int inputCount)
@@ -187,44 +240,112 @@ namespace Murmur.App.Audio
         private int DrainAvailable(short[] output, int outputOffset)
         {
             int written = 0;
+            float[] hist = history;
+            int tapsLen = tapsPerPhase;
+            int unrolledEnd = tapsLen - 3;
+
             if (exactPolyphase)
             {
                 int limit = historyCount - halfTaps;
-                while (nextInputIndex < limit)
-                {
-                    if (outputOffset + written >= output.Length)
-                    {
-                        throw new ArgumentException("Output buffer is too small.", "output");
-                    }
-                    float[] taps = phaseTaps[currentPhase];
-                    int start = nextInputIndex - halfTaps;
-                    double acc = 0.0;
-                    for (int j = 0; j < tapsPerPhase; j++)
-                    {
-                        acc += (double)history[start + j] * (double)taps[j];
-                    }
-                    output[outputOffset + written] = FloatToInt16((float)acc);
-                    written++;
+                int nextIdx = nextInputIndex;
+                int hTaps = halfTaps;
 
-                    int adv = currentPhase + stepM;
-                    nextInputIndex += adv / stepL;
-                    currentPhase = adv % stepL;
+                if (stepL == 1)
+                {
+                    if (nextIdx < limit)
+                    {
+                        int outCount = (limit - nextIdx + stepM - 1) / stepM;
+                        if (outputOffset + outCount > output.Length)
+                        {
+                            throw new ArgumentException("Output buffer is too small.", "output");
+                        }
+                        float[] taps = phaseTaps[0];
+                        int step = stepM;
+                        int outIdx = outputOffset;
+                        while (nextIdx < limit)
+                        {
+                            int start = nextIdx - hTaps;
+                            float a0 = 0f, a1 = 0f, a2 = 0f, a3 = 0f;
+                            int j = 0;
+                            for (; j < unrolledEnd; j += 4)
+                            {
+                                int hs = start + j;
+                                a0 += hist[hs] * taps[j];
+                                a1 += hist[hs + 1] * taps[j + 1];
+                                a2 += hist[hs + 2] * taps[j + 2];
+                                a3 += hist[hs + 3] * taps[j + 3];
+                            }
+                            float acc = (a0 + a1) + (a2 + a3);
+                            for (; j < tapsLen; j++)
+                            {
+                                acc += hist[start + j] * taps[j];
+                            }
+                            output[outIdx++] = FloatToInt16(acc);
+                            nextIdx += step;
+                        }
+                        written = outIdx - outputOffset;
+                    }
+                }
+                else
+                {
+                    int phase = currentPhase;
+                    int sL = stepL;
+                    int sQ = stepQuot;
+                    int sR = stepRem;
+                    int outLen = output.Length;
+                    int outIdx = outputOffset;
+                    while (nextIdx < limit)
+                    {
+                        if (outIdx >= outLen)
+                        {
+                            throw new ArgumentException("Output buffer is too small.", "output");
+                        }
+                        float[] taps = phaseTaps[phase];
+                        int start = nextIdx - hTaps;
+                        float a0 = 0f, a1 = 0f, a2 = 0f, a3 = 0f;
+                        int j = 0;
+                        for (; j < unrolledEnd; j += 4)
+                        {
+                            int hs = start + j;
+                            a0 += hist[hs] * taps[j];
+                            a1 += hist[hs + 1] * taps[j + 1];
+                            a2 += hist[hs + 2] * taps[j + 2];
+                            a3 += hist[hs + 3] * taps[j + 3];
+                        }
+                        float acc = (a0 + a1) + (a2 + a3);
+                        for (; j < tapsLen; j++)
+                        {
+                            acc += hist[start + j] * taps[j];
+                        }
+                        output[outIdx++] = FloatToInt16(acc);
+
+                        nextIdx += sQ;
+                        phase += sR;
+                        if (phase >= sL)
+                        {
+                            phase -= sL;
+                            nextIdx++;
+                        }
+                    }
+                    currentPhase = phase;
+                    written = outIdx - outputOffset;
                 }
 
-                int drop = nextInputIndex - halfTaps;
+                nextInputIndex = nextIdx;
+                int drop = nextIdx - hTaps;
                 if (drop > 0)
                 {
                     int remaining = historyCount - drop;
                     if (remaining > 0)
                     {
-                        Array.Copy(history, drop, history, 0, remaining);
+                        Array.Copy(hist, drop, hist, 0, remaining);
                     }
                     else
                     {
                         remaining = 0;
                     }
                     historyCount = remaining;
-                    nextInputIndex -= drop;
+                    nextInputIndex = nextIdx - drop;
                 }
                 return written;
             }
@@ -246,15 +367,15 @@ namespace Murmur.App.Audio
                 float[] t0 = phaseTaps[p0];
                 float[] t1 = phaseTaps[p0 + 1];
                 int start = idx - halfTaps;
-                double acc0 = 0.0;
-                double acc1 = 0.0;
-                for (int j = 0; j < tapsPerPhase; j++)
+                float acc0 = 0f;
+                float acc1 = 0f;
+                for (int j = 0; j < tapsLen; j++)
                 {
-                    double x = (double)history[start + j];
-                    acc0 += x * (double)t0[j];
-                    acc1 += x * (double)t1[j];
+                    float x = hist[start + j];
+                    acc0 += x * t0[j];
+                    acc1 += x * t1[j];
                 }
-                double value = acc0 + (acc1 - acc0) * alpha;
+                double value = (double)acc0 + ((double)acc1 - (double)acc0) * alpha;
                 output[outputOffset + written] = FloatToInt16((float)value);
                 written++;
                 currentPos += stepDouble;
@@ -266,7 +387,7 @@ namespace Murmur.App.Audio
                 int remaining = historyCount - dropPos;
                 if (remaining > 0)
                 {
-                    Array.Copy(history, dropPos, history, 0, remaining);
+                    Array.Copy(hist, dropPos, hist, 0, remaining);
                 }
                 else
                 {

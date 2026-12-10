@@ -332,8 +332,21 @@ namespace Murmur.App.Models
                 }
                 hash.TransformFinalBlock(buffer, 0, 0);
                 cancellation.ThrowIfCancellationRequested();
-                return BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+                return ToLowerHex(hash.Hash);
             }
+        }
+
+        private static string ToLowerHex(byte[] bytes)
+        {
+            const string digits = "0123456789abcdef";
+            char[] chars = new char[bytes.Length * 2];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                byte b = bytes[i];
+                chars[i * 2] = digits[b >> 4];
+                chars[i * 2 + 1] = digits[b & 0xF];
+            }
+            return new string(chars);
         }
 
         private static InstalledModel ReadInstalled(string directory, bool verifyHashes, CancellationToken cancellation)
@@ -341,14 +354,23 @@ namespace Murmur.App.Models
             string path = Path.Combine(directory, MarkerName);
             try
             {
-                ModelPaths.CheckPath(path);
+                ModelPaths.CheckLeaf(directory);
+                ModelPaths.CheckLeaf(path);
                 if (!File.Exists(path)) return null;
                 InstallRecord record = ModelCatalog.Deserialize<InstallRecord>(ModelCatalog.ReadJson(path));
                 if (!ValidRecord(record, Path.GetFileName(directory))) return null;
                 foreach (InstalledFile file in record.files)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    if (!MatchesFile(Path.Combine(directory, file.fileName), file, verifyHashes, cancellation)) return null;
+                    string filePath = Path.Combine(directory, file.fileName);
+                    ModelPaths.CheckLeaf(filePath);
+                    if (!File.Exists(filePath)) return null;
+                    using (var input = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    {
+                        if (input.Length != file.sizeBytes || (verifyHashes
+                            && !String.Equals(ComputeHash(input, cancellation), file.sha256, StringComparison.OrdinalIgnoreCase)))
+                            return null;
+                    }
                 }
                 return new InstalledModel(record, directory);
             }

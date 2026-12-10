@@ -24,16 +24,13 @@ namespace Murmur.App.Audio
                 return 0f;
             }
             int samples = byteCount / 2;
-            double sum = 0.0;
+            long sumSq = 0;
             for (int i = 0; i < byteCount; i += 2)
             {
-                int lo = (int)pcm[i];
-                int hi = (int)pcm[i + 1];
-                short s = (short)(lo | (hi << 8));
-                double v = (double)s / 32768.0;
-                sum += v * v;
+                short s = (short)(pcm[i] | (pcm[i + 1] << 8));
+                sumSq += (long)s * (long)s;
             }
-            double rms = Math.Sqrt(sum / (double)samples);
+            double rms = Math.Sqrt((double)sumSq / ((double)samples * (32768.0 * 32768.0)));
             if (rms > 1.0)
             {
                 rms = 1.0;
@@ -59,12 +56,11 @@ namespace Murmur.App.Audio
             for (int i = 0; i < count; i++)
             {
                 float s = samples[i];
-                if (float.IsNaN(s) || float.IsInfinity(s))
+                if (s - s == 0f)
                 {
-                    continue;
+                    double v = (double)s;
+                    sum += v * v;
                 }
-                double v = (double)s;
-                sum += v * v;
             }
             double rms = Math.Sqrt(sum / (double)count);
             if (rms > 1.0)

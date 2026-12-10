@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 
 namespace Murmur.App.Hardware
 {
@@ -91,6 +90,29 @@ namespace Murmur.App.Hardware
     {
         private const long SystemReserveMiB = 2048;
 
+        private struct CalibrationKey : IEquatable<CalibrationKey>
+        {
+            public readonly string ModelId;
+            public readonly SpeechBackend Backend;
+            public CalibrationKey(string modelId, SpeechBackend backend)
+            {
+                ModelId = modelId;
+                Backend = backend;
+            }
+            public bool Equals(CalibrationKey other)
+            {
+                return Backend == other.Backend && String.Equals(ModelId, other.ModelId, StringComparison.Ordinal);
+            }
+            public override bool Equals(object obj)
+            {
+                return obj is CalibrationKey && Equals((CalibrationKey)obj);
+            }
+            public override int GetHashCode()
+            {
+                unchecked { return ((ModelId != null ? ModelId.GetHashCode() : 0) * 397) ^ (int)Backend; }
+            }
+        }
+
         public static RecommendationResult Rank(HardwareProfile profile, IEnumerable<ModelCandidate> candidates,
             IEnumerable<ModelCalibration> calibrations = null)
         {
@@ -98,16 +120,38 @@ namespace Murmur.App.Hardware
             if (candidates == null) throw new ArgumentNullException("candidates");
 
             // Apply observations oldest first. The caller owns their storage and lifetime.
-            var observations = (calibrations ?? Enumerable.Empty<ModelCalibration>())
-                .Where(item => item != null).ToLookup(item => Tuple.Create(item.ModelId, item.Backend));
+            Dictionary<CalibrationKey, List<ModelCalibration>> observations = null;
+            if (calibrations != null)
+            {
+                foreach (ModelCalibration item in calibrations)
+                {
+                    if (item == null) continue;
+                    if (observations == null) observations = new Dictionary<CalibrationKey, List<ModelCalibration>>();
+                    var key = new CalibrationKey(item.ModelId, item.Backend);
+                    List<ModelCalibration> list;
+                    if (!observations.TryGetValue(key, out list))
+                        observations.Add(key, list = new List<ModelCalibration>(2));
+                    list.Add(item);
+                }
+            }
+
+            long hostBudget = SystemMemoryBudgetMiB(profile.Ram);
             var result = new RecommendationResult();
             foreach (ModelCandidate candidate in candidates)
             {
-                ModelRecommendation recommendation = new ModelRecommendation(candidate);
+                ModelRecommendation recommendation;
                 if (!Valid(candidate))
+                {
+                    recommendation = new ModelRecommendation(candidate);
                     recommendation.Reasons.Add("Invalid candidate metadata.");
+                }
                 else
-                    recommendation = Evaluate(profile, candidate, observations[Tuple.Create(candidate.ModelId, candidate.Backend)]);
+                {
+                    List<ModelCalibration> candidateObs = null;
+                    if (observations != null)
+                        observations.TryGetValue(new CalibrationKey(candidate.ModelId, candidate.Backend), out candidateObs);
+                    recommendation = Evaluate(profile, candidate, hostBudget, candidateObs);
+                }
 
                 if (recommendation.Score.HasValue)
                     result.Ranked.Add(recommendation);
@@ -115,11 +159,18 @@ namespace Murmur.App.Hardware
                     result.Rejected.Add(recommendation);
             }
 
-            var sorted = result.Ranked.OrderByDescending(item => item.Score)
-                .ThenBy(item => item.ModelId, StringComparer.Ordinal).ThenBy(item => item.Backend).ToList();
-            result.Ranked.Clear();
-            result.Ranked.AddRange(sorted);
+            if (result.Ranked.Count > 1)
+                result.Ranked.Sort(CompareRanked);
             return result;
+        }
+
+        private static int CompareRanked(ModelRecommendation a, ModelRecommendation b)
+        {
+            int cmp = Nullable.Compare(b.Score, a.Score);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.Ordinal.Compare(a.ModelId, b.ModelId);
+            if (cmp != 0) return cmp;
+            return Nullable.Compare(a.Backend, b.Backend);
         }
 
         public static long SystemMemoryBudgetMiB(RamProfile ram)
@@ -133,33 +184,36 @@ namespace Murmur.App.Hardware
                 return Math.Min(Math.Max(0, gpu.SharedSystemMiB), SystemMemoryBudgetMiB(ram));
 
             long dedicated = Math.Max(0, gpu.DedicatedVideoMiB);
-            long budget = (long)(dedicated * 0.9m);
+            long budget = (dedicated * 9L) / 10L;
             return gpu.FreeVideoMiB.HasValue ? Math.Min(budget, Math.Max(0, gpu.FreeVideoMiB.Value)) : budget;
         }
 
         private static ModelRecommendation Evaluate(HardwareProfile profile, ModelCandidate candidate,
-            IEnumerable<ModelCalibration> observations)
+            long hostBudget, List<ModelCalibration> observations)
         {
-            var rejected = new ModelRecommendation(candidate);
-            long hostBudget = SystemMemoryBudgetMiB(profile.Ram);
             if (candidate.Backend == SpeechBackend.Vulkan && !profile.Backends.VulkanUsable ||
                 candidate.Backend == SpeechBackend.Cuda && !profile.Backends.CudaDriverPresent)
             {
-                rejected.Reasons.Add("The " + candidate.Backend + " backend is unavailable.");
+                var rejected = new ModelRecommendation(candidate);
+                rejected.Reasons.Add("The " + BackendName(candidate.Backend) + " backend is unavailable.");
                 return rejected;
             }
             if (candidate.RamMb > hostBudget || hostBudget == 0)
             {
-                rejected.Reasons.Add(Format("Needs {0} MiB of system RAM, with {1} MiB available after the OS reserve.",
-                    candidate.RamMb, hostBudget));
+                var rejected = new ModelRecommendation(candidate);
+                rejected.Reasons.Add("Needs " + candidate.RamMb.ToString(CultureInfo.InvariantCulture)
+                    + " MiB of system RAM, with " + hostBudget.ToString(CultureInfo.InvariantCulture) + " MiB available after the OS reserve.");
                 return rejected;
             }
             if (candidate.Backend == SpeechBackend.Cpu)
                 return Score(profile, candidate, null, hostBudget, 0, observations);
 
             ModelRecommendation best = null;
-            foreach (GpuProfile gpu in profile.Gpus)
+            List<string> rejectedReasons = null;
+            List<GpuProfile> gpus = profile.Gpus;
+            for (int i = 0; i < gpus.Count; i++)
             {
+                GpuProfile gpu = gpus[i];
                 if (gpu == null || !(candidate.Backend == SpeechBackend.Vulkan ? gpu.VulkanUsable : gpu.CudaUsable))
                     continue;
 
@@ -168,18 +222,15 @@ namespace Murmur.App.Hardware
                 if (gpu.Integrated)
                     gpuBudget = Math.Min(gpuBudget, hostBudget - candidate.RamMb);
 
-                ModelRecommendation option;
                 if (gpuBudget == 0 || candidate.VramMb > gpuBudget)
                 {
-                    option = new ModelRecommendation(candidate);
-                    option.Reasons.Add(Format("{0} has a {1} MiB GPU budget after headroom. The model needs {2} MiB.",
-                        gpu.Name, gpuBudget, candidate.VramMb));
-                }
-                else
-                {
-                    option = Score(profile, candidate, gpu, hostBudget, gpuBudget, observations);
+                    if (rejectedReasons == null) rejectedReasons = new List<string>(2);
+                    rejectedReasons.Add((gpu.Name ?? "") + " has a " + gpuBudget.ToString(CultureInfo.InvariantCulture)
+                        + " MiB GPU budget after headroom. The model needs " + candidate.VramMb.ToString(CultureInfo.InvariantCulture) + " MiB.");
+                    continue;
                 }
 
+                ModelRecommendation option = Score(profile, candidate, gpu, hostBudget, gpuBudget, observations);
                 if (option.Score.HasValue)
                 {
                     if (best == null || option.Score.Value > best.Score.Value)
@@ -187,17 +238,32 @@ namespace Murmur.App.Hardware
                 }
                 else
                 {
-                    rejected.Reasons.AddRange(option.Reasons);
+                    if (rejectedReasons == null) rejectedReasons = new List<string>(option.Reasons.Count);
+                    rejectedReasons.AddRange(option.Reasons);
                 }
             }
             if (best != null) return best;
-            if (rejected.Reasons.Count == 0)
-                rejected.Reasons.Add("No GPU is available for the " + candidate.Backend + " backend.");
-            return rejected;
+            var fail = new ModelRecommendation(candidate);
+            if (rejectedReasons != null && rejectedReasons.Count > 0)
+                fail.Reasons.AddRange(rejectedReasons);
+            else
+                fail.Reasons.Add("No GPU is available for the " + BackendName(candidate.Backend) + " backend.");
+            return fail;
+        }
+
+        private static string BackendName(SpeechBackend backend)
+        {
+            switch (backend)
+            {
+                case SpeechBackend.Cpu: return "Cpu";
+                case SpeechBackend.Vulkan: return "Vulkan";
+                case SpeechBackend.Cuda: return "Cuda";
+                default: return backend.ToString();
+            }
         }
 
         private static ModelRecommendation Score(HardwareProfile profile, ModelCandidate candidate, GpuProfile gpu,
-            long hostBudget, long gpuBudget, IEnumerable<ModelCalibration> observations)
+            long hostBudget, long gpuBudget, List<ModelCalibration> observations)
         {
             var item = new ModelRecommendation(candidate);
             var hardwareClass = ClassFor(profile, candidate.Backend, gpu);
@@ -206,14 +272,18 @@ namespace Murmur.App.Hardware
                 rtf = 0;
 
             bool calibrated = false;
-            foreach (ModelCalibration observation in observations)
+            if (observations != null)
             {
-                rtf = rtf == 0 ? observation.MeasuredRtf : rtf * 0.5 + observation.MeasuredRtf * 0.5;
-                calibrated = true;
+                for (int i = 0; i < observations.Count; i++)
+                {
+                    double measured = observations[i].MeasuredRtf;
+                    rtf = rtf == 0 ? measured : rtf * 0.5 + measured * 0.5;
+                    calibrated = true;
+                }
             }
             if (!PositiveFinite(rtf))
             {
-                item.Reasons.Add("No latency anchor or calibration is available for " + hardwareClass + ".");
+                item.Reasons.Add("No latency anchor or calibration is available for " + hardwareClass.ToString() + ".");
                 return item;
             }
 
@@ -233,17 +303,19 @@ namespace Murmur.App.Hardware
                 : 0.40 * speed + 0.30 * candidate.AccuracyScore + 0.10 * fit + 0.10 * cold + 0.05 * stability + 0.05 * size;
             item.PredictedRtf = rtf;
             item.GpuName = gpu == null ? null : gpu.Name;
-            item.Reasons.Add(Format("{0} RTF {1:0.000} on {2}.", calibrated ? "Calibrated" : "Predicted",
-                rtf, gpu == null ? "CPU" : gpu.Name));
-            item.Reasons.Add(Format("Accuracy {0:P0}. Fits within the {1} MiB host RAM budget.", candidate.AccuracyScore, hostBudget));
+            item.Reasons.Add((calibrated ? "Calibrated RTF " : "Predicted RTF ")
+                + rtf.ToString("0.000", CultureInfo.InvariantCulture) + " on " + (gpu == null ? "CPU" : (gpu.Name ?? "")) + ".");
+            item.Reasons.Add("Accuracy " + candidate.AccuracyScore.ToString("P0", CultureInfo.InvariantCulture)
+                + ". Fits within the " + hostBudget.ToString(CultureInfo.InvariantCulture) + " MiB host RAM budget.");
             if (gpu != null)
-                item.Reasons.Add(Format("GPU needs {0} of {1} budgeted MiB.", candidate.VramMb, gpuBudget));
+                item.Reasons.Add("GPU needs " + candidate.VramMb.ToString(CultureInfo.InvariantCulture)
+                    + " of " + gpuBudget.ToString(CultureInfo.InvariantCulture) + " budgeted MiB.");
             if (onBattery)
                 item.Reasons.Add("Battery scoring favours lower estimated energy per second of audio.");
             if (rtf >= 1)
                 item.Warnings.Add("Decoding is predicted to take at least as long as the audio.");
             if (candidate.StabilityPenalty > 0)
-                item.Warnings.Add(Format("A {0:P0} stability penalty applies.", candidate.StabilityPenalty));
+                item.Warnings.Add("A " + candidate.StabilityPenalty.ToString("P0", CultureInfo.InvariantCulture) + " stability penalty applies.");
             if (gpu != null && candidate.Backend == SpeechBackend.Cuda && gpu.TensorCores == false)
                 item.Warnings.Add("This GPU has no tensor cores.");
             if (gpu != null && candidate.Backend == SpeechBackend.Vulkan && gpu.VendorId == HardwareProbe.Intel)
@@ -281,7 +353,7 @@ namespace Murmur.App.Hardware
         private static bool Valid(ModelCandidate candidate)
         {
             return candidate != null && !String.IsNullOrWhiteSpace(candidate.ModelId)
-                && Enum.IsDefined(typeof(SpeechBackend), candidate.Backend)
+                && (uint)candidate.Backend <= (uint)SpeechBackend.Cuda
                 && candidate.AccuracyScore >= 0 && candidate.AccuracyScore <= 1
                 && candidate.StabilityPenalty >= 0 && candidate.StabilityPenalty <= 1
                 && candidate.RamMb >= 0 && candidate.VramMb >= 0 && candidate.SizeMb >= 0
@@ -294,11 +366,6 @@ namespace Murmur.App.Hardware
         internal static bool PositiveFinite(double value)
         {
             return value > 0 && !Double.IsInfinity(value);
-        }
-
-        private static string Format(string format, params object[] arguments)
-        {
-            return String.Format(CultureInfo.InvariantCulture, format, arguments);
         }
     }
 }

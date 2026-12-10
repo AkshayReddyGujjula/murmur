@@ -14,6 +14,7 @@ namespace Murmur.App.Core
             "CanIncludeInClipboardHistory",
             "CanUploadToCloudClipboard"
         };
+        private static readonly byte[] ZeroDword = new byte[4];
 
         public static bool TrySetText(string text, out string error)
         {
@@ -49,7 +50,7 @@ namespace Murmur.App.Core
             if (privateClipboard)
             {
                 for (int i = 0; i < PrivacyFormats.Length; i++)
-                    data.SetData(PrivacyFormats[i], false, new MemoryStream(BitConverter.GetBytes(0)));
+                    data.SetData(PrivacyFormats[i], false, new MemoryStream(ZeroDword, false));
             }
             return data;
         }

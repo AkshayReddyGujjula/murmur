@@ -148,6 +148,12 @@ public sealed class AppSettings {
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
     public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
     public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Models)
+    public TranscriberMode Transcriber = Auto;  // Auto | Claude | Local; Auto for new installs and existing files
+    public string LocalModelId = null;          // .gguf file name without extension; null = recommended
+    public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
+    public int LocalIdleMinutes = 5;            // clamp 1..240; the local worker exits after this long idle
+    public LocalStyleMode LocalStyle = Clean;   // Clean | Verbatim; TextRules.Verbatim forces Verbatim
+    public string RuntimeDirectory = null;      // absolute folder; null = <models root>\runtime\transcribe-cpp-0.6.0
     public static AppSettings Load(string path);   // missing file uses new defaults; existing files use legacy fallbacks
     public void Save(string path);                 // key=value lines, atomic (temp + replace)
 }
@@ -348,8 +354,10 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   the following Right Alt down. Other apps' injected input is processed normally.
 - **Esc** cancels (and is swallowed) only while a take is active and `EscapeCancels` is on.
 - **Extras.** `PasteLastShortcut` re-delivers the newest Recent entry (or the in-memory last transcript
-  when history is off) through the same password, elevation, terminal and auto-paste rules as a take;
-  with auto paste off it copies. `MeetingShortcut` logs "Meeting shortcut pressed (Phase 7)." Extras need
+  when history is off) through the same password, elevation, terminal and clipboard rules as a take, and
+  **always pastes**, even with auto paste off (`DeliveryRules.ShouldPaste(autoPaste, explicitPaste)`);
+  Enter-after-paste still needs auto paste on. A refused or blocked paste falls back to copy-only with the
+  usual message. `MeetingShortcut` logs "Meeting shortcut pressed (Phase 7)." Extras need
   a main key. Load and `NormalizeShortcuts` reject invalid or conflicting bindings: dictation falls back
   to Ctrl+Space; an extra falls back to its default, or turns off if the default also collides.
 - **Mouse.** `WH_MOUSE_LL` is installed only while `MouseTrigger` is set. The chosen side button acts as
@@ -368,8 +376,15 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
 - **Tray.** Shortcut: Ctrl+Space, Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space, Right Ctrl, Right Alt;
   Mode (Hybrid - tap to lock, hold to talk / Hold to talk / Press to start and stop); Mouse side button
   (Off / X1 / X2); a line naming the paste-last shortcut.
-- **Known limits.** A non-elevated low-level hook receives no input while an elevated window is in the
-  foreground (UIPI), so shortcuts do nothing there; RegisterHotKey did. A modifier-only start begins the
+- **RegisterHotKey beside the hook.** With the hook installed, Program also registers the dictation
+  binding (when it has a main key) and paste-last with `RegisterHotKey`, so they still work while an
+  elevated window is focused (UIPI hides input from a non-elevated hook). There the dictation key acts as
+  Toggle only, and Esc does not cancel. When the hook sees the key it swallows it, so WM_HOTKEY should not
+  fire as well; `ShortcutDeduper` (pure, in `ShortcutMachine.cs`) drops a report of the same action group
+  (dictation Start/Stop/Lock/Discard, or paste-last) from the other source within 300 ms. Settings'
+  shortcut recording unregisters these too.
+- **Known limits.** Modifier-only bindings (Right Ctrl) cannot be registered with RegisterHotKey, so they
+  do nothing while an elevated window is focused. A modifier-only start begins the
   take immediately, so a Ctrl+C with a Right Ctrl binding briefly starts and discards a take.
 
 ## Audio (`src/App/Audio/`, namespace `Murmur.App.Audio`)
@@ -529,7 +544,10 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
 old menu did; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
 `HistoryLimit` → `TranscriptHistory.Limit`; `Paste` (auto paste, destination) → cancel a pending
-paste; `Models` → nothing yet. Idle minutes, private clipboard and Enter-after-paste are read live.
+paste; `Models` and `Local` (transcriber, local model, backend, style, local idle minutes, runtime
+folder) → reconfigure the local engine; a transcriber change also unloads Claude (Local only) or warms it
+as at startup (Auto/Claude only), and Claude only stops the local worker. Idle minutes, private clipboard
+and Enter-after-paste are read live.
 
 **History ownership.** The tray keeps history in memory and rewrites history.dat on every take,
 so a write from the settings process would be lost on the next take (TranscriptHistory's lock is
@@ -539,8 +557,12 @@ the tray to delete or clear. Only when no tray window exists does it edit the fi
 **Panes.** General (autostart, overlay position, keep history + limit, clear history, logs
 folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
-error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Claude
-lifetime with idle minutes 1–240; disabled "Transcriber: Auto (Claude, local fallback)" group) ·
+error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
+Auto / Claude only / Local only with a one-line explanation; Claude lifetime with idle minutes 1–240;
+local engine: model = "Recommended (auto)" or a scanned model, backend Auto / GPU (Vulkan) / CPU, style
+Clean / Verbatim, keep loaded 1–240 minutes, runtime folder with Change… and Use default, and "Test local
+engine", which probes the GPU in a child, then loads the model in a worker child of the settings process
+and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone audio) ·
 Text (five clean-up toggles; Replacements, Vocabulary and Snippets grids; vocabulary CSV
 import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting, merged by term; a live
 Test tab; open the rules file) · Models (`ModelsDirectory` with folder picker, installed list
@@ -576,7 +598,12 @@ runs the Vulkan validation).
 
 ### Process and transport
 - `Murmur.exe --asr-worker <pipe-name>` calls `AsrWorkerMain.Run(args)` (pipe name = last
-  argument, `[A-Za-z0-9._-]{1,100}`). Program/StartupSupport wiring is still to do.
+  argument, `[A-Za-z0-9._-]{1,100}`). `StartupArguments.IsAsrWorker` (exactly `--asr-worker <name>`,
+  case-sensitive) is the first check in `Main`: no tray, mutex, self-install, DPI, window or COM UI.
+- `Murmur.exe --hardware-facts` (exact, alone) runs `HardwareProbe` and prints `LocalHardwareFacts`
+  (`vulkan=0|1`, `freeVramMiB`, `key=<GPU name>|<vendor:device>` or `cpu|<CPU name>`). The tray runs it
+  as a child on the first local use and caches it for 30 minutes, so WMI and GPU driver libraries never
+  load in the tray. Integrated GPUs report less than the 2B threshold.
 - The **client** (`AsrClient`) creates a named pipe `murmur-asr-<guid>` (one instance, ACL =
   current user only), starts the worker, and waits for it to connect. Both ends use
   overlapped handles (a synchronous handle serialises the reader thread and the writer).
@@ -664,3 +691,58 @@ with fallback disabled, twice (the second, warm run is timed). Empty output, nor
 load on the wrong backend marks Vulkan `bad`, and the recommendation is CPU. Results go to
 `<modelsRoot>\bench.json`: `hardwareKey → model id (file name) → "cpu"|"vulkan" →
 {Status, LatencyMs, LoadMs, Wer, Reason, CheckedUtc}`; a corrupt file is ignored.
+
+### Tray integration (Phase 5b)
+
+Pure pieces live in `LocalSelection.cs` (tested in group `Local`); `LocalTranscriber` is the tray-side
+controller; Program wires them.
+
+- **Models without the store marker.** `LocalModels.Scan(root)`: every non-link folder directly under the
+  models root that holds exactly one `.gguf` is a model; its id is the file name without extension (the
+  bench.json key). Tier by name: `cohere-transcribe` + `nano` → Nano, `cohere-transcribe` → 2B,
+  `parakeet` → Parakeet, else Other. Pointing `ModelsDirectory` at `D:\murmur-dev\models` works.
+- **Runtime.** `LocalRuntime.Resolve(setting, modelsRoot)`: the configured folder only, else
+  `<models root>\runtime\transcribe-cpp-0.6.0`, else `<parent of models root>\runtime\transcribe-cpp-0.6.0`.
+  A candidate counts when it, or exactly one of its subfolders (the release zip's platform folder), holds
+  `transcribe.dll`.
+- **Resolver** (`LocalModelResolver.Resolve`). A chosen model wins (backend: forced, else Vulkan when
+  usable and not marked bad). Otherwise: 2B on Vulkan when Vulkan is usable, not bad for 2B and free VRAM
+  ≥ 4096 MiB (forced CPU never picks 2B); else Nano, then Parakeet, then Other, then 2B, each on Vulkan
+  when usable, not bad and free VRAM is unknown or ≥ 1536 MiB, else CPU. Within a tier the largest file
+  wins (Q8_0 before Q4_K_M). A chosen id that is no longer installed falls back to the recommendation.
+- **Policy** (`TranscriberPolicy`). Auto = Claude allowed + local allowed; Claude only = Claude;
+  Local only = local. `RouteAtStart`: Claude when allowed and usable; else local when allowed and ready;
+  else Claude if allowed (it reports its own problem); else None ("No local model installed"). Local only
+  never starts Claude. `ShouldRescue` needs local allowed and ready, no user cancel, ≥ 0.3 s of audio and
+  sound (some 100 ms window above about -45 dBFS), so silence never reaches a model.
+- **Claude usable at take start** (Program): `claude.exe` exists, no account window open,
+  `NetworkInterface.GetIsNetworkAvailable()`, and `ClaudeHealth`: sign-in/setup needed (from the
+  `auth status` check or an engine failure) blocks Claude until the account window closes, Claude is
+  installed, or a Claude take returns text; a Claude take failure while the local engine is ready, or a start that never
+  reached listening while the engine was Stopped/Faulted, blocks it for a 3-minute cooldown.
+- **Capture from the press.** Murmur's mic capture now starts when the take starts, in every mode, so the
+  rescue copy holds the whole take; it stops at stop/cancel/end, not when Claude leaves Recording.
+- **Local take.** Overlay shows Recording at once; ids start at 1,000,000,000 so they never match an
+  engine id; `LocalTranscriber.Prewarm` loads the model in the background. Stop → `TakeAudioBuffer`
+  snapshot → `Transcribe` on a pool thread → posted back → the same `DeliverTake` path as Claude (text
+  rules, clipboard, auto paste, history, buffer discard). Takes over 2 minutes set the tray tooltip to
+  "Transcribing locally..." while the overlay shows Working. Failures keep the audio for rescue (10 min)
+  and show "Local transcription failed: …" or "No speech heard". Cancel cancels the run in flight.
+- **Auto fallback.** At the press, if Claude is not usable and local is ready, the whole take runs locally.
+  A Claude take that fails while the user is still speaking continues on the local engine (mic keeps
+  running). After the stop, a failed, discarded ("no speech") or empty Claude take is rescued: 
+  `KeepForRescue` + `TryGetRescueAudio` → local transcription. Stopping while Claude never started
+  listening also transcribes Murmur's copy. A transcript that only text rules emptied is not rescued.
+  Rescued results show "Copied · transcribed locally" / "Pasted · transcribed locally"; the first rescue in
+  a session also shows a tray note with Claude's reason. Auto never keeps a model loaded "just in case":
+  the worker starts only for a take that runs locally.
+- **Lifetime.** The worker exits after `LocalIdleMinutes` (AsrClient idle policy) or on quit; changing the
+  runtime folder or idle minutes replaces the client. Local only unloads Claude and never warms it.
+- **Vulkan validation (simplified).** No separate validation clip and no user audio is persisted. Vulkan is
+  trusted until it misbehaves on a real take: a Vulkan load that fell back to CPU, a run that ended on CPU,
+  a backend/load/run error or a crash, or empty text from audio with sound. Each is a strike (in memory,
+  per hardware key and model); the take is retried on CPU right away when its output was not already from
+  CPU. The second strike writes `vulkan: {Status: "bad"}` to `<models root>\bench.json`, and the resolver
+  then plans CPU for that model. The first good Vulkan take writes an `ok` record if none exists.
+  `BackendValidator` stays available for an explicit check.
+- **Transcript text** is never logged; the tray logs model, backend, load/run ms and audio seconds.

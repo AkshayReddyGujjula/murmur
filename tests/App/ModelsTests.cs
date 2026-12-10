@@ -81,8 +81,57 @@ namespace Murmur.Tests.App
             {
                 GgufHeader header = GgufHeader.Read(stream);
                 Check(header.Version == 3 && header.TensorCount == 0 && header.Architecture == "parakeet"
-                    && header.Name == "Synthetic Parakeet" && stream.CanRead, "GGUF metadata after a nested string array");
+                    && header.Name == "Synthetic Parakeet" && stream.CanRead && stream.Position == gguf.Length,
+                    "GGUF metadata after a nested string array and exact stream position");
             }
+            // Large multi-buffer (> 16 KB) GGUF array read from both MemoryStream and FileStream + invalid UTF-8 key check
+            byte[] largeGguf;
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, true))
+            {
+                w.Write(0x46554747u);
+                w.Write(3u);
+                w.Write(42UL);
+                w.Write(3UL);
+                byte[] tokKey = Encoding.UTF8.GetBytes("tokenizer.ggml.tokens");
+                w.Write((ulong)tokKey.Length); w.Write(tokKey);
+                w.Write(9u); w.Write(8u); w.Write(4000UL);
+                for (int i = 0; i < 4000; i++)
+                {
+                    byte[] tok = Encoding.UTF8.GetBytes("token_" + i.ToString(CultureInfo.InvariantCulture));
+                    w.Write((ulong)tok.Length); w.Write(tok);
+                }
+                byte[] archKey = Encoding.UTF8.GetBytes("general.architecture");
+                byte[] archVal = Encoding.UTF8.GetBytes("whisper");
+                w.Write((ulong)archKey.Length); w.Write(archKey); w.Write(8u);
+                w.Write((ulong)archVal.Length); w.Write(archVal);
+                byte[] nameKey = Encoding.UTF8.GetBytes("general.name");
+                byte[] nameVal = Encoding.UTF8.GetBytes("Large Buffered Test");
+                w.Write((ulong)nameKey.Length); w.Write(nameKey); w.Write(8u);
+                w.Write((ulong)nameVal.Length); w.Write(nameVal);
+                w.Write(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }); // trailing tensor payload
+                largeGguf = ms.ToArray();
+            }
+            string largePath = Path.Combine(temp, "large-buffered.gguf");
+            File.WriteAllBytes(largePath, largeGguf);
+            using (var fs = File.OpenRead(largePath))
+            {
+                GgufHeader largeHdr = GgufHeader.Read(fs);
+                Check(largeHdr.Architecture == "whisper" && largeHdr.Name == "Large Buffered Test"
+                    && largeHdr.TensorCount == 42 && fs.Position == largeGguf.Length - 4,
+                    "buffered GGUF read spans multiple 16KB buffers and preserves exact stream position");
+            }
+            // Invalid UTF-8 in a skipped metadata key must still throw InvalidDataException.
+            byte[] badUtf8Key;
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, true))
+            {
+                w.Write(0x46554747u); w.Write(3u); w.Write(0UL); w.Write(1UL);
+                w.Write(2UL); w.Write((byte)0xFF); w.Write((byte)0xFE);
+                w.Write(4u); w.Write(0u);
+                badUtf8Key = ms.ToArray();
+            }
+            Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(badUtf8Key)), "invalid UTF-8 in skipped GGUF key rejected");
             Throws<InvalidDataException>(() => GgufHeader.Read(new MemoryStream(gguf.Take(gguf.Length - 1).ToArray())), "truncated GGUF");
             byte[] invalid = (byte[])gguf.Clone();
             invalid[0] = 0;

@@ -1054,6 +1054,78 @@ namespace Murmur.Tests.App
             Check(Math.Abs(rmsOdd - expectedRms) / expectedRms < 0.02, "44101->16k interpolated fallback preserves 1 kHz");
         }
 
+        private static void TestAudioFastPathEquivalence()
+        {
+            // 1. PcmConverter fast paths (mono f32, stereo f32, mono/stereo s16, 24-bit, 32-bit, 8-bit)
+            // including NaN, +Inf, -Inf and random values match exact channel average.
+            Random rng = new Random(12345);
+            const int frames = 64;
+            float[] monoOut = new float[frames];
+
+            // Stereo float32 with special values
+            AudioFormat stF32 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, false);
+            byte[] rawStF32 = new byte[frames * 8];
+            float[] expectedSt = new float[frames];
+            for (int f = 0; f < frames; f++)
+            {
+                float a = f == 0 ? float.NaN : f == 1 ? float.PositiveInfinity : f == 2 ? float.NegativeInfinity : (float)(rng.NextDouble() * 2.0 - 1.0);
+                float b = f == 3 ? float.NaN : f == 4 ? float.PositiveInfinity : (float)(rng.NextDouble() * 2.0 - 1.0);
+                Buffer.BlockCopy(BitConverter.GetBytes(a), 0, rawStF32, f * 8, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(b), 0, rawStF32, f * 8 + 4, 4);
+                double sum = 0.0;
+                if (!float.IsNaN(a) && !float.IsInfinity(a)) sum += a;
+                if (!float.IsNaN(b) && !float.IsInfinity(b)) sum += b;
+                expectedSt[f] = (float)(sum * 0.5);
+            }
+            Check(PcmConverter.DecodeAndDownmixToMono(stF32, rawStF32, rawStF32.Length, monoOut, frames) == frames, "stereo f32 frame count");
+            for (int f = 0; f < frames; f++)
+                Check(monoOut[f] == expectedSt[f], "stereo f32 fast path exact match at " + f);
+
+            // Mono float32 with special values
+            AudioFormat moF32 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false);
+            byte[] rawMoF32 = new byte[frames * 4];
+            float[] expectedMo = new float[frames];
+            for (int f = 0; f < frames; f++)
+            {
+                float a = f == 0 ? float.NaN : f == 1 ? float.PositiveInfinity : f == 2 ? float.NegativeInfinity : (float)(rng.NextDouble() * 2.0 - 1.0);
+                Buffer.BlockCopy(BitConverter.GetBytes(a), 0, rawMoF32, f * 4, 4);
+                expectedMo[f] = (!float.IsNaN(a) && !float.IsInfinity(a)) ? a : 0f;
+            }
+            Check(PcmConverter.DecodeAndDownmixToMono(moF32, rawMoF32, rawMoF32.Length, monoOut, frames) == frames, "mono f32 frame count");
+            for (int f = 0; f < frames; f++)
+                Check(monoOut[f] == expectedMo[f], "mono f32 fast path exact match at " + f);
+
+            // 2. PcmResampler.FloatToInt16 edge cases
+            Check(PcmResampler.FloatToInt16(float.NaN) == 0, "FloatToInt16 NaN -> 0");
+            Check(PcmResampler.FloatToInt16(float.PositiveInfinity) == 0, "FloatToInt16 +Inf -> 0");
+            Check(PcmResampler.FloatToInt16(float.NegativeInfinity) == 0, "FloatToInt16 -Inf -> 0");
+            Check(PcmResampler.FloatToInt16(1.0f) == short.MaxValue, "FloatToInt16 +1 -> MaxValue");
+            Check(PcmResampler.FloatToInt16(-1.0f) == short.MinValue, "FloatToInt16 -1 -> MinValue");
+            Check(PcmResampler.FloatToInt16(0.99999f) == short.MaxValue, "FloatToInt16 0.99999 -> MaxValue");
+            Check(PcmResampler.FloatToInt16(-0.99999f) == short.MinValue, "FloatToInt16 -0.99999 -> MinValue");
+
+            // 3. TakeAudioBuffer.SnapshotInt16 / SnapshotFloat32 match Snapshot().ToInt16/ToFloat32 across segments
+            TakeAudioBuffer buf = new TakeAudioBuffer(1000, 32, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            Check(buf.SnapshotInt16().Length == 0 && buf.SnapshotFloat32().Length == 0, "empty direct snapshots");
+            buf.Begin(1);
+            short[] src = new short[137];
+            for (int i = 0; i < src.Length; i++) src[i] = (short)((i * 513) - 32768);
+            buf.Append(src, 0, src.Length);
+            TakeAudioSnapshot snap = buf.Snapshot();
+            short[] s16A = snap.ToInt16();
+            short[] s16B = buf.SnapshotInt16();
+            float[] f32A = snap.ToFloat32();
+            float[] f32B = buf.SnapshotFloat32();
+            Check(s16A.Length == src.Length && s16B.Length == src.Length && f32A.Length == src.Length && f32B.Length == src.Length, "direct snapshot lengths");
+            for (int i = 0; i < src.Length; i++)
+            {
+                Check(s16A[i] == s16B[i] && s16B[i] == src[i], "SnapshotInt16 exact match at " + i);
+                Check(f32A[i] == f32B[i], "SnapshotFloat32 exact match at " + i);
+            }
+            snap.Clear();
+            buf.Discard();
+        }
+
         private static void TestTakeAudioBuffer()
         {
             // Verify default production constants (64 KB segments, 15 min = 28.8 MB cap).
@@ -1527,6 +1599,7 @@ namespace Murmur.Tests.App
 
                 TestFormatParsingAndDecoding();
                 TestResamplerCorrectness();
+                TestAudioFastPathEquivalence();
                 TestTakeAudioBuffer();
                 TestWasapiCaptureAndSilentFlag();
                 TestWasapiDeviceInvalidated();

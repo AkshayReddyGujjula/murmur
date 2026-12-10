@@ -1,13 +1,20 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Management;
 using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32;
 
 namespace Murmur.App.Hardware
 {
     internal static class WindowsHardware
     {
+        private static readonly string[] IntelNpuDeviceIds = { "7D1D", "AD1D", "643E", "B03E", "FD3E", "D71D" };
+        private static readonly DevPropKey DevPkeyDeviceDriverVersion = new DevPropKey
+        {
+            FmtId = new Guid("A8B865DD-2E3D-4094-AD97-E593A70C75D6"),
+            Pid = 3
+        };
+
         internal static CpuProfile CpuFeatures()
         {
             return new CpuProfile
@@ -21,23 +28,89 @@ namespace Murmur.App.Hardware
         internal static CpuProfile Processor()
         {
             var cpu = new CpuProfile();
-            var names = new List<string>();
-            using (var rows = Query("SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor"))
+            int physicalCores, logicalProcessors;
+            if (TryReadProcessorTopology(out physicalCores, out logicalProcessors))
             {
-                foreach (ManagementObject row in rows)
+                cpu.PhysicalCores = physicalCores;
+                cpu.LogicalProcessors = logicalProcessors;
+            }
+            else
+            {
+                cpu.LogicalProcessors = Environment.ProcessorCount;
+            }
+
+            var names = new List<string>(2);
+            using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor"))
+            {
+                if (root != null)
                 {
-                    using (row)
+                    string[] subKeys = root.GetSubKeyNames();
+                    for (int i = 0; i < subKeys.Length; i++)
                     {
-                        string name = Convert.ToString(row["Name"]).Trim();
-                        if (name.Length != 0 && !names.Contains(name)) names.Add(name);
-                        cpu.PhysicalCores += Convert.ToInt32(row["NumberOfCores"]);
-                        cpu.LogicalProcessors += Convert.ToInt32(row["NumberOfLogicalProcessors"]);
-                        cpu.MaxClockMhz = Math.Max(cpu.MaxClockMhz, Convert.ToInt32(row["MaxClockSpeed"]));
+                        using (RegistryKey key = root.OpenSubKey(subKeys[i]))
+                        {
+                            if (key == null) continue;
+                            string name = key.GetValue("ProcessorNameString") as string;
+                            if (name != null)
+                            {
+                                name = name.Trim();
+                                if (name.Length != 0 && !names.Contains(name)) names.Add(name);
+                            }
+                            object mhzObj = key.GetValue("~MHz");
+                            if (mhzObj != null)
+                            {
+                                int mhz = Convert.ToInt32(mhzObj);
+                                if (mhz > cpu.MaxClockMhz) cpu.MaxClockMhz = mhz;
+                            }
+                        }
                     }
                 }
             }
             cpu.Name = String.Join(" / ", names);
             return cpu;
+        }
+
+        private static bool TryReadProcessorTopology(out int physicalCores, out int logicalProcessors)
+        {
+            physicalCores = 0;
+            logicalProcessors = 0;
+            uint length = 0;
+            GetLogicalProcessorInformationEx(0, IntPtr.Zero, ref length);
+            if (length == 0 || Marshal.GetLastWin32Error() != 122) return false; // ERROR_INSUFFICIENT_BUFFER
+            IntPtr buffer = Marshal.AllocHGlobal((int)length);
+            try
+            {
+                if (!GetLogicalProcessorInformationEx(0, buffer, ref length)) return false;
+                int offset = 0;
+                int total = (int)length;
+                while (offset + 8 <= total)
+                {
+                    int relationship = Marshal.ReadInt32(buffer, offset);
+                    int size = Marshal.ReadInt32(buffer, offset + 4);
+                    if (size <= 0 || offset + size > total) break;
+                    if (relationship == 0 && size >= 48) // RelationProcessorCore
+                    {
+                        physicalCores++;
+                        ushort groupCount = unchecked((ushort)Marshal.ReadInt16(buffer, offset + 30));
+                        int groupOffset = offset + 32;
+                        for (int g = 0; g < groupCount && groupOffset + 16 <= offset + size; g++, groupOffset += 16)
+                        {
+                            ulong mask = unchecked((ulong)Marshal.ReadInt64(buffer, groupOffset));
+                            while (mask != 0)
+                            {
+                                mask &= mask - 1;
+                                logicalProcessors++;
+                            }
+                        }
+                    }
+                    offset += size;
+                }
+                return physicalCores > 0;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
 
         internal static RamProfile Memory()
@@ -64,50 +137,144 @@ namespace Murmur.App.Hardware
 
         internal static NpuProfile Npu()
         {
-            string[] deviceIds = { "7D1D", "AD1D", "643E", "B03E", "FD3E", "D71D" };
-            string pciFilter = String.Join(" OR ", deviceIds.Select(id =>
-                @"PNPDeviceID LIKE 'PCI\\VEN[_]8086&DEV[_]" + id + "%'"));
-            string instanceId = null;
+            const uint DigcfPresent = 0x00000002;
+            const uint DigcfAllClasses = 0x00000004;
+            const uint SpdrpDeviceDesc = 0x00000000;
+            const uint SpdrpFriendlyName = 0x0000000C;
+
             var npu = new NpuProfile();
-            using (var rows = Query("SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE ConfigManagerErrorCode = 0 AND "
-                + "(Name LIKE '%AI Boost%' OR " + pciFilter + ")"))
+            IntPtr devInfoSet = SetupDiGetClassDevs(IntPtr.Zero, "PCI", IntPtr.Zero, DigcfAllClasses | DigcfPresent);
+            if (devInfoSet == IntPtr.Zero || devInfoSet == new IntPtr(-1)) return npu;
+            try
             {
-                foreach (ManagementObject row in rows)
+                var devInfo = new SpDevInfoData { CbSize = (uint)Marshal.SizeOf(typeof(SpDevInfoData)) };
+                var idBuf = new StringBuilder(512);
+                var propBuf = new byte[512];
+                for (uint index = 0; SetupDiEnumDeviceInfo(devInfoSet, index, ref devInfo); index++)
                 {
-                    using (row)
+                    bool matchedById = false;
+                    idBuf.Length = 0;
+                    uint req;
+                    if (SetupDiGetDeviceInstanceId(devInfoSet, ref devInfo, idBuf, (uint)idBuf.Capacity, out req))
                     {
-                        npu.Present = true;
-                        npu.Name = Convert.ToString(row["Name"]);
-                        instanceId = Convert.ToString(row["PNPDeviceID"]);
+                        matchedById = MatchesIntelNpuInstanceId(idBuf);
                     }
+
+                    bool matchedByName = false;
+                    string friendlyName = null;
+                    int propLen;
+                    if (TryReadRegistryStringBytes(devInfoSet, ref devInfo, SpdrpFriendlyName, propBuf, out propLen))
+                    {
+                        if (ContainsAsciiIgnoreCaseUtf16(propBuf, propLen, "ai boost")) matchedByName = true;
+                        if (matchedById || matchedByName) friendlyName = DecodeUtf16Z(propBuf, propLen);
+                    }
+
+                    string descName = null;
+                    if ((!matchedById && !matchedByName) || String.IsNullOrEmpty(friendlyName))
+                    {
+                        if (TryReadRegistryStringBytes(devInfoSet, ref devInfo, SpdrpDeviceDesc, propBuf, out propLen))
+                        {
+                            if (!matchedByName && ContainsAsciiIgnoreCaseUtf16(propBuf, propLen, "ai boost")) matchedByName = true;
+                            if (matchedById || matchedByName) descName = DecodeUtf16Z(propBuf, propLen);
+                        }
+                    }
+
+                    if (!matchedById && !matchedByName) continue;
+
+                    uint devStatus, problem;
+                    if (CM_Get_DevNode_Status(out devStatus, out problem, devInfo.DevInst, 0) != 0 || problem != 0)
+                        continue;
+
+                    npu.Present = true;
+                    npu.Name = !String.IsNullOrEmpty(friendlyName) ? friendlyName : descName;
+                    npu.DriverVersion = ReadDeviceStringProperty(devInfoSet, ref devInfo, DevPkeyDeviceDriverVersion, propBuf);
                     break;
                 }
             }
-            if (!String.IsNullOrEmpty(instanceId))
+            finally
             {
-                // The instance ID is used only to locate the corresponding signed driver.
-                string quotedId = instanceId.Replace("\\", "\\\\").Replace("'", "\\'");
-                try
-                {
-                    using (var rows = Query("SELECT DriverVersion FROM Win32_PnPSignedDriver WHERE DeviceID = '" + quotedId + "'"))
-                    {
-                        foreach (ManagementObject row in rows)
-                        {
-                            using (row) npu.DriverVersion = Convert.ToString(row["DriverVersion"]);
-                            break;
-                        }
-                    }
-                }
-                catch (ManagementException) { } // Preserve detection when driver metadata is unavailable.
+                SetupDiDestroyDeviceInfoList(devInfoSet);
             }
             return npu;
         }
 
-        private static ManagementObjectCollection Query(string wql)
+        private static bool MatchesIntelNpuInstanceId(StringBuilder id)
         {
-            var options = new EnumerationOptions { ReturnImmediately = true, Timeout = TimeSpan.FromMilliseconds(900) };
-            using (var searcher = new ManagementObjectSearcher(@"root\cimv2", wql, options))
-                return searcher.Get();
+            const string prefix = @"PCI\VEN_8086&DEV_";
+            if (id.Length < prefix.Length + 4) return false;
+            for (int i = 0; i < prefix.Length; i++)
+            {
+                char c = id[i];
+                if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+                if (c != prefix[i]) return false;
+            }
+            for (int k = 0; k < IntelNpuDeviceIds.Length; k++)
+            {
+                string devId = IntelNpuDeviceIds[k];
+                bool eq = true;
+                for (int i = 0; i < 4; i++)
+                {
+                    char c = id[prefix.Length + i];
+                    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+                    if (c != devId[i]) { eq = false; break; }
+                }
+                if (eq) return true;
+            }
+            return false;
+        }
+
+        private static bool TryReadRegistryStringBytes(IntPtr devInfoSet, ref SpDevInfoData devInfo, uint property, byte[] buffer, out int byteLen)
+        {
+            uint regType;
+            uint required;
+            if (SetupDiGetDeviceRegistryProperty(devInfoSet, ref devInfo, property, out regType, buffer, (uint)buffer.Length, out required)
+                && required >= 2)
+            {
+                byteLen = (int)Math.Min(required, (uint)buffer.Length);
+                return true;
+            }
+            byteLen = 0;
+            return false;
+        }
+
+        private static bool ContainsAsciiIgnoreCaseUtf16(byte[] utf16Bytes, int byteLen, string lowerNeedle)
+        {
+            int charCount = byteLen / 2;
+            int needleLen = lowerNeedle.Length;
+            int limit = charCount - needleLen;
+            for (int i = 0; i <= limit; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < needleLen; j++)
+                {
+                    int off = (i + j) * 2;
+                    if (utf16Bytes[off + 1] != 0) { match = false; break; }
+                    byte b = utf16Bytes[off];
+                    if (b >= (byte)'A' && b <= (byte)'Z') b = (byte)(b + 32);
+                    if (b != (byte)lowerNeedle[j]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        private static string DecodeUtf16Z(byte[] utf16Bytes, int byteLen)
+        {
+            int len = byteLen & ~1;
+            while (len >= 2 && utf16Bytes[len - 2] == 0 && utf16Bytes[len - 1] == 0) len -= 2;
+            return len <= 0 ? null : Encoding.Unicode.GetString(utf16Bytes, 0, len);
+        }
+
+        private static string ReadDeviceStringProperty(IntPtr devInfoSet, ref SpDevInfoData devInfo, DevPropKey key, byte[] buffer)
+        {
+            uint propType;
+            uint required;
+            if (SetupDiGetDeviceProperty(devInfoSet, ref devInfo, ref key, out propType, buffer, (uint)buffer.Length, out required, 0)
+                && required >= 2)
+            {
+                return DecodeUtf16Z(buffer, (int)Math.Min(required, (uint)buffer.Length));
+            }
+            return null;
         }
 
         internal static List<GpuProfile> Dxgi()
@@ -187,9 +354,28 @@ namespace Murmur.App.Hardware
             public uint BatteryLifeTime, BatteryFullLifeTime;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SpDevInfoData
+        {
+            public uint CbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DevPropKey
+        {
+            public Guid FmtId;
+            public uint Pid;
+        }
+
         [DllImport("kernel32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsProcessorFeaturePresent(uint feature);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetLogicalProcessorInformationEx(uint relationshipType, IntPtr buffer, ref uint returnedLength);
         [DllImport("kernel32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
@@ -198,6 +384,28 @@ namespace Murmur.App.Hardware
         private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
         [DllImport("dxgi.dll", ExactSpelling = true)]
         private static extern int CreateDXGIFactory1(ref Guid iid, out IntPtr factory);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SetupDiGetClassDevs(IntPtr classGuid, string enumerator, IntPtr hwndParent, uint flags);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiEnumDeviceInfo(IntPtr deviceInfoSet, uint memberIndex, ref SpDevInfoData deviceInfoData);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetDeviceInstanceId(IntPtr deviceInfoSet, ref SpDevInfoData deviceInfoData,
+            StringBuilder deviceInstanceId, uint deviceInstanceIdSize, out uint requiredSize);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetDeviceRegistryProperty(IntPtr deviceInfoSet, ref SpDevInfoData deviceInfoData,
+            uint property, out uint propertyRegDataType, byte[] propertyBuffer, uint propertyBufferSize, out uint requiredSize);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiGetDeviceProperty(IntPtr deviceInfoSet, ref SpDevInfoData deviceInfoData,
+            ref DevPropKey propertyKey, out uint propertyType, byte[] propertyBuffer, uint propertyBufferSize, out uint requiredSize, uint flags);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+        [DllImport("cfgmgr32.dll")]
+        private static extern uint CM_Get_DevNode_Status(out uint status, out uint problemNumber, uint devInst, uint flags);
     }
 
     internal sealed class DriverLibrary : IDisposable

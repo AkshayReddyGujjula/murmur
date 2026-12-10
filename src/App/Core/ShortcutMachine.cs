@@ -301,4 +301,46 @@ namespace Murmur.App.Core
             }
         }
     }
+
+    public enum ShortcutSource { Hook, HotKey }
+
+    // RegisterHotKey stays registered beside the keyboard hook so shortcuts still work while an
+    // elevated window has focus (UIPI hides input from a non-elevated hook). When the hook sees
+    // the key it swallows it, so WM_HOTKEY should not fire too; if both ever report the same
+    // action within the window, the second report from the other source is dropped.
+    public sealed class ShortcutDeduper
+    {
+        public const int WindowMs = 300;
+        private readonly long[] lastMs = new long[2];
+        private readonly ShortcutSource[] lastSource = new ShortcutSource[2];
+        private readonly bool[] seen = new bool[2];
+
+        // Groups: 0 dictation (Start, Stop, Lock, Discard), 1 paste-last. Others always pass.
+        public bool Accept(ShortcutSource source, ShortcutAction action, long nowMs)
+        {
+            int group = Group(action);
+            if (group < 0) return true;
+            if (seen[group] && lastSource[group] != source && nowMs - lastMs[group] >= 0 && nowMs - lastMs[group] < WindowMs) return false;
+            seen[group] = true;
+            lastSource[group] = source;
+            lastMs[group] = nowMs;
+            return true;
+        }
+
+        private static int Group(ShortcutAction action)
+        {
+            switch (action)
+            {
+                case ShortcutAction.Start:
+                case ShortcutAction.Stop:
+                case ShortcutAction.Lock:
+                case ShortcutAction.Discard:
+                    return 0;
+                case ShortcutAction.PasteLast:
+                    return 1;
+                default:
+                    return -1;
+            }
+        }
+    }
 }

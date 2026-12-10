@@ -32,7 +32,9 @@ namespace Murmur.Tests.App
                 CheckMessageNames();
                 CheckReloadDiff();
                 CheckHistoryRemove();
-                Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages and reload diff (" + checks + " checks).");
+                CheckLocalSettings();
+                CheckHardwareMapping();
+                Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
             catch (Exception error)
@@ -201,8 +203,73 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.PrivateClipboard = false; }, SettingsChange.None, "private clipboard is read live");
             Diff(delegate(AppSettings s) { s.SendEnterAfterPaste = true; }, SettingsChange.None, "enter after paste is read live");
             Diff(delegate(AppSettings s) { s.ModelsDirectory = @"D:\models"; }, SettingsChange.Models, "models folder");
+            Diff(delegate(AppSettings s) { s.Transcriber = TranscriberMode.Local; }, SettingsChange.Local, "transcriber");
+            Diff(delegate(AppSettings s) { s.LocalModelId = "cohere-transcribe-2.0-nano-Q8_0"; }, SettingsChange.Local, "local model");
+            Diff(delegate(AppSettings s) { s.LocalBackend = LocalBackendMode.Cpu; }, SettingsChange.Local, "local backend");
+            Diff(delegate(AppSettings s) { s.LocalStyle = LocalStyleMode.Verbatim; }, SettingsChange.Local, "local style");
+            Diff(delegate(AppSettings s) { s.LocalIdleMinutes = 30; }, SettingsChange.Local, "local idle minutes");
+            Diff(delegate(AppSettings s) { s.RuntimeDirectory = @"D:\rt"; }, SettingsChange.Local, "runtime folder");
             Diff(delegate(AppSettings s) { s.Engine = EngineMode.AlwaysReady; s.Placement = OverlayPlacement.TopCenter; s.ShortcutMode = ShortcutMode.Hold; },
                 SettingsChange.Engine | SettingsChange.Overlay | SettingsChange.Shortcuts, "combined changes");
+        }
+
+        private static void CheckLocalSettings()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-local-settings-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                AppSettings fresh = new AppSettings();
+                Check(fresh.Transcriber == TranscriberMode.Auto && fresh.LocalModelId == null && fresh.LocalBackend == LocalBackendMode.Auto
+                    && fresh.LocalIdleMinutes == 5 && fresh.LocalStyle == LocalStyleMode.Clean && fresh.RuntimeDirectory == null, "new-install local defaults");
+                string path = Path.Combine(folder, "settings.ini");
+                File.WriteAllText(path, "Engine=AlwaysReady\r\nAutoPaste=true\r\n");
+                AppSettings existing = AppSettings.Load(path);
+                Check(existing.Transcriber == TranscriberMode.Auto && existing.LocalIdleMinutes == 5 && existing.LocalStyle == LocalStyleMode.Clean
+                    && existing.LocalModelId == null && existing.RuntimeDirectory == null, "existing files get the same defaults (Auto = old behaviour + fallback)");
+                Check(AppSettings.Load(Path.Combine(folder, "missing.ini")).Transcriber == TranscriberMode.Auto, "missing file -> Auto");
+
+                AppSettings s = new AppSettings();
+                s.Transcriber = TranscriberMode.Local;
+                s.LocalModelId = "cohere-transcribe-2.0-nano-Q8_0";
+                s.LocalBackend = LocalBackendMode.Vulkan;
+                s.LocalIdleMinutes = 30;
+                s.LocalStyle = LocalStyleMode.Verbatim;
+                s.RuntimeDirectory = @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0";
+                s.Save(path);
+                AppSettings loaded = AppSettings.Load(path);
+                Check(loaded.Transcriber == TranscriberMode.Local && loaded.LocalModelId == "cohere-transcribe-2.0-nano-Q8_0" && loaded.LocalBackend == LocalBackendMode.Vulkan
+                    && loaded.LocalIdleMinutes == 30 && loaded.LocalStyle == LocalStyleMode.Verbatim && loaded.RuntimeDirectory == @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0", "local settings round-trip");
+
+                File.WriteAllText(path, "Transcriber=Cloud\r\nLocalBackend=Cuda\r\nLocalStyle=Loud\r\nLocalIdleMinutes=0\r\nLocalModelId=..\\evil\r\nRuntimeDirectory=relative\r\n");
+                AppSettings bad = AppSettings.Load(path);
+                Check(bad.Transcriber == TranscriberMode.Auto && bad.LocalBackend == LocalBackendMode.Auto && bad.LocalStyle == LocalStyleMode.Clean, "invalid enums keep defaults");
+                Check(bad.LocalIdleMinutes == 1 && bad.LocalModelId == null && bad.RuntimeDirectory == null, "idle clamps to 1; path-like model ids and relative runtimes are ignored");
+                File.WriteAllText(path, "LocalIdleMinutes=999\r\ntranscriber=claude\r\n");
+                AppSettings high = AppSettings.Load(path);
+                Check(high.LocalIdleMinutes == 240 && high.Transcriber == TranscriberMode.Claude, "idle clamps to 240; keys and values are case-insensitive");
+                Check(EnginePane.TranscriberNotes.Length == 3, "one explanation per transcriber choice");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void CheckHardwareMapping()
+        {
+            Murmur.App.Hardware.HardwareProfile profile = new Murmur.App.Hardware.HardwareProfile();
+            profile.Ram.AvailableMiB = 12000;
+            profile.Backends.VulkanUsable = true;
+            profile.Gpus.Add(new Murmur.App.Hardware.GpuProfile { Name = "Intel UHD", VendorId = 0x8086, DeviceId = 0x9bc5, Integrated = true, SharedSystemMiB = 8000, VulkanUsable = true });
+            profile.Gpus.Add(new Murmur.App.Hardware.GpuProfile { Name = "NVIDIA GeForce GTX 1660 Ti", VendorId = 0x10de, DeviceId = 0x2182, DedicatedVideoMiB = 6144, FreeVideoMiB = 5000, VulkanUsable = true });
+            Murmur.App.Local.LocalHardwareFacts facts = HardwareFactsMapping.From(profile);
+            Check(facts.Known && facts.VulkanUsable && facts.FreeVramMiB == 5000 && facts.Key == "NVIDIA GeForce GTX 1660 Ti|10de:2182", "discrete Vulkan GPU wins, free VRAM from DXGI");
+            profile.Gpus.RemoveAt(1);
+            facts = HardwareFactsMapping.From(profile);
+            Check(facts.VulkanUsable && facts.FreeVramMiB < Murmur.App.Local.LocalModelResolver.Min2BVramMiB, "integrated GPU stays below the 2B threshold");
+            Murmur.App.Hardware.HardwareProfile cpuOnly = new Murmur.App.Hardware.HardwareProfile();
+            cpuOnly.Cpu.Name = "Intel Core i5-10400F";
+            facts = HardwareFactsMapping.From(cpuOnly);
+            Check(!facts.VulkanUsable && facts.FreeVramMiB == -1 && facts.Key == "cpu|Intel Core i5-10400F", "no Vulkan GPU -> CPU facts");
+            Check(Murmur.App.Local.LocalHardwareFacts.Parse(facts.Format()).Key == facts.Key, "facts survive the child's stdout");
         }
 
         private static void Diff(Action<AppSettings> change, SettingsChange expected, string name)

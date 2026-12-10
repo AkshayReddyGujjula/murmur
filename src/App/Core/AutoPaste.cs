@@ -87,6 +87,15 @@ namespace Murmur.App.Core
         // not open the target's menu bar or the Start menu.
         private const ushort VK_MASK = 0xE8;
         private static readonly ushort[] SidedModifiers = { 0xA0, 0xA1, 0xA2, VK_RCONTROL, 0xA4, VK_RMENU, VK_LWIN, VK_RWIN };
+        private static readonly ushort[] EmptyUshorts = new ushort[0];
+        private static readonly KeyStroke[] EnterStrokes = { new KeyStroke(VK_RETURN, false), new KeyStroke(VK_RETURN, true) };
+        private static readonly int InputStructSize = Marshal.SizeOf(typeof(INPUT));
+        private static readonly int GuiThreadInfoSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+        private static readonly Func<bool> AlwaysFalse = delegate { return false; };
+        private static readonly Func<IntPtr> ForegroundProvider = GetForegroundWindow;
+        private static readonly Func<uint> ClipboardSeqProvider = GetClipboardSequenceNumber;
+        private static readonly Func<bool> ModifierDownProvider = IsModifierKeyDown;
+        private static readonly Func<int, bool> KeyDownCheck = IsKeyDown;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MOUSEINPUT
@@ -138,7 +147,7 @@ namespace Murmur.App.Core
         {
             get
             {
-                return Marshal.SizeOf(typeof(INPUT));
+                return InputStructSize;
             }
         }
 
@@ -195,9 +204,9 @@ namespace Murmur.App.Core
         {
             return TrySendToTarget(
                 target,
-                GetForegroundWindow,
-                GetClipboardSequenceNumber,
-                releaseHeldModifiers ? (Func<bool>)delegate { return false; } : IsModifierKeyDown,
+                ForegroundProvider,
+                ClipboardSeqProvider,
+                releaseHeldModifiers ? AlwaysFalse : ModifierDownProvider,
                 delegate(out string injectError)
                 {
                     if (FocusIsPassword(target.WindowHandle))
@@ -205,7 +214,7 @@ namespace Murmur.App.Core
                         injectError = PasswordError;
                         return false;
                     }
-                    return SendStrokes(BuildPasteStrokes(PlanModifierRelease(IsKeyDown), chord), out injectError);
+                    return SendStrokes(BuildPasteStrokes(PlanModifierRelease(KeyDownCheck), chord), out injectError);
                 },
                 out error);
         }
@@ -216,14 +225,16 @@ namespace Murmur.App.Core
         {
             return TrySendToTarget(
                 target,
-                GetForegroundWindow,
+                ForegroundProvider,
                 delegate { return target.ClipboardSequence; },
-                IsModifierKeyDown,
-                delegate(out string injectError)
-                {
-                    return SendStrokes(new KeyStroke[] { new KeyStroke(VK_RETURN, false), new KeyStroke(VK_RETURN, true) }, out injectError);
-                },
+                ModifierDownProvider,
+                SendEnterStrokes,
                 out error);
+        }
+
+        private static bool SendEnterStrokes(out string injectError)
+        {
+            return SendStrokes(EnterStrokes, out injectError);
         }
 
         // Injectable guard for tests and callers that supply their own state.
@@ -299,38 +310,52 @@ namespace Murmur.App.Core
         // RMENU plus LCONTROL, so both sides are covered.
         public static ushort[] PlanModifierRelease(Func<int, bool> isKeyDown)
         {
-            List<ushort> release = new List<ushort>();
+            int mask = 0;
+            int count = 0;
             for (int i = 0; i < SidedModifiers.Length; i++)
             {
-                if (isKeyDown(SidedModifiers[i])) release.Add(SidedModifiers[i]);
+                if (isKeyDown(SidedModifiers[i]))
+                {
+                    mask |= (1 << i);
+                    count++;
+                }
             }
-            return release.ToArray();
+            if (count == 0) return EmptyUshorts;
+            ushort[] release = new ushort[count];
+            int dst = 0;
+            for (int i = 0; i < SidedModifiers.Length; i++)
+            {
+                if ((mask & (1 << i)) != 0) release[dst++] = SidedModifiers[i];
+            }
+            return release;
         }
 
         public static KeyStroke[] BuildPasteStrokes(ushort[] release, PasteChord chord)
         {
-            List<KeyStroke> strokes = new List<KeyStroke>();
             bool mask = false;
             for (int i = 0; i < release.Length; i++)
             {
                 ushort key = release[i];
-                if (key == 0xA4 || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN) mask = true;
+                if (key == 0xA4 || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN) { mask = true; break; }
             }
+            int chordLen = chord == PasteChord.CtrlShiftV ? 6 : 4;
+            KeyStroke[] strokes = new KeyStroke[(mask ? 2 : 0) + release.Length + chordLen];
+            int idx = 0;
             if (mask)
             {
-                strokes.Add(new KeyStroke(VK_MASK, false));
-                strokes.Add(new KeyStroke(VK_MASK, true));
+                strokes[idx++] = new KeyStroke(VK_MASK, false);
+                strokes[idx++] = new KeyStroke(VK_MASK, true);
             }
-            for (int i = 0; i < release.Length; i++) strokes.Add(new KeyStroke(release[i], true));
+            for (int i = 0; i < release.Length; i++) strokes[idx++] = new KeyStroke(release[i], true);
             ushort first = chord == PasteChord.ShiftInsert ? VK_SHIFT : VK_CONTROL;
             ushort key2 = chord == PasteChord.ShiftInsert ? VK_INSERT : VK_V;
-            strokes.Add(new KeyStroke(first, false));
-            if (chord == PasteChord.CtrlShiftV) strokes.Add(new KeyStroke(VK_SHIFT, false));
-            strokes.Add(new KeyStroke(key2, false));
-            strokes.Add(new KeyStroke(key2, true));
-            if (chord == PasteChord.CtrlShiftV) strokes.Add(new KeyStroke(VK_SHIFT, true));
-            strokes.Add(new KeyStroke(first, true));
-            return strokes.ToArray();
+            strokes[idx++] = new KeyStroke(first, false);
+            if (chord == PasteChord.CtrlShiftV) strokes[idx++] = new KeyStroke(VK_SHIFT, false);
+            strokes[idx++] = new KeyStroke(key2, false);
+            strokes[idx++] = new KeyStroke(key2, true);
+            if (chord == PasteChord.CtrlShiftV) strokes[idx++] = new KeyStroke(VK_SHIFT, true);
+            strokes[idx++] = new KeyStroke(first, true);
+            return strokes;
         }
 
         // Windows Terminal, Alacritty and WezTerm bind Ctrl+Shift+V. Classic
@@ -349,13 +374,17 @@ namespace Murmur.App.Core
 
         private static PasteChord? TerminalChord(string processName, string className)
         {
-            string process = (processName ?? "").ToLowerInvariant();
-            string cls = className ?? "";
-            if (cls == "CASCADIA_HOSTING_WINDOW_CLASS" || process == "windowsterminal.exe" || process == "openconsole.exe"
-                || process == "alacritty.exe" || process == "wezterm-gui.exe")
+            if (className == "CASCADIA_HOSTING_WINDOW_CLASS"
+                || string.Equals(processName, "windowsterminal.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "openconsole.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "alacritty.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "wezterm-gui.exe", StringComparison.OrdinalIgnoreCase))
                 return PasteChord.CtrlShiftV;
-            if (cls == "ConsoleWindowClass" || process == "conhost.exe") return PasteChord.CtrlV;
-            if (process == "mintty.exe") return PasteChord.ShiftInsert;
+            if (className == "ConsoleWindowClass"
+                || string.Equals(processName, "conhost.exe", StringComparison.OrdinalIgnoreCase))
+                return PasteChord.CtrlV;
+            if (string.Equals(processName, "mintty.exe", StringComparison.OrdinalIgnoreCase))
+                return PasteChord.ShiftInsert;
             return null;
         }
 
@@ -374,6 +403,7 @@ namespace Murmur.App.Core
         public static string FlattenForTerminal(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
+            if (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0) return text;
             StringBuilder result = new StringBuilder(text.Length);
             bool pendingBreak = false;
             for (int i = 0; i < text.Length; i++)
@@ -403,15 +433,18 @@ namespace Murmur.App.Core
         public static bool IsPasswordEdit(string className, long style)
         {
             if ((style & 0x20) == 0 || string.IsNullOrEmpty(className)) return false;
-            string cls = className.ToUpperInvariant();
-            return cls == "EDIT" || cls.StartsWith("RICHEDIT") || cls.Contains(".EDIT.") || cls.Contains(".RICHEDIT");
+            return string.Equals(className, "EDIT", StringComparison.OrdinalIgnoreCase)
+                || className.StartsWith("RICHEDIT", StringComparison.OrdinalIgnoreCase)
+                || className.IndexOf(".EDIT.", StringComparison.OrdinalIgnoreCase) >= 0
+                || className.IndexOf(".RICHEDIT", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static PasteDecision Decide(PasteTargetInfo info)
         {
             PasteDecision decision = new PasteDecision();
-            decision.Chord = ChordFor(info.ProcessName, info.ClassName);
-            decision.IsTerminal = IsTerminal(info.ProcessName, info.ClassName);
+            PasteChord? terminal = TerminalChord(info.ProcessName, info.ClassName);
+            decision.IsTerminal = terminal.HasValue;
+            decision.Chord = terminal.HasValue ? terminal.Value : PasteChord.CtrlV;
             if (info.PasswordField) decision.Route = PasteRoute.RefusePassword;
             else if (TargetIsMoreTrusted(info.TargetIntegrity, info.OwnIntegrity)) decision.Route = PasteRoute.ClipboardOnlyElevated;
             else decision.Route = PasteRoute.Inject;
@@ -487,7 +520,7 @@ namespace Murmur.App.Core
                 StringBuilder cls = new StringBuilder(256);
                 if (GetClassName(window, cls, cls.Capacity) > 0) info.ClassName = cls.ToString();
                 uint processId;
-                GetWindowThreadProcessId(window, out processId);
+                uint thread = GetWindowThreadProcessId(window, out processId);
                 if (processId != 0)
                 {
                     IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
@@ -503,7 +536,7 @@ namespace Murmur.App.Core
                         finally { CloseHandle(process); }
                     }
                 }
-                info.PasswordField = FocusIsPassword(window);
+                if (thread != 0) info.PasswordField = FocusIsPasswordForThread(thread);
             }
             catch
             {
@@ -557,17 +590,24 @@ namespace Murmur.App.Core
                 uint processId;
                 uint thread = GetWindowThreadProcessId(window, out processId);
                 if (thread == 0) return false;
-                GUITHREADINFO gui = new GUITHREADINFO();
-                gui.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
-                if (!GetGUIThreadInfo(thread, ref gui) || gui.hwndFocus == IntPtr.Zero) return false;
-                StringBuilder cls = new StringBuilder(256);
-                if (GetClassName(gui.hwndFocus, cls, cls.Capacity) <= 0) return false;
-                return IsPasswordEdit(cls.ToString(), GetWindowLongPtr(gui.hwndFocus, GWL_STYLE).ToInt64());
+                return FocusIsPasswordForThread(thread);
             }
             catch
             {
                 return false;
             }
+        }
+
+        private static bool FocusIsPasswordForThread(uint thread)
+        {
+            GUITHREADINFO gui = new GUITHREADINFO();
+            gui.cbSize = (uint)GuiThreadInfoSize;
+            if (!GetGUIThreadInfo(thread, ref gui) || gui.hwndFocus == IntPtr.Zero) return false;
+            long style = GetWindowLongPtr(gui.hwndFocus, GWL_STYLE).ToInt64();
+            if ((style & 0x20) == 0) return false;
+            StringBuilder cls = new StringBuilder(256);
+            if (GetClassName(gui.hwndFocus, cls, cls.Capacity) <= 0) return false;
+            return IsPasswordEdit(cls.ToString(), style);
         }
 
         // ---- Input injection ----
@@ -579,7 +619,7 @@ namespace Murmur.App.Core
 
         private static bool SendCtrlVInputs(out string error)
         {
-            return SendStrokes(BuildPasteStrokes(new ushort[0], PasteChord.CtrlV), out error);
+            return SendStrokes(BuildPasteStrokes(EmptyUshorts, PasteChord.CtrlV), out error);
         }
 
         // One SendInput call so no physical input interleaves with the batch.
@@ -600,8 +640,7 @@ namespace Murmur.App.Core
                     inputs[i].ki.time = 0;
                     inputs[i].ki.dwExtraInfo = new IntPtr(InjectedTag);
                 }
-                int size = Marshal.SizeOf(typeof(INPUT));
-                uint sent = SendInput((uint)inputs.Length, inputs, size);
+                uint sent = SendInput((uint)inputs.Length, inputs, InputStructSize);
                 if (sent == inputs.Length)
                 {
                     error = null;
