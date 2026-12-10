@@ -14,7 +14,7 @@ namespace Murmur.App.Files
     {
         public string InputPath;
         public string OutputDirectory;   // null = next to the input file
-        public FileOutputFormats Formats = FileOutputFormats.All;
+        public FileOutputFormats Formats = FileOutputFormats.Default;
         public bool Help;
     }
 
@@ -43,7 +43,7 @@ namespace Murmur.App.Files
             "  <file>          audio/video file Windows Media Foundation can decode (wav, mp3,\r\n" +
             "                  m4a/aac, flac, wma, mp4, mov, mkv/webm where codecs exist)\r\n" +
             "  --out <folder>  write transcripts into this folder instead of next to the file\r\n" +
-            "  --format <fmts> txt, md, srt, vtt, all, or a comma list like txt,srt (default: all)\r\n" +
+            "  --format <fmts> txt, md, srt, vtt, all, or a comma list like txt,srt (default: txt,md)\r\n" +
             "\r\n" +
             "Exit codes: 0 ok/help, 1 usage, 2 file not found, 3 decode failed (unsupported,\r\n" +
             "damaged or DRM-protected file), 4 local engine not ready (see Settings > Models),\r\n" +

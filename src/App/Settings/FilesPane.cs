@@ -18,6 +18,7 @@ namespace Murmur.App.Settings
     // and the tray never load two large models at once on a tight machine.
     internal sealed class FilesPane : SettingsPane
     {
+        internal const FileOutputFormats DefaultFormats = FileOutputFormats.Default;
         private Label _modelStatus, _outputFolderLabel;
         private Button _goModels, _browse, _remove, _changeOutput, _start, _cancel, _openResult;
         private ListView _queue;
@@ -91,10 +92,10 @@ namespace Murmur.App.Settings
             _changeOutput = MakeButton("Change output folder…", delegate { ChangeOutputFolder(); });
             Add(_changeOutput);
             FlowLayoutPanel formats = Flow();
-            _fmtTxt = FormatCheck("Text (.txt)", true);
-            _fmtMd = FormatCheck("Markdown (.md)", true);
-            _fmtSrt = FormatCheck("Subtitles (.srt)", true);
-            _fmtVtt = FormatCheck("WebVTT (.vtt)", true);
+            _fmtTxt = FormatCheck("Text (.txt)", (DefaultFormats & FileOutputFormats.Txt) != 0);
+            _fmtMd = FormatCheck("Markdown (.md)", (DefaultFormats & FileOutputFormats.Markdown) != 0);
+            _fmtSrt = FormatCheck("Subtitles (.srt)", (DefaultFormats & FileOutputFormats.Srt) != 0);
+            _fmtVtt = FormatCheck("WebVTT (.vtt)", (DefaultFormats & FileOutputFormats.Vtt) != 0);
             formats.Controls.Add(_fmtTxt);
             formats.Controls.Add(_fmtMd);
             formats.Controls.Add(_fmtSrt);
@@ -440,9 +441,11 @@ namespace Murmur.App.Settings
             return _local;
         }
 
-        private static string PrimaryOutput(List<string> paths)
+        internal static string PrimaryOutput(List<string> paths)
         {
             if (paths == null || paths.Count == 0) return null;
+            for (int i = 0; i < paths.Count; i++)
+                if (paths[i] != null && paths[i].EndsWith(".md", StringComparison.OrdinalIgnoreCase)) return paths[i];
             for (int i = 0; i < paths.Count; i++)
                 if (paths[i] != null && paths[i].EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) return paths[i];
             return paths[0];

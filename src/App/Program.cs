@@ -216,6 +216,14 @@ namespace Murmur.App
         {
             return autoPaste || explicitPaste;
         }
+
+        // Whitespace from fillers or an empty snippet stays "No text"; a take whose only output is
+        // a new-line/new-paragraph command is a real (non-empty) break.
+        public static bool HasDeliverableText(string text, bool hasLineBreakCommand)
+        {
+            if (!String.IsNullOrWhiteSpace(text)) return true;
+            return hasLineBreakCommand && !String.IsNullOrEmpty(text);
+        }
     }
 
     internal static class HardwareFactsMapping
@@ -1107,14 +1115,25 @@ namespace Murmur.App
             TakeTarget origin = _takeTarget;
             bool rescued = _takeLocal && _takeRescued;
             bool pressEnter = false;
+            bool hasLineBreakCommand = false;
             _lastActivityUtc = DateTime.UtcNow;
             try
             {
                 ReloadTextRules(true);
-                text = _textPipeline.Apply(text, out pressEnter);
+                text = _textPipeline.Apply(text, out pressEnter, out hasLineBreakCommand);
             }
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
-            if (String.IsNullOrWhiteSpace(text))
+            // A bare line-break command is delivered to normal targets, but terminals flatten
+            // newlines, so there it is "No text" rather than an Enter.
+            string deliveryText = text;
+            if (String.IsNullOrWhiteSpace(text) && DeliveryRules.ShouldPaste(_settings.AutoPaste, false))
+            {
+                IntPtr target;
+                TargetRestore.Choose(_settings.PasteInto, origin, AutoPaste.CaptureTarget().WindowHandle, out target);
+                if (AutoPaste.Decide(AutoPaste.Inspect(target)).IsTerminal)
+                    deliveryText = AutoPaste.FlattenForTerminal(text);
+            }
+            if (!DeliveryRules.HasDeliverableText(deliveryText, hasLineBreakCommand))
             {
                 // Text rules removed everything (e.g. only "um", or an empty snippet): a quiet
                 // "No text" result, not a failed take (no rescue, no tray alert).
@@ -1141,7 +1160,7 @@ namespace Murmur.App
             // history only after copying and the initial auto-paste attempt.
             if (!_settings.KeepHistory) _lastTranscript = text;
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
-            try { Deliver(text, origin, "take " + id, false); }
+            try { Deliver(text, origin, "take " + id, false, hasLineBreakCommand); }
             finally
             {
                 _voiceEnter = false;
@@ -1174,7 +1193,7 @@ namespace Murmur.App
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
         // origin: where the take started (TargetRestore), or null for the current window.
-        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste)
+        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false)
         {
             CancelPendingPaste();
             string error;
@@ -1206,7 +1225,16 @@ namespace Murmur.App
                 {
                     if (choice == TargetChoice.Restore) restore = origin;
                     decision = AutoPaste.Decide(AutoPaste.Inspect(window));
-                    if (decision.IsTerminal) clipboardText = AutoPaste.FlattenForTerminal(text);
+                    if (decision.IsTerminal)
+                    {
+                        clipboardText = AutoPaste.FlattenForTerminal(text);
+                        if (!DeliveryRules.HasDeliverableText(clipboardText, hasLineBreakCommand))
+                        {
+                            _lastResultNotice = "No text";
+                            _overlay.ShowResult(false, "No text");
+                            return;
+                        }
+                    }
                 }
             }
             if (decision != null && decision.Route == PasteRoute.RefusePassword)

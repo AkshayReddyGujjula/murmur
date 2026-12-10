@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using Murmur.App;
 using Murmur.App.Core;
+using Murmur.App.Files;
 using Murmur.App.Hardware;
 using Murmur.App.Local;
 using Murmur.App.Models;
@@ -40,6 +41,7 @@ namespace Murmur.Tests.App
                 CheckLocalSettings();
                 CheckHardwareMapping();
                 CheckTeachWord();
+                CheckFilesDefaults();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -82,6 +84,18 @@ namespace Murmur.Tests.App
                 Check(MeetingDiarization.State(saved, temp) == MeetingSpeakerLabelState.DownloadRequired, "removing the model disables effective speaker labeling");
             }
             finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        private static void CheckFilesDefaults()
+        {
+            Check(FilesPane.DefaultFormats == (FileOutputFormats.Txt | FileOutputFormats.Markdown),
+                "file pane defaults to txt and md outputs");
+            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.md", "a.srt" }) == "a.md",
+                "open result prefers the markdown transcript");
+            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.srt" }) == "a.txt",
+                "open result falls back to txt");
+            Check(VoiceCommandRule.DefaultPhrases(VoiceCommand.PressEnter).Contains("send"),
+                "send stays a default press-enter trigger");
         }
 
         private static void CheckTeachWord()
