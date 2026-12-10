@@ -29,6 +29,7 @@ namespace Murmur.App.Ui
         private readonly WaveHistory wave;
         private readonly OverlayState state;
         private readonly OverlayFramePresenter presenter;
+        private OverlayDrawCache drawCache;
         private readonly Stopwatch animation = Stopwatch.StartNew();
         private readonly WaveMotion animatedWave = new WaveMotion();
         private readonly float[] samples = new float[BarCount];
@@ -140,7 +141,7 @@ namespace Murmur.App.Ui
             caption = next;
             AccessibleName = "Meeting recording " + caption;
             float scale = GetScale();
-            Size measured = Measure(OverlayMode.Meeting, caption, scale);
+            Size measured = Measure(OverlayMode.Meeting, caption, scale, EnsureDrawCache());
             if (Math.Abs(measured.Width - targetSize.Width) > 8f)
             {
                 fromSize = targetSize;
@@ -185,9 +186,10 @@ namespace Murmur.App.Ui
             animate = !SystemParametersInfo(0x1042, 0, out enabled, 0) || enabled; // SPI_GETCLIENTAREAANIMATION
             float scale = GetScale();
             int resultSize = (int)Math.Round(OverlayMotion.Height * scale);
-            targetSize = compact ? new Size(resultSize, resultSize) : Measure(overlayMode, caption, scale);
+            targetSize = compact ? new Size(resultSize, resultSize) : Measure(overlayMode, caption, scale, EnsureDrawCache());
             fromSize = wasShowing && current.Width > 0 ? current : new SizeF(targetSize.Width * 0.82f, targetSize.Height * 0.92f);
             animation.Restart(); lastTick = 0; nextWaveSample = 0;
+            if (timer.Interval != 15) timer.Interval = 15;
 
             if (overlayMode == OverlayMode.Recording)
             {
@@ -227,14 +229,20 @@ namespace Murmur.App.Ui
                 timer.Tick -= OnTick;
                 timer.Dispose();
                 presenter.Dispose();
+                if (drawCache != null) { drawCache.Dispose(); drawCache = null; }
             }
             base.Dispose(disposing);
         }
 
+        private OverlayDrawCache EnsureDrawCache()
+        {
+            if (drawCache == null) drawCache = new OverlayDrawCache();
+            return drawCache;
+        }
+
         private void ResetWave()
         {
-            int count = wave.Snapshot().Length;
-            for (int index = 0; index < count; index++) wave.Push(0f);
+            for (int index = 0; index < BarCount; index++) wave.Push(0f);
         }
 
         private void OnTick(object sender, EventArgs e)
@@ -280,6 +288,8 @@ namespace Murmur.App.Ui
                 }
                 smoothYouLevel = SmoothDot(smoothYouLevel, targetYou);
                 smoothThemLevel = SmoothDot(smoothThemLevel, targetThem);
+                // Once the entrance spring settles, 30 fps keeps the long-running meeting pill light.
+                if (seconds >= 0.6 && timer.Interval != 33) timer.Interval = 33;
             }
             lastTick = seconds;
             Render(seconds);
@@ -376,9 +386,10 @@ namespace Murmur.App.Ui
 
         private void DrawVisual(Graphics graphics, int width, int height, double seconds)
         {
+            OverlayDrawCache cache = EnsureDrawCache();
             if (targetSize.Width <= 0)
             {
-                OverlayVisual.Pill(graphics, new RectangleF(0, 0, width, height), 1f);
+                OverlayVisual.Pill(graphics, new RectangleF(0, 0, width, height), 1f, false, cache);
                 return;
             }
             RectangleF pill = OverlayMotion.Bounds(width, height, fromSize, targetSize, seconds, animate);
@@ -389,21 +400,16 @@ namespace Murmur.App.Ui
             float exit = animate ? OverlayMotion.Ease((duration - seconds) / 0.18) : 1f;
             float shrink = 0.94f + 0.06f * exit;
             pill.Inflate(-pill.Width * (1f - shrink) / 2f, -pill.Height * (1f - shrink) / 2f);
-            OverlayVisual.Pill(graphics, pill, opacity, state.Mode == OverlayMode.Meeting);
+            OverlayVisual.Pill(graphics, pill, opacity, state.Mode == OverlayMode.Meeting, cache);
             float blend = animate ? OverlayMotion.Ease(seconds / 0.16) : 1f;
             if (previousMode != OverlayMode.Hidden && blend < 1f)
                 OverlayVisual.Content(graphics, pill, previousMode, previousCompact, previousCaption,
-                    animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate);
+                    animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate, cache);
             OverlayVisual.Content(graphics, pill, state.Mode, compactResult, caption,
-                animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate);
+                animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate, cache);
         }
 
-        private static Font CreateFont(float scale)
-        {
-            return new Font("Segoe UI", 9f * scale, FontStyle.Regular, GraphicsUnit.Point);
-        }
-
-        private static Size Measure(OverlayMode overlayMode, string text, float scale)
+        private static Size Measure(OverlayMode overlayMode, string text, float scale, OverlayDrawCache cache)
         {
             int height = (int)Math.Round(OverlayMotion.Height * scale);
             switch (overlayMode)
@@ -412,7 +418,7 @@ namespace Murmur.App.Ui
                     return new Size((int)Math.Round(OverlayMotion.RecordingWidth * scale), height);
                 case OverlayMode.Meeting:
                 {
-                    float width = MeasureText(string.IsNullOrEmpty(text) ? "00:00" : text, scale) + 64f * scale;
+                    float width = cache.MeasureTextWidth(string.IsNullOrEmpty(text) ? "00:00" : text, scale) + 64f * scale;
                     int minimum = (int)Math.Round(132f * scale);
                     int maximum = (int)Math.Round(380f * scale);
                     int w = (int)Math.Ceiling(width);
@@ -425,13 +431,13 @@ namespace Murmur.App.Ui
                     return new Size((int)Math.Round(110f * scale), height);
                 case OverlayMode.Done:
                 {
-                    float width = 28f * scale + MeasureText(text, scale);
+                    float width = 28f * scale + cache.MeasureTextWidth(text, scale);
                     int minimum = (int)Math.Round(96f * scale);
                     return new Size(Math.Max((int)Math.Ceiling(width), minimum), height);
                 }
                 case OverlayMode.Error:
                 {
-                    int width = (int)Math.Ceiling(MeasureText(text, scale) + 28f * scale);
+                    int width = (int)Math.Ceiling(cache.MeasureTextWidth(text, scale) + 28f * scale);
                     int minimum = (int)Math.Round(80f * scale);
                     int maximum = (int)Math.Round(420f * scale);
                     if (width < minimum) width = minimum;
@@ -440,17 +446,6 @@ namespace Murmur.App.Ui
                 }
                 default:
                     return new Size((int)Math.Round(96f * scale), height);
-            }
-        }
-
-        private static float MeasureText(string text, float scale)
-        {
-            if (String.IsNullOrEmpty(text)) return 0f;
-            using (Font font = CreateFont(scale))
-            using (Bitmap measure = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
-            using (Graphics graphics = Graphics.FromImage(measure))
-            {
-                return graphics.MeasureString(text, font).Width;
             }
         }
 

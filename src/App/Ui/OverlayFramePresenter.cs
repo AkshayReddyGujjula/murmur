@@ -36,26 +36,39 @@ namespace Murmur.App.Ui
 
             for (int row = 0; row < height; row++)
             {
-                int sourceOffset = row * sourceStride;
-                int destinationOffset = (height - 1 - row) * rowBytes;
-                for (int column = 0; column < width; column++)
+                int src = row * sourceStride;
+                int dst = (height - 1 - row) * rowBytes;
+                int srcEnd = src + rowBytes;
+                while (src < srcEnd)
                 {
-                    int sourcePixel = sourceOffset + column * 4;
-                    int destinationPixel = destinationOffset + column * 4;
-                    int alpha = source[sourcePixel + 3];
-                    if (alpha < 255)
+                    int alpha = source[src + 3];
+                    if (alpha == 0)
                     {
-                        destination[destinationPixel] = (byte)((source[sourcePixel] * alpha + 127) / 255);
-                        destination[destinationPixel + 1] = (byte)((source[sourcePixel + 1] * alpha + 127) / 255);
-                        destination[destinationPixel + 2] = (byte)((source[sourcePixel + 2] * alpha + 127) / 255);
+                        destination[dst] = 0;
+                        destination[dst + 1] = 0;
+                        destination[dst + 2] = 0;
+                        destination[dst + 3] = 0;
+                    }
+                    else if (alpha == 255)
+                    {
+                        destination[dst] = source[src];
+                        destination[dst + 1] = source[src + 1];
+                        destination[dst + 2] = source[src + 2];
+                        destination[dst + 3] = 255;
                     }
                     else
                     {
-                        destination[destinationPixel] = source[sourcePixel];
-                        destination[destinationPixel + 1] = source[sourcePixel + 1];
-                        destination[destinationPixel + 2] = source[sourcePixel + 2];
+                        // Bit-exact equivalent of (c * alpha + 127) / 255 for all c, alpha in 0..255.
+                        int t0 = source[src] * alpha + 128;
+                        int t1 = source[src + 1] * alpha + 128;
+                        int t2 = source[src + 2] * alpha + 128;
+                        destination[dst] = (byte)((t0 + (t0 >> 8)) >> 8);
+                        destination[dst + 1] = (byte)((t1 + (t1 >> 8)) >> 8);
+                        destination[dst + 2] = (byte)((t2 + (t2 >> 8)) >> 8);
+                        destination[dst + 3] = (byte)alpha;
                     }
-                    destination[destinationPixel + 3] = (byte)alpha;
+                    src += 4;
+                    dst += 4;
                 }
             }
         }

@@ -158,14 +158,21 @@ namespace Murmur.App.Ui
         internal static GraphicsPath Rounded(RectangleF bounds, float radius)
         {
             GraphicsPath path = new GraphicsPath();
-            if (bounds.Width <= 0f || bounds.Height <= 0f) return path;
+            FillRounded(path, bounds, radius);
+            return path;
+        }
+
+        internal static void FillRounded(GraphicsPath path, RectangleF bounds, float radius)
+        {
+            path.Reset();
+            if (bounds.Width <= 0f || bounds.Height <= 0f) return;
 
             float limit = Math.Min(bounds.Width, bounds.Height) / 2f;
             if (radius > limit) radius = limit;
             if (radius <= 0.01f)
             {
                 path.AddRectangle(bounds);
-                return path;
+                return;
             }
 
             float diameter = radius * 2f;
@@ -174,7 +181,6 @@ namespace Murmur.App.Ui
             path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0f, 90f);
             path.AddArc(bounds.X, bounds.Bottom - diameter, diameter, diameter, 90f, 90f);
             path.CloseFigure();
-            return path;
         }
 
         private static Bitmap RenderBitmap(int size, bool recording)

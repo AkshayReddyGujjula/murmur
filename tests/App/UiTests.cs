@@ -392,6 +392,36 @@ namespace Murmur.Tests.App
                 rejected = true;
             }
             Check(rejected, "pixel conversion rejects a stride narrower than a row");
+
+            // Exhaustive bit-exact verification of all 256 x 256 (channel, alpha) pairs against (c * a + 127) / 255.
+            byte[] allSrc = new byte[256 * 256 * 4];
+            byte[] allDst = new byte[256 * 256 * 4];
+            for (int a = 0; a < 256; a++)
+            {
+                for (int c = 0; c < 256; c++)
+                {
+                    int idx = (a * 256 + c) * 4;
+                    allSrc[idx] = (byte)c;
+                    allSrc[idx + 1] = (byte)(255 - c);
+                    allSrc[idx + 2] = (byte)((c * 3) & 255);
+                    allSrc[idx + 3] = (byte)a;
+                }
+            }
+            OverlayPixels.PackPremultipliedBottomUp(allSrc, 256 * 4, 256, 256, allDst);
+            for (int a = 0; a < 256; a++)
+            {
+                int dstRow = 255 - a;
+                for (int c = 0; c < 256; c++)
+                {
+                    int idx = (dstRow * 256 + c) * 4;
+                    byte e0 = (byte)((c * a + 127) / 255);
+                    byte e1 = (byte)(((255 - c) * a + 127) / 255);
+                    byte e2 = (byte)((((c * 3) & 255) * a + 127) / 255);
+                    if (allDst[idx] != e0 || allDst[idx + 1] != e1 || allDst[idx + 2] != e2 || allDst[idx + 3] != (byte)a)
+                        throw new Exception("premultiply mismatch at c=" + c + " a=" + a);
+                }
+            }
+            checks++;
         }
 
         private static void CheckOverlayPresenter()

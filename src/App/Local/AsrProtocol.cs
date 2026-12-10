@@ -79,34 +79,53 @@ namespace Murmur.App.Local
 
         public static void Write(Stream stream, Frame frame)
         {
-            int length = frame.Payload.Length + 1;
+            int payloadLen = frame.Payload.Length;
+            int length = payloadLen + 1;
             if (length > MaxFrameBytes) throw new ProtocolException("Frame is larger than the protocol limit.");
-            byte[] buffer = new byte[4 + length];
-            buffer[0] = (byte)length;
-            buffer[1] = (byte)(length >> 8);
-            buffer[2] = (byte)(length >> 16);
-            buffer[3] = (byte)(length >> 24);
-            buffer[4] = frame.Type;
-            Buffer.BlockCopy(frame.Payload, 0, buffer, 5, frame.Payload.Length);
-            stream.Write(buffer, 0, buffer.Length);
+            if (payloadLen <= 4096)
+            {
+                byte[] buffer = new byte[4 + length];
+                buffer[0] = (byte)length;
+                buffer[1] = (byte)(length >> 8);
+                buffer[2] = (byte)(length >> 16);
+                buffer[3] = (byte)(length >> 24);
+                buffer[4] = frame.Type;
+                if (payloadLen > 0) Buffer.BlockCopy(frame.Payload, 0, buffer, 5, payloadLen);
+                stream.Write(buffer, 0, buffer.Length);
+            }
+            else
+            {
+                byte[] header = new byte[5];
+                header[0] = (byte)length;
+                header[1] = (byte)(length >> 8);
+                header[2] = (byte)(length >> 16);
+                header[3] = (byte)(length >> 24);
+                header[4] = frame.Type;
+                stream.Write(header, 0, 5);
+                stream.Write(frame.Payload, 0, payloadLen);
+            }
             stream.Flush();
         }
 
         // Returns null on a clean end of stream before a frame starts.
         public static Frame Read(Stream stream)
         {
-            byte[] header = new byte[4];
+            byte[] header = new byte[5];
             int got = ReadFully(stream, header, 0, 4);
             if (got == 0) return null;
             if (got < 4) throw new ProtocolException("Stream ended inside a frame header.");
             int length = header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24);
             if (length < 1 || length > MaxFrameBytes) throw new ProtocolException("Frame length is out of range.");
-            byte[] body = new byte[length];
-            if (ReadFully(stream, body, 0, length) < length) throw new ProtocolException("Stream ended inside a frame body.");
-            byte[] payload = new byte[length - 1];
-            Buffer.BlockCopy(body, 1, payload, 0, payload.Length);
-            return new Frame(body[0], payload);
+            if (ReadFully(stream, header, 4, 1) < 1) throw new ProtocolException("Stream ended inside a frame body.");
+            byte type = header[4];
+            int payloadLen = length - 1;
+            byte[] payload = payloadLen == 0 ? EmptyBytes : new byte[payloadLen];
+            if (payloadLen > 0 && ReadFully(stream, payload, 0, payloadLen) < payloadLen)
+                throw new ProtocolException("Stream ended inside a frame body.");
+            return new Frame(type, payload);
         }
+
+        private static readonly byte[] EmptyBytes = new byte[0];
 
         private static int ReadFully(Stream stream, byte[] buffer, int offset, int count)
         {
@@ -158,9 +177,11 @@ namespace Murmur.App.Local
 
     internal sealed class PayloadReader
     {
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
         private readonly byte[] data;
         private int position;
         internal PayloadReader(Frame frame) { data = frame.Payload; }
+        internal byte[] BufferRef { get { return data; } }
 
         private void Need(int count)
         {
@@ -183,10 +204,19 @@ namespace Murmur.App.Local
             uint length = U32();
             if (length > (uint)(data.Length - position)) throw new ProtocolException("String length exceeds the payload.");
             string v;
-            try { v = new UTF8Encoding(false, true).GetString(data, position, (int)length); }
+            try { v = StrictUtf8.GetString(data, position, (int)length); }
             catch (ArgumentException) { throw new ProtocolException("String is not valid UTF-8."); }
             position += (int)length;
             return v;
+        }
+        internal int SkipBytesSlice(out int byteLength)
+        {
+            uint length = U32();
+            if (length > (uint)(data.Length - position)) throw new ProtocolException("Byte field exceeds the payload.");
+            int offset = position;
+            byteLength = (int)length;
+            position += (int)length;
+            return offset;
         }
         internal byte[] Bytes()
         {
@@ -292,25 +322,155 @@ namespace Murmur.App.Local
         internal Frame Encode()
         {
             int count = Pcm.Length;
-            byte[] bytes;
+            int width = WireFormat == AsrPcmFormat.Int16 ? 2 : 4;
+            int pcmBytes = count * width;
+            string[] vocab = Vocabulary;
+            int vocabCount = vocab == null ? 0 : vocab.Length;
+            long totalPayload = 21L + pcmBytes + 4L;
+            for (int i = 0; i < vocabCount; i++)
+                totalPayload += 4L + Encoding.UTF8.GetByteCount(vocab[i] ?? "");
+            if (totalPayload + 1 > FrameIo.MaxFrameBytes)
+                throw new ProtocolException("Frame is larger than the protocol limit.");
+
+            byte[] payload = new byte[(int)totalPayload];
+            int pos = 0;
+            WriteU64(payload, ref pos, Id);
+            payload[pos++] = (byte)WireFormat;
+            WriteU32(payload, ref pos, SampleRate);
+            WriteU32(payload, ref pos, (uint)count);
+            WriteU32(payload, ref pos, (uint)pcmBytes);
             if (WireFormat == AsrPcmFormat.Int16)
             {
-                bytes = new byte[count * 2];
-                for (int i = 0; i < count; i++)
+                ConvertFloatsToInt16Bytes(Pcm, 0, count, payload, pos);
+                pos += pcmBytes;
+            }
+            else if (pcmBytes > 0)
+            {
+                Buffer.BlockCopy(Pcm, 0, payload, pos, pcmBytes);
+                pos += pcmBytes;
+            }
+            WriteU32(payload, ref pos, (uint)vocabCount);
+            for (int i = 0; i < vocabCount; i++)
+            {
+                string term = vocab[i] ?? "";
+                int byteLen = Encoding.UTF8.GetByteCount(term);
+                WriteU32(payload, ref pos, (uint)byteLen);
+                if (byteLen > 0)
                 {
-                    float v = Pcm[i] * 32768f;
-                    short s = v >= 32767f ? (short)32767 : v <= -32768f ? (short)-32768 : (short)Math.Round(v);
-                    bytes[i * 2] = (byte)s;
-                    bytes[i * 2 + 1] = (byte)(s >> 8);
+                    Encoding.UTF8.GetBytes(term, 0, term.Length, payload, pos);
+                    pos += byteLen;
                 }
             }
-            else
+            return new Frame(MessageType.Transcribe, payload);
+        }
+
+        // Streams the Transcribe frame directly to the pipe in 64 KB chunks without allocating
+        // large intermediate LOH byte[] copies of the PCM audio.
+        internal void WriteTo(Stream stream)
+        {
+            int count = Pcm.Length;
+            int width = WireFormat == AsrPcmFormat.Int16 ? 2 : 4;
+            long pcmBytes = (long)count * width;
+            string[] vocab = Vocabulary;
+            int vocabCount = vocab == null ? 0 : vocab.Length;
+            long payloadLen = 21L + pcmBytes + 4L;
+            for (int i = 0; i < vocabCount; i++)
+                payloadLen += 4L + Encoding.UTF8.GetByteCount(vocab[i] ?? "");
+            long frameLen = payloadLen + 1L;
+            if (frameLen > FrameIo.MaxFrameBytes)
+                throw new ProtocolException("Frame is larger than the protocol limit.");
+
+            const int ChunkBytes = 65536; // 64 KB (below 85 KB LOH threshold)
+            byte[] buf = new byte[ChunkBytes];
+            int pos = 0;
+            WriteU32(buf, ref pos, (uint)frameLen);
+            buf[pos++] = MessageType.Transcribe;
+            WriteU64(buf, ref pos, Id);
+            buf[pos++] = (byte)WireFormat;
+            WriteU32(buf, ref pos, SampleRate);
+            WriteU32(buf, ref pos, (uint)count);
+            WriteU32(buf, ref pos, (uint)pcmBytes);
+            stream.Write(buf, 0, pos);
+
+            int samplesPerChunk = ChunkBytes / width;
+            int sampleOffset = 0;
+            while (sampleOffset < count)
             {
-                bytes = new byte[count * 4];
-                Buffer.BlockCopy(Pcm, 0, bytes, 0, bytes.Length);
+                int batch = Math.Min(samplesPerChunk, count - sampleOffset);
+                int batchBytes = batch * width;
+                if (WireFormat == AsrPcmFormat.Int16)
+                {
+                    ConvertFloatsToInt16Bytes(Pcm, sampleOffset, batch, buf, 0);
+                }
+                else
+                {
+                    Buffer.BlockCopy(Pcm, sampleOffset * 4, buf, 0, batchBytes);
+                }
+                stream.Write(buf, 0, batchBytes);
+                sampleOffset += batch;
             }
-            return new PayloadWriter().U64(Id).U8((int)WireFormat).U32(SampleRate).U32((uint)count).Bytes(bytes)
-                .Strings(Vocabulary).ToFrame(MessageType.Transcribe);
+
+            pos = 0;
+            WriteU32(buf, ref pos, (uint)vocabCount);
+            for (int i = 0; i < vocabCount; i++)
+            {
+                string term = vocab[i] ?? "";
+                int byteLen = Encoding.UTF8.GetByteCount(term);
+                if (pos + 4 + byteLen > buf.Length)
+                {
+                    if (pos > 0) { stream.Write(buf, 0, pos); pos = 0; }
+                    if (4 + byteLen > buf.Length)
+                    {
+                        byte[] big = new byte[4 + byteLen];
+                        int bp = 0;
+                        WriteU32(big, ref bp, (uint)byteLen);
+                        Encoding.UTF8.GetBytes(term, 0, term.Length, big, 4);
+                        stream.Write(big, 0, big.Length);
+                        continue;
+                    }
+                }
+                WriteU32(buf, ref pos, (uint)byteLen);
+                if (byteLen > 0)
+                {
+                    Encoding.UTF8.GetBytes(term, 0, term.Length, buf, pos);
+                    pos += byteLen;
+                }
+            }
+            if (pos > 0) stream.Write(buf, 0, pos);
+            stream.Flush();
+        }
+
+        private static void WriteU32(byte[] dst, ref int pos, uint v)
+        {
+            dst[pos++] = (byte)v;
+            dst[pos++] = (byte)(v >> 8);
+            dst[pos++] = (byte)(v >> 16);
+            dst[pos++] = (byte)(v >> 24);
+        }
+
+        private static void WriteU64(byte[] dst, ref int pos, ulong v)
+        {
+            dst[pos++] = (byte)v;
+            dst[pos++] = (byte)(v >> 8);
+            dst[pos++] = (byte)(v >> 16);
+            dst[pos++] = (byte)(v >> 24);
+            dst[pos++] = (byte)(v >> 32);
+            dst[pos++] = (byte)(v >> 40);
+            dst[pos++] = (byte)(v >> 48);
+            dst[pos++] = (byte)(v >> 56);
+        }
+
+        private static void ConvertFloatsToInt16Bytes(float[] pcm, int sampleOffset, int count, byte[] dst, int dstOffset)
+        {
+            int end = sampleOffset + count;
+            int b = dstOffset;
+            for (int i = sampleOffset; i < end; i++, b += 2)
+            {
+                float v = pcm[i] * 32768f;
+                short s = v >= 32767f ? (short)32767 : v <= -32768f ? (short)-32768 : (short)Math.Round(v);
+                dst[b] = (byte)s;
+                dst[b + 1] = (byte)(s >> 8);
+            }
         }
 
         internal static TranscribeRequest Decode(Frame f)
@@ -321,23 +481,29 @@ namespace Murmur.App.Local
             m.WireFormat = r.Enum<AsrPcmFormat>(1);
             uint rate = r.U32();
             uint count = r.U32();
-            byte[] bytes = r.Bytes();
+            int byteLen;
+            int pcmOffset = r.SkipBytesSlice(out byteLen);
             m.Vocabulary = r.Strings(1024);
             r.End();
             if (rate != SampleRate) throw new ProtocolException("Only 16 kHz audio is accepted.");
             if (count > MaxSamples) throw new ProtocolException("Audio is longer than the per-request limit.");
             int width = m.WireFormat == AsrPcmFormat.Int16 ? 2 : 4;
-            if ((long)count * width != bytes.LongLength) throw new ProtocolException("Sample count does not match the audio bytes.");
+            if ((long)count * width != byteLen) throw new ProtocolException("Sample count does not match the audio bytes.");
             m.Pcm = new float[count];
+            byte[] payload = r.BufferRef;
             if (width == 4)
             {
-                Buffer.BlockCopy(bytes, 0, m.Pcm, 0, bytes.Length);
-                for (int i = 0; i < m.Pcm.Length; i++)
-                    if (Single.IsNaN(m.Pcm[i]) || Single.IsInfinity(m.Pcm[i])) throw new ProtocolException("Audio contains NaN or infinity.");
+                if (byteLen > 0) Buffer.BlockCopy(payload, pcmOffset, m.Pcm, 0, byteLen);
+                float[] pcm = m.Pcm;
+                for (int i = 0; i < pcm.Length; i++)
+                    if (Single.IsNaN(pcm[i]) || Single.IsInfinity(pcm[i])) throw new ProtocolException("Audio contains NaN or infinity.");
             }
             else
             {
-                for (int i = 0; i < m.Pcm.Length; i++) m.Pcm[i] = (short)(bytes[i * 2] | (bytes[i * 2 + 1] << 8)) / 32768f;
+                const float Inv32768 = 1f / 32768f;
+                float[] pcm = m.Pcm;
+                for (int i = 0, b = pcmOffset; i < pcm.Length; i++, b += 2)
+                    pcm[i] = (short)(payload[b] | (payload[b + 1] << 8)) * Inv32768;
             }
             return m;
         }

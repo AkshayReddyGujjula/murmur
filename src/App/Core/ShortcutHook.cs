@@ -33,12 +33,6 @@ namespace Murmur.App.Core
         private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MSLLHOOKSTRUCT { public int x, y; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
-
-        [StructLayout(LayoutKind.Sequential)]
         private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
 
         [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint threadId);
@@ -48,9 +42,16 @@ namespace Murmur.App.Core
         [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
         [DllImport("user32.dll")] private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint ms, IntPtr proc);
+        [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
         [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandle(string name);
         [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
+        private static readonly KeyStroke[] MaskStrokes = new KeyStroke[] {
+            new KeyStroke(ShortcutMachine.MaskKey, false),
+            new KeyStroke(ShortcutMachine.MaskKey, true)
+        };
+        private static readonly int MouseExtraInfoOffset = IntPtr.Size == 8 ? 24 : 20;
 
         private readonly Action<ShortcutAction> _sink;
         private readonly ShortcutMachine _machine = new ShortcutMachine();
@@ -119,7 +120,7 @@ namespace Murmur.App.Core
             if (_installed) InstallMouse();
             try { ready.Set(); } catch (ObjectDisposedException) { }
             if (!_installed) { Log("Keyboard hook could not be installed."); return; }
-            SetTimer(IntPtr.Zero, UIntPtr.Zero, 1000, IntPtr.Zero);
+            UIntPtr timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, 1000, IntPtr.Zero);
             int sinceReinstall = 0;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
             {
@@ -128,7 +129,7 @@ namespace Murmur.App.Core
                 else if (msg.message == MsgMask)
                 {
                     string error;
-                    if (!AutoPaste.SendStrokes(new KeyStroke[] { new KeyStroke(ShortcutMachine.MaskKey, false), new KeyStroke(ShortcutMachine.MaskKey, true) }, out error))
+                    if (!AutoPaste.SendStrokes(MaskStrokes, out error))
                         Log("Menu mask key not sent: " + error);
                 }
                 else if (msg.message == WM_TIMER)
@@ -148,6 +149,7 @@ namespace Murmur.App.Core
                     }
                 }
             }
+            if (timerId != UIntPtr.Zero) KillTimer(IntPtr.Zero, timerId);
             Uninstall();
         }
 
@@ -212,13 +214,18 @@ namespace Murmur.App.Core
             if (code >= 0)
             {
                 _lastKeyboardTick = Environment.TickCount;
-                KBDLLHOOKSTRUCT data = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                // Read KBDLLHOOKSTRUCT fields directly without Marshal.PtrToStructure boxing.
+                uint vkCode = (uint)Marshal.ReadInt32(lParam, 0);
+                uint scanCode = (uint)Marshal.ReadInt32(lParam, 4);
+                uint flags = (uint)Marshal.ReadInt32(lParam, 8);
+                uint time = (uint)Marshal.ReadInt32(lParam, 12);
+                IntPtr extra = Marshal.ReadIntPtr(lParam, 16);
                 int message = wParam.ToInt32();
-                InputEvent e = new InputEvent((int)data.vkCode, message == WM_KEYDOWN || message == WM_SYSKEYDOWN, data.time);
-                e.ScanCode = (int)data.scanCode;
-                e.Injected = (data.flags & LLKHF_INJECTED) != 0;
-                e.ExtraInfo = data.dwExtraInfo.ToInt64();
-                if (e.Down) _machine.Reconcile(_isDown, (int)data.vkCode);
+                InputEvent e = new InputEvent((int)vkCode, message == WM_KEYDOWN || message == WM_SYSKEYDOWN, time);
+                e.ScanCode = (int)scanCode;
+                e.Injected = (flags & LLKHF_INJECTED) != 0;
+                e.ExtraInfo = extra.ToInt64();
+                if (e.Down) _machine.Reconcile(_isDown, (int)vkCode);
                 if (Handle(_machine.Feed(e))) return new IntPtr(1);
             }
             return CallNextHookEx(_keyboardHook, code, wParam, lParam);
@@ -229,11 +236,15 @@ namespace Murmur.App.Core
             int message = wParam.ToInt32();
             if (code >= 0 && (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP))
             {
-                MSLLHOOKSTRUCT data = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                int button = (int)(data.mouseData >> 16);
-                InputEvent e = new InputEvent(button == 2 ? 0x06 : 0x05, message == WM_XBUTTONDOWN, data.time);
-                e.Injected = (data.flags & LLMHF_INJECTED) != 0;
-                e.ExtraInfo = data.dwExtraInfo.ToInt64();
+                // Read MSLLHOOKSTRUCT fields directly without Marshal.PtrToStructure boxing.
+                uint mouseData = (uint)Marshal.ReadInt32(lParam, 8);
+                uint flags = (uint)Marshal.ReadInt32(lParam, 12);
+                uint time = (uint)Marshal.ReadInt32(lParam, 16);
+                IntPtr extra = Marshal.ReadIntPtr(lParam, MouseExtraInfoOffset);
+                int button = (int)(mouseData >> 16);
+                InputEvent e = new InputEvent(button == 2 ? 0x06 : 0x05, message == WM_XBUTTONDOWN, time);
+                e.Injected = (flags & LLMHF_INJECTED) != 0;
+                e.ExtraInfo = extra.ToInt64();
                 if (Handle(_machine.Feed(e))) return new IntPtr(1);
             }
             return CallNextHookEx(_mouseHook, code, wParam, lParam);

@@ -18,6 +18,8 @@ namespace Murmur.App.Ui
         private readonly Font menuFont;
         private readonly Icon idleIcon;
         private readonly Icon recordingIcon;
+        private bool lastRecording;
+        private string lastTooltip = "Murmur";
         private bool disposed;
         private readonly bool visibleRequested;
 
@@ -71,8 +73,17 @@ namespace Murmur.App.Ui
         public void SetState(bool recording, string tooltip)
         {
             if (disposed) return;
-            notify.Icon = recording ? recordingIcon : idleIcon;
-            notify.Text = TooltipText(tooltip);
+            string nextTooltip = TooltipText(tooltip);
+            if (recording != lastRecording)
+            {
+                lastRecording = recording;
+                notify.Icon = recording ? recordingIcon : idleIcon;
+            }
+            if (!String.Equals(nextTooltip, lastTooltip, StringComparison.Ordinal))
+            {
+                lastTooltip = nextTooltip;
+                notify.Text = nextTooltip;
+            }
         }
 
         public void RefreshRegistration()

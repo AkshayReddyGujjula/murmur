@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
-using System.Web.Script.Serialization;
 using Murmur.App.Audio;
 
 namespace Murmur.App.Meetings
@@ -62,6 +61,8 @@ namespace Murmur.App.Meetings
         private readonly Queue<MeetingChunkJob> memory = new Queue<MeetingChunkJob>();
         private readonly string spillPath;
         private readonly int maxInMemory;
+        private readonly StringBuilder spillSb = new StringBuilder(200);
+        private FileStream spillWriteStream;
         private long spillReadOffset;
         private int spillCount;
         private int peakInMemory;
@@ -181,41 +182,58 @@ namespace Murmur.App.Meetings
                 completed = true;
                 memory.Clear();
                 spillCount = 0;
+                CloseSpillWriterLocked();
                 Monitor.PulseAll(gate);
             }
             TryDeleteSpill();
         }
 
+        private void CloseSpillWriterLocked()
+        {
+            if (spillWriteStream != null)
+            {
+                try { spillWriteStream.Dispose(); }
+                catch (Exception) { }
+                spillWriteStream = null;
+            }
+        }
+
         private void AppendSpillLocked(MeetingChunkJob job)
         {
-            StringBuilder sb = new StringBuilder(160);
-            sb.Append("{\"track\":").Append(JsonUtil.Quote(job.Track ?? "You"))
-              .Append(",\"wav\":").Append(JsonUtil.Quote(job.WavPath ?? ""))
-              .Append(",\"cs\":").Append(job.CoreStartSample.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"ce\":").Append(job.CoreEndSample.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"rs\":").Append(job.ReadStartSample.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"rc\":").Append(job.ReadSampleCount.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"c\":").Append(job.Contiguous ? "1" : "0")
-              .Append("}\n");
-            byte[] bytes = Utf8NoBom.GetBytes(sb.ToString());
-            using (FileStream fs = new FileStream(spillPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+            spillSb.Length = 0;
+            spillSb.Append("{\"track\":");
+            JsonUtil.AppendQuoted(spillSb, job.Track ?? "You");
+            spillSb.Append(",\"wav\":");
+            JsonUtil.AppendQuoted(spillSb, job.WavPath ?? "");
+            spillSb.Append(",\"cs\":").Append(job.CoreStartSample.ToString(CultureInfo.InvariantCulture))
+                   .Append(",\"ce\":").Append(job.CoreEndSample.ToString(CultureInfo.InvariantCulture))
+                   .Append(",\"rs\":").Append(job.ReadStartSample.ToString(CultureInfo.InvariantCulture))
+                   .Append(",\"rc\":").Append(job.ReadSampleCount.ToString(CultureInfo.InvariantCulture))
+                   .Append(",\"c\":").Append(job.Contiguous ? "1" : "0")
+                   .Append("}\n");
+            byte[] bytes = Utf8NoBom.GetBytes(spillSb.ToString());
+            if (spillWriteStream == null)
             {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(false);
+                spillWriteStream = new FileStream(spillPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096);
             }
+            spillWriteStream.Write(bytes, 0, bytes.Length);
         }
 
         private void RefillFromSpillLocked()
         {
+            if (spillWriteStream != null)
+            {
+                spillWriteStream.Flush(false);
+            }
             if (!File.Exists(spillPath))
             {
                 spillCount = 0;
                 spillReadOffset = 0;
+                CloseSpillWriterLocked();
                 return;
             }
-            JavaScriptSerializer serializer = new JavaScriptSerializer();
             bool eof = false;
-            using (FileStream fs = new FileStream(spillPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (FileStream fs = new FileStream(spillPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096))
             {
                 if (spillReadOffset >= fs.Length)
                 {
@@ -224,17 +242,20 @@ namespace Murmur.App.Meetings
                 else
                 {
                     fs.Position = spillReadOffset;
+                    byte[] ioBuf = new byte[4096];
+                    int bufPos = 0;
+                    int bufLen = 0;
+                    long filePosOfBufStart = spillReadOffset;
+                    byte[] lineBuf = new byte[256];
                     while (memory.Count < maxInMemory)
                     {
-                        string line = ReadUtf8Line(fs);
+                        string line = ReadUtf8LineBuffered(fs, ioBuf, ref bufPos, ref bufLen, ref filePosOfBufStart, ref lineBuf);
                         if (line == null)
                         {
                             eof = true;
                             break;
                         }
-                        string trimmed = line.Trim();
-                        if (trimmed.Length == 0) continue;
-                        MeetingChunkJob parsed = ParseJob(serializer, trimmed);
+                        MeetingChunkJob parsed = JsonUtil.TryParseChunkJob(line);
                         if (parsed != null)
                         {
                             memory.Enqueue(parsed);
@@ -242,7 +263,7 @@ namespace Murmur.App.Meetings
                             if (spillCount > 0) spillCount--;
                         }
                     }
-                    spillReadOffset = fs.Position;
+                    spillReadOffset = filePosOfBufStart + bufPos;
                     if (spillReadOffset >= fs.Length) eof = true;
                 }
             }
@@ -250,42 +271,56 @@ namespace Murmur.App.Meetings
             {
                 spillCount = 0;
                 spillReadOffset = 0;
+                CloseSpillWriterLocked();
                 TryDeleteSpill();
             }
         }
 
-        private static string ReadUtf8Line(FileStream fs)
+        private static string ReadUtf8LineBuffered(
+            FileStream fs,
+            byte[] ioBuf,
+            ref int bufPos,
+            ref int bufLen,
+            ref long filePosOfBufStart,
+            ref byte[] lineBuf)
         {
-            List<byte> bytes = new List<byte>(160);
-            int b;
-            while ((b = fs.ReadByte()) != -1)
+            int lineLen = 0;
+            while (true)
             {
-                if (b == '\n') break;
-                if (b != '\r') bytes.Add((byte)b);
-            }
-            if (b == -1 && bytes.Count == 0) return null;
-            return Utf8NoBom.GetString(bytes.ToArray());
-        }
-
-        private static MeetingChunkJob ParseJob(JavaScriptSerializer serializer, string line)
-        {
-            try
-            {
-                Dictionary<string, object> obj = serializer.Deserialize<Dictionary<string, object>>(line);
-                if (obj == null) return null;
-                MeetingChunkJob job = new MeetingChunkJob();
-                job.Track = JsonUtil.GetString(obj, "track", "You");
-                job.WavPath = JsonUtil.GetString(obj, "wav", "");
-                job.CoreStartSample = JsonUtil.GetLong(obj, "cs", 0);
-                job.CoreEndSample = JsonUtil.GetLong(obj, "ce", 0);
-                job.ReadStartSample = JsonUtil.GetLong(obj, "rs", 0);
-                job.ReadSampleCount = JsonUtil.GetInt(obj, "rc", 0);
-                job.Contiguous = JsonUtil.GetInt(obj, "c", 0) != 0;
-                return job;
-            }
-            catch (Exception)
-            {
-                return null;
+                if (bufPos >= bufLen)
+                {
+                    filePosOfBufStart = fs.Position;
+                    bufPos = 0;
+                    bufLen = fs.Read(ioBuf, 0, ioBuf.Length);
+                    if (bufLen <= 0)
+                    {
+                        return lineLen == 0 ? null : Utf8NoBom.GetString(lineBuf, 0, lineLen);
+                    }
+                }
+                int scan = bufPos;
+                while (scan < bufLen && ioBuf[scan] != (byte)'\n') scan++;
+                int chunk = scan - bufPos;
+                if (chunk > 0)
+                {
+                    int needed = lineLen + chunk;
+                    if (needed > lineBuf.Length)
+                    {
+                        int nextCap = lineBuf.Length * 2;
+                        while (nextCap < needed) nextCap *= 2;
+                        byte[] grown = new byte[nextCap];
+                        Buffer.BlockCopy(lineBuf, 0, grown, 0, lineLen);
+                        lineBuf = grown;
+                    }
+                    Buffer.BlockCopy(ioBuf, bufPos, lineBuf, lineLen, chunk);
+                    lineLen += chunk;
+                }
+                if (scan < bufLen)
+                {
+                    bufPos = scan + 1;
+                    if (lineLen > 0 && lineBuf[lineLen - 1] == (byte)'\r') lineLen--;
+                    return Utf8NoBom.GetString(lineBuf, 0, lineLen);
+                }
+                bufPos = bufLen;
             }
         }
 
@@ -337,6 +372,7 @@ namespace Murmur.App.Meetings
         private bool bluetoothWarned;
         private bool loopbackOpened;
         private bool silentLoopbackHintLogged;
+        private int loopbackHintCounter;
         private string lastYouText = "";
         private string lastThemText = "";
         private bool disposed;
@@ -532,7 +568,11 @@ namespace Murmur.App.Meetings
                 wav.FlushData();
                 for (int i = 0; i < chunks.Count; i++) EnqueueSpec(chunks[i], wav.FilePath);
             }
-            CheckSilentLoopbackHint();
+            if (!silentLoopbackHintLogged && ++loopbackHintCounter >= 100)
+            {
+                loopbackHintCounter = 0;
+                CheckSilentLoopbackHint();
+            }
         }
 
         private void OnSystemSamples(short[] samples, int offset, int count)
@@ -780,17 +820,19 @@ namespace Murmur.App.Meetings
         internal static bool HasSound(float[] pcm)
         {
             if (pcm == null || pcm.Length == 0) return false;
+            const double ThresholdSq = 0.0056 * 0.0056; // ~-45 dBFS
             int step = 1600; // 100 ms window
             for (int start = 0; start < pcm.Length; start += step)
             {
                 int count = Math.Min(step, pcm.Length - start);
                 double sumSq = 0.0;
-                for (int i = 0; i < count; i++)
+                int end = start + count;
+                for (int i = start; i < end; i++)
                 {
-                    double v = pcm[start + i];
+                    double v = pcm[i];
                     sumSq += v * v;
                 }
-                if (Math.Sqrt(sumSq / count) >= 0.0056) return true; // ~-45 dBFS
+                if (sumSq >= ThresholdSq * count) return true;
             }
             return false;
         }

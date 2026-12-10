@@ -107,6 +107,25 @@ namespace Murmur.Tests.App
             TranscribeRequest t3 = TranscribeRequest.Decode(RoundTrip(t.Encode()));
             Check(Math.Abs(t3.Pcm[1] - 0.5f) < 0.0001 && Math.Abs(t3.Pcm[3] - 1f) < 0.0001 && t3.Pcm[4] == -1f, "s16 transcribe round trip");
 
+            // Streamed WriteTo must be byte-for-byte identical to FrameIo.Write(Encode()) across chunk boundaries (> 64 KB).
+            float[] bigPcm = new float[50000];
+            for (int i = 0; i < bigPcm.Length; i++) bigPcm[i] = (float)Math.Sin(i * 0.01);
+            foreach (AsrPcmFormat fmt in new[] { AsrPcmFormat.Float32, AsrPcmFormat.Int16 })
+            {
+                TranscribeRequest big = new TranscribeRequest { Id = 99, Pcm = bigPcm, WireFormat = fmt, Vocabulary = new[] { "Murmur", "héllo", "kubectl" } };
+                MemoryStream a = new MemoryStream();
+                FrameIo.Write(a, big.Encode());
+                MemoryStream b = new MemoryStream();
+                big.WriteTo(b);
+                byte[] ab = a.ToArray();
+                byte[] bb = b.ToArray();
+                Check(ab.Length == bb.Length, "streamed WriteTo wire length matches Encode (" + fmt + ")");
+                for (int i = 0; i < ab.Length; i++) Check(ab[i] == bb[i], "streamed WriteTo byte " + i + " matches Encode (" + fmt + ")");
+                b.Position = 0;
+                TranscribeRequest decoded = TranscribeRequest.Decode(FrameIo.Read(b));
+                Check(decoded.Id == 99 && decoded.Pcm.Length == bigPcm.Length && decoded.Vocabulary.Length == 3 && decoded.Vocabulary[1] == "héllo", "streamed WriteTo decodes cleanly (" + fmt + ")");
+            }
+
             AsrTranscription r = AsrTranscription.Failure(9, AsrError.Ok, "");
             r.Text = "héllo world"; r.Suspect = true; r.Chunks = 3; r.RunMs = 12.5; r.BackendUsed = "vulkan";
             AsrWord w = new AsrWord(); w.StartMs = 100; w.EndMs = 300; w.Text = "héllo";
@@ -289,10 +308,11 @@ namespace Murmur.Tests.App
             try
             {
                 BenchStore store = new BenchStore(root);
-                store.Put("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan, new BenchRecord { Status = "bad", Reason = "Garbled", LatencyMs = 3 });
+                store.Put("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan, new BenchRecord { Status = "bad", Reason = "Garbled \"quote\" \\ path\nline2", LatencyMs = 3.5, LoadMs = 120.25, Wer = 0.75, CheckedUtc = "2026-12-10T14:00:00Z" });
                 store.Put("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu, new BenchRecord { Status = "ok", LatencyMs = 1500 });
                 BenchStore again = new BenchStore(root);
-                Check(again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan).Status == "bad", "bench vulkan record");
+                BenchRecord vk = again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Vulkan);
+                Check(vk != null && vk.Status == "bad" && vk.Reason == "Garbled \"quote\" \\ path\nline2" && vk.LatencyMs == 3.5 && vk.LoadMs == 120.25 && vk.Wer == 0.75, "bench vulkan record with escapes");
                 Check(again.Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu).LatencyMs == 1500, "bench cpu record");
                 Check(again.Get("other", "x", AsrBackend.Cpu) == null, "missing record");
                 File.WriteAllText(Path.Combine(root, BenchStore.FileName), "{not json");

@@ -41,7 +41,7 @@ namespace Murmur.App.Meetings
         private readonly float speechThreshold;
         private readonly List<float> chunkEnergies = new List<float>(HardMaxFrames + 8);
         private long totalSamplesSeen;
-        private double currentFrameSumSq;
+        private long currentFrameSumSq;
         private int currentFrameCount;
 
         private bool inSpeech;
@@ -69,18 +69,30 @@ namespace Murmur.App.Meetings
         {
             List<MeetingChunkSpec> emitted = null;
             if (samples == null || count <= 0) return emitted;
+            const double Inv32768Sq = 1.0 / (32768.0 * 32768.0);
+            int i = offset;
             int end = offset + count;
-            for (int i = offset; i < end; i++)
+            while (i < end)
             {
-                double v = samples[i] / 32768.0;
-                currentFrameSumSq += v * v;
-                currentFrameCount++;
-                totalSamplesSeen++;
+                int take = FrameSamples - currentFrameCount;
+                int avail = end - i;
+                if (take > avail) take = avail;
+                int chunkEnd = i + take;
+                long sum = currentFrameSumSq;
+                for (int j = i; j < chunkEnd; j++)
+                {
+                    long s = samples[j];
+                    sum += s * s;
+                }
+                currentFrameSumSq = sum;
+                currentFrameCount += take;
+                totalSamplesSeen += take;
+                i = chunkEnd;
 
                 if (currentFrameCount >= FrameSamples)
                 {
-                    float rms = (float)Math.Sqrt(currentFrameSumSq / (double)currentFrameCount);
-                    currentFrameSumSq = 0.0;
+                    float rms = (float)Math.Sqrt((double)currentFrameSumSq * Inv32768Sq / (double)currentFrameCount);
+                    currentFrameSumSq = 0;
                     currentFrameCount = 0;
                     long frameIndex = (totalSamplesSeen / FrameSamples) - 1;
                     MeetingChunkSpec chunk = ProcessFrame(frameIndex, rms);
@@ -98,8 +110,9 @@ namespace Murmur.App.Meetings
         {
             if (currentFrameCount > 0)
             {
-                float rms = (float)Math.Sqrt(currentFrameSumSq / (double)currentFrameCount);
-                currentFrameSumSq = 0.0;
+                const double Inv32768Sq = 1.0 / (32768.0 * 32768.0);
+                float rms = (float)Math.Sqrt((double)currentFrameSumSq * Inv32768Sq / (double)currentFrameCount);
+                currentFrameSumSq = 0;
                 currentFrameCount = 0;
                 long frameIndex = totalSamplesSeen / FrameSamples;
                 if (inSpeech)
@@ -198,17 +211,15 @@ namespace Murmur.App.Meetings
                 long cutEndFrame = chunkStartFrame + cutCount;
                 MeetingChunkSpec spec = BuildChunk(chunkStartFrame, cutEndFrame, totalSamplesSeen);
 
-                // Carry any frames after the cut into the next chunk.
+                // Carry any frames after the cut into the next chunk (in-place, zero alloc).
                 int remaining = durationFrames - cutCount;
                 bool anySpeechRemaining = false;
                 if (remaining > 0)
                 {
-                    List<float> tail = new List<float>(remaining);
                     int tailSilent = 0;
                     for (int i = cutCount; i < durationFrames; i++)
                     {
                         float e = chunkEnergies[i];
-                        tail.Add(e);
                         if (e >= speechThreshold)
                         {
                             anySpeechRemaining = true;
@@ -219,15 +230,19 @@ namespace Murmur.App.Meetings
                             tailSilent++;
                         }
                     }
-                    chunkEnergies.Clear();
                     if (anySpeechRemaining)
                     {
+                        for (int i = 0; i < remaining; i++)
+                        {
+                            chunkEnergies[i] = chunkEnergies[cutCount + i];
+                        }
+                        chunkEnergies.RemoveRange(remaining, cutCount);
                         chunkStartFrame = cutEndFrame;
-                        chunkEnergies.AddRange(tail);
                         trailingSilentFrames = tailSilent;
                     }
                     else
                     {
+                        chunkEnergies.Clear();
                         inSpeech = false;
                         trailingSilentFrames = 0;
                     }
@@ -288,9 +303,15 @@ namespace Murmur.App.Meetings
         public const int MinWordsForDrop = 3;
         public const double ContainmentThreshold = 0.80;
 
+        private struct ThemEntry
+        {
+            public TranscriptSegment Segment;
+            public string[] Tokens;
+        }
+
         public static List<TranscriptSegment> Filter(IList<TranscriptSegment> segments, bool enabled)
         {
-            List<TranscriptSegment> output = new List<TranscriptSegment>();
+            List<TranscriptSegment> output = new List<TranscriptSegment>(segments == null ? 0 : segments.Count);
             if (segments == null || segments.Count == 0) return output;
             if (!enabled)
             {
@@ -298,18 +319,41 @@ namespace Murmur.App.Meetings
                 return output;
             }
 
-            // Pre-tokenize Them segments once.
-            List<TranscriptSegment> themSegments = new List<TranscriptSegment>();
-            List<string[]> themTokens = new List<string[]>();
+            // Pre-tokenize Them segments once and index by StartMs with prefix max EndMs for O(log M) overlap lookup.
+            List<ThemEntry> themList = new List<ThemEntry>();
+            List<string> tokenScratch = new List<string>(32);
+            StringBuilder wordBuf = new StringBuilder(32);
+            bool alreadySorted = true;
+            long prevStart = long.MinValue;
             for (int i = 0; i < segments.Count; i++)
             {
                 TranscriptSegment seg = segments[i];
                 if (seg != null && string.Equals(seg.Track, "Them", StringComparison.OrdinalIgnoreCase))
                 {
-                    themSegments.Add(seg);
-                    themTokens.Add(NormalizeWords(seg.Text));
+                    ThemEntry entry;
+                    entry.Segment = seg;
+                    entry.Tokens = NormalizeWordsCore(seg.Text, tokenScratch, wordBuf);
+                    if (seg.StartMs < prevStart) alreadySorted = false;
+                    prevStart = seg.StartMs;
+                    themList.Add(entry);
                 }
             }
+            if (!alreadySorted && themList.Count > 1)
+            {
+                themList.Sort(delegate(ThemEntry a, ThemEntry b) { return a.Segment.StartMs.CompareTo(b.Segment.StartMs); });
+            }
+            long[] prefixMaxEnd = new long[themList.Count];
+            long runningMax = long.MinValue;
+            for (int i = 0; i < themList.Count; i++)
+            {
+                long e = themList[i].Segment.EndMs;
+                if (e > runningMax) runningMax = e;
+                prefixMaxEnd[i] = runningMax;
+            }
+
+            int[] lcsPrev = new int[64];
+            int[] lcsCurr = new int[64];
+            List<string> combinedThem = new List<string>(64);
 
             for (int i = 0; i < segments.Count; i++)
             {
@@ -321,14 +365,14 @@ namespace Murmur.App.Meetings
                     continue;
                 }
 
-                string[] youWords = NormalizeWords(seg.Text);
+                string[] youWords = NormalizeWordsCore(seg.Text, tokenScratch, wordBuf);
                 if (youWords.Length < MinWordsForDrop)
                 {
                     output.Add(seg);
                     continue;
                 }
 
-                if (!IsEchoOfThem(seg, youWords, themSegments, themTokens))
+                if (!IsEchoOfThem(seg, youWords, themList, prefixMaxEnd, combinedThem, ref lcsPrev, ref lcsCurr))
                 {
                     output.Add(seg);
                 }
@@ -340,39 +384,61 @@ namespace Murmur.App.Meetings
         private static bool IsEchoOfThem(
             TranscriptSegment youSeg,
             string[] youWords,
-            List<TranscriptSegment> themSegments,
-            List<string[]> themTokens)
+            List<ThemEntry> themList,
+            long[] prefixMaxEnd,
+            List<string> combinedThem,
+            ref int[] lcsPrev,
+            ref int[] lcsCurr)
         {
+            int count = themList.Count;
+            if (count == 0) return false;
             long winStart = youSeg.StartMs - OverlapWindowMs;
             long winEnd = youSeg.EndMs + OverlapWindowMs;
-            List<string> combinedThem = null;
-            int overlappingCount = 0;
 
-            for (int j = 0; j < themSegments.Count; j++)
+            // Binary search for the rightmost Them segment with StartMs <= winEnd.
+            int lo = 0;
+            int hi = count - 1;
+            int right = -1;
+            while (lo <= hi)
             {
-                TranscriptSegment them = themSegments[j];
-                if (them.EndMs < winStart || them.StartMs > winEnd) continue;
-                string[] tWords = themTokens[j];
-                if (tWords.Length == 0) continue;
-
-                overlappingCount++;
-                if (ContainmentRatio(youWords, tWords) >= ContainmentThreshold)
+                int mid = lo + ((hi - lo) >> 1);
+                if (themList[mid].Segment.StartMs <= winEnd)
                 {
-                    return true;
-                }
-                if (overlappingCount == 1)
-                {
-                    combinedThem = new List<string>(tWords);
+                    right = mid;
+                    lo = mid + 1;
                 }
                 else
                 {
-                    combinedThem.AddRange(tWords);
+                    hi = mid - 1;
                 }
             }
+            if (right < 0 || prefixMaxEnd[right] < winStart) return false;
 
-            if (overlappingCount > 1 && combinedThem != null)
+            // Find the leftmost index where prefixMaxEnd[idx] >= winStart so overlapping segments stay in chronological order.
+            int left = right;
+            while (left > 0 && prefixMaxEnd[left - 1] >= winStart) left--;
+
+            combinedThem.Clear();
+            int overlappingCount = 0;
+
+            for (int j = left; j <= right; j++)
             {
-                return ContainmentRatio(youWords, combinedThem.ToArray()) >= ContainmentThreshold;
+                TranscriptSegment them = themList[j].Segment;
+                if (them.EndMs < winStart) continue;
+                string[] tWords = themList[j].Tokens;
+                if (tWords.Length == 0) continue;
+
+                overlappingCount++;
+                if (ContainmentRatioCore(youWords, tWords, tWords.Length, ref lcsPrev, ref lcsCurr) >= ContainmentThreshold)
+                {
+                    return true;
+                }
+                combinedThem.AddRange(tWords);
+            }
+
+            if (overlappingCount > 1 && combinedThem.Count > 0)
+            {
+                return ContainmentRatioList(youWords, combinedThem, ref lcsPrev, ref lcsCurr) >= ContainmentThreshold;
             }
             return false;
         }
@@ -382,44 +448,127 @@ namespace Murmur.App.Meetings
         {
             if (needle == null || needle.Length == 0) return 0.0;
             if (haystack == null || haystack.Length == 0) return 0.0;
+            int[] prev = new int[haystack.Length + 1];
+            int[] curr = new int[haystack.Length + 1];
+            return ContainmentRatioCore(needle, haystack, haystack.Length, ref prev, ref curr);
+        }
+
+        private static double ContainmentRatioCore(string[] needle, string[] haystack, int n, ref int[] prev, ref int[] curr)
+        {
             int m = needle.Length;
-            int n = haystack.Length;
-            int[] prev = new int[n + 1];
-            int[] curr = new int[n + 1];
+            if (m == 0 || n == 0) return 0.0;
+            int needed = n + 1;
+            if (prev.Length < needed)
+            {
+                prev = new int[needed];
+                curr = new int[needed];
+            }
+            else
+            {
+                Array.Clear(prev, 0, needed);
+                Array.Clear(curr, 0, needed);
+            }
             for (int i = 1; i <= m; i++)
             {
                 string a = needle[i - 1];
                 for (int j = 1; j <= n; j++)
                 {
-                    if (a == haystack[j - 1])
+                    if (string.Equals(a, haystack[j - 1], StringComparison.Ordinal))
                     {
                         curr[j] = prev[j - 1] + 1;
                     }
                     else
                     {
-                        curr[j] = prev[j] >= curr[j - 1] ? prev[j] : curr[j - 1];
+                        int up = prev[j];
+                        int leftVal = curr[j - 1];
+                        curr[j] = up >= leftVal ? up : leftVal;
                     }
                 }
                 int[] swap = prev;
                 prev = curr;
                 curr = swap;
-                Array.Clear(curr, 0, curr.Length);
+                curr[0] = 0;
             }
             return (double)prev[n] / (double)m;
         }
 
+        private static double ContainmentRatioList(string[] needle, List<string> haystack, ref int[] prev, ref int[] curr)
+        {
+            int m = needle.Length;
+            int n = haystack.Count;
+            if (m == 0 || n == 0) return 0.0;
+            int needed = n + 1;
+            if (prev.Length < needed)
+            {
+                prev = new int[needed];
+                curr = new int[needed];
+            }
+            else
+            {
+                Array.Clear(prev, 0, needed);
+                Array.Clear(curr, 0, needed);
+            }
+            for (int i = 1; i <= m; i++)
+            {
+                string a = needle[i - 1];
+                for (int j = 1; j <= n; j++)
+                {
+                    if (string.Equals(a, haystack[j - 1], StringComparison.Ordinal))
+                    {
+                        curr[j] = prev[j - 1] + 1;
+                    }
+                    else
+                    {
+                        int up = prev[j];
+                        int leftVal = curr[j - 1];
+                        curr[j] = up >= leftVal ? up : leftVal;
+                    }
+                }
+                int[] swap = prev;
+                prev = curr;
+                curr = swap;
+                curr[0] = 0;
+            }
+            return (double)prev[n] / (double)m;
+        }
+
+        private static readonly string[] EmptyWords = new string[0];
+
         public static string[] NormalizeWords(string text)
         {
-            if (string.IsNullOrWhiteSpace(text)) return new string[0];
-            StringBuilder sb = new StringBuilder(text.Length);
-            string lower = text.ToLowerInvariant();
-            for (int i = 0; i < lower.Length; i++)
+            if (string.IsNullOrWhiteSpace(text)) return EmptyWords;
+            return NormalizeWordsCore(text, new List<string>(16), new StringBuilder(32));
+        }
+
+        private static string[] NormalizeWordsCore(string text, List<string> words, StringBuilder word)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return EmptyWords;
+            words.Clear();
+            word.Length = 0;
+            int len = text.Length;
+            for (int i = 0; i < len; i++)
             {
-                char c = lower[i];
-                if (char.IsLetterOrDigit(c) || c == '\'') sb.Append(c);
-                else sb.Append(' ');
+                char c = text[i];
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '\'')
+                {
+                    word.Append(c);
+                }
+                else if (c >= 'A' && c <= 'Z')
+                {
+                    word.Append((char)(c + 32));
+                }
+                else if (c >= 0x80 && char.IsLetterOrDigit(c))
+                {
+                    word.Append(char.ToLowerInvariant(c));
+                }
+                else if (word.Length > 0)
+                {
+                    words.Add(word.ToString());
+                    word.Length = 0;
+                }
             }
-            return sb.ToString().Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (word.Length > 0) words.Add(word.ToString());
+            return words.Count == 0 ? EmptyWords : words.ToArray();
         }
     }
 
@@ -457,11 +606,14 @@ namespace Murmur.App.Meetings
 
         public static string RenderMarkdown(MeetingManifest manifest, IList<TranscriptSegment> segments)
         {
-            StringBuilder sb = new StringBuilder(1024);
+            int cap = segments == null ? 1024 : Math.Max(1024, segments.Count * 160 + 256);
+            StringBuilder sb = new StringBuilder(cap);
             string title = manifest != null && !string.IsNullOrWhiteSpace(manifest.Title)
                 ? manifest.Title.Trim()
                 : "Meeting";
-            sb.Append("# ").AppendLine(EscapeMarkdown(title));
+            sb.Append("# ");
+            AppendEscapedMarkdown(sb, title);
+            sb.AppendLine();
             sb.AppendLine();
             if (manifest != null)
             {
@@ -470,7 +622,9 @@ namespace Murmur.App.Meetings
                     sb.Append("- **Date:** ")
                       .AppendLine(manifest.StartUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
                 }
-                sb.Append("- **Duration:** ").AppendLine(FormatHms(manifest.DurationMs));
+                sb.Append("- **Duration:** ");
+                AppendHms(sb, manifest.DurationMs);
+                sb.AppendLine();
                 if (!string.IsNullOrEmpty(manifest.Status))
                 {
                     string statusLabel = manifest.Status == MeetingManifest.StatusInterrupted
@@ -480,7 +634,9 @@ namespace Murmur.App.Meetings
                 }
                 if (!string.IsNullOrEmpty(manifest.Model))
                 {
-                    sb.Append("- **Model:** ").AppendLine(EscapeMarkdown(manifest.Model));
+                    sb.Append("- **Model:** ");
+                    AppendEscapedMarkdown(sb, manifest.Model);
+                    sb.AppendLine();
                 }
                 sb.AppendLine();
             }
@@ -498,10 +654,11 @@ namespace Murmur.App.Meetings
                     TranscriptSegment seg = segments[i];
                     if (seg == null || string.IsNullOrWhiteSpace(seg.Text)) continue;
                     string speaker = NormalizeSpeaker(seg.Track);
-                    sb.Append("**").Append(speaker).Append("** \u00B7 ")
-                      .Append(FormatHms(seg.StartMs))
-                      .Append(" \u2014 ")
-                      .AppendLine(EscapeMarkdown(CollapseWhitespace(seg.Text)));
+                    sb.Append("**").Append(speaker).Append("** \u00B7 ");
+                    AppendHms(sb, seg.StartMs);
+                    sb.Append(" \u2014 ");
+                    AppendCollapsedEscapedMarkdown(sb, seg.Text);
+                    sb.AppendLine();
                     sb.AppendLine();
                 }
             }
@@ -510,7 +667,8 @@ namespace Murmur.App.Meetings
 
         public static string RenderSrt(IList<TranscriptSegment> segments)
         {
-            StringBuilder sb = new StringBuilder(1024);
+            int cap = segments == null ? 1024 : Math.Max(1024, segments.Count * 180);
+            StringBuilder sb = new StringBuilder(cap);
             int index = 1;
             if (segments != null)
             {
@@ -521,10 +679,14 @@ namespace Murmur.App.Meetings
                     long startMs = seg.StartMs < 0 ? 0 : seg.StartMs;
                     long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
                     string speaker = NormalizeSpeaker(seg.Track);
-                    string text = EscapeSrt(CollapseWhitespace(seg.Text));
-                    sb.Append(index.ToString(CultureInfo.InvariantCulture)).AppendLine();
-                    sb.Append(FormatSrtTime(startMs)).Append(" --> ").AppendLine(FormatSrtTime(endMs));
-                    sb.Append(speaker).Append(": ").AppendLine(text);
+                    sb.Append(index).AppendLine();
+                    AppendSrtTime(sb, startMs);
+                    sb.Append(" --> ");
+                    AppendSrtTime(sb, endMs);
+                    sb.AppendLine();
+                    sb.Append(speaker).Append(": ");
+                    AppendCollapsedEscapedSrt(sb, seg.Text);
+                    sb.AppendLine();
                     sb.AppendLine();
                     index++;
                 }
@@ -534,7 +696,8 @@ namespace Murmur.App.Meetings
 
         public static string RenderVtt(IList<TranscriptSegment> segments)
         {
-            StringBuilder sb = new StringBuilder(1024);
+            int cap = segments == null ? 1024 : Math.Max(1024, segments.Count * 180);
+            StringBuilder sb = new StringBuilder(cap);
             sb.AppendLine("WEBVTT");
             sb.AppendLine();
             if (segments != null)
@@ -546,9 +709,13 @@ namespace Murmur.App.Meetings
                     long startMs = seg.StartMs < 0 ? 0 : seg.StartMs;
                     long endMs = seg.EndMs > startMs ? seg.EndMs : startMs + 500;
                     string speaker = NormalizeSpeaker(seg.Track);
-                    string text = EscapeVtt(CollapseWhitespace(seg.Text));
-                    sb.Append(FormatVttTime(startMs)).Append(" --> ").AppendLine(FormatVttTime(endMs));
-                    sb.Append("<v ").Append(speaker).Append('>').AppendLine(text);
+                    AppendVttTime(sb, startMs);
+                    sb.Append(" --> ");
+                    AppendVttTime(sb, endMs);
+                    sb.AppendLine();
+                    sb.Append("<v ").Append(speaker).Append('>');
+                    AppendCollapsedEscapedVtt(sb, seg.Text);
+                    sb.AppendLine();
                     sb.AppendLine();
                 }
             }
@@ -584,38 +751,88 @@ namespace Murmur.App.Meetings
 
         public static string FormatHms(long ms)
         {
-            if (ms < 0) ms = 0;
-            long totalSeconds = ms / 1000L;
-            long hours = totalSeconds / 3600L;
-            long minutes = (totalSeconds % 3600L) / 60L;
-            long seconds = totalSeconds % 60L;
-            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00}", hours, minutes, seconds);
+            StringBuilder sb = new StringBuilder(10);
+            AppendHms(sb, ms);
+            return sb.ToString();
         }
 
         public static string FormatSrtTime(long ms)
         {
-            if (ms < 0) ms = 0;
-            long hours = ms / 3600000L;
-            long minutes = (ms % 3600000L) / 60000L;
-            long seconds = (ms % 60000L) / 1000L;
-            long millis = ms % 1000L;
-            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00},{3:000}", hours, minutes, seconds, millis);
+            StringBuilder sb = new StringBuilder(12);
+            AppendSrtTime(sb, ms);
+            return sb.ToString();
         }
 
         public static string FormatVttTime(long ms)
         {
+            StringBuilder sb = new StringBuilder(12);
+            AppendVttTime(sb, ms);
+            return sb.ToString();
+        }
+
+        private static void AppendTwoDigits(StringBuilder sb, long v)
+        {
+            if (v >= 100)
+            {
+                sb.Append(v);
+                return;
+            }
+            sb.Append((char)('0' + (v / 10)));
+            sb.Append((char)('0' + (v % 10)));
+        }
+
+        private static void AppendThreeDigits(StringBuilder sb, long v)
+        {
+            sb.Append((char)('0' + (v / 100)));
+            sb.Append((char)('0' + ((v / 10) % 10)));
+            sb.Append((char)('0' + (v % 10)));
+        }
+
+        private static void AppendHms(StringBuilder sb, long ms)
+        {
             if (ms < 0) ms = 0;
-            long hours = ms / 3600000L;
-            long minutes = (ms % 3600000L) / 60000L;
-            long seconds = (ms % 60000L) / 1000L;
-            long millis = ms % 1000L;
-            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00}.{3:000}", hours, minutes, seconds, millis);
+            long totalSeconds = ms / 1000L;
+            AppendTwoDigits(sb, totalSeconds / 3600L);
+            sb.Append(':');
+            AppendTwoDigits(sb, (totalSeconds % 3600L) / 60L);
+            sb.Append(':');
+            AppendTwoDigits(sb, totalSeconds % 60L);
+        }
+
+        private static void AppendSrtTime(StringBuilder sb, long ms)
+        {
+            if (ms < 0) ms = 0;
+            AppendTwoDigits(sb, ms / 3600000L);
+            sb.Append(':');
+            AppendTwoDigits(sb, (ms % 3600000L) / 60000L);
+            sb.Append(':');
+            AppendTwoDigits(sb, (ms % 60000L) / 1000L);
+            sb.Append(',');
+            AppendThreeDigits(sb, ms % 1000L);
+        }
+
+        private static void AppendVttTime(StringBuilder sb, long ms)
+        {
+            if (ms < 0) ms = 0;
+            AppendTwoDigits(sb, ms / 3600000L);
+            sb.Append(':');
+            AppendTwoDigits(sb, (ms % 3600000L) / 60000L);
+            sb.Append(':');
+            AppendTwoDigits(sb, (ms % 60000L) / 1000L);
+            sb.Append('.');
+            AppendThreeDigits(sb, ms % 1000L);
         }
 
         public static string EscapeMarkdown(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
             StringBuilder sb = new StringBuilder(text.Length);
+            AppendEscapedMarkdown(sb, text);
+            return sb.ToString();
+        }
+
+        private static void AppendEscapedMarkdown(StringBuilder sb, string text)
+        {
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
@@ -625,7 +842,6 @@ namespace Murmur.App.Meetings
                 }
                 sb.Append(c);
             }
-            return sb.ToString();
         }
 
         public static string EscapeSrt(string text)
@@ -641,29 +857,84 @@ namespace Murmur.App.Meetings
             return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
         }
 
-        private static string CollapseWhitespace(string text)
+        private static void TrimBounds(string text, out int start, out int end)
         {
-            if (string.IsNullOrEmpty(text)) return "";
-            StringBuilder sb = new StringBuilder(text.Length);
+            start = 0;
+            end = text.Length;
+            while (start < end && char.IsWhiteSpace(text[start])) start++;
+            while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
+        }
+
+        private static void AppendCollapsedEscapedMarkdown(StringBuilder sb, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            int start, end;
+            TrimBounds(text, out start, out end);
             bool inWs = false;
-            for (int i = 0; i < text.Length; i++)
+            for (int i = start; i < end; i++)
             {
                 char c = text[i];
                 if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
                 {
-                    if (!inWs && sb.Length > 0)
-                    {
-                        sb.Append(' ');
-                        inWs = true;
-                    }
+                    if (!inWs) { sb.Append(' '); inWs = true; }
                 }
                 else
                 {
+                    if (c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>')
+                    {
+                        sb.Append('\\');
+                    }
                     sb.Append(c);
                     inWs = false;
                 }
             }
-            return sb.ToString().Trim();
+        }
+
+        private static void AppendCollapsedEscapedSrt(StringBuilder sb, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            int start, end;
+            TrimBounds(text, out start, out end);
+            bool inWs = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = text[i];
+                if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
+                {
+                    if (!inWs) { sb.Append(' '); inWs = true; }
+                }
+                else
+                {
+                    if (c == '<') sb.Append("&lt;");
+                    else if (c == '>') sb.Append("&gt;");
+                    else sb.Append(c);
+                    inWs = false;
+                }
+            }
+        }
+
+        private static void AppendCollapsedEscapedVtt(StringBuilder sb, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            int start, end;
+            TrimBounds(text, out start, out end);
+            bool inWs = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = text[i];
+                if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
+                {
+                    if (!inWs) { sb.Append(' '); inWs = true; }
+                }
+                else
+                {
+                    if (c == '&') sb.Append("&amp;");
+                    else if (c == '<') sb.Append("&lt;");
+                    else if (c == '>') sb.Append("&gt;");
+                    else sb.Append(c);
+                    inWs = false;
+                }
+            }
         }
 
         private static string NormalizeSpeaker(string track)

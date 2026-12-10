@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Web.Script.Serialization;
 
 namespace Murmur.App.Meetings
 {
@@ -108,6 +107,7 @@ namespace Murmur.App.Meetings
         private readonly Stopwatch rewriteClock = Stopwatch.StartNew();
         private FileStream stream;
         private byte[] writeBuffer = new byte[8192];
+        private readonly byte[] headerBuffer = new byte[HeaderBytes];
         private long dataBytes;
         private int headerRewriteCount;
         private bool disposed;
@@ -153,11 +153,18 @@ namespace Murmur.App.Meetings
                 {
                     writeBuffer = new byte[neededBytes];
                 }
-                for (int i = 0, b = 0; i < count; i++, b += 2)
+                if (BitConverter.IsLittleEndian)
                 {
-                    short s = samples[offset + i];
-                    writeBuffer[b] = (byte)(s & 0xFF);
-                    writeBuffer[b + 1] = (byte)((s >> 8) & 0xFF);
+                    Buffer.BlockCopy(samples, offset * BytesPerSample, writeBuffer, 0, neededBytes);
+                }
+                else
+                {
+                    for (int i = 0, b = 0; i < count; i++, b += 2)
+                    {
+                        short s = samples[offset + i];
+                        writeBuffer[b] = (byte)(s & 0xFF);
+                        writeBuffer[b + 1] = (byte)((s >> 8) & 0xFF);
+                    }
                 }
                 stream.Write(writeBuffer, 0, neededBytes);
                 dataBytes += neededBytes;
@@ -212,21 +219,27 @@ namespace Murmur.App.Meetings
         private void WriteHeaderLocked(long currentDataBytes, bool flushToDisk)
         {
             long pos = stream.Position;
-            byte[] header = BuildHeader(currentDataBytes);
+            FillHeader(headerBuffer, currentDataBytes);
             stream.Position = 0;
-            stream.Write(header, 0, HeaderBytes);
+            stream.Write(headerBuffer, 0, HeaderBytes);
             stream.Position = pos < HeaderBytes ? HeaderBytes : pos;
             stream.Flush(flushToDisk);
         }
 
         public static byte[] BuildHeader(long dataByteCount)
         {
+            byte[] h = new byte[HeaderBytes];
+            FillHeader(h, dataByteCount);
+            return h;
+        }
+
+        private static void FillHeader(byte[] h, long dataByteCount)
+        {
             if (dataByteCount < 0) dataByteCount = 0;
             uint clampedData = dataByteCount > (long)(uint.MaxValue - 36u)
                 ? (uint.MaxValue - 36u)
                 : (uint)dataByteCount;
             uint riffSize = 36u + clampedData;
-            byte[] h = new byte[HeaderBytes];
             // "RIFF"
             h[0] = (byte)'R'; h[1] = (byte)'I'; h[2] = (byte)'F'; h[3] = (byte)'F';
             WriteUInt32(h, 4, riffSize);
@@ -244,7 +257,6 @@ namespace Murmur.App.Meetings
             // "data"
             h[36] = (byte)'d'; h[37] = (byte)'a'; h[38] = (byte)'t'; h[39] = (byte)'a';
             WriteUInt32(h, 40, clampedData);
-            return h;
         }
 
         // Repairs a truncated or stale WAV header from actual file length. Returns total valid samples.
@@ -286,13 +298,46 @@ namespace Murmur.App.Meetings
 
         public static float[] ReadSamplesAsFloat(string wavPath, long startSample, int sampleCount)
         {
-            short[] pcm = ReadSamplesAsInt16(wavPath, startSample, sampleCount);
-            float[] result = new float[pcm.Length];
-            for (int i = 0; i < pcm.Length; i++)
+            if (string.IsNullOrEmpty(wavPath) || sampleCount <= 0 || !File.Exists(wavPath)) return new float[0];
+            if (startSample < 0) startSample = 0;
+            using (FileStream fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                result[i] = pcm[i] / 32768f;
+                long byteOffset = HeaderBytes + startSample * BytesPerSample;
+                if (byteOffset >= fs.Length) return new float[0];
+                long availableBytes = (fs.Length - byteOffset) & ~1L;
+                int bytesToRead = (int)Math.Min(availableBytes, (long)sampleCount * BytesPerSample);
+                if (bytesToRead <= 0) return new float[0];
+                fs.Position = byteOffset;
+
+                int maxSamples = bytesToRead / BytesPerSample;
+                float[] result = new float[maxSamples];
+                const int ChunkBytes = 16384; // 8,192 samples, well below LOH
+                const float Inv32768 = 1f / 32768f;
+                byte[] buf = new byte[Math.Min(bytesToRead, ChunkBytes)];
+                int outPos = 0;
+                int remaining = bytesToRead;
+                int carryLen = 0;
+                while (remaining > 0)
+                {
+                    int want = Math.Min(remaining, buf.Length - carryLen);
+                    int r = fs.Read(buf, carryLen, want);
+                    if (r <= 0) break;
+                    remaining -= r;
+                    int total = carryLen + r;
+                    int pairs = total / BytesPerSample;
+                    for (int i = 0, b = 0; i < pairs; i++, b += 2)
+                    {
+                        short s = (short)(buf[b] | (buf[b + 1] << 8));
+                        result[outPos++] = s * Inv32768;
+                    }
+                    carryLen = total & 1;
+                    if (carryLen == 1) buf[0] = buf[total - 1];
+                }
+                if (outPos == maxSamples) return result;
+                float[] trimmed = new float[outPos];
+                Array.Copy(result, 0, trimmed, 0, outPos);
+                return trimmed;
             }
-            return result;
         }
 
         public static short[] ReadSamplesAsInt16(string wavPath, long startSample, int sampleCount)
@@ -307,21 +352,45 @@ namespace Murmur.App.Meetings
                 int bytesToRead = (int)Math.Min(availableBytes, (long)sampleCount * BytesPerSample);
                 if (bytesToRead <= 0) return new short[0];
                 fs.Position = byteOffset;
-                byte[] raw = new byte[bytesToRead];
-                int readTotal = 0;
-                while (readTotal < bytesToRead)
+
+                int maxSamples = bytesToRead / BytesPerSample;
+                short[] samples = new short[maxSamples];
+                const int ChunkBytes = 16384;
+                byte[] buf = new byte[Math.Min(bytesToRead, ChunkBytes)];
+                int outPos = 0;
+                int remaining = bytesToRead;
+                int carryLen = 0;
+                bool littleEndian = BitConverter.IsLittleEndian;
+                while (remaining > 0)
                 {
-                    int r = fs.Read(raw, readTotal, bytesToRead - readTotal);
+                    int want = Math.Min(remaining, buf.Length - carryLen);
+                    int r = fs.Read(buf, carryLen, want);
                     if (r <= 0) break;
-                    readTotal += r;
+                    remaining -= r;
+                    int total = carryLen + r;
+                    int pairs = total / BytesPerSample;
+                    if (pairs > 0)
+                    {
+                        if (littleEndian)
+                        {
+                            Buffer.BlockCopy(buf, 0, samples, outPos * BytesPerSample, pairs * BytesPerSample);
+                            outPos += pairs;
+                        }
+                        else
+                        {
+                            for (int i = 0, b = 0; i < pairs; i++, b += 2)
+                            {
+                                samples[outPos++] = (short)(buf[b] | (buf[b + 1] << 8));
+                            }
+                        }
+                    }
+                    carryLen = total & 1;
+                    if (carryLen == 1) buf[0] = buf[total - 1];
                 }
-                int actualSamples = (readTotal & ~1) / BytesPerSample;
-                short[] samples = new short[actualSamples];
-                for (int i = 0, b = 0; i < actualSamples; i++, b += 2)
-                {
-                    samples[i] = (short)(raw[b] | (raw[b + 1] << 8));
-                }
-                return samples;
+                if (outPos == maxSamples) return samples;
+                short[] trimmed = new short[outPos];
+                Array.Copy(samples, 0, trimmed, 0, outPos);
+                return trimmed;
             }
         }
 
@@ -417,8 +486,7 @@ namespace Murmur.App.Meetings
                 {
                     raw = reader.ReadToEnd();
                 }
-                JavaScriptSerializer serializer = new JavaScriptSerializer();
-                Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                Dictionary<string, object> root = JsonUtil.ParseObject(raw);
                 if (root == null) return null;
 
                 MeetingManifest m = new MeetingManifest();
@@ -534,23 +602,32 @@ namespace Murmur.App.Meetings
         public static string FormatLine(TranscriptSegment segment)
         {
             StringBuilder sb = new StringBuilder(128);
-            sb.Append("{\"track\":").Append(JsonUtil.Quote(segment.Track ?? "You"))
-              .Append(",\"start_ms\":").Append(segment.StartMs.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"end_ms\":").Append(segment.EndMs.ToString(CultureInfo.InvariantCulture))
-              .Append(",\"text\":").Append(JsonUtil.Quote(segment.Text ?? ""))
-              .Append('}');
+            AppendLine(sb, segment, false);
             return sb.ToString();
+        }
+
+        private static void AppendLine(StringBuilder sb, TranscriptSegment segment, bool trailingNewline)
+        {
+            sb.Append("{\"track\":");
+            JsonUtil.AppendQuoted(sb, segment.Track ?? "You");
+            sb.Append(",\"start_ms\":").Append(segment.StartMs.ToString(CultureInfo.InvariantCulture))
+              .Append(",\"end_ms\":").Append(segment.EndMs.ToString(CultureInfo.InvariantCulture))
+              .Append(",\"text\":");
+            JsonUtil.AppendQuoted(sb, segment.Text ?? "");
+            sb.Append('}');
+            if (trailingNewline) sb.Append('\n');
         }
 
         public static void AppendSegment(string jsonlPath, TranscriptSegment segment)
         {
             if (segment == null || string.IsNullOrWhiteSpace(segment.Text)) return;
-            string line = FormatLine(segment) + "\n";
-            byte[] bytes = Utf8NoBom.GetBytes(line);
+            StringBuilder sb = new StringBuilder(160);
+            AppendLine(sb, segment, true);
+            byte[] bytes = Utf8NoBom.GetBytes(sb.ToString());
             using (FileStream fs = new FileStream(jsonlPath, FileMode.Append, FileAccess.Write, FileShare.Read))
             {
                 fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(true);
+                fs.Flush(false);
             }
         }
 
@@ -558,32 +635,14 @@ namespace Murmur.App.Meetings
         {
             List<TranscriptSegment> list = new List<TranscriptSegment>();
             if (string.IsNullOrEmpty(jsonlPath) || !File.Exists(jsonlPath)) return list;
-            JavaScriptSerializer serializer = new JavaScriptSerializer();
             using (FileStream fs = new FileStream(jsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (StreamReader reader = new StreamReader(fs, Utf8NoBom))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
-                    string trimmed = line.Trim();
-                    if (trimmed.Length == 0) continue;
-                    try
-                    {
-                        Dictionary<string, object> obj = serializer.Deserialize<Dictionary<string, object>>(trimmed);
-                        if (obj == null) continue;
-                        string text = JsonUtil.GetString(obj, "text", "").Trim();
-                        if (text.Length == 0) continue;
-                        TranscriptSegment seg = new TranscriptSegment();
-                        seg.Track = JsonUtil.GetString(obj, "track", "You");
-                        seg.StartMs = JsonUtil.GetLong(obj, "start_ms", 0);
-                        seg.EndMs = JsonUtil.GetLong(obj, "end_ms", seg.StartMs);
-                        seg.Text = text;
-                        list.Add(seg);
-                    }
-                    catch (Exception)
-                    {
-                        // Ignore a truncated or corrupt line (e.g. crash mid-write).
-                    }
+                    TranscriptSegment seg = JsonUtil.TryParseTranscriptSegment(line);
+                    if (seg != null) list.Add(seg);
                 }
             }
             return list;
@@ -598,6 +657,13 @@ namespace Murmur.App.Meetings
         {
             if (value == null) return "null";
             StringBuilder sb = new StringBuilder(value.Length + 2);
+            AppendQuoted(sb, value);
+            return sb.ToString();
+        }
+
+        public static void AppendQuoted(StringBuilder sb, string value)
+        {
+            if (value == null) { sb.Append("null"); return; }
             sb.Append('"');
             for (int i = 0; i < value.Length; i++)
             {
@@ -618,7 +684,396 @@ namespace Murmur.App.Meetings
                 }
             }
             sb.Append('"');
-            return sb.ToString();
+        }
+
+        // Strict, lightweight JSON parser so Meetings never loads System.Web.Extensions.
+        public static Dictionary<string, object> ParseObject(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            JsonScanner scanner = new JsonScanner(json);
+            object value = scanner.ReadValue(0);
+            scanner.SkipWs();
+            if (scanner.Position != json.Length) return null;
+            return value as Dictionary<string, object>;
+        }
+
+        // Direct allocation-lean parser for a transcript.jsonl line (no Dictionary or boxing).
+        public static TranscriptSegment TryParseTranscriptSegment(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return null;
+            try
+            {
+                JsonScanner s = new JsonScanner(line);
+                if (!s.TryConsume('{')) return null;
+                string track = "You";
+                long startMs = 0;
+                long endMs = 0;
+                bool hasEnd = false;
+                string text = null;
+                bool first = true;
+                while (true)
+                {
+                    s.SkipWs();
+                    if (s.TryConsume('}')) break;
+                    if (!first && !s.TryConsume(',')) return null;
+                    first = false;
+                    string key = s.ReadString();
+                    if (key == null || !s.TryConsume(':')) return null;
+                    if (key == "track") { string v = s.ReadStringOrNull(); if (v != null) track = v; }
+                    else if (key == "start_ms") { long v; if (s.TryReadInt64(out v)) startMs = v; else s.SkipValue(0); }
+                    else if (key == "end_ms") { long v; if (s.TryReadInt64(out v)) { endMs = v; hasEnd = true; } else s.SkipValue(0); }
+                    else if (key == "text") { text = s.ReadStringOrNull(); }
+                    else { s.SkipValue(0); }
+                }
+                s.SkipWs();
+                if (s.Position != line.Length) return null;
+                if (text == null) return null;
+                text = text.Trim();
+                if (text.Length == 0) return null;
+                TranscriptSegment seg = new TranscriptSegment();
+                seg.Track = track;
+                seg.StartMs = startMs;
+                seg.EndMs = hasEnd ? endMs : startMs;
+                seg.Text = text;
+                return seg;
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        // Direct allocation-lean parser for a pending-chunks.jsonl line (no Dictionary or boxing).
+        public static MeetingChunkJob TryParseChunkJob(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return null;
+            try
+            {
+                JsonScanner s = new JsonScanner(line);
+                if (!s.TryConsume('{')) return null;
+                MeetingChunkJob job = new MeetingChunkJob();
+                bool first = true;
+                while (true)
+                {
+                    s.SkipWs();
+                    if (s.TryConsume('}')) break;
+                    if (!first && !s.TryConsume(',')) return null;
+                    first = false;
+                    string key = s.ReadString();
+                    if (key == null || !s.TryConsume(':')) return null;
+                    if (key == "track") { string v = s.ReadStringOrNull(); if (v != null) job.Track = v; }
+                    else if (key == "wav") { string v = s.ReadStringOrNull(); if (v != null) job.WavPath = v; }
+                    else if (key == "cs") { long v; if (s.TryReadInt64(out v)) job.CoreStartSample = v; else s.SkipValue(0); }
+                    else if (key == "ce") { long v; if (s.TryReadInt64(out v)) job.CoreEndSample = v; else s.SkipValue(0); }
+                    else if (key == "rs") { long v; if (s.TryReadInt64(out v)) job.ReadStartSample = v; else s.SkipValue(0); }
+                    else if (key == "rc") { long v; if (s.TryReadInt64(out v)) job.ReadSampleCount = (int)v; else s.SkipValue(0); }
+                    else if (key == "c") { long v; if (s.TryReadInt64(out v)) job.Contiguous = v != 0; else s.SkipValue(0); }
+                    else { s.SkipValue(0); }
+                }
+                s.SkipWs();
+                if (s.Position != line.Length) return null;
+                return job;
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        private sealed class JsonScanner
+        {
+            private const int MaxDepth = 32;
+            private readonly string text;
+            private readonly int len;
+            private int pos;
+            private StringBuilder strBuf;
+
+            public JsonScanner(string text)
+            {
+                this.text = text;
+                this.len = text.Length;
+            }
+
+            public int Position { get { return pos; } }
+
+            public void SkipWs()
+            {
+                while (pos < len)
+                {
+                    char c = text[pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+                    else break;
+                }
+            }
+
+            public bool TryConsume(char ch)
+            {
+                SkipWs();
+                if (pos < len && text[pos] == ch) { pos++; return true; }
+                return false;
+            }
+
+            public string ReadStringOrNull()
+            {
+                SkipWs();
+                if (pos < len && text[pos] == 'n')
+                {
+                    ExpectLiteral("null");
+                    return null;
+                }
+                return ReadString();
+            }
+
+            public string ReadString()
+            {
+                SkipWs();
+                if (pos >= len || text[pos] != '"') throw new FormatException("Expected string.");
+                pos++;
+                int start = pos;
+                // Fast path: no escapes
+                while (pos < len)
+                {
+                    char c = text[pos];
+                    if (c == '"')
+                    {
+                        string plain = text.Substring(start, pos - start);
+                        pos++;
+                        return plain;
+                    }
+                    if (c == '\\') break;
+                    if (c < 0x20) throw new FormatException("Unescaped control char.");
+                    pos++;
+                }
+                if (pos >= len) throw new FormatException("Unterminated string.");
+                if (strBuf == null) strBuf = new StringBuilder(64);
+                else strBuf.Length = 0;
+                if (pos > start) strBuf.Append(text, start, pos - start);
+                while (pos < len)
+                {
+                    char c = text[pos++];
+                    if (c == '"') return strBuf.ToString();
+                    if (c == '\\')
+                    {
+                        if (pos >= len) throw new FormatException("Unterminated escape.");
+                        char esc = text[pos++];
+                        switch (esc)
+                        {
+                            case '"': strBuf.Append('"'); break;
+                            case '\\': strBuf.Append('\\'); break;
+                            case '/': strBuf.Append('/'); break;
+                            case 'b': strBuf.Append('\b'); break;
+                            case 'f': strBuf.Append('\f'); break;
+                            case 'n': strBuf.Append('\n'); break;
+                            case 'r': strBuf.Append('\r'); break;
+                            case 't': strBuf.Append('\t'); break;
+                            case 'u':
+                                if (pos + 4 > len) throw new FormatException("Truncated unicode escape.");
+                                int code = ParseHex4(text, pos);
+                                pos += 4;
+                                strBuf.Append((char)code);
+                                break;
+                            default:
+                                throw new FormatException("Bad escape.");
+                        }
+                    }
+                    else if (c < 0x20) throw new FormatException("Unescaped control char.");
+                    else strBuf.Append(c);
+                }
+                throw new FormatException("Unterminated string.");
+            }
+
+            public bool TryReadInt64(out long value)
+            {
+                SkipWs();
+                int start = pos;
+                if (pos < len && text[pos] == '-') pos++;
+                int digitsStart = pos;
+                while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                if (pos == digitsStart)
+                {
+                    pos = start;
+                    value = 0;
+                    return false;
+                }
+                if (pos < len && (text[pos] == '.' || text[pos] == 'e' || text[pos] == 'E'))
+                {
+                    pos = start;
+                    value = 0;
+                    return false;
+                }
+                // Parse without allocating a substring
+                bool neg = text[start] == '-';
+                long acc = 0;
+                for (int i = digitsStart; i < pos; i++)
+                {
+                    int d = text[i] - '0';
+                    if (acc > (long.MaxValue - d) / 10L)
+                    {
+                        pos = start;
+                        value = 0;
+                        return false;
+                    }
+                    acc = acc * 10L + d;
+                }
+                value = neg ? -acc : acc;
+                return true;
+            }
+
+            public object ReadValue(int depth)
+            {
+                if (depth > MaxDepth) throw new FormatException("JSON depth limit.");
+                SkipWs();
+                if (pos >= len) throw new FormatException("Unexpected end of JSON.");
+                char c = text[pos];
+                if (c == '"') return ReadString();
+                if (c == '{')
+                {
+                    pos++;
+                    Dictionary<string, object> dict = new Dictionary<string, object>();
+                    bool first = true;
+                    while (true)
+                    {
+                        SkipWs();
+                        if (pos < len && text[pos] == '}') { pos++; return dict; }
+                        if (!first)
+                        {
+                            if (pos >= len || text[pos] != ',') throw new FormatException("Expected ','.");
+                            pos++;
+                        }
+                        first = false;
+                        string key = ReadString();
+                        if (!TryConsume(':')) throw new FormatException("Expected ':'.");
+                        dict[key] = ReadValue(depth + 1);
+                    }
+                }
+                if (c == '[')
+                {
+                    pos++;
+                    List<object> list = new List<object>();
+                    bool first = true;
+                    while (true)
+                    {
+                        SkipWs();
+                        if (pos < len && text[pos] == ']') { pos++; return list; }
+                        if (!first)
+                        {
+                            if (pos >= len || text[pos] != ',') throw new FormatException("Expected ','.");
+                            pos++;
+                        }
+                        first = false;
+                        list.Add(ReadValue(depth + 1));
+                    }
+                }
+                if (c == 't') { ExpectLiteral("true"); return true; }
+                if (c == 'f') { ExpectLiteral("false"); return false; }
+                if (c == 'n') { ExpectLiteral("null"); return null; }
+                if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber();
+                throw new FormatException("Unexpected token.");
+            }
+
+            public void SkipValue(int depth)
+            {
+                if (depth > MaxDepth) throw new FormatException("JSON depth limit.");
+                SkipWs();
+                if (pos >= len) throw new FormatException("Unexpected end.");
+                char c = text[pos];
+                if (c == '"') { ReadString(); return; }
+                if (c == '{')
+                {
+                    pos++;
+                    bool first = true;
+                    while (true)
+                    {
+                        SkipWs();
+                        if (pos < len && text[pos] == '}') { pos++; return; }
+                        if (!first && !TryConsume(',')) throw new FormatException("Expected ','.");
+                        first = false;
+                        ReadString();
+                        if (!TryConsume(':')) throw new FormatException("Expected ':'.");
+                        SkipValue(depth + 1);
+                    }
+                }
+                if (c == '[')
+                {
+                    pos++;
+                    bool first = true;
+                    while (true)
+                    {
+                        SkipWs();
+                        if (pos < len && text[pos] == ']') { pos++; return; }
+                        if (!first && !TryConsume(',')) throw new FormatException("Expected ','.");
+                        first = false;
+                        SkipValue(depth + 1);
+                    }
+                }
+                if (c == 't') { ExpectLiteral("true"); return; }
+                if (c == 'f') { ExpectLiteral("false"); return; }
+                if (c == 'n') { ExpectLiteral("null"); return; }
+                if (c == '-' || (c >= '0' && c <= '9')) { ReadNumber(); return; }
+                throw new FormatException("Unexpected token.");
+            }
+
+            private object ReadNumber()
+            {
+                int start = pos;
+                if (pos < len && text[pos] == '-') pos++;
+                int digits = pos;
+                while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                if (pos == digits) throw new FormatException("Invalid number.");
+                bool isFloat = false;
+                if (pos < len && text[pos] == '.')
+                {
+                    isFloat = true;
+                    pos++;
+                    int frac = pos;
+                    while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                    if (pos == frac) throw new FormatException("Invalid number fraction.");
+                }
+                if (pos < len && (text[pos] == 'e' || text[pos] == 'E'))
+                {
+                    isFloat = true;
+                    pos++;
+                    if (pos < len && (text[pos] == '+' || text[pos] == '-')) pos++;
+                    int exp = pos;
+                    while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                    if (pos == exp) throw new FormatException("Invalid number exponent.");
+                }
+                string slice = text.Substring(start, pos - start);
+                if (!isFloat)
+                {
+                    long l;
+                    if (long.TryParse(slice, NumberStyles.Integer, CultureInfo.InvariantCulture, out l)) return l;
+                }
+                double d;
+                if (double.TryParse(slice, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return d;
+                throw new FormatException("Invalid number value.");
+            }
+
+            private void ExpectLiteral(string lit)
+            {
+                if (pos + lit.Length > len) throw new FormatException("Truncated literal.");
+                for (int i = 0; i < lit.Length; i++)
+                {
+                    if (text[pos + i] != lit[i]) throw new FormatException("Invalid literal.");
+                }
+                pos += lit.Length;
+            }
+
+            private static int ParseHex4(string s, int offset)
+            {
+                int val = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    char c = s[offset + i];
+                    int d;
+                    if (c >= '0' && c <= '9') d = c - '0';
+                    else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+                    else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                    else throw new FormatException("Invalid hex digit.");
+                    val = (val << 4) | d;
+                }
+                return val;
+            }
         }
 
         public static string GetString(Dictionary<string, object> map, string key, string fallback)
@@ -680,12 +1135,13 @@ namespace Murmur.App.Meetings
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            byte[] bytes = Utf8NoBom.GetBytes(content ?? "");
             try
             {
-                using (FileStream fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (FileStream fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 16384))
+                using (StreamWriter writer = new StreamWriter(fs, Utf8NoBom, 16384))
                 {
-                    fs.Write(bytes, 0, bytes.Length);
+                    writer.Write(content ?? "");
+                    writer.Flush();
                     fs.Flush(true);
                 }
                 if (File.Exists(path)) File.Replace(temp, path, null);

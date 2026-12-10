@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Web.Script.Serialization;
+using System.Text;
 
 namespace Murmur.App.Local
 {
@@ -47,7 +47,7 @@ namespace Murmur.App.Local
             if (!models.TryGetValue(modelId, out backends)) models[modelId] = backends = new Dictionary<string, BenchRecord>();
             backends[Name(backend)] = record;
             string temporary = path + ".tmp";
-            File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(data));
+            File.WriteAllText(temporary, Serialize(data), new UTF8Encoding(false));
             if (File.Exists(path)) File.Replace(temporary, path, null);
             else File.Move(temporary, path);
         }
@@ -60,14 +60,318 @@ namespace Murmur.App.Local
             {
                 if (File.Exists(file) && new FileInfo(file).Length < 1024 * 1024)
                 {
-                    var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>>>(File.ReadAllText(file));
+                    var parsed = Parse(File.ReadAllText(file));
                     if (parsed != null) return parsed;
                 }
             }
             catch (ArgumentException) { }
+            catch (FormatException) { }
             catch (InvalidOperationException) { }
             catch (IOException) { }
             return new Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>>();
+        }
+
+        private static string Serialize(Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>> root)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            sb.Append('{');
+            bool firstHw = true;
+            foreach (KeyValuePair<string, Dictionary<string, Dictionary<string, BenchRecord>>> hw in root)
+            {
+                if (!firstHw) sb.Append(',');
+                firstHw = false;
+                AppendJsonString(sb, hw.Key);
+                sb.Append(":{");
+                bool firstModel = true;
+                if (hw.Value != null)
+                {
+                    foreach (KeyValuePair<string, Dictionary<string, BenchRecord>> model in hw.Value)
+                    {
+                        if (!firstModel) sb.Append(',');
+                        firstModel = false;
+                        AppendJsonString(sb, model.Key);
+                        sb.Append(":{");
+                        bool firstBackend = true;
+                        if (model.Value != null)
+                        {
+                            foreach (KeyValuePair<string, BenchRecord> backend in model.Value)
+                            {
+                                if (!firstBackend) sb.Append(',');
+                                firstBackend = false;
+                                AppendJsonString(sb, backend.Key);
+                                sb.Append(':');
+                                BenchRecord r = backend.Value;
+                                if (r == null) { sb.Append("null"); continue; }
+                                sb.Append("{\"Status\":"); AppendJsonString(sb, r.Status);
+                                sb.Append(",\"LatencyMs\":").Append(r.LatencyMs.ToString("R", CultureInfo.InvariantCulture));
+                                sb.Append(",\"LoadMs\":").Append(r.LoadMs.ToString("R", CultureInfo.InvariantCulture));
+                                sb.Append(",\"Wer\":").Append(r.Wer.ToString("R", CultureInfo.InvariantCulture));
+                                sb.Append(",\"Reason\":"); AppendJsonString(sb, r.Reason);
+                                sb.Append(",\"CheckedUtc\":"); AppendJsonString(sb, r.CheckedUtc);
+                                sb.Append('}');
+                            }
+                        }
+                        sb.Append('}');
+                    }
+                }
+                sb.Append('}');
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        private static void AppendJsonString(StringBuilder sb, string value)
+        {
+            if (value == null) { sb.Append("null"); return; }
+            sb.Append('"');
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+        }
+
+        private static Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>> Parse(string json)
+        {
+            if (String.IsNullOrWhiteSpace(json)) return null;
+            BenchJsonReader r = new BenchJsonReader(json);
+            if (!r.Consume('{')) return null;
+            var root = new Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>>();
+            bool firstHw = true;
+            while (true)
+            {
+                if (r.Consume('}')) break;
+                if (!firstHw && !r.Consume(',')) throw new FormatException();
+                firstHw = false;
+                string hwKey = r.ReadString();
+                if (!r.Consume(':')) throw new FormatException();
+                if (r.TryReadNull()) { root[hwKey] = null; continue; }
+                if (!r.Consume('{')) throw new FormatException();
+                var models = new Dictionary<string, Dictionary<string, BenchRecord>>();
+                bool firstModel = true;
+                while (true)
+                {
+                    if (r.Consume('}')) break;
+                    if (!firstModel && !r.Consume(',')) throw new FormatException();
+                    firstModel = false;
+                    string modelKey = r.ReadString();
+                    if (!r.Consume(':')) throw new FormatException();
+                    if (r.TryReadNull()) { models[modelKey] = null; continue; }
+                    if (!r.Consume('{')) throw new FormatException();
+                    var backends = new Dictionary<string, BenchRecord>();
+                    bool firstBe = true;
+                    while (true)
+                    {
+                        if (r.Consume('}')) break;
+                        if (!firstBe && !r.Consume(',')) throw new FormatException();
+                        firstBe = false;
+                        string beKey = r.ReadString();
+                        if (!r.Consume(':')) throw new FormatException();
+                        backends[beKey] = r.TryReadNull() ? null : ReadBenchRecord(r);
+                    }
+                    models[modelKey] = backends;
+                }
+                root[hwKey] = models;
+            }
+            r.SkipWs();
+            if (!r.AtEnd) throw new FormatException();
+            return root;
+        }
+
+        private static BenchRecord ReadBenchRecord(BenchJsonReader r)
+        {
+            if (!r.Consume('{')) throw new FormatException();
+            BenchRecord rec = new BenchRecord();
+            bool first = true;
+            while (true)
+            {
+                if (r.Consume('}')) break;
+                if (!first && !r.Consume(',')) throw new FormatException();
+                first = false;
+                string key = r.ReadString();
+                if (!r.Consume(':')) throw new FormatException();
+                if (String.Equals(key, "Status", StringComparison.OrdinalIgnoreCase)) rec.Status = r.ReadStringOrNull();
+                else if (String.Equals(key, "LatencyMs", StringComparison.OrdinalIgnoreCase)) rec.LatencyMs = r.ReadDouble();
+                else if (String.Equals(key, "LoadMs", StringComparison.OrdinalIgnoreCase)) rec.LoadMs = r.ReadDouble();
+                else if (String.Equals(key, "Wer", StringComparison.OrdinalIgnoreCase)) rec.Wer = r.ReadDouble();
+                else if (String.Equals(key, "Reason", StringComparison.OrdinalIgnoreCase)) rec.Reason = r.ReadStringOrNull();
+                else if (String.Equals(key, "CheckedUtc", StringComparison.OrdinalIgnoreCase)) rec.CheckedUtc = r.ReadStringOrNull();
+                else r.SkipValue(0);
+            }
+            return rec;
+        }
+
+        private sealed class BenchJsonReader
+        {
+            private readonly string text;
+            private readonly int len;
+            private int pos;
+
+            public BenchJsonReader(string text) { this.text = text; this.len = text.Length; }
+            public bool AtEnd { get { return pos >= len; } }
+
+            public void SkipWs()
+            {
+                while (pos < len)
+                {
+                    char c = text[pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+                    else break;
+                }
+            }
+
+            public bool Consume(char ch)
+            {
+                SkipWs();
+                if (pos < len && text[pos] == ch) { pos++; return true; }
+                return false;
+            }
+
+            public bool TryReadNull()
+            {
+                SkipWs();
+                if (pos + 4 <= len && text[pos] == 'n' && text[pos + 1] == 'u' && text[pos + 2] == 'l' && text[pos + 3] == 'l')
+                {
+                    pos += 4;
+                    return true;
+                }
+                return false;
+            }
+
+            public string ReadStringOrNull()
+            {
+                return TryReadNull() ? null : ReadString();
+            }
+
+            public string ReadString()
+            {
+                SkipWs();
+                if (pos >= len || text[pos] != '"') throw new FormatException();
+                pos++;
+                int start = pos;
+                while (pos < len)
+                {
+                    char c = text[pos];
+                    if (c == '"') { string s = text.Substring(start, pos - start); pos++; return s; }
+                    if (c == '\\') break;
+                    if (c < 0x20) throw new FormatException();
+                    pos++;
+                }
+                if (pos >= len) throw new FormatException();
+                StringBuilder sb = new StringBuilder(64);
+                if (pos > start) sb.Append(text, start, pos - start);
+                while (pos < len)
+                {
+                    char c = text[pos++];
+                    if (c == '"') return sb.ToString();
+                    if (c == '\\')
+                    {
+                        if (pos >= len) throw new FormatException();
+                        char esc = text[pos++];
+                        switch (esc)
+                        {
+                            case '"': sb.Append('"'); break;
+                            case '\\': sb.Append('\\'); break;
+                            case '/': sb.Append('/'); break;
+                            case 'b': sb.Append('\b'); break;
+                            case 'f': sb.Append('\f'); break;
+                            case 'n': sb.Append('\n'); break;
+                            case 'r': sb.Append('\r'); break;
+                            case 't': sb.Append('\t'); break;
+                            case 'u':
+                                if (pos + 4 > len) throw new FormatException();
+                                int code = 0;
+                                for (int i = 0; i < 4; i++)
+                                {
+                                    char hc = text[pos++];
+                                    int d = hc >= '0' && hc <= '9' ? hc - '0' : hc >= 'a' && hc <= 'f' ? 10 + hc - 'a' : hc >= 'A' && hc <= 'F' ? 10 + hc - 'A' : -1;
+                                    if (d < 0) throw new FormatException();
+                                    code = (code << 4) | d;
+                                }
+                                sb.Append((char)code);
+                                break;
+                            default: throw new FormatException();
+                        }
+                    }
+                    else if (c < 0x20) throw new FormatException();
+                    else sb.Append(c);
+                }
+                throw new FormatException();
+            }
+
+            public double ReadDouble()
+            {
+                SkipWs();
+                int start = pos;
+                if (pos < len && text[pos] == '-') pos++;
+                int digits = pos;
+                while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                if (pos == digits) throw new FormatException();
+                if (pos < len && text[pos] == '.') { pos++; while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++; }
+                if (pos < len && (text[pos] == 'e' || text[pos] == 'E'))
+                {
+                    pos++;
+                    if (pos < len && (text[pos] == '+' || text[pos] == '-')) pos++;
+                    while (pos < len && text[pos] >= '0' && text[pos] <= '9') pos++;
+                }
+                double val;
+                if (!Double.TryParse(text.Substring(start, pos - start), NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                    throw new FormatException();
+                return val;
+            }
+
+            public void SkipValue(int depth)
+            {
+                if (depth > 24) throw new FormatException();
+                SkipWs();
+                if (pos >= len) throw new FormatException();
+                char c = text[pos];
+                if (c == '"') { ReadString(); return; }
+                if (c == '{')
+                {
+                    pos++;
+                    bool first = true;
+                    while (!Consume('}'))
+                    {
+                        if (!first && !Consume(',')) throw new FormatException();
+                        first = false;
+                        ReadString();
+                        if (!Consume(':')) throw new FormatException();
+                        SkipValue(depth + 1);
+                    }
+                    return;
+                }
+                if (c == '[')
+                {
+                    pos++;
+                    bool first = true;
+                    while (!Consume(']'))
+                    {
+                        if (!first && !Consume(',')) throw new FormatException();
+                        first = false;
+                        SkipValue(depth + 1);
+                    }
+                    return;
+                }
+                if (TryReadNull()) return;
+                if (pos + 4 <= len && text.Substring(pos, 4) == "true") { pos += 4; return; }
+                if (pos + 5 <= len && text.Substring(pos, 5) == "false") { pos += 5; return; }
+                ReadDouble();
+            }
         }
     }
 

@@ -61,7 +61,8 @@ namespace Murmur.App.Local
         {
             this.options = options;
             idle = new AsrIdlePolicy(options.IdleUnload, DateTime.UtcNow);
-            idleTimer = new Timer(OnIdleTimer, null, options.IdleCheckMs, options.IdleCheckMs);
+            // Armed only while a worker process is running so idle clients cause zero timer wakeups.
+            idleTimer = new Timer(OnIdleTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
 
         public int WorkerProcessId
@@ -250,7 +251,7 @@ namespace Murmur.App.Local
             string message;
             Interlocked.Exchange(ref activeId, (long)id);
             AsrError error;
-            try { error = Request(request.Encode(), MessageType.TranscribeReply, timeout, out reply, out message); }
+            try { error = RequestStreamed(delegate(Stream pipe) { request.WriteTo(pipe); }, MessageType.TranscribeReply, timeout, out reply, out message); }
             finally { Interlocked.Exchange(ref activeId, 0); }
             if (error != AsrError.Ok) return AsrTranscription.Failure(id, error, message);
             AsrTranscription result;
@@ -332,7 +333,21 @@ namespace Murmur.App.Local
                 catch (ProtocolException error) { result = AsrError.Protocol; message = error.Message; }
             }
             if (result != AsrError.Ok) Kill();
+            else ArmIdleTimer();
             return result;
+        }
+
+        private void ArmIdleTimer()
+        {
+            if (disposed || options.IdleUnload <= TimeSpan.Zero || options.IdleCheckMs <= 0) return;
+            try { idleTimer.Change(options.IdleCheckMs, options.IdleCheckMs); }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void DisarmIdleTimer()
+        {
+            try { idleTimer.Change(Timeout.Infinite, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
         }
 
         private string Arguments(string pipeName)
@@ -364,13 +379,18 @@ namespace Murmur.App.Local
 
         private AsrError Request(Frame frame, byte replyType, int timeoutMs, out Frame reply, out string message)
         {
+            return RequestStreamed(delegate(Stream pipe) { FrameIo.Write(pipe, frame); }, replyType, timeoutMs, out reply, out message);
+        }
+
+        private AsrError RequestStreamed(Action<Stream> writeRequest, byte replyType, int timeoutMs, out Frame reply, out string message)
+        {
             reply = null;
             message = "";
             Worker w = worker;
             if (w == null) { message = "No worker is running."; return AsrError.WorkerCrashed; }
             Frame stale;
             while (w.Replies.TryTake(out stale)) { if (stale == Ended) { w.Replies.Add(Ended); break; } }
-            try { lock (writeLock) FrameIo.Write(w.Pipe, frame); }
+            try { lock (writeLock) writeRequest(w.Pipe); }
             catch (Exception error)
             {
                 if (!(error is IOException || error is ObjectDisposedException || error is InvalidOperationException)) throw;
@@ -417,6 +437,7 @@ namespace Murmur.App.Local
 
         private void Kill()
         {
+            DisarmIdleTimer();
             Worker w = worker;
             worker = null;
             modelLoaded = false;

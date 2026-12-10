@@ -56,6 +56,8 @@ namespace Murmur.App.Core
         private ShortcutConfig _config = new ShortcutConfig();
         private readonly bool[] _held = new bool[256];
         private readonly bool[] _swallowUp = new bool[256];
+        private int _heldCount;
+        private int _heldNonModifierCount;
         private bool _active;            // a take exists (from Start until Program reports it ended)
         private int _holding;            // which trigger is physically held: 0, Keyboard or Mouse
         private bool _pressStartedTake;  // the held press began the take (its release may stop/lock)
@@ -86,12 +88,22 @@ namespace Murmur.App.Core
         // system never recorded them, so the async state cannot describe them.
         public void Reconcile(Func<int, bool> isDown, int exceptVk)
         {
+            if (_heldCount == 0) return;
             for (int vk = 8; vk < 256; vk++)
             {
                 if (!_held[vk] || vk == exceptVk || _swallowUp[vk] || isDown(vk)) continue;
-                _held[vk] = false;
+                SetHeld(vk, false);
                 if (_holding == Keyboard && !DictationStillHeld()) { _holding = 0; _pressStartedTake = false; }
             }
+        }
+
+        private void SetHeld(int vk, bool down)
+        {
+            if (_held[vk] == down) return;
+            _held[vk] = down;
+            int delta = down ? 1 : -1;
+            _heldCount += delta;
+            if (ShortcutBinding.FamilyOf(vk) < 0) _heldNonModifierCount += delta;
         }
 
         public InputResult Feed(InputEvent e)
@@ -112,9 +124,9 @@ namespace Murmur.App.Core
         {
             InputResult result = new InputResult();
             bool repeat = _held[vk];
-            _held[vk] = true;
+            SetHeld(vk, true);
             // AltGr fallback: a Left Ctrl immediately followed by Right Alt at the same time is synthetic.
-            if (vk == 0xA5 && _lastDownVk == 0xA2 && _lastDownTime == time) _held[0xA2] = false;
+            if (vk == 0xA5 && _lastDownVk == 0xA2 && _lastDownTime == time) SetHeld(0xA2, false);
             _lastDownVk = vk;
             _lastDownTime = time;
             if (repeat)
@@ -161,7 +173,7 @@ namespace Murmur.App.Core
         private InputResult KeyUp(int vk, long time)
         {
             InputResult result = new InputResult();
-            _held[vk] = false;
+            SetHeld(vk, false);
             result.Swallow = _swallowUp[vk];
             _swallowUp[vk] = false;
             if (_holding == Keyboard && EndsDictation(vk)) result.Action = Release(time);
@@ -237,9 +249,7 @@ namespace Murmur.App.Core
             if (binding == null || binding.IsEmpty || !ModifiersMatch(binding)) return false;
             if (binding.Key != 0) return vk == binding.Key;
             if (!binding.UsesModifierKey(vk)) return false;
-            for (int k = 8; k < 256; k++)
-                if (_held[k] && ShortcutBinding.FamilyOf(k) < 0) return false;
-            return true;
+            return _heldNonModifierCount == 0;
         }
 
         private bool ModifiersMatch(ShortcutBinding binding)

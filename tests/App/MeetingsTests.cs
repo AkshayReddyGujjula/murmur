@@ -721,6 +721,34 @@ namespace Murmur.Tests.App
                     Check(!File.Exists(spill), "spill file cleaned up after drain");
                 }
 
+                // 1b) Multi-batch spill/refill FIFO integrity (200 jobs with maxInMemory=16 and escaped paths).
+                string spill2 = Path.Combine(dir, "pending-many.jsonl");
+                using (DiskBackedChunkQueue q2 = new DiskBackedChunkQueue(spill2, 16))
+                {
+                    for (int i = 0; i < 200; i++)
+                    {
+                        MeetingChunkJob job = new MeetingChunkJob();
+                        job.Track = (i & 1) == 0 ? "You" : "Them";
+                        job.WavPath = @"C:\Meetings\2026\folder ""quoted""\mic_" + i + ".wav";
+                        job.CoreStartSample = i * 16000L;
+                        job.CoreEndSample = (i + 1) * 16000L;
+                        job.ReadStartSample = i * 16000L;
+                        job.ReadSampleCount = 16000;
+                        job.Contiguous = (i & 1) == 1;
+                        Check(q2.Enqueue(job), "enqueue many job " + i);
+                    }
+                    Check(q2.TotalSpilled == 184, "184 of 200 jobs spilled");
+                    q2.Complete();
+                    MeetingChunkJob next2;
+                    int seen2 = 0;
+                    while (q2.TryDequeue(out next2, 0))
+                    {
+                        Check(next2.CoreStartSample == seen2 * 16000L && next2.WavPath.EndsWith("mic_" + seen2 + ".wav"), "multi-batch FIFO order " + seen2);
+                        seen2++;
+                    }
+                    Check(seen2 == 200 && !File.Exists(spill2), "all 200 jobs drained in FIFO order and spill cleaned");
+                }
+
                 // 2) Full MeetingSession with fake slow transcriber + synthetic audio streams.
                 string meetingsRoot = Path.Combine(dir, "meetings");
                 FakeTranscriber slow = new FakeTranscriber();

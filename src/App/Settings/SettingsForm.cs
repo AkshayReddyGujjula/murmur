@@ -41,6 +41,9 @@ namespace Murmur.App.Settings
         private readonly Timer _savedTimer;
         private readonly SettingsPane[] _panes = new SettingsPane[PaneNames.Length];
         private readonly List<IDisposable> _fonts = new List<IDisposable>();
+        private readonly SolidBrush _sidebarBrush = new SolidBrush(Sidebar);
+        private readonly SolidBrush _sidebarSelectedBrush = new SolidBrush(SidebarSelected);
+        private readonly SolidBrush _inkBrush = new SolidBrush(Ink);
         internal Font HeadingFont, SectionFont, NoteFont;
 
         public SettingsForm(string dataDirectory)
@@ -136,9 +139,13 @@ namespace Murmur.App.Settings
         {
             _dpi = dpi;
             float scale = (float)dpi / _systemDpi;
-            Font system = SystemFonts.MessageBoxFont;
-            string family = system.FontFamily.Name;
-            float size = system.SizeInPoints;
+            string family;
+            float size;
+            using (Font system = SystemFonts.MessageBoxFont)
+            {
+                family = system.FontFamily.Name;
+                size = system.SizeInPoints;
+            }
             List<IDisposable> retired = new List<IDisposable>(_fonts);
             _fonts.Clear();
             Font body = Track(new Font(family, size * scale));
@@ -188,11 +195,9 @@ namespace Murmur.App.Settings
         {
             if (e.Index < 0) return;
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            using (SolidBrush back = new SolidBrush(selected ? SidebarSelected : Sidebar))
-                e.Graphics.FillRectangle(back, e.Bounds);
+            e.Graphics.FillRectangle(selected ? _sidebarSelectedBrush : _sidebarBrush, e.Bounds);
             if (selected)
-                using (SolidBrush bar = new SolidBrush(Ink))
-                    e.Graphics.FillRectangle(bar, e.Bounds.Left, e.Bounds.Top + Px(8), Px(3), e.Bounds.Height - Px(16));
+                e.Graphics.FillRectangle(_inkBrush, e.Bounds.Left, e.Bounds.Top + Px(8), Px(3), e.Bounds.Height - Px(16));
             Rectangle text = new Rectangle(e.Bounds.Left + Px(16), e.Bounds.Top, e.Bounds.Width - Px(16), e.Bounds.Height);
             TextRenderer.DrawText(e.Graphics, PaneNames[e.Index], selected ? SectionFont : Font, text, Ink,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
@@ -351,6 +356,9 @@ namespace Murmur.App.Settings
             if (disposing)
             {
                 _savedTimer.Dispose();
+                _sidebarBrush.Dispose();
+                _sidebarSelectedBrush.Dispose();
+                _inkBrush.Dispose();
                 foreach (IDisposable font in _fonts) font.Dispose();
                 _fonts.Clear();
             }

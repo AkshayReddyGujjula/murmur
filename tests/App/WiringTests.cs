@@ -18,6 +18,7 @@ namespace Murmur.Tests.App
                 RejectLateTranscript(0, 0, "invalid take");
                 CancelDelayedPaste();
                 PasteRules();
+                IdleTimerStopsWhenIdle();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes.");
                 return 0;
             }
@@ -66,6 +67,37 @@ namespace Murmur.Tests.App
             if (field.GetValue(app) != null || pending.Enabled) throw new Exception("delayed paste was not cancelled");
             // Repeated cancellation is safe and must not need a real window or clipboard.
             typeof(TrayApp).GetMethod("CancelPendingPaste", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(app, null);
+        }
+
+        private static void IdleTimerStopsWhenIdle()
+        {
+            TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            typeof(TrayApp).GetField("_settings", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(app, new Murmur.App.Core.AppSettings());
+            Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+            typeof(TrayApp).GetField("_takeAudio", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, audio);
+            MethodInfo schedule = typeof(TrayApp).GetMethod("ScheduleIdleCheck", BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo timerField = typeof(TrayApp).GetField("_idleTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            // Completely idle (no Claude engine Ready, no rescue audio) -> no timer created/enabled.
+            schedule.Invoke(app, null);
+            Timer t = (Timer)timerField.GetValue(app);
+            if (t != null && t.Enabled) throw new Exception("idle timer must stay stopped when nothing needs expiry");
+
+            // Retained rescue audio -> arms one-shot timer.
+            audio.Begin(1);
+            audio.Append(new short[] { 1000, -1000 }, 0, 2);
+            audio.End();
+            audio.KeepForRescue(1);
+            schedule.Invoke(app, null);
+            t = (Timer)timerField.GetValue(app);
+            if (t == null || !t.Enabled) throw new Exception("idle timer should arm when rescue audio is retained");
+
+            // Discarding rescue audio -> stops idle timer again (0 idle wakeups).
+            audio.Discard();
+            schedule.Invoke(app, null);
+            if (t.Enabled) throw new Exception("idle timer must stop once rescue audio is discarded");
+            t.Dispose();
         }
     }
 }
