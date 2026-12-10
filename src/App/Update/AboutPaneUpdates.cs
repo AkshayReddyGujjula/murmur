@@ -8,6 +8,8 @@ namespace Murmur.App.Settings
 {
     // The About pane's Updates section. Settings never downloads or installs: it asks the tray
     // through Murmur.UpdateCheck / Murmur.UpdateInstall and shows what the tray saved in update.ini.
+    // Install only asks the tray to show its own Install / Later dialog, which is the one place the
+    // user consents (any process can post these messages).
     internal sealed partial class AboutPane
     {
         private Label _updateStatus;
@@ -28,12 +30,7 @@ namespace Murmur.App.Settings
             });
             auto.Checked = state.AutoCheck;
             Button check = MakeButton("Check for updates", delegate { RequestUpdate(SettingsIpc.UpdateCheck); });
-            _updateInstall = MakeButton("Install update", delegate
-            {
-                if (MessageBox.Show(this, _updateInstall.Text + "? Murmur closes, updates itself and starts again.", SettingsProgram.WindowTitle,
-                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
-                    RequestUpdate(SettingsIpc.UpdateInstall);
-            });
+            _updateInstall = MakeButton("Install update", delegate { RequestUpdate(SettingsIpc.UpdateInstall); });
             Row(null, check, _updateInstall);
             _updateStatus = Note("");
             if (!UpdateService.IsInstalledCopy(Assembly.GetExecutingAssembly().Location, SelfInstall.InstallDirectory))
@@ -55,7 +52,7 @@ namespace Murmur.App.Settings
             }
             if (message == SettingsIpc.UpdateInstall)
             {
-                _updateStatus.Text = "Murmur is installing the update. It restarts when it's done.";
+                _updateStatus.Text = "Murmur asks you to confirm the update in its own window.";
                 return;
             }
             _updateStatus.Text = UpdateService.CheckingText + " Murmur shows the result.";
@@ -73,6 +70,14 @@ namespace Murmur.App.Settings
             ShowUpdateState();
         }
 
+        // update.ini is not trusted: only a stable version newer than this one shows Install.
+        internal static bool OffersInstall(string running, string availableVersion)
+        {
+            SemanticVersion current, available;
+            return SemanticVersion.TryParse(running, out current) && SemanticVersion.TryParse(availableVersion, out available)
+                && !available.IsPrerelease && available.CompareTo(current) > 0;
+        }
+
         private void ShowUpdateState()
         {
             if (_updateStatus == null) return;
@@ -83,9 +88,7 @@ namespace Murmur.App.Settings
                 _updateStatus.Text = "Murmur " + current + ". Last checked " +
                     state.LastCheckUtc.Value.ToLocalTime().ToString("g", CultureInfo.CurrentCulture) +
                     (String.IsNullOrEmpty(state.LastResult) ? "." : ": " + state.LastResult);
-            SemanticVersion running, available;
-            bool newer = SemanticVersion.TryParse(current, out running) && SemanticVersion.TryParse(state.AvailableVersion, out available)
-                && available.CompareTo(running) > 0;
+            bool newer = OffersInstall(current, state.AvailableVersion);
             _updateInstall.Visible = newer;
             if (newer) _updateInstall.Text = "Install Murmur " + state.AvailableVersion;
         }

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 
@@ -102,7 +103,8 @@ namespace Murmur.App.Update
     public sealed class WebUpdateHttp : IUpdateHttp
     {
         private const SecurityProtocolType Tls13 = (SecurityProtocolType)12288;
-        private const int TimeoutMs = 30000;
+        private const int TimeoutMs = 30000;                                // per request and per read
+        public static readonly TimeSpan Deadline = TimeSpan.FromMinutes(5);  // whole body
         private readonly string _userAgent;
 
         public WebUpdateHttp(string version)
@@ -141,19 +143,28 @@ namespace Murmur.App.Update
                 result.RateLimited = result.Status == 429 || (result.Status == 403 && response.Headers["x-ratelimit-remaining"] == "0");
                 if (result.Status < 200 || result.Status >= 300) return result;
                 if (response.ContentLength > maxBytes) throw new InvalidDataException("The download is larger than expected.");
+                Stopwatch clock = Stopwatch.StartNew();
                 using (Stream body = response.GetResponseStream())
-                using (MemoryStream copy = new MemoryStream())
-                {
-                    byte[] buffer = new byte[65536];
-                    int read;
-                    while ((read = body.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        if (copy.Length + read > maxBytes) throw new InvalidDataException("The download is larger than expected.");
-                        copy.Write(buffer, 0, read);
-                    }
-                    result.Body = copy.ToArray();
-                }
+                    result.Body = ReadBody(body, maxBytes, Deadline, delegate { return clock.Elapsed; });
                 return result;
+            }
+        }
+
+        // A slow server can't hold a download open forever: each read times out after 30 s and the
+        // whole body must arrive within `deadline`.
+        internal static byte[] ReadBody(Stream body, long maxBytes, TimeSpan deadline, Func<TimeSpan> elapsed)
+        {
+            using (MemoryStream copy = new MemoryStream())
+            {
+                byte[] buffer = new byte[65536];
+                int read;
+                while ((read = body.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (copy.Length + read > maxBytes) throw new InvalidDataException("The download is larger than expected.");
+                    copy.Write(buffer, 0, read);
+                    if (elapsed() > deadline) throw new IOException("The download took too long.");
+                }
+                return copy.ToArray();
             }
         }
 

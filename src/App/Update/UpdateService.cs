@@ -20,21 +20,27 @@ namespace Murmur.App.Update
         public Action<string> Log;
         public IUpdateUi Ui;
         public Action Exit;                // the tray's normal quit path
+        public Func<DateTime> UtcNow;      // null = DateTime.UtcNow (tests inject a clock)
+        public Func<ProcessStartInfo, Process> StartProcess;   // null = Process.Start (tests inject)
     }
 
     // The tray side of updates. All public members run on the UI thread; network work runs on the
-    // thread pool and posts back. Nothing is installed without the user choosing Install.
+    // thread pool and posts back. Nothing is installed without the user choosing Install in the
+    // tray's own dialog: requests from other processes (Settings) can only open that dialog.
     public sealed class UpdateService : IDisposable
     {
         private static readonly TimeSpan CleanupDelay = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan BusyRetry = TimeSpan.FromSeconds(5);
+        public static readonly TimeSpan RequestCooldown = TimeSpan.FromSeconds(30);
         private readonly UpdateServiceOptions _o;
         private readonly UpdateClient _client;
         private readonly SemanticVersion _current;
         private readonly bool _installed;
         private UpdateScheduler _scheduler;
-        private bool _checking, _preparing, _disposed;
+        private bool _checking, _preparing, _disposed, _dialogOpen;
         private ReleaseInfo _available;
+        private PreparedUpdate _prepared;   // held open from verification until the update has started
+        private DateTime? _lastRequestUtc;
         private string _notifiedVersion;
         private IDisposable _cleanup, _deferred;
 
@@ -94,11 +100,42 @@ namespace Murmur.App.Update
             Check(true);
         }
 
-        // Settings' "Install" button (the user already chose to install there).
+        // Murmur.UpdateCheck from another process (Settings): at most one check per 30 seconds.
+        public void CheckRequested()
+        {
+            DateTime now = _o.UtcNow != null ? _o.UtcNow() : DateTime.UtcNow;
+            if (_lastRequestUtc.HasValue && now >= _lastRequestUtc.Value && now - _lastRequestUtc.Value < RequestCooldown)
+            {
+                _o.Log("Update check request ignored: one was made less than 30 seconds ago.");
+                return;
+            }
+            _lastRequestUtc = now;
+            CheckNow();
+        }
+
+        // Murmur.UpdateInstall from another process (Settings' Install button). Any same-user process
+        // can post it, so it never installs: it only opens the tray's own Install / Later / Skip dialog.
         public void InstallRequested()
         {
-            if (_available != null) BeginInstall(_available);
-            else CheckNow();
+            if (_available != null && !_checking) Offer(_available);
+            else CheckRequested();
+        }
+
+        // One modal dialog at a time: requests that arrive while one is open are dropped.
+        private void Say(string text)
+        {
+            if (_dialogOpen) { _o.Log("Update message not shown: another update dialog is open."); return; }
+            _dialogOpen = true;
+            try { _o.Ui.Message(text); }
+            finally { _dialogOpen = false; }
+        }
+
+        private bool Ask(string text, string yes, string no)
+        {
+            if (_dialogOpen) return false;
+            _dialogOpen = true;
+            try { return _o.Ui.Confirm(text, yes, no); }
+            finally { _dialogOpen = false; }
         }
 
         private void Check(bool manual)
@@ -106,7 +143,7 @@ namespace Murmur.App.Update
             if (_disposed) return;
             if (_current == null)
             {
-                if (manual) _o.Ui.Message("This development build has no version number, so it can't check for updates.");
+                if (manual) Say("This development build has no version number, so it can't check for updates.");
                 if (_scheduler != null) _scheduler.Rearm();
                 return;
             }
@@ -157,19 +194,24 @@ namespace Murmur.App.Update
             if (result.Status == UpdateCheckStatus.UpToDate)
             {
                 _available = null;
-                if (manual) _o.Ui.Message("You're up to date. Murmur " + _current + " is the latest version.");
+                if (manual) Say("You're up to date. Murmur " + _current + " is the latest version.");
                 return;
             }
-            if (manual) _o.Ui.Message("Murmur couldn't check for updates. " + result.Message);
+            if (manual) Say("Murmur couldn't check for updates. " + result.Message);
         }
 
         private void Offer(ReleaseInfo release)
         {
-            UpdateChoice choice = _o.Ui.Offer(release.Version.ToString(), _current.ToString(), release.HtmlUrl);
+            if (_dialogOpen) { _o.Log("Update offer not shown: another update dialog is open."); return; }
+            UpdateChoice choice;
+            _dialogOpen = true;
+            try { choice = _o.Ui.Offer(release.Version.ToString(), _current.ToString(), release.HtmlUrl); }
+            finally { _dialogOpen = false; }
             if (choice == UpdateChoice.Install) BeginInstall(release);
             else if (choice == UpdateChoice.Skip)
             {
                 string version = release.Version.ToString();
+                if (_available == release) _available = null;
                 UpdateState.Update(_o.StatePath, delegate(UpdateState s) { s.SkipVersion = version; });
                 _o.Log("Update " + version + " skipped by the user.");
             }
@@ -180,13 +222,13 @@ namespace Murmur.App.Update
             if (_disposed) return;
             if (!_installed)
             {
-                _o.Ui.Message("Updates are only available for installed copies. This copy of Murmur runs from its own folder, so it won't overwrite itself.\r\n\r\n" +
+                Say("Updates are only available for installed copies. This copy of Murmur runs from its own folder, so it won't overwrite itself.\r\n\r\n" +
                     "Download Murmur " + release.Version + " from " + ReleaseInfo.ReleasesPage + ".");
                 return;
             }
             if (!_client.CanInstall)
             {
-                _o.Ui.Message("Updates are not configured in this build, so Murmur can't install them itself.\r\n\r\n" +
+                Say("Updates are not configured in this build, so Murmur can't install them itself.\r\n\r\n" +
                     "Download Murmur " + release.Version + " from " + ReleaseInfo.ReleasesPage + ".");
                 return;
             }
@@ -209,7 +251,7 @@ namespace Murmur.App.Update
                     {
                         _preparing = false;
                         _o.Log("Update to " + release.Version + " rejected: " + failure);
-                        if (!_disposed) _o.Ui.Message("Murmur couldn't install the update. " + failure + "\r\n\r\nNothing was changed.");
+                        if (!_disposed) Say("Murmur couldn't install the update. " + failure + "\r\n\r\nNothing was changed.");
                         return;
                     }
                     Apply(prepared);
@@ -224,7 +266,7 @@ namespace Murmur.App.Update
             string busy = _o.BusyReason();
             if (busy == null) return true;
             if (_deferred != null) return false;
-            if (!_o.Ui.Confirm("Murmur is busy with " + busy + ". Install Murmur " + version + " after it finishes?",
+            if (!Ask("Murmur is busy with " + busy + ". Install Murmur " + version + " after it finishes?",
                 "Install after it finishes", "Not now"))
                 return false;
             _o.Log("Update to " + version + " will install after " + busy + " finishes.");
@@ -245,7 +287,8 @@ namespace Murmur.App.Update
 
         private void Apply(PreparedUpdate prepared)
         {
-            if (_disposed) { _preparing = false; return; }
+            if (_disposed) { prepared.Dispose(); _preparing = false; return; }
+            _prepared = prepared;
             if (_o.BusyReason() != null)
             {
                 // A take started while downloading: the user already agreed, so wait quietly.
@@ -256,20 +299,23 @@ namespace Murmur.App.Update
             UpdateState.Update(_o.StatePath, delegate(UpdateState s) { s.PendingVersion = prepared.Version; });
             try
             {
+                prepared.Reverify();
                 ProcessStartInfo info = new ProcessStartInfo(prepared.ExePath,
                     UpdateApplyArguments.Format(Process.GetCurrentProcess().Id, installed, prepared.Sha256));
                 info.UseShellExecute = false;
                 info.WorkingDirectory = Path.GetDirectoryName(prepared.ExePath);
-                using (Process.Start(info)) { }
+                using (_o.StartProcess != null ? _o.StartProcess(info) : Process.Start(info)) { }
             }
             catch (Exception error)
             {
+                ReleasePrepared();
                 _preparing = false;
                 UpdateState.Update(_o.StatePath, delegate(UpdateState s) { s.PendingVersion = ""; });
                 _o.Log("Could not start the update: " + error.Message);
-                _o.Ui.Message("Murmur couldn't start the update (" + error.Message + "). Nothing was changed.");
+                Say("Murmur couldn't start the update (" + error.Message + "). Nothing was changed.");
                 return;
             }
+            ReleasePrepared();
             _o.Log("Handing over to the update for Murmur " + prepared.Version + ".");
             _o.Exit();
         }
@@ -329,10 +375,16 @@ namespace Murmur.App.Update
             catch (Exception error) { _o.Log("Could not remove old update files: " + error.Message); }
         }
 
+        private void ReleasePrepared()
+        {
+            if (_prepared != null) { _prepared.Dispose(); _prepared = null; }
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
+            ReleasePrepared();
             if (_scheduler != null) _scheduler.Stop();
             if (_cleanup != null) { _cleanup.Dispose(); _cleanup = null; }
             if (_deferred != null) { _deferred.Dispose(); _deferred = null; }

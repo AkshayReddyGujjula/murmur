@@ -6,14 +6,17 @@
 //
 // The orchestrator must ask the user before running it with --yes: it creates a public release.
 // It refuses when the working tree is dirty, when the tag already exists (locally or on origin),
-// when HEAD is not on origin, or when Murmur-update.json's signature doesn't verify against the
-// public key embedded in src/App/Update/ReleaseKey.cs. It never pushes branches: the only thing
-// it creates on GitHub is the release, whose tag gh creates at the HEAD commit (--target).
+// when HEAD is not on origin, or when the packaged files are not one consistent, fresh build
+// (scripts/release-lib.mjs verifyRelease): the manifest, checksums and zip must all describe the
+// same Murmur-Setup.exe, built by package.mjs from a clean tree at HEAD, with VERSION and the
+// ReleaseKey.cs public key (exponent AQAB) compiled in, and the signature must verify against that
+// key. It never pushes branches: the only thing it creates on GitHub is the release, whose tag gh
+// creates at the HEAD commit (--target).
 import { spawnSync } from 'node:child_process';
-import { createHash, createPublicKey, verify } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { releaseKeyConstants, verifyRelease } from './release-lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -28,7 +31,8 @@ function run(exe, list, allowFailure = false) {
 }
 function fail(message) { console.error(`Refusing to publish: ${message}`); process.exit(1); }
 
-const version = readFileSync(join(root, 'VERSION'), 'utf8').trim();
+const versionText = readFileSync(join(root, 'VERSION'), 'utf8');
+const version = versionText.trim();
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) fail('VERSION is not a release version.');
 const tag = `v${version}`;
 const prerelease = version.includes('-');
@@ -42,35 +46,13 @@ if (remoteTag.stdout.trim()) fail(`tag ${tag} already exists on origin.`);
 if (!run('git', ['branch', '-r', '--contains', head], true).stdout.trim())
   fail(`HEAD ${head.slice(0, 12)} is not on origin. Push the branch yourself first (this script never pushes branches).`);
 
-const release = join(root, 'release');
-const files = ['Murmur-Setup.exe', 'Murmur-Setup.exe.sha256', `Murmur-${version}-windows-x64.zip`, `Murmur-${version}-windows-x64.zip.sha256`,
-  'Murmur-update.json', 'Murmur-update.json.sig'].map(name => join(release, name));
-for (const file of files) if (!existsSync(file)) fail(`missing ${file}. Run node scripts/package.mjs first.`);
-
-// The manifest must describe exactly this Murmur-Setup.exe and this VERSION.
-const sha256 = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-const setup = files[0];
-const manifestBytes = readFileSync(join(release, 'Murmur-update.json'));
-const manifest = JSON.parse(manifestBytes.toString('utf8'));
-if (manifest.product !== 'Murmur' || manifest.version !== version || manifest.file !== 'Murmur-Setup.exe'
-  || manifest.size !== readFileSync(setup).length || manifest.sha256 !== sha256(setup))
-  fail('Murmur-update.json does not match VERSION and Murmur-Setup.exe. Re-run node scripts/package.mjs.');
-if (!readFileSync(setup).includes(Buffer.from(version, 'utf8'))) fail('Murmur-Setup.exe does not appear to embed this VERSION.');
-for (const name of ['Murmur-Setup.exe', `Murmur-${version}-windows-x64.zip`]) {
-  const listed = readFileSync(join(release, `${name}.sha256`), 'utf8').split(/\s+/)[0];
-  if (listed !== sha256(join(release, name))) fail(`${name}.sha256 does not match ${name}.`);
+let checked;
+try {
+  checked = verifyRelease({ release: join(root, 'release'), versionText, head, key: releaseKeyConstants(root) });
+} catch (error) {
+  fail(error.message);
 }
-
-// Verify the signature with the public key the app embeds.
-const keySource = readFileSync(join(root, 'src', 'App', 'Update', 'ReleaseKey.cs'), 'utf8');
-const constant = name => (keySource.match(new RegExp(`${name}\\s*=\\s*"([^"]*)"`)) || [])[1] || '';
-const modulus = constant('ModulusBase64'), exponent = constant('ExponentBase64');
-if (!modulus || !exponent) fail('src/App/Update/ReleaseKey.cs still has the placeholder key. Run node scripts/release-key.mjs and paste the public key.');
-const toUrl = value => Buffer.from(value, 'base64').toString('base64url');
-const publicKey = createPublicKey({ key: { kty: 'RSA', n: toUrl(modulus), e: toUrl(exponent) }, format: 'jwk' });
-if (publicKey.asymmetricKeyDetails.modulusLength < 3072) fail('the embedded public key is shorter than 3072 bits.');
-const signature = Buffer.from(readFileSync(join(release, 'Murmur-update.json.sig'), 'utf8').trim(), 'base64');
-if (!verify('sha256', manifestBytes, publicKey, signature)) fail('Murmur-update.json.sig does not verify against the embedded public key.');
+const { manifest, files } = checked;
 
 const ghArgs = ['release', 'create', tag, ...files, '--target', head, '--title', `Murmur ${version}`, '--generate-notes',
   prerelease ? '--prerelease' : '--latest'];

@@ -1,6 +1,7 @@
 using System;
 using System.CodeDom.Compiler;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -49,6 +50,8 @@ namespace Murmur.Tests.App
                 CheckApply();
                 CheckScheduler();
                 CheckState();
+                CheckService();
+                CheckDialog();
                 CheckIpc();
                 Directory.Delete(temp, true);
                 Console.WriteLine("PASS: Update versions, JSON, release parsing, redirects, PE resources, signed manifests, apply/rollback, scheduler, state and IPC (" + checks + " checks).");
@@ -134,12 +137,14 @@ namespace Murmur.Tests.App
             ReleaseInfo release = ReleaseInfo.Parse(Encoding.UTF8.GetBytes(ReleaseJson(Tag, false, 1234)));
             Check(release.Tag == Tag && release.Version.ToString() == "0.3.0" && !release.Draft && !release.Prerelease, "release tag and flags");
             Check(release.HtmlUrl == "https://github.com/AkshayReddyGujjula/murmur/releases/tag/v0.3.0", "release notes link");
+            string elsewhere = ReleaseJson(Tag, false, 1).Replace("https://github.com/AkshayReddyGujjula/murmur/releases/tag/v0.3.0", "https://github.com/AkshayReddyGujjula/murmur/releases/../../../evil");
+            Check(ReleaseInfo.Parse(Encoding.UTF8.GetBytes(elsewhere)).HtmlUrl == "https://github.com/AkshayReddyGujjula/murmur/releases/tag/v0.3.0", "notes link is derived from the tag, never html_url");
             Check(release.Assets.Count == 4 && release.Find("Murmur-Setup.exe").Size == 1234, "assets");
             Check(release.IsExpectedAssetUrl(release.Find("Murmur-update.json")), "asset URL matches the release");
             ReleaseAsset moved = new ReleaseAsset { Name = "Murmur-Setup.exe", Url = "https://github.com/someone-else/murmur/releases/download/v0.3.0/Murmur-Setup.exe" };
             Check(!release.IsExpectedAssetUrl(moved), "asset URL from another repository is refused");
             string hostile = ReleaseJson(Tag, false, 1).Replace("https://github.com/AkshayReddyGujjula/murmur/releases/tag/v0.3.0", "javascript:alert(1)");
-            Check(ReleaseInfo.Parse(Encoding.UTF8.GetBytes(hostile)).HtmlUrl == ReleaseInfo.ReleasesPage, "unexpected notes link falls back to the releases page");
+            Check(ReleaseInfo.Parse(Encoding.UTF8.GetBytes(hostile)).HtmlUrl == "https://github.com/AkshayReddyGujjula/murmur/releases/tag/v0.3.0", "hostile html_url ignored");
             Throws<InvalidDataException>(delegate { ReleaseInfo.Parse(Encoding.UTF8.GetBytes(ReleaseJson("latest", false, 1))); }, "non-version tag rejected");
         }
 
@@ -191,6 +196,14 @@ namespace Murmur.Tests.App
             Throws<InvalidDataException>(delegate { fetcher.Get(Download + "a", "x", 2); }, "caps the size");
             Throws<InvalidDataException>(delegate { fetcher.Get("https://example.com/x", "x", 10); }, "refuses a non-GitHub start");
 
+            // Whole-download deadline on top of the per-read timeout.
+            TimeSpan fakeElapsed = TimeSpan.Zero;
+            Func<TimeSpan> slow = delegate { fakeElapsed += TimeSpan.FromMinutes(2); return fakeElapsed; };
+            Check(WebUpdateHttp.ReadBody(new MemoryStream(new byte[10]), 10, WebUpdateHttp.Deadline, delegate { return TimeSpan.Zero; }).Length == 10, "body read within the deadline");
+            Throws<IOException>(delegate { WebUpdateHttp.ReadBody(new TrickleStream(10), 100, WebUpdateHttp.Deadline, slow); }, "a download slower than the deadline is abandoned");
+            Check(fakeElapsed == TimeSpan.FromMinutes(6), "stops at the first read past five minutes");
+            Throws<InvalidDataException>(delegate { WebUpdateHttp.ReadBody(new MemoryStream(new byte[11]), 10, WebUpdateHttp.Deadline, delegate { return TimeSpan.Zero; }); }, "body size capped");
+
             SemanticVersion current = SemanticVersion.Parse("0.2.0");
             http.Routes[UpdateClient.LatestReleaseUrl] = new UpdateHttpResponse { Status = 403, RateLimited = true };
             UpdateCheckResult result = new UpdateClient(http, null).Check(current);
@@ -209,9 +222,30 @@ namespace Murmur.Tests.App
             Check(new UpdateClient(http, null).Check(SemanticVersion.Parse("0.3.0-rc.1")).Status == UpdateCheckStatus.Available, "stable release beats its prerelease");
             http.Ok(UpdateClient.LatestReleaseUrl, Encoding.UTF8.GetBytes(ReleaseJson(Tag, true, 1)));
             Check(new UpdateClient(http, null).Check(current).Status == UpdateCheckStatus.UpToDate, "prerelease is never offered");
+            // GitHub's prerelease flag isn't signed: a beta unflagged as "latest" is still not offered.
+            http.Ok(UpdateClient.LatestReleaseUrl, Encoding.UTF8.GetBytes(ReleaseJson("v0.3.0-beta.1", false, 1)));
+            Check(new UpdateClient(http, null).Check(current).Status == UpdateCheckStatus.UpToDate, "prerelease version without the flag is never offered");
+            Check(new UpdateClient(http, null).Check(SemanticVersion.Parse("0.3.0-alpha.1")).Status == UpdateCheckStatus.UpToDate, "prerelease users aren't moved to another prerelease");
             http.Offline = true;
             result = new UpdateClient(http, null).Check(current);
             Check(result.Status == UpdateCheckStatus.Failed && result.Message.Contains("internet"), "offline is a quiet failure");
+        }
+
+        // One byte per read, like a server that trickles.
+        private sealed class TrickleStream : Stream
+        {
+            private int _left;
+            public TrickleStream(int bytes) { _left = bytes; }
+            public override int Read(byte[] buffer, int offset, int count) { if (_left == 0 || count == 0) return 0; _left--; buffer[offset] = 1; return 1; }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
         }
 
         // ---- PE resources ----
@@ -258,10 +292,73 @@ namespace Murmur.Tests.App
                 catch (InvalidDataException) { }
             }
             checks++;
+            CheckPeBounds(exe);
             string built = Path.Combine(Environment.CurrentDirectory, "build", "Murmur.exe");
             if (File.Exists(built))
                 Check(PeResources.ReadVersion(File.ReadAllBytes(built)) == File.ReadAllText(Path.Combine(Environment.CurrentDirectory, "VERSION")).Trim(),
                     "reads the version from the real Murmur build");
+        }
+
+        private static uint U32(byte[] b, int at) { return BitConverter.ToUInt32(b, at); }
+        private static void Put(byte[] b, int at, uint value) { Array.Copy(BitConverter.GetBytes(value), 0, b, at, 4); }
+
+        // File offset of an RVA, and the end of its section's raw data.
+        private static int FileOffset(byte[] pe, uint rva, out int sectionEnd)
+        {
+            int nt = BitConverter.ToInt32(pe, 0x3C);
+            int count = BitConverter.ToUInt16(pe, nt + 6), optionalSize = BitConverter.ToUInt16(pe, nt + 20);
+            for (int s = 0; s < count; s++)
+            {
+                int header = nt + 24 + optionalSize + s * 40;
+                uint va = U32(pe, header + 12), raw = U32(pe, header + 16), pointer = U32(pe, header + 20);
+                if (rva >= va && rva < va + raw) { sectionEnd = (int)(pointer + raw); return (int)(pointer + (rva - va)); }
+            }
+            throw new Exception("RVA not in a section");
+        }
+
+        private static int IndexOf(byte[] haystack, byte[] needle, int from)
+        {
+            for (int i = from; i + needle.Length <= haystack.Length; i++)
+            {
+                int j = 0;
+                while (j < needle.Length && haystack[i + j] == needle[j]) j++;
+                if (j == needle.Length) return i;
+            }
+            return -1;
+        }
+
+        // Crafted images: a resource RVA that only lands in a section after 32-bit wrap-around, and a
+        // resource whose length runs past the end of its section, are both refused.
+        private static void CheckPeBounds(byte[] exe)
+        {
+            int nt = BitConverter.ToInt32(exe, 0x3C);
+            int end;
+            int cli = FileOffset(exe, U32(exe, nt + 24 + 112 + 14 * 8), out end);
+            uint resourcesRva = U32(exe, cli + 24);
+            byte[] data = Encoding.UTF8.GetBytes("0.3.0\r\n");
+            int at = IndexOf(exe, data, 0) - 4;
+            Check(at > 0 && U32(exe, at) == data.Length, "fixture VERSION resource located");
+            int resources = FileOffset(exe, resourcesRva, out end);
+            uint offset = (uint)(at - resources);
+            byte[] row = new byte[8];
+            Array.Copy(BitConverter.GetBytes(offset), row, 4);
+            row[4] = 1;   // ManifestResourceAttributes.Public
+            int rowAt = IndexOf(exe, row, IndexOf(exe, Encoding.ASCII.GetBytes("BSJB"), 0));
+            Check(rowAt > 0 && IndexOf(exe, row, rowAt + 1) < 0, "fixture ManifestResource row located");
+
+            byte[] wrapped = (byte[])exe.Clone();
+            Put(wrapped, cli + 24, 0xFFFFF000);
+            Put(wrapped, cli + 28, 0x00100000);
+            Put(wrapped, rowAt, unchecked(resourcesRva + offset - 0xFFFFF000));
+            Throws<InvalidDataException>(delegate { PeResources.ReadManifestResource(wrapped, "Murmur.VERSION"); }, "resource RVA that wraps past 4 GB is refused");
+
+            byte[] spanning = (byte[])exe.Clone();
+            FileOffset(exe, resourcesRva + offset, out end);
+            uint length = (uint)(end - (at + 4) + 8);
+            Check(at + 4 + length <= exe.Length, "fixture has data after the section");
+            Put(spanning, at, length);
+            Put(spanning, cli + 28, 0x00100000);
+            Throws<InvalidDataException>(delegate { PeResources.ReadManifestResource(spanning, "Murmur.VERSION"); }, "resource running past its section is refused");
         }
 
         // ---- signed manifests ----
@@ -311,7 +408,7 @@ namespace Murmur.Tests.App
             string root = Path.Combine(temp, "updates-" + Guid.NewGuid().ToString("N"));
             try
             {
-                Prepare(publisher, key, current, root);
+                Prepare(publisher, key, current, root).Dispose();
                 throw new Exception(name + " (was accepted)");
             }
             catch (UpdateRejectedException error)
@@ -345,7 +442,54 @@ namespace Murmur.Tests.App
             Check(prepared.Version == "0.3.0" && prepared.Sha256 == sha, "valid signed update accepted");
             Check(prepared.ExePath == Path.Combine(root, "0.3.0", "Murmur-Setup.exe") && File.ReadAllBytes(prepared.ExePath).SequenceEqual(exe), "verified exe saved under updates\\<version>");
             Check(!File.Exists(prepared.ExePath + ".partial"), "no partial file left");
-            Check(Prepare(publisher, key, "0.2.0", root).ExePath == prepared.ExePath, "an already verified download is reused");
+            string saved = Path.GetDirectoryName(prepared.ExePath);
+            Check(File.ReadAllText(Path.Combine(saved, "Murmur-update.json")) == good
+                && UpdateSignature.Verify(File.ReadAllBytes(Path.Combine(saved, "Murmur-update.json")), File.ReadAllBytes(Path.Combine(saved, "Murmur-update.json.sig")), key),
+                "signed manifest and signature saved beside the exe for --apply-update");
+            // The verified file stays open (FileShare.Read) until it has started: it can't be
+            // overwritten, deleted or renamed, nor its folder renamed.
+            Throws<IOException>(delegate { using (new FileStream(prepared.ExePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)) { } }, "held update can't be opened for writing");
+            Throws<IOException>(delegate { File.Delete(prepared.ExePath); }, "held update can't be deleted");
+            Throws<IOException>(delegate { File.Move(prepared.ExePath, prepared.ExePath + ".moved"); }, "held update can't be renamed");
+            Throws<IOException>(delegate { Directory.Move(saved, saved + "-moved"); }, "held update's folder can't be renamed");
+            prepared.Reverify();
+            checks++;
+            PreparedUpdate again = Prepare(publisher, key, "0.2.0", root);
+            Check(again.ExePath == prepared.ExePath && publisher.Http.Requested.Count(u => u.EndsWith("/e")) == 1, "an already verified download is reused");
+            again.Dispose();
+            prepared.Dispose();
+            Throws<UpdateRejectedException>(delegate { prepared.Reverify(); }, "a released update can't be started");
+            using (new FileStream(prepared.ExePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            checks++;
+
+            // A different file of the same name (larger than the signed size) is replaced, not trusted.
+            File.WriteAllBytes(prepared.ExePath, new byte[exe.Length * 2]);
+            using (PreparedUpdate replaced = Prepare(publisher, key, "0.2.0", root))
+                Check(File.ReadAllBytes(replaced.ExePath).SequenceEqual(exe), "a stale or tampered download is replaced");
+            // Same size, different bytes.
+            byte[] flipped = (byte[])exe.Clone();
+            flipped[100] ^= 1;
+            File.WriteAllBytes(prepared.ExePath, flipped);
+            using (PreparedUpdate replaced = Prepare(publisher, key, "0.2.0", root))
+                Check(File.ReadAllBytes(replaced.ExePath).SequenceEqual(exe), "a same-size tampered download is replaced");
+
+            // Links are refused: the updates folder, the version folder.
+            string linked = Path.Combine(temp, "updates-linked");
+            string elsewhere = Path.Combine(temp, "elsewhere");
+            Directory.CreateDirectory(linked);
+            Directory.CreateDirectory(elsewhere);
+            if (Junction(Path.Combine(linked, "0.3.0"), elsewhere))
+            {
+                Throws<UpdateRejectedException>(delegate { Prepare(publisher, key, "0.2.0", linked).Dispose(); }, "a linked version folder is refused");
+                Check(Directory.GetFiles(elsewhere).Length == 0, "nothing written through the link");
+                Directory.Delete(Path.Combine(linked, "0.3.0"), false);
+                string rootLink = Path.Combine(temp, "updates-rootlink");
+                Check(Junction(rootLink, elsewhere), "junction created");
+                Throws<UpdateRejectedException>(delegate { Prepare(publisher, key, "0.2.0", rootLink).Dispose(); }, "a linked updates folder is refused");
+                Check(Directory.GetFileSystemEntries(elsewhere).Length == 0, "nothing written through the updates link");
+                Directory.Delete(rootLink, false);
+            }
+            else Console.WriteLine("NOTE: junctions unavailable; link checks skipped.");
 
             Rejected(publisher, null, "0.2.0", "not configured", "no embedded key fails closed");
             Publisher other = new Publisher();
@@ -378,6 +522,9 @@ namespace Murmur.Tests.App
             swapped[swapped.Length - 1] ^= 1;
             publisher.Publish(Tag, swapped, good, exe.Length);
             Rejected(publisher, key, "0.2.0", "size and SHA-256", "hash mismatch rejected");
+            byte[] beta = BuildExe("0.4.0-beta.1", "beta");
+            publisher.Publish("v0.4.0-beta.1", beta, Publisher.Manifest("Murmur", "0.4.0-beta.1", "Murmur-Setup.exe", beta.Length, UpdateClient.Sha256Hex(beta)), beta.Length);
+            Rejected(publisher, key, "0.2.0", "prerelease", "signed prerelease (unflagged on GitHub) rejected");
             byte[] wrongVersion = BuildExe("0.2.9", "wrongver");
             publisher.Publish(Tag, wrongVersion, Publisher.Manifest("Murmur", "0.3.0", "Murmur-Setup.exe", wrongVersion.Length, UpdateClient.Sha256Hex(wrongVersion)), wrongVersion.Length);
             Rejected(publisher, key, "0.2.0", "is not Murmur 0.3.0", "embedded VERSION must match the manifest");
@@ -421,53 +568,159 @@ namespace Murmur.Tests.App
                 new[] { "--apply-update", "42", fake, goodSha.ToUpperInvariant() }, new[] { "--apply-update", "42", fake }, new[] { "--apply", "42", fake, goodSha } })
                 Check(!UpdateApplyArguments.TryParse(bad, out pid, out installed, out sha), "bad apply arguments refused: " + String.Join(" ", bad));
 
-            byte[] oldBytes = Encoding.ASCII.GetBytes("old murmur build");
-            byte[] newBytes = Encoding.ASCII.GetBytes("new murmur build 0.3.0");
-            string newSha = UpdateClient.Sha256Hex(newBytes);
-
-            // Success.
-            string dir = InstallFolder("ok", oldBytes, newBytes);
-            File.WriteAllText(Path.Combine(dir, "Murmur.previous.exe"), "stale backup from an earlier update");
+            byte[] exe020 = BuildExe("0.2.0", "apply-020"), exe030 = BuildExe("0.3.0", "apply-030"), exe040 = BuildExe("0.4.0", "apply-040");
+            byte[] beta = BuildExe("0.3.0-beta.1", "apply-beta");
+            string sha030 = UpdateClient.Sha256Hex(exe030);
+            Publisher signer = new Publisher();
+            RSAParameters key = signer.PublicKey;
             var launched = new List<string>();
             var log = new List<string>();
-            UpdateApplier applier = new UpdateApplier(log.Add, delegate(int p, int t) { return true; }, launched.Add);
-            Check(applier.Apply(7, Path.Combine(dir, "Murmur.exe"), newSha, Source(dir)), "apply succeeds");
-            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(newBytes), "Murmur.exe replaced");
-            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.previous.exe")).SequenceEqual(oldBytes), "one backup kept");
+            Func<int, int, bool> exited = delegate(int p, int t) { return true; };
+
+            // Success.
+            string dir = ApplyFolder("ok", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            File.WriteAllText(Path.Combine(dir, "Murmur.previous.exe"), "stale backup from an earlier update");
+            UpdateApplier applier = Applier(key, log, exited, launched.Add);
+            Check(applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "apply succeeds");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe030), "Murmur.exe replaced");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.previous.exe")).SequenceEqual(exe020), "one backup kept");
             Check(!File.Exists(Path.Combine(dir, "Murmur.next.exe")), "staging file consumed");
             Check(Names(dir) == "data,Murmur.exe,Murmur.previous.exe,updates", "no other files created: " + Names(dir));
             Check(File.Exists(Path.Combine(dir, "data", "app", "settings.ini")), "data folder preserved");
             Check(launched.Count == 1 && launched[0] == Path.Combine(dir, "Murmur.exe"), "starts the installed copy");
 
             // Launch failure after replace: roll back and start the old version.
-            dir = InstallFolder("rollback", oldBytes, newBytes);
+            dir = ApplyFolder("rollback", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
             launched.Clear();
             int launches = 0;
-            applier = new UpdateApplier(log.Add, delegate(int p, int t) { return true; }, delegate(string exe)
+            applier = Applier(key, log, exited, delegate(string exe)
             {
                 launched.Add(Convert.ToBase64String(File.ReadAllBytes(exe)));
                 if (launches++ == 0) throw new IOException("simulated start failure");
             });
-            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), newSha, Source(dir)), "apply reports failure");
-            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(oldBytes), "rollback restores the old Murmur.exe");
-            Check(launched.Count == 2 && launched[1] == Convert.ToBase64String(oldBytes), "old version restarted after rollback");
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "apply reports failure");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "rollback restores the old Murmur.exe");
+            Check(launched.Count == 2 && launched[1] == Convert.ToBase64String(exe020), "old version restarted after rollback");
             Check(!File.Exists(Path.Combine(dir, "Murmur.next.exe")), "no staging file after rollback");
 
-            // The update file changed after verification: nothing touched.
-            dir = InstallFolder("hash", oldBytes, newBytes);
+            // The caller's hash is only an extra check: a different one is refused.
+            dir = ApplyFolder("hash", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
             launched.Clear();
-            applier = new UpdateApplier(log.Add, delegate(int p, int t) { return true; }, launched.Add);
-            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), new string('0', 64), Source(dir)), "hash mismatch refused");
-            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(oldBytes) && !File.Exists(Path.Combine(dir, "Murmur.previous.exe")), "hash mismatch leaves the install untouched");
+            applier = Applier(key, log, exited, launched.Add);
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), new string('0', 64), Source(dir, "0.3.0")), "hash mismatch refused");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020) && !File.Exists(Path.Combine(dir, "Murmur.previous.exe")), "hash mismatch leaves the install untouched");
             Check(launched.Count == 1, "old version restarted after a refused update");
 
+            // The attack: any exe with a caller-supplied SHA-256 and no valid signed manifest.
+            byte[] evil = BuildExe("9.9.9", "evil");
+            foreach (string variant in new[] { "unsigned", "other-key", "other-exe" })
+            {
+                Publisher attacker = variant == "other-key" ? new Publisher() : signer;
+                string manifest = variant == "unsigned" ? null : variant == "other-key" ? Signed(evil, "0.3.0") : Signed(exe030, "0.3.0");
+                dir = ApplyFolder("forged-" + variant, exe020, evil, "0.3.0", manifest, attacker);
+                launched.Clear();
+                applier = Applier(key, log, exited, launched.Add);
+                Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), UpdateClient.Sha256Hex(evil), Source(dir, "0.3.0")), "forged update refused: " + variant);
+                Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020) && !File.Exists(Path.Combine(dir, "Murmur.previous.exe")), "forged update changes nothing: " + variant);
+            }
+
+            // The source is swapped while the applier waits for the tray: the verified bytes read
+            // before the wait are what gets installed, never the swapped file.
+            dir = ApplyFolder("swap", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            string source = Source(dir, "0.3.0");
+            launched.Clear();
+            applier = Applier(key, log, delegate(int p, int t) { File.WriteAllBytes(source, evil); return true; }, launched.Add);
+            Check(applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, source), "swap during the wait: verified bytes installed");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe030), "the swapped file is never installed");
+
+            // The signed manifest decides the version: no downgrade, no prerelease, right folder.
+            dir = ApplyFolder("downgrade", exe040, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0"))
+                && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe040), "older signed release can't replace a newer install");
+            dir = ApplyFolder("same", exe030, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0"))
+                && !File.Exists(Path.Combine(dir, "Murmur.previous.exe")), "same version is not reinstalled");
+            dir = ApplyFolder("beta", exe020, beta, "0.3.0-beta.1", Signed(beta, "0.3.0-beta.1"), signer);
+            Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), UpdateClient.Sha256Hex(beta), Source(dir, "0.3.0-beta.1"))
+                && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "signed prerelease refused");
+            dir = ApplyFolder("folder", exe020, exe030, "x", Signed(exe030, "0.3.0"), signer);
+            Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "x")), "update outside its version folder refused");
+            dir = ApplyFolder("nokey", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            Check(!Applier(null, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "no release key: refused");
+            dir = ApplyFolder("nowhere", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            string outside = Path.Combine(temp, "outside-" + Guid.NewGuid().ToString("N"), "0.3.0");
+            Directory.CreateDirectory(outside);
+            File.Copy(Source(dir, "0.3.0"), Path.Combine(outside, "Murmur-Setup.exe"));
+            Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Path.Combine(outside, "Murmur-Setup.exe")), "source outside <install>\\updates refused");
+            dir = ApplyFolder("linked", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            string real = Path.Combine(temp, "linked-target");
+            Directory.Move(Path.Combine(dir, "updates", "0.3.0"), real);
+            if (Junction(Path.Combine(dir, "updates", "0.3.0"), real))
+            {
+                Check(!Applier(key, log, exited, launched.Add).Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0"))
+                    && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "linked version folder refused");
+                Directory.Delete(Path.Combine(dir, "updates", "0.3.0"), false);
+            }
+
+            // ReplaceFile renamed Murmur.exe to the backup, then failed once: the retry moves the
+            // update into place instead of failing on the missing Murmur.exe.
+            dir = ApplyFolder("rename-once", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            launched.Clear();
+            applier = Applier(key, log, exited, launched.Add);
+            int replaceCalls = 0;
+            applier.ReplaceFile = delegate(string next, string target, string backup)
+            {
+                if (replaceCalls++ == 0) { RenameToBackup(target, backup); throw new IOException("simulated: unable to move the replacement"); }
+                File.Replace(next, target, backup);
+            };
+            Check(applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "apply recovers from a rename-then-fail");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe030) && File.ReadAllBytes(Path.Combine(dir, "Murmur.previous.exe")).SequenceEqual(exe020), "rename-then-fail: new installed, old backed up");
+
+            // Every attempt fails after the rename: the verified backup is moved back (File.Move,
+            // since Murmur.exe is missing), never deleted, and the old version starts.
+            dir = ApplyFolder("rename-fail", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            File.WriteAllText(Path.Combine(dir, "Murmur.previous.exe"), "stale backup");
+            launched.Clear();
+            applier = Applier(key, log, exited, delegate(string exe) { launched.Add(File.Exists(exe) ? Convert.ToBase64String(File.ReadAllBytes(exe)) : "missing"); });
+            int moves = 0;
+            applier.ReplaceFile = delegate(string next, string target, string backup) { if (backup != null) RenameToBackup(target, backup); throw new IOException("simulated ReplaceFile failure"); };
+            applier.MoveFile = delegate(string from, string to) { if (moves++ < 5) throw new IOException("simulated move failure"); File.Move(from, to); };
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "rename-then-fail every time reports failure");
+            Check(File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "Murmur.exe restored from the verified backup");
+            Check(launched.Count == 1 && launched[0] == Convert.ToBase64String(exe020), "old version restarted");
+            Check(!File.Exists(Path.Combine(dir, "Murmur.next.exe")), "no staging file left");
+
+            // The backup is changed after the rename: it is never restored or moved into place.
+            dir = ApplyFolder("rename-tampered", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            log.Clear();
+            applier = Applier(key, log, exited, delegate(string exe) { });
+            int moved = 0;
+            applier.ReplaceFile = delegate(string next, string target, string backup)
+            {
+                if (backup != null) { RenameToBackup(target, backup); File.WriteAllText(backup, "tampered"); }
+                throw new IOException("simulated ReplaceFile failure");
+            };
+            applier.MoveFile = delegate(string from, string to) { moved++; File.Move(from, to); };
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "tampered backup: failure");
+            Check(moved == 0 && !File.Exists(Path.Combine(dir, "Murmur.exe")), "an unverified backup is never put in place");
+            Check(log.Any(l => l.Contains("doesn't match")), "unverified backup is logged");
+
+            // ReplaceFile fails before renaming anything: a stale backup is left alone.
+            dir = ApplyFolder("replace-fail", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
+            File.WriteAllText(Path.Combine(dir, "Murmur.previous.exe"), "stale backup");
+            applier = Applier(key, log, exited, delegate(string exe) { });
+            applier.ReplaceFile = delegate(string next, string target, string backup) { throw new IOException("simulated sharing violation"); };
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0"))
+                && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020)
+                && File.ReadAllText(Path.Combine(dir, "Murmur.previous.exe")) == "stale backup", "failed replace keeps Murmur.exe; stale backup not restored");
+
             // The old tray never exited: nothing touched, nothing started.
-            dir = InstallFolder("timeout", oldBytes, newBytes);
+            dir = ApplyFolder("timeout", exe020, exe030, "0.3.0", Signed(exe030, "0.3.0"), signer);
             launched.Clear();
             int waited = 0;
-            applier = new UpdateApplier(log.Add, delegate(int p, int t) { waited = t; return false; }, launched.Add);
-            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), newSha, Source(dir)), "exit timeout refused");
-            Check(waited == UpdateApplier.ExitTimeoutMs && launched.Count == 0 && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(oldBytes), "exit timeout changes nothing");
+            applier = Applier(key, log, delegate(int p, int t) { waited = t; return false; }, launched.Add);
+            Check(!applier.Apply(7, Path.Combine(dir, "Murmur.exe"), sha030, Source(dir, "0.3.0")), "exit timeout refused");
+            Check(waited == UpdateApplier.ExitTimeoutMs && launched.Count == 0 && File.ReadAllBytes(Path.Combine(dir, "Murmur.exe")).SequenceEqual(exe020), "exit timeout changes nothing");
 
             string install = Path.Combine(temp, "Murmur");
             Check(UpdateService.IsInstalledCopy(Path.Combine(install, "Murmur.exe"), install), "installed copy");
@@ -477,18 +730,62 @@ namespace Murmur.Tests.App
             Check(!UpdateService.IsInstalledCopy(Path.Combine(install, "Murmur-Setup.exe"), install), "only Murmur.exe updates");
         }
 
-        private static string InstallFolder(string name, byte[] oldBytes, byte[] newBytes)
+        private static UpdateApplier Applier(RSAParameters? key, List<string> log, Func<int, int, bool> wait, Action<string> launch)
+        {
+            UpdateApplier applier = new UpdateApplier(key, log.Add, wait, launch);
+            applier.Sleep = delegate { };
+            return applier;
+        }
+
+        private static string Signed(byte[] exe, string version)
+        {
+            return Publisher.Manifest("Murmur", version, "Murmur-Setup.exe", exe.Length, UpdateClient.Sha256Hex(exe));
+        }
+
+        // <temp>\install-<name>: Murmur.exe, a data folder and updates\<folder>\ with the update, its
+        // manifest and signature (none when manifest is null).
+        private static string ApplyFolder(string name, byte[] installed, byte[] update, string folder, string manifest, Publisher signer)
         {
             string dir = Path.Combine(temp, "install-" + name);
             Directory.CreateDirectory(Path.Combine(dir, "data", "app"));
             File.WriteAllText(Path.Combine(dir, "data", "app", "settings.ini"), "AutoPaste=0");
-            File.WriteAllBytes(Path.Combine(dir, "Murmur.exe"), oldBytes);
-            Directory.CreateDirectory(Path.Combine(dir, "updates", "0.3.0"));
-            File.WriteAllBytes(Source(dir), newBytes);
+            File.WriteAllBytes(Path.Combine(dir, "Murmur.exe"), installed);
+            Directory.CreateDirectory(Path.Combine(dir, "updates", folder));
+            File.WriteAllBytes(Source(dir, folder), update);
+            if (manifest != null)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(manifest);
+                File.WriteAllBytes(Path.Combine(dir, "updates", folder, "Murmur-update.json"), bytes);
+                File.WriteAllText(Path.Combine(dir, "updates", folder, "Murmur-update.json.sig"),
+                    Convert.ToBase64String(signer.Key.SignData(bytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)) + "\n");
+            }
             return dir;
         }
 
-        private static string Source(string dir) { return Path.Combine(dir, "updates", "0.3.0", "Murmur-Setup.exe"); }
+        private static string Source(string dir, string folder) { return Path.Combine(dir, "updates", folder, "Murmur-Setup.exe"); }
+
+        // What a partly failed ReplaceFileW leaves: the replaced file already moved to the backup name.
+        private static void RenameToBackup(string target, string backup)
+        {
+            if (File.Exists(backup)) File.Delete(backup);
+            File.Move(target, backup);
+        }
+
+        // A directory junction (no privilege needed); false if mklink isn't available.
+        private static bool Junction(string link, string target)
+        {
+            ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            using (Process process = Process.Start(info))
+            {
+                process.StandardOutput.ReadToEnd();
+                process.StandardError.ReadToEnd();
+                process.WaitForExit();
+                return process.ExitCode == 0 && (File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0;
+            }
+        }
 
         private static string Names(string dir)
         {
@@ -607,6 +904,188 @@ namespace Murmur.Tests.App
             Check(!back.AutoCheck && back.SkipVersion == "0.3.0" && back.LastCheckUtc == when && back.AvailableVersion == "0.3.1" && back.PendingVersion == "0.3.0", "state round-trips and keeps other keys");
             Check(back.LastResult == "line1  line2", "state values stay on one line");
             Check(Directory.GetFiles(Path.GetDirectoryName(path)).Length == 1, "no temporary files left");
+
+            // update.ini is untrusted UI text: control/direction characters removed, values clamped,
+            // oversized files and links ignored.
+            File.WriteAllText(path, "LastResult=ok\u0007\u202Eevil" + new string('x', 1000) + "\r\nAvailableVersion=0.9.0\r\n", new UTF8Encoding(false));
+            UpdateState hostile = UpdateState.Load(path);
+            Check(hostile.LastResult.Length == 300 && hostile.LastResult.StartsWith("ok  evil") && hostile.AvailableVersion == "0.9.0", "state values cleaned and clamped");
+            File.WriteAllText(path, "AvailableVersion=0.9.0\r\n" + new string('#', UpdateState.MaxFileBytes), new UTF8Encoding(false));
+            Check(UpdateState.Load(path).AvailableVersion == "", "oversized update.ini ignored");
+            File.Delete(path);
+            string target = Path.Combine(temp, "elsewhere.ini");
+            File.WriteAllText(target, "AvailableVersion=0.9.0");
+            if (CreateSymbolicLink(path, target, 2))   // unprivileged create (Developer Mode)
+            {
+                Check(UpdateState.Load(path).AvailableVersion == "", "linked update.ini ignored");
+                UpdateState.Update(path, delegate(UpdateState st) { st.LastResult = "x"; });
+                Check(File.ReadAllText(target) == "AvailableVersion=0.9.0", "never written through a link");
+                File.Delete(path);
+            }
+            else Console.WriteLine("NOTE: file symlinks unavailable (no Developer Mode); update.ini link check skipped.");
+
+            // The About pane's Install button: only for a stable version newer than this one.
+            Check(AboutPane.OffersInstall("0.2.0", "0.3.0") && AboutPane.OffersInstall("0.3.0-rc.1", "0.3.0"), "About offers a newer stable release");
+            Check(!AboutPane.OffersInstall("0.2.0", "0.3.0-beta.1") && !AboutPane.OffersInstall("0.3.0", "0.3.0")
+                && !AboutPane.OffersInstall("0.3.0", "0.2.0") && !AboutPane.OffersInstall("0.2.0", "evil text"), "About never offers a prerelease, same, older or bad version");
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool CreateSymbolicLink(string link, string target, int flags);
+
+        // ---- service: consent, dialogs, held handle ----
+
+        private sealed class FakeUi : IUpdateUi
+        {
+            public UpdateChoice Choice = UpdateChoice.Later;
+            public bool ConfirmAnswer = true;
+            public int Offers, Messages, Confirms;
+            public Action DuringOffer;
+            public void Notify(string title, string text) { }
+            public void Message(string text) { Messages++; }
+            public bool Confirm(string text, string yes, string no) { Confirms++; return ConfirmAnswer; }
+            public UpdateChoice Offer(string newVersion, string currentVersion, string url)
+            {
+                Offers++;
+                if (DuringOffer != null) DuringOffer();
+                return Choice;
+            }
+        }
+
+        private static void Pump(List<Action> posted)
+        {
+            DateTime until = DateTime.UtcNow.AddSeconds(30);
+            while (true)
+            {
+                Action next = null;
+                lock (posted) if (posted.Count > 0) { next = posted[0]; posted.RemoveAt(0); }
+                if (next != null) { next(); return; }
+                if (DateTime.UtcNow > until) throw new Exception("the service posted nothing");
+                System.Threading.Thread.Sleep(5);
+            }
+        }
+
+        private static bool Writable(string path)
+        {
+            try { using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } return true; }
+            catch (IOException) { return false; }
+        }
+
+        private static void CheckService()
+        {
+            byte[] exe = BuildExe("0.3.0", "service");
+            Publisher publisher = new Publisher();
+            publisher.Publish(Tag, exe, Signed(exe, "0.3.0"), exe.Length);
+            string install = Path.Combine(temp, "service", "Murmur");
+            Directory.CreateDirectory(install);
+            var posted = new List<Action>();
+            var log = new List<string>();
+            FakeUi ui = new FakeUi();
+            FakeTimers timers = new FakeTimers();
+            DateTime now = new DateTime(2026, 12, 10, 9, 0, 0, DateTimeKind.Utc);
+            string busy = null;
+            int exits = 0;
+            bool lockedWhileStarting = false;
+            string started = null;
+            UpdateServiceOptions options = new UpdateServiceOptions
+            {
+                CurrentVersion = "0.2.0",
+                ExecutablePath = Path.Combine(install, "Murmur.exe"),
+                InstallDirectory = install,
+                StatePath = Path.Combine(temp, "service", "update.ini"),
+                Http = publisher.Http,
+                Key = publisher.PublicKey,
+                Post = delegate(Action action) { lock (posted) posted.Add(action); },
+                ScheduleOnce = timers.Schedule,
+                BusyReason = delegate { return busy; },
+                Log = log.Add,
+                Ui = ui,
+                Exit = delegate { exits++; },
+                UtcNow = delegate { return now; },
+                StartProcess = delegate(ProcessStartInfo info)
+                {
+                    started = info.FileName;
+                    lockedWhileStarting = File.Exists(info.FileName) && !Writable(info.FileName);
+                    return null;
+                },
+            };
+            Func<int> checksMade = delegate { return publisher.Http.Requested.Count(u => u == UpdateClient.LatestReleaseUrl); };
+            using (UpdateService service = new UpdateService(options))
+            {
+                // Settings' "Check for updates": checks, then the tray's own dialog asks.
+                service.CheckRequested();
+                Pump(posted);
+                Check(checksMade() == 1 && ui.Offers == 1, "IPC check runs and offers in the tray's dialog");
+                Check(service.MenuLabel == "Install Murmur 0.3.0…", "available update in the menu");
+
+                // A second request within 30 s is ignored (no network, no dialog).
+                now = now.AddSeconds(10);
+                service.CheckRequested();
+                Check(checksMade() == 1 && ui.Offers == 1, "IPC checks are rate-limited to one per 30 s");
+
+                // Murmur.UpdateInstall never installs: it only opens the dialog. Later = nothing.
+                service.InstallRequested();
+                Check(ui.Offers == 2 && started == null && publisher.Http.Requested.All(u => !u.EndsWith("/e")), "IPC install only opens the dialog; Later downloads nothing");
+
+                // One dialog at a time: requests while it is open are dropped.
+                ui.DuringOffer = delegate { service.InstallRequested(); service.MenuClicked(); };
+                service.InstallRequested();
+                Check(ui.Offers == 3 && ui.Messages == 0, "no second dialog while one is open");
+                ui.DuringOffer = null;
+
+                // Skip forgets the update: a later IPC install can't use it.
+                ui.Choice = UpdateChoice.Skip;
+                service.InstallRequested();
+                Check(ui.Offers == 4 && service.MenuLabel == "Update Murmur…" && UpdateState.Load(options.StatePath).SkipVersion == "0.3.0", "Skip clears the available update");
+                now = now.AddSeconds(10);
+                service.InstallRequested();
+                Check(ui.Offers == 4 && checksMade() == 1, "after Skip, IPC install becomes a (rate-limited) check");
+
+                // Install: downloaded, verified, held until the update has started, then released.
+                now = now.AddSeconds(30);
+                ui.Choice = UpdateChoice.Install;
+                service.InstallRequested();
+                Pump(posted);   // check result -> dialog -> Install -> download
+                Check(checksMade() == 2 && ui.Offers == 5, "check after the cooldown, offered again");
+                Pump(posted);   // download result -> start
+                Check(started == Path.Combine(install, "updates", "0.3.0", "Murmur-Setup.exe") && exits == 1, "Install starts the verified update and quits");
+                Check(lockedWhileStarting, "the update file is held (not writable) while it starts");
+                Check(Writable(started), "the handle is released once it has started");
+            }
+
+            // Busy after the download: the held file stays locked during the wait; disposing the
+            // service releases it.
+            Directory.Delete(Path.Combine(install, "updates"), true);
+            File.Delete(options.StatePath);
+            int busyCalls = 0;
+            started = null;
+            options.BusyReason = delegate { return busyCalls++ == 0 ? null : "a dictation"; };
+            ui.Choice = UpdateChoice.Install;
+            UpdateService deferred = new UpdateService(options);
+            deferred.MenuClicked();   // no update known yet: a manual check
+            Pump(posted);
+            Pump(posted);
+            string held = Path.Combine(install, "updates", "0.3.0", "Murmur-Setup.exe");
+            Check(started == null && timers.Armed.Count == 1 && File.Exists(held) && !Writable(held), "deferred install keeps the verified file held");
+            deferred.Dispose();
+            Check(Writable(held) && timers.Armed.Count == 0, "disposing the service releases the held update");
+        }
+
+        // The update dialog: Later is the default, Esc and focus; Enter never installs.
+        private static void CheckDialog()
+        {
+            int[] result = new int[1];
+            using (Form dialog = UpdateDialogs.Build("text", "https://github.com/AkshayReddyGujjula/murmur/releases", new[] { "Install", "Later", "Skip this version" }, result))
+            {
+                Button accept = (Button)dialog.AcceptButton, cancel = (Button)dialog.CancelButton;
+                Check(accept.Text == "Later" && cancel.Text == "Later", "Enter and Esc both mean Later");
+                Check(dialog.ActiveControl is Button && dialog.ActiveControl.Text == "Later", "Later has the focus");
+                Button install = dialog.Controls.OfType<Button>().First(b => b.Text == "Install");
+                Check(install.TabIndex > accept.TabIndex && !install.UseMnemonic, "Install is not first in tab order and has no mnemonic");
+                Check(result[0] == 1, "closing the window means Later");
+            }
+            using (Form dialog = UpdateDialogs.Build("busy", null, new[] { "Install after it finishes", "Not now" }, result))
+                Check(((Button)dialog.AcceptButton).Text == "Not now", "busy confirmation defaults to Not now");
         }
 
         // ---- IPC ----

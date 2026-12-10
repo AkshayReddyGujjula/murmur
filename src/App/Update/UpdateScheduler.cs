@@ -97,17 +97,23 @@ namespace Murmur.App.Update
         public string AvailableVersion = "";   // newest version seen by the last check, or empty
         public string PendingVersion = "";     // set just before handing over to --apply-update
 
+        public const int MaxFileBytes = 16 * 1024;
+
+        // Any same-user process can write update.ini: values are untrusted UI text (one line, no
+        // control or direction characters, at most 300 chars), and a link or oversized file is ignored.
         public static UpdateState Load(string path)
         {
             UpdateState state = new UpdateState();
             try
             {
                 if (!File.Exists(path)) return state;
+                FileInfo info = new FileInfo(path);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxFileBytes) return state;
                 foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
-                    string key = line.Substring(0, eq).Trim(), value = line.Substring(eq + 1).Trim();
+                    string key = line.Substring(0, eq).Trim(), value = Clean(line.Substring(eq + 1));
                     if (key == "AutoCheck") state.AutoCheck = value != "0";
                     else if (key == "SkipVersion") state.SkipVersion = value;
                     else if (key == "LastResult") state.LastResult = value;
@@ -136,6 +142,8 @@ namespace Murmur.App.Update
             lines.Add("AvailableVersion=" + Clean(AvailableVersion));
             lines.Add("PendingVersion=" + Clean(PendingVersion));
             Directory.CreateDirectory(Path.GetDirectoryName(path));
+            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("update.ini is a link; Murmur won't write through it.");
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllLines(temp, lines.ToArray(), new UTF8Encoding(false));
             try
@@ -157,11 +165,18 @@ namespace Murmur.App.Update
             return state;
         }
 
-        private static string Clean(string value)
+        internal static string Clean(string value)
         {
             if (String.IsNullOrEmpty(value)) return "";
-            string flat = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
-            return flat.Length > 300 ? flat.Substring(0, 300) : flat;
+            StringBuilder flat = new StringBuilder(Math.Min(value.Length, 300));
+            foreach (char c in value)
+            {
+                bool control = c < ' ' || (c >= '\u007F' && c <= '\u009F') || (c >= '\u200E' && c <= '\u200F')
+                    || (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069') || c == '\uFEFF';
+                flat.Append(control ? ' ' : c);
+                if (flat.Length >= 300) break;
+            }
+            return flat.ToString().Trim();
         }
     }
 }

@@ -66,7 +66,8 @@ namespace Murmur.App
         }
 
         // Murmur.exe --apply-update <oldPid> <installedExe> <sha256>: only replaces the real installed
-        // Murmur.exe, and only when this process runs from <install>\updates\.
+        // Murmur.exe, only when this process runs from <install>\updates\, and only with bytes that
+        // UpdateApplier verified against the signed manifest beside them (the sha256 is not trusted).
         internal static int RunApply(string[] args)
         {
             int pid;
@@ -77,7 +78,7 @@ namespace Murmur.App
             if (!String.Equals(installed, Path.Combine(directory, "Murmur.exe"), StringComparison.OrdinalIgnoreCase)) return 2;
             if (!self.StartsWith(Path.Combine(directory, "updates") + "\\", StringComparison.OrdinalIgnoreCase)) return 2;
             AppLog log = new AppLog(LogPath(directory));
-            UpdateApplier applier = new UpdateApplier(
+            UpdateApplier applier = new UpdateApplier(ReleaseKey.Parameters(),
                 delegate(string line) { log.Info(line); },
                 WaitForExit,
                 delegate(string exe)
