@@ -18,6 +18,7 @@ namespace Murmur.App.Local
             engine.Unload();
             loaded = null;
             limitBytes = 0;
+            previewHeadroomAdded = false;
             memoryTripped = false;
             int ceiling = request.MaxSystemRamPercent == 0 ? MemoryGate.DefaultMaxSystemPercent
                 : Math.Min((int)request.MaxSystemRamPercent, MemoryGate.DefaultMaxSystemPercent);
@@ -56,6 +57,7 @@ namespace Murmur.App.Local
     {
         internal DiarizeResult Diarize(string modelPath, string wavPath, byte maxSystemRamPercent)
         {
+            CancelPreview();
             lock (requestLock)
             {
                 if (disposed) return DiarizeResult.Failure(0, AsrError.NotInitialized, "The local engine was closed.");

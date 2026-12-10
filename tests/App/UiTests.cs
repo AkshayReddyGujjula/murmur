@@ -38,6 +38,7 @@ namespace Murmur.Tests.App
                 CheckOverlayRenderReuse();
                 CheckOverlayFaultHandling();
                 CheckOverlaySurfaceFailures();
+                CheckLivePreviewPillLayoutAndAnimation();
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckTrayIconConstruction();
@@ -805,6 +806,91 @@ namespace Murmur.Tests.App
 
                 ToolStripMenuItem historyOption = menu.Items[3] as ToolStripMenuItem;
                 Check(historyOption != null && historyOption.Checked, "checked state reaches the real menu item");
+            }
+        }
+
+        private static void CheckLivePreviewPillLayoutAndAnimation()
+        {
+            // Word fade-in & prefix stability (promoting tentative -> committed must not re-fade).
+            LiveCaptionAnimator anim = new LiveCaptionAnimator();
+            anim.Update("best hiking", "trails near", 1.0);
+            Check(anim.Tokens.Count == 4, "animator holds committed + tentative tokens");
+            Check(!anim.Tokens[0].Tentative && !anim.Tokens[1].Tentative && anim.Tokens[2].Tentative && anim.Tokens[3].Tentative, "committed vs tentative flags");
+            Check(anim.Tokens[2].AppearedAt == 1.0, "new word stamped at current time");
+
+            anim.Update("best hiking trails", "near lake", 2.0);
+            Check(anim.Tokens.Count == 5, "appended one word");
+            Check(!anim.Tokens[2].Tentative && anim.Tokens[2].AppearedAt == 1.0, "promoted word keeps original AppearedAt (no flicker)");
+            Check(anim.Tokens[4].Tentative && anim.Tokens[4].AppearedAt == 2.0, "newly appended word gets new AppearedAt");
+
+            Check(LiveCaptionAnimator.WordOpacity(2.0, 2.0, false, true) == 0f, "word starts transparent at appearance");
+            float mid = LiveCaptionAnimator.WordOpacity(2.0, 2.1, false, true);
+            Check(mid > 0.3f && mid < 0.7f, "word eases in smoothly at mid-fade");
+            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.5, false, true) - 1.0f) < 0.001f, "committed word settles at full opacity");
+            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.5, true, true) - 0.55f) < 0.001f, "tentative word settles at 55% opacity");
+            Check(Math.Abs(LiveCaptionAnimator.WordOpacity(2.0, 2.0, true, false) - 0.55f) < 0.001f, "reduced motion skips word fade");
+            Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, true) > 0f && LiveCaptionAnimator.WordSlideOffset(2.0, 2.5, 1f, true) == 0f, "word glides subtly into place");
+            Check(LiveCaptionAnimator.WordSlideOffset(2.0, 2.0, 1f, false) == 0f, "reduced motion disables slide");
+
+            anim.SetFinal("best hiking trails near lake tahoe", 3.0);
+            for (int i = 0; i < anim.Tokens.Count; i++)
+                Check(!anim.Tokens[i].Tentative, "SetFinal marks every word non-tentative");
+
+            // Two-line wrap + scrolling older lines out once > 2 lines.
+            LiveCaptionAnimator many = new LiveCaptionAnimator();
+            many.Update("one two three four five six seven eight nine ten", "eleven twelve", 0.0);
+            Func<string, float> fixedWidth = delegate(string w) { return w.Length * 10f; };
+            LiveCaptionBlock block = LiveCaptionLayout.Wrap(many.Tokens, fixedWidth, 6f, 150f, 19f, 2);
+            Check(block.Lines.Count == 2 && block.TrimmedOlder, "wraps to last 2 lines and trims older lines");
+            LiveCaptionLine lastLine = block.Lines[block.Lines.Count - 1];
+            Check(lastLine.Words[lastLine.Words.Count - 1].Text == "twelve", "last visible word is the newest word");
+            Check(block.ContentWidth <= 150f && block.ContentHeight == 38f, "wrapped dimensions stay within max width");
+
+            // Pill sizing for None, TypingLive, Caption (1 line vs 2 lines), TypingLiveTentative.
+            SizeF noneSize = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.None, null, 0f, 1f, 800f);
+            Check(noneSize.Width == OverlayMotion.RecordingWidth && noneSize.Height == LiveCaptionLayout.SingleLineHeight, "None keeps standard recording pill");
+            SizeF typingOnly = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.TypingLive, null, 60f, 1f, 800f);
+            Check(typingOnly.Width >= LiveCaptionLayout.TypingLivePillWidth && typingOnly.Height == LiveCaptionLayout.SingleLineHeight, "TypingLive compact pill");
+            SizeF twoLineSize = LiveCaptionLayout.ComputePillSize(OverlayLivePreviewKind.Caption, block, 0f, 1f, 800f);
+            Check(twoLineSize.Width >= LiveCaptionLayout.MinCaptionPillWidth && twoLineSize.Width <= LiveCaptionLayout.MaxCaptionPillWidth
+                && twoLineSize.Height == LiveCaptionLayout.TwoLineHeight, "2-line caption grows smoothly in width and height");
+            Check(LiveCaptionLayout.CornerRadius(twoLineSize.Height, 1f) < twoLineSize.Height / 2f, "2-line pill caps corner radius");
+
+            // Smooth width/height easing spring.
+            LivePillSizeSpring spring = new LivePillSizeSpring();
+            spring.Snap(132f, 41.58f);
+            spring.SetTarget(340f, 61.58f);
+            spring.Step(0.05, true);
+            Check(spring.CurrentWidth > 132f && spring.CurrentWidth < 340f, "width eases smoothly");
+            Check(spring.CurrentHeight > 41.58f && spring.CurrentHeight < 61.58f, "height eases smoothly");
+            for (int i = 0; i < 40; i++) spring.Step(0.016, true);
+            Check(Math.Abs(spring.CurrentWidth - 340f) < 0.5f && Math.Abs(spring.CurrentHeight - 61.58f) < 0.5f, "spring converges to target");
+            spring.SetTarget(200f, 41.58f);
+            spring.Step(0.01, false);
+            Check(spring.CurrentWidth == 200f && spring.CurrentHeight == 41.58f, "reduced motion snaps immediately");
+
+            // Bottom vs top anchoring keeps growing pill anchored to its edge.
+            RectangleF bottom1 = LiveCaptionLayout.AnchorBounds(520, 70, 260f, 42f, false, 1f);
+            RectangleF bottom2 = LiveCaptionLayout.AnchorBounds(520, 70, 360f, 62f, false, 1f);
+            Check(Math.Abs(bottom1.Bottom - bottom2.Bottom) < 0.01f && bottom2.Top < bottom1.Top, "bottom pill grows upward");
+            RectangleF top1 = LiveCaptionLayout.AnchorBounds(520, 70, 260f, 42f, true, 1f);
+            RectangleF top2 = LiveCaptionLayout.AnchorBounds(520, 70, 360f, 62f, true, 1f);
+            Check(Math.Abs(top1.Top - top2.Top) < 0.01f && top2.Bottom > top1.Bottom, "top pill grows downward");
+
+            // Render LivePreviewContent into an offscreen bitmap with zero fault and reused draw cache.
+            using (OverlayDrawCache cache = new OverlayDrawCache())
+            using (Bitmap bmp = new Bitmap(520, 72, PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                RectangleF rect = new RectangleF(40, 4, 420, 62);
+                float[] bars = new float[OverlayMotion.Bars];
+                for (int i = 0; i < bars.Length; i++) bars[i] = 0.6f;
+                OverlayVisual.Pill(g, rect, 1f, false, cache, LiveCaptionLayout.CornerRadius(rect.Height, 1f));
+                OverlayVisual.LivePreviewContent(g, rect, LiveCaptionLayout.CornerRadius(rect.Height, 1f),
+                    OverlayLivePreviewKind.Caption, block, bars, 1.5, 1f, true, false, 1f, cache);
+                Check(bmp.GetPixel(0, 0).A == 0, "live caption outside pill stays transparent");
+                Check(bmp.GetPixel(250, 35).A == 255, "live caption inside pill is opaque");
             }
         }
     }

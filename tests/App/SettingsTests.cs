@@ -379,15 +379,18 @@ namespace Murmur.Tests.App
                 s.LocalBackend = LocalBackendMode.Vulkan;
                 s.LocalIdleMinutes = 30;
                 s.LocalStyle = LocalStyleMode.Verbatim;
+                s.LivePreview = LivePreviewMode.Both;
                 s.RuntimeDirectory = @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0";
                 s.Save(path);
                 AppSettings loaded = AppSettings.Load(path);
                 Check(loaded.Transcriber == TranscriberMode.Local && loaded.LocalModelId == "cohere-transcribe-2.0-nano-Q8_0" && loaded.LocalBackend == LocalBackendMode.Vulkan
-                    && loaded.LocalIdleMinutes == 30 && loaded.LocalStyle == LocalStyleMode.Verbatim && loaded.RuntimeDirectory == @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0", "local settings round-trip");
+                    && loaded.LocalIdleMinutes == 30 && loaded.LocalStyle == LocalStyleMode.Verbatim && loaded.LivePreview == LivePreviewMode.Both && loaded.RuntimeDirectory == @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0", "local settings round-trip");
+                Check(new AppSettings().LivePreview == LivePreviewMode.CaptionPill, "LivePreview defaults to CaptionPill");
+                Diff(delegate(AppSettings a) { a.LivePreview = LivePreviewMode.TypeLive; }, SettingsChange.Local, "live preview change");
 
-                File.WriteAllText(path, "Transcriber=Cloud\r\nLocalBackend=Cuda\r\nLocalStyle=Loud\r\nLocalIdleMinutes=0\r\nLocalModelId=..\\evil\r\nRuntimeDirectory=relative\r\n");
+                File.WriteAllText(path, "Transcriber=Cloud\r\nLocalBackend=Cuda\r\nLocalStyle=Loud\r\nLivePreview=Invalid\r\nLocalIdleMinutes=0\r\nLocalModelId=..\\evil\r\nRuntimeDirectory=relative\r\n");
                 AppSettings bad = AppSettings.Load(path);
-                Check(bad.Transcriber == TranscriberMode.Auto && bad.LocalBackend == LocalBackendMode.Auto && bad.LocalStyle == LocalStyleMode.Clean, "invalid enums keep defaults");
+                Check(bad.Transcriber == TranscriberMode.Auto && bad.LocalBackend == LocalBackendMode.Auto && bad.LocalStyle == LocalStyleMode.Clean && bad.LivePreview == LivePreviewMode.CaptionPill, "invalid enums keep defaults");
                 Check(bad.LocalIdleMinutes == 1 && bad.LocalModelId == null && bad.RuntimeDirectory == null, "idle clamps to 1; path-like model ids and relative runtimes are ignored");
                 File.WriteAllText(path, "LocalIdleMinutes=999\r\ntranscriber=claude\r\n");
                 AppSettings high = AppSettings.Load(path);

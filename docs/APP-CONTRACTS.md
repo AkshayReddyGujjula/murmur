@@ -156,6 +156,7 @@ public sealed class AppSettings {
     public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
     public int LocalIdleMinutes = 5;            // clamp 1..240; the local worker exits after this long idle
     public LocalStyleMode LocalStyle = Clean;   // Clean | Verbatim; TextRules.Verbatim forces Verbatim
+    public LivePreviewMode LivePreview = CaptionPill; // Off | CaptionPill | TypeLive | Both (offline mode only)
     public string RuntimeDirectory = null;      // absolute folder; null = <models root>\runtime\transcribe-cpp-0.6.0
     public string MeetingsDirectory = null;     // absolute folder; null = %USERPROFILE%\Documents\Murmur Meetings
     public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
@@ -578,6 +579,7 @@ public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB seg
     public void End(); public void MarkUnavailable(string reason);
     public void KeepForRescue(int takeId); public bool ExpireRescue(); public void Discard();
     public TakeAudioSnapshot Snapshot(); public short[] SnapshotInt16(); public float[] SnapshotFloat32();
+    public float[] SnapshotFloat32(int startSample, int count); // ranged copy without cloning the whole take
     public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot);
 }
 public sealed class MicLevelMeter : IDisposable {
@@ -626,6 +628,9 @@ public sealed class OverlayWindow : Form {
                                                   // ~132x36. Starting: three pulsing dots. Working: shimmer
                                                   // dots. Done: check + text (e.g. "Copied"), hides after 1.1 s.
                                                   // Error: red text, width fits text (max 420), hides after 3.5 s.
+    public void SetLivePreview(OverlayLivePreviewKind kind, string committed, string tentative); // offline live caption / typing-live pill
+    public void FreezeLivePreviewForFinal(string committed); // drops tentative text at key-up during Working
+    public void ShowLivePreviewFinal(string finalText);      // swaps once to final text in Done, then auto-hides
 }
 public sealed class TrayItem {                    // menu model, built by Program.cs
     public string Text; public bool Checked; public bool Enabled = true; public bool IsSeparator; public bool IsHeader;
@@ -997,6 +1002,7 @@ and the worker keeps serving.
 | 0x06 Status | empty (answered on the reader thread, even while busy) | 0x86 `i32 error, str msg, u8 state(0 empty, 1 loaded, 2 busy), str model, str backend, u64 private, u64 workingSet, u64 peakPrivate, i64 idleMs, i32 pid` |
 | 0x07 Shutdown | empty | 0x87 `i32 error, str msg`, then exit 0 |
 | 0x08 Diarize | `u64 id, str modelPath, str systemWavPath, u8 maxSystemRamPercent` | 0x88 `u64 id, i32 error, str msg, i64 audioMs, f64 runMs, u32 n, (i64 startMs, i64 endMs, i32 speakerId) x n` |
+| 0x09 Preview | `u64 id, u64 revision, i64 windowStartMs, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 30 s), bytes pcm, str[] vocabulary(<= 1024)` | 0x89 `u64 id, u64 revision, i64 windowStartMs, i32 error, str msg, str text, bool aborted, f64 runMs, f64 encodeMs, f64 audioMs, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
 | — | any request before Hello, unknown type, bad payload | 0x8F `i32 error, str msg` |
 
 Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
@@ -1158,6 +1164,63 @@ controller; Program wires them.
   then plans CPU for that model. The first good Vulkan take writes an `ok` record if none exists.
   `BackendValidator` stays available for an explicit check.
 - **Transcript text** is never logged; the tray logs model, backend, load/run ms and audio seconds.
+
+### Offline live preview (`LivePreview.cs`, `LiveTyping.cs`, `OverlayLivePreview.cs`, `LivePreviewWiring.cs`)
+
+Offline mode only (Claude mode has no interim text; Settings > Engine states this explicitly under
+**Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`).
+
+- **Rolling-window two-session decode (`0x09 Preview` / `0x89 PreviewReply`).** Uses the same loaded
+  model instance with a lazily created second `transcribe_session` (`previewSession`) and its own abort
+  callback (`RunPreview`, `TRANSCRIBE_TIMESTAMPS_WORD` with the shared `TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS`
+  fallback to `TRANSCRIBE_TIMESTAMPS_NONE`, adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to
+  the default private-byte cap when used). The worker coalesces pending `Preview` frames (keeping only
+  the latest window) and always prioritizes `Transcribe`/`Diarize`/`Unload`/`Shutdown`. Sending
+  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview immediately at
+  key-up so the final transcription is not delayed.
+- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete GPU (Vulkan): 8 s window / 1.2 s stride;
+  iGPU (Vulkan, < 4 GiB VRAM): 6 s / 1.5 s; CPU with Nano/Parakeet/Other: 5 s / 2.0 s; Cohere 2B on CPU:
+  disabled. First preview at 2.5 s of audio; 1.0 s overlap. Auto-off on battery (default), Windows Battery
+  Saver (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. Enforces
+  duty ≤ 30% and RTF drift guardrails (> 1.5× for 3 updates backs off stride ×1.5 then shrinks window;
+  > 2.5× for 2 updates or budget exhaustion disables for the rest of the take). Power state is injectable
+  (`IPowerStateProvider`) for offline testing.
+- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with a 300 ms
+  live-edge stability margin and seam deduplication. Committed text is strictly append-only; tentative
+  text is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
+  prefix is force-committed so the window slides.
+- **Caption pill (`OverlayLivePreview.cs`).** Grows smoothly (exponential width/height spring, bottom-
+  or top-anchored inside a reusable layered surface) to show the last 1–2 lines alongside a compact
+  7-bar reactive waveform. Committed words render in full colour (`#F4F4F5`), tentative words dimmed
+  (~55%), and newly arrived words fade in smoothly (200 ms). At key-up tentative words drop, and on
+  final completion the pill swaps once to the final text and auto-hides, stopping the render timer
+  (zero idle cost).
+- **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
+  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, paced (~12 ms
+  between words), never sending Enter or Tab. Reuses every `AutoPaste` guard: refuses terminals,
+  password fields, elevated targets, and unknown-integrity targets; search and omnibox boxes are allowed.
+  Types only into the start `TakeTarget` window and focused control; on any focus change, live typing
+  stops immediately and hands any untyped remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)`
+  path so `TargetRestore.Choose` decides whether to switch back and paste, paste where the user is now,
+  or copy only.
+- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
+  `Anywhere` snippets, and self-corrections run only in the final `TextPipeline` pass. Live typing holds
+  back a trailing word that starts a multi-word command (e.g. `"scratch"`, `"new"`, `"press"`) by one
+  update and pauses live typing for the rest of the take as soon as a command phrase or self-correction
+  cue appears in committed or tentative text, letting the final pass reconcile cleanly.
+- **Reconciliation (`LiveTypingReconciler`).** Compares `typedText` vs post-pipeline `finalText`:
+  exact match leaves the clipboard untouched; single-line divergence with a tail ≤ 24 chars is fixed
+  atomically with `VK_BACK` + `KEYEVENTF_UNICODE` while focus stayed on `origin`; pure append > 64 chars
+  or containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands
+  the remainder to the normal `Deliver(..., origin, ..., hasLineBreakCommand)` path (respecting
+  `TargetRestore`, `ClipboardRestore`, and `_voiceEnter` via `BeginEnterAfterPaste`); divergence > 24
+  chars or diverged focus loss falls back to clipboard-only with a clear overlay message. Pure live-typed
+  takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter` command is
+  skipped with a log line). Every live-typed take is recorded in `UsageStats` (`_stats.Record`) and full
+  `finalText` always saves to `TranscriptHistory` / `_lastTranscript` so Paste-last and clipboard restore
+  keep working.
+- **Both.** Types committed words live while the pill shows `"TYPING LIVE ·"` plus only the untyped
+  tentative words.
 
 ## Meetings (Phase 7, `src/App/Meetings/`, namespace `Murmur.App.Meetings`)
 

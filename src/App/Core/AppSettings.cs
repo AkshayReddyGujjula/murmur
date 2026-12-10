@@ -54,6 +54,15 @@ namespace Murmur.App.Core
         Verbatim
     }
 
+    // Offline-only live preview mode while dictating with the local engine.
+    public enum LivePreviewMode
+    {
+        Off = 0,
+        CaptionPill = 1,
+        TypeLive = 2,
+        Both = 3
+    }
+
     public sealed class AppSettings
     {
         public ShortcutBinding DictationShortcut = ShortcutBinding.Parse("Ctrl+Space");
@@ -81,6 +90,7 @@ namespace Murmur.App.Core
         public LocalBackendMode LocalBackend = LocalBackendMode.Auto;
         public int LocalIdleMinutes = 5;        // the local worker exits after this long idle (1..240)
         public LocalStyleMode LocalStyle = LocalStyleMode.Clean;   // text-rules Verbatim forces Verbatim
+        public LivePreviewMode LivePreview = LivePreviewMode.CaptionPill; // offline mode only
         public string RuntimeDirectory = null;  // null = <models root>\runtime\transcribe-cpp-0.6.0
         public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
@@ -309,6 +319,11 @@ namespace Murmur.App.Core
                             LocalStyleMode parsedStyle = (LocalStyleMode)Enum.Parse(typeof(LocalStyleMode), value, true);
                             if (Enum.IsDefined(typeof(LocalStyleMode), parsedStyle)) result.LocalStyle = parsedStyle;
                         }
+                        else if (string.Equals(key, "LivePreview", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LivePreviewMode parsedPreview = (LivePreviewMode)Enum.Parse(typeof(LivePreviewMode), value, true);
+                            if (Enum.IsDefined(typeof(LivePreviewMode), parsedPreview)) result.LivePreview = parsedPreview;
+                        }
                         else if (string.Equals(key, "RuntimeDirectory", StringComparison.OrdinalIgnoreCase))
                         {
                             result.RuntimeDirectory = CleanDirectory(value);
@@ -448,6 +463,7 @@ namespace Murmur.App.Core
             lines.Add("LocalBackend=" + LocalBackend.ToString());
             lines.Add("LocalIdleMinutes=" + LocalIdleMinutes.ToString());
             lines.Add("LocalStyle=" + LocalStyle.ToString());
+            lines.Add("LivePreview=" + LivePreview.ToString());
             RuntimeDirectory = CleanDirectory(RuntimeDirectory);
             lines.Add("RuntimeDirectory=" + (RuntimeDirectory ?? ""));
             MeetingsDirectory = CleanDirectory(MeetingsDirectory);

@@ -48,6 +48,10 @@ namespace Murmur.Tests.App
                 TestTargetRestore();
                 TestPasteIntoSettings(baseDir);
                 Console.WriteLine("PASS: paste into the original window: restore, guards, return, copy-only fallbacks, settings.");
+                TestLiveTypingGuardsAndFocusStop();
+                TestLiveTypingReconciliation();
+                TestLiveTypingCommandGuardAndUnicode();
+                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation and command guard.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
                     TestLiveClipboard(baseDir);
@@ -892,6 +896,140 @@ namespace Murmur.Tests.App
             using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 Check(TextRulesReader.Read(path, null, out rules) == TextRulesReadStatus.Busy, "exclusive lock is busy");
             Check(Directory.GetFiles(baseDir, "*.tmp").Length == 0, "no snapshot files left behind");
+        }
+
+        private static void TestLiveTypingGuardsAndFocusStop()
+        {
+            IntPtr winA = new IntPtr(0x1001);
+            IntPtr winB = new IntPtr(0x1002);
+            IntPtr focusA = new IntPtr(0x2001);
+            IntPtr focusB = new IntPtr(0x2002);
+            string reason;
+
+            // Search / browser omnibox targets (non-terminal, Inject route) ARE allowed.
+            PasteDecision browser = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "chrome.exe", ClassName = "Chrome_WidgetWin_1",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = false
+            });
+            Check(LiveTypingGuard.CheckStart(winA, focusA, browser, out reason) && reason == null, "browser search/omnibox allowed");
+
+            // Terminals are refused.
+            PasteDecision terminal = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "WindowsTerminal.exe", ClassName = "CASCADIA_HOSTING_WINDOW_CLASS",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = false
+            });
+            Check(!LiveTypingGuard.CheckStart(winA, focusA, terminal, out reason), "terminal refused for live typing");
+
+            // Password fields are refused.
+            PasteDecision password = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = true
+            });
+            Check(!LiveTypingGuard.CheckStart(winA, focusA, password, out reason), "password field refused for live typing");
+
+            // Elevated and unknown-integrity targets are refused.
+            PasteDecision elevated = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = 0x3000, OwnIntegrity = 0x2000, PasswordField = false
+            });
+            Check(!LiveTypingGuard.CheckStart(winA, focusA, elevated, out reason), "elevated target refused for live typing");
+
+            PasteDecision unknown = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = -1, OwnIntegrity = 0x2000, PasswordField = false
+            });
+            Check(!LiveTypingGuard.CheckStart(winA, focusA, unknown, out reason), "unknown-integrity target refused for live typing");
+            Check(!LiveTypingGuard.CheckStart(IntPtr.Zero, IntPtr.Zero, browser, out reason), "no window refused");
+
+            // Focus-change stop checks during active live typing.
+            bool focusLost;
+            Check(LiveTypingGuard.CheckContinue(winA, focusA, winA, focusA, false, false, out focusLost, out reason) && !focusLost, "same window + focus continues");
+            Check(!LiveTypingGuard.CheckContinue(winA, focusA, winB, focusA, false, false, out focusLost, out reason) && focusLost, "foreground window change stops live typing");
+            Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusB, false, false, out focusLost, out reason) && focusLost, "focused control change stops live typing");
+            Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusA, true, false, out focusLost, out reason) && focusLost, "password field mid-take stops live typing");
+            Check(!LiveTypingGuard.CheckContinue(winA, focusA, winA, focusA, false, true, out focusLost, out reason) && !focusLost, "held modifier defers without permanent focus loss");
+        }
+
+        private static void TestLiveTypingReconciliation()
+        {
+            // Nothing typed -> normal delivery path.
+            ReconcilePlan none = LiveTypingReconciler.Plan("", "hello world", false, true, false);
+            Check(none.Action == ReconcileAction.DeliverNormally, "empty typed delivers normally");
+
+            // Exact match -> no backspaces, no clipboard write.
+            ReconcilePlan exact = LiveTypingReconciler.Plan("best hiking trails", "best hiking trails", false, true, false);
+            Check(exact.Action == ReconcileAction.ExactMatch && exact.Backspaces == 0 && exact.TypeText == "", "exact match");
+
+            // Pure short append -> TailPatch with 0 backspaces.
+            ReconcilePlan append = LiveTypingReconciler.Plan("best hiking trails", "best hiking trails near lake tahoe", false, true, false);
+            Check(append.Action == ReconcileAction.TailPatch && append.Backspaces == 0 && append.TypeText == " near lake tahoe", "short pure append");
+
+            // Tail diff within <= 24 chars -> backspaces + replacement.
+            ReconcilePlan tail = LiveTypingReconciler.Plan("best hiking trails near tahoe", "best hiking trails near Lake Tahoe.", false, true, false);
+            Check(tail.Action == ReconcileAction.TailPatch && tail.Backspaces == 5 && tail.TypeText == "Lake Tahoe.", "tail fix <= 24 chars");
+
+            // Boundary: exactly 24 chars diff -> still TailPatch.
+            string prefix = "prefix ";
+            string old24 = new string('a', 24);
+            string new24 = new string('b', 24);
+            ReconcilePlan boundary24 = LiveTypingReconciler.Plan(prefix + old24, prefix + new24, false, true, false);
+            Check(boundary24.Action == ReconcileAction.TailPatch && boundary24.Backspaces == 24 && boundary24.TypeText == new24, "exactly 24 char tail patches");
+
+            // Boundary: 25 chars diff -> diverged clipboard-only fallback.
+            string old25 = new string('a', 25);
+            ReconcilePlan boundary25 = LiveTypingReconciler.Plan(prefix + old25, prefix + "changed", false, true, false);
+            Check(boundary25.Action == ReconcileAction.DivergedClipboardOnly && boundary25.ClipboardText == prefix + "changed" && boundary25.OverlayMessage.Length > 0, "25 char tail falls back to clipboard");
+
+            // Pure append with newline (voice command "new line") -> PasteRemainder (never types Enter).
+            ReconcilePlan multiLine = LiveTypingReconciler.Plan("first line", "first line\r\nsecond line", false, true, false);
+            Check(multiLine.Action == ReconcileAction.PasteRemainder && multiLine.PasteText == "\r\nsecond line", "multiline append uses paste path");
+
+            // Focus lost when final extends typed -> hand remainder to normal Deliver path (TargetRestore decides).
+            ReconcilePlan lostExt = LiveTypingReconciler.Plan("best hiking", "best hiking trails near tahoe", true, false, false);
+            Check(lostExt.Action == ReconcileAction.FocusLostDeliverRemainder && lostExt.PasteText == " trails near tahoe", "focus lost hands remainder to Deliver");
+
+            // Focus lost when final diverged -> clipboard-only with full final text.
+            ReconcilePlan lostDiv = LiveTypingReconciler.Plan("hello world", "goodbye world", true, false, false);
+            Check(lostDiv.Action == ReconcileAction.DivergedClipboardOnly && lostDiv.ClipboardText == "goodbye world", "focus lost with divergence copies full final");
+
+            // Target became password field -> RefusePassword.
+            ReconcilePlan pwd = LiveTypingReconciler.Plan("hello", "hello world", false, false, true);
+            Check(pwd.Action == ReconcileAction.RefusePassword, "password field refused on reconciliation");
+        }
+
+        private static void TestLiveTypingCommandGuardAndUnicode()
+        {
+            TextRules rules = new TextRules();
+            rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
+            LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
+
+            Check(!guard.ContainsCommandOrCorrection("best hiking trails near lake tahoe"), "ordinary speech not paused");
+            Check(guard.ContainsCommandOrCorrection("best hiking trails scratch that"), "scratch that pauses live typing");
+            Check(guard.ContainsCommandOrCorrection("first sentence new line"), "new line pauses live typing");
+            Check(guard.ContainsCommandOrCorrection("hello, sorry, hi"), "self-correction cue pauses live typing");
+            Check(guard.ContainsCommandOrCorrection("thanks my sign off"), "anywhere snippet pauses live typing");
+            Check(guard.EndsWithCommandPrefix("please scratch"), "multi-word command prefix held back");
+            Check(guard.EndsWithCommandPrefix("insert a new"), "new-line prefix held back");
+            Check(!guard.EndsWithCommandPrefix("hello world"), "normal ending not held back");
+
+            // Verbatim disables command/correction pauses.
+            rules.Verbatim = true;
+            LiveTypingCommandGuard verbatimGuard = new LiveTypingCommandGuard(rules);
+            Check(!verbatimGuard.ContainsCommandOrCorrection("scratch that new line"), "verbatim disables command pause");
+
+            // Unicode injection: strips Enter/Tab/control chars and tags every event with MRMR.
+            Check(UnicodeTextInjector.SanitizeForTyping("hi\r\nthere\t!\x01") == "hithere!", "Enter/Tab/control stripped");
+            UnicodeKeyEvent[] events = UnicodeTextInjector.BuildEvents(2, "ab\r\n\t");
+            Check(events.Length == 8, "2 backspaces (4) + 2 unicode chars (4) = 8 events");
+            Check(!events[0].Unicode && events[0].VirtualKey == 0x08 && !events[0].KeyUp && events[0].ExtraInfo == AutoPaste.InjectedTag, "backspace down tagged MRMR");
+            Check(!events[1].Unicode && events[1].VirtualKey == 0x08 && events[1].KeyUp && events[1].ExtraInfo == AutoPaste.InjectedTag, "backspace up tagged MRMR");
+            Check(events[4].Unicode && events[4].ScanCode == 'a' && !events[4].KeyUp && events[4].ExtraInfo == AutoPaste.InjectedTag, "unicode down tagged MRMR");
+            Check(events[5].Unicode && events[5].ScanCode == 'a' && events[5].KeyUp && events[5].ExtraInfo == AutoPaste.InjectedTag, "unicode up tagged MRMR");
         }
     }
 }

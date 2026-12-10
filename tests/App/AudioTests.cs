@@ -1601,6 +1601,7 @@ namespace Murmur.Tests.App
                 TestResamplerCorrectness();
                 TestAudioFastPathEquivalence();
                 TestTakeAudioBuffer();
+                TestTakeAudioBufferRangedSnapshot();
                 TestWasapiCaptureAndSilentFlag();
                 TestWasapiDeviceInvalidated();
                 TestWasapiFallbackToWaveIn();
@@ -1614,6 +1615,33 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void TestTakeAudioBufferRangedSnapshot()
+        {
+            TakeAudioBuffer buffer = new TakeAudioBuffer(1000, 16, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            buffer.Begin(1);
+            short[] data = new short[50];
+            for (int i = 0; i < data.Length; i++) data[i] = (short)(i * 100);
+            buffer.Append(data, 0, data.Length);
+
+            // Crosses segment boundaries (segment size = 16): start=10, count=25 -> [10..34].
+            float[] slice = buffer.SnapshotFloat32(10, 25);
+            Check(slice.Length == 25, "ranged snapshot exact length");
+            for (int i = 0; i < slice.Length; i++)
+            {
+                float expected = ((10 + i) * 100) / 32768.0f;
+                Check(Math.Abs(slice[i] - expected) < 1e-6f, "ranged snapshot sample " + i);
+            }
+            // Past end clamps to remaining.
+            float[] tail = buffer.SnapshotFloat32(45, 20);
+            Check(tail.Length == 5, "ranged snapshot clamps past end");
+            // Negative start clamps to 0.
+            float[] neg = buffer.SnapshotFloat32(-5, 3);
+            Check(neg.Length == 3 && Math.Abs(neg[2] - 200 / 32768.0f) < 1e-6f, "ranged snapshot clamps negative start");
+            // Out-of-bounds or zero count -> empty.
+            Check(buffer.SnapshotFloat32(50, 10).Length == 0, "ranged snapshot past end is empty");
+            Check(buffer.SnapshotFloat32(0, 0).Length == 0, "ranged snapshot zero count is empty");
         }
     }
 }

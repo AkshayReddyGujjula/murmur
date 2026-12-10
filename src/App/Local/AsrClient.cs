@@ -47,6 +47,7 @@ namespace Murmur.App.Local
         private bool workerRejected;   // the last request failed with a well-formed ErrorReply (worker still serving)
         private long nextId;
         private long activeId;
+        private long activePreviewId;
         private bool disposed;
 
         private sealed class Worker
@@ -106,6 +107,8 @@ namespace Murmur.App.Local
 
         public AsrTranscription Transcribe(float[] pcm16k, string[] vocabulary)
         {
+            // Abort any in-flight preview immediately before waiting for requestLock so key-up is never delayed.
+            CancelPreview();
             Stopwatch clock = Stopwatch.StartNew();
             lock (requestLock)
             {
@@ -150,9 +153,66 @@ namespace Murmur.App.Local
             return clean ?? pcm;
         }
 
-        // Cancels the transcription in flight, if any. Safe from any thread.
+        // Runs a rolling-window preview on the worker's dedicated preview session. Never restarts
+        // the worker and never blocks behind Prewarm or final Transcribe (returns Cancelled if busy).
+        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs)
+        {
+            if (pcm16k == null || pcm16k.Length == 0 || pcm16k.Length > PreviewRequest.MaxSamples)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (!Monitor.TryEnter(requestLock, 0))
+            {
+                AsrPreviewResult busy = AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.Cancelled, "Engine busy.");
+                busy.Aborted = true;
+                return busy;
+            }
+            try
+            {
+                if (disposed || !modelLoaded || !IsRunning)
+                    return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Model is not loaded.");
+                Touch();
+                ulong id = (ulong)Interlocked.Increment(ref nextId);
+                PreviewRequest request = new PreviewRequest();
+                request.Id = id;
+                request.Revision = revision;
+                request.WindowStartMs = windowStartMs;
+                request.Pcm = FiniteSamples(pcm16k);
+                request.WireFormat = AsrPcmFormat.Int16;
+                request.Vocabulary = vocabulary ?? new string[0];
+                int effectiveTimeout = timeoutMs > 0 ? timeoutMs : 8000;
+                Frame reply;
+                string message;
+                Interlocked.Exchange(ref activePreviewId, (long)id);
+                AsrError error;
+                try { error = Request(request.Encode(), MessageType.PreviewReply, effectiveTimeout, out reply, out message); }
+                finally { Interlocked.Exchange(ref activePreviewId, 0); }
+                Touch();
+                if (error != AsrError.Ok) return AsrPreviewResult.Failure(id, revision, windowStartMs, error, message);
+                AsrPreviewResult result;
+                try { result = AsrPreviewResult.Decode(reply); }
+                catch (ProtocolException e) { return AsrPreviewResult.Failure(id, revision, windowStartMs, AsrError.Protocol, e.Message); }
+                if (result.Id != id) return AsrPreviewResult.Failure(id, revision, windowStartMs, AsrError.Protocol, "Preview reply id mismatch.");
+                if (result.Error == AsrError.MemoryLimit || result.Error == AsrError.NotLoaded) modelLoaded = false;
+                return result;
+            }
+            finally { Monitor.Exit(requestLock); }
+        }
+
+        // Cancels only the in-flight preview (never a final Transcribe). Safe from any thread.
+        public void CancelPreview()
+        {
+            Worker w = worker;
+            ulong id = (ulong)Interlocked.Read(ref activePreviewId);
+            if (w == null || id == 0) return;
+            try { lock (writeLock) FrameIo.Write(w.Pipe, SimpleRequest.Cancel(id)); }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        // Cancels the transcription or preview in flight, if any. Safe from any thread.
         public void Cancel()
         {
+            CancelPreview();
             Worker w = worker;
             ulong id = (ulong)Interlocked.Read(ref activeId);
             if (w == null || id == 0) return;
@@ -435,7 +495,9 @@ namespace Murmur.App.Local
                     workerRejected = true;
                     return rejected;
                 }
-                if (replyType == MessageType.ShutdownReply || reply.Type == MessageType.StatusReply) continue;
+                if (replyType == MessageType.ShutdownReply || reply.Type == MessageType.StatusReply
+                    || ((replyType == MessageType.TranscribeReply || replyType == MessageType.DiarizeReply) && reply.Type == MessageType.PreviewReply)
+                    || (replyType == MessageType.PreviewReply && reply.Type == MessageType.TranscribeReply)) continue;
                 message = "Unexpected reply type.";
                 return AsrError.Protocol;
             }

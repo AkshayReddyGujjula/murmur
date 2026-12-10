@@ -140,6 +140,38 @@ namespace Murmur.App.Local
 
         public bool IsWorkerRunning { get { AsrClient c = client; return c != null && c.IsRunning; } }
 
+        // Returns the currently planned model tier, backend and hardware facts for live-preview scheduling.
+        public bool TryGetPlanInfo(out LocalModelTier tier, out AsrBackend backend, out long freeVramMiB)
+        {
+            tier = LocalModelTier.Other;
+            backend = AsrBackend.Cpu;
+            freeVramMiB = -1;
+            LocalEngineConfig c = config;
+            LocalPlan plan;
+            string message;
+            if (!Plan(c, out plan, out message)) return false;
+            tier = plan.Model.Tier;
+            backend = plan.Backend;
+            freeVramMiB = Facts().FreeVramMiB;
+            return true;
+        }
+
+        // Runs one rolling-window preview on the already-loaded worker without blocking final Transcribe.
+        public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Worker not ready.");
+            return c.Preview(pcm16k, windowStartMs, revision, vocabulary, timeoutMs);
+        }
+
+        // Aborts any in-flight preview immediately (called at key-up before final Transcribe).
+        public void CancelPreview()
+        {
+            AsrClient c = client;
+            if (c != null) c.CancelPreview();
+        }
+
         public void Prewarm()
         {
             Prewarm(AsrTimestamps.None);
@@ -174,6 +206,7 @@ namespace Murmur.App.Local
 
         internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps)
         {
+            CancelPreview();
             long epoch = Interlocked.Read(ref cancelEpoch);
             lock (gate)
             {
@@ -217,6 +250,7 @@ namespace Murmur.App.Local
 
         internal DiarizeResult Diarize(string modelPath, string wavPath)
         {
+            CancelPreview();
             lock (gate)
             {
                 if (disposed || config == null)

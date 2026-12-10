@@ -55,7 +55,11 @@ namespace Murmur.Tests.App
                 TestClientMemoryGuard();
                 TestClientIdleAndStartFailures();
                 TestWorkerPipeEdges();
-                Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process and client policies.");
+                TestPreviewProtocolRoundTrip();
+                TestLocalAgreementCommitter();
+                TestLivePreviewSchedulerAndGuardrails();
+                TestPreviewAbortAtKeyUp();
+                Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process, client policies and live preview.");
             }
             catch (Exception error)
             {
@@ -1257,6 +1261,229 @@ namespace Murmur.Tests.App
                 Check(process.WaitForExit(5000) && process.ExitCode == AsrWorkerMain.ExitBadArguments, "invalid pipe name refused");
         }
 
+        // ---- Live preview offline tests -----------------------------------------------------------
+
+        private sealed class FakePowerProvider : IPowerStateProvider
+        {
+            public PowerState Current;
+            public PowerState Read() { return Current; }
+        }
+
+        private static AsrWord Word(long startMs, long endMs, string text)
+        {
+            return new AsrWord { StartMs = startMs, EndMs = endMs, Text = text };
+        }
+
+        private static void TestPreviewProtocolRoundTrip()
+        {
+            float[] pcm = { 0f, 0.25f, -0.5f, 0.75f, -1f };
+            PreviewRequest req = new PreviewRequest();
+            req.Id = 101;
+            req.Revision = 7;
+            req.WindowStartMs = 3200;
+            req.Pcm = pcm;
+            req.WireFormat = AsrPcmFormat.Float32;
+            req.Vocabulary = new[] { "Murmur", "Tahoe" };
+            Frame f32Frame = RoundTrip(req.Encode());
+            Check(f32Frame.Type == MessageType.Preview && (byte)f32Frame.Type == 0x09 && f32Frame.Type != MessageType.Diarize, "preview opcode is 0x09 (distinct from diarize)");
+            PreviewRequest decF32 = PreviewRequest.Decode(f32Frame);
+            Check(decF32.Id == 101 && decF32.Revision == 7 && decF32.WindowStartMs == 3200
+                && decF32.Pcm.Length == 5 && decF32.Pcm[2] == -0.5f && decF32.Vocabulary[1] == "Tahoe", "preview f32 round trip");
+
+            req.WireFormat = AsrPcmFormat.Int16;
+            PreviewRequest decS16 = PreviewRequest.Decode(RoundTrip(req.Encode()));
+            Check(decS16.Id == 101 && decS16.Revision == 7 && decS16.WindowStartMs == 3200
+                && Math.Abs(decS16.Pcm[1] - 0.25f) < 0.0002f && decS16.Pcm[4] == -1f, "preview s16 round trip");
+
+            AsrPreviewResult rep = AsrPreviewResult.Failure(101, 7, 3200, AsrError.Ok, "");
+            rep.Text = "hello world";
+            rep.Aborted = false;
+            rep.RunMs = 142.5;
+            rep.EncodeMs = 88.2;
+            rep.AudioMs = 5000.0;
+            rep.Words = new[] { Word(3200, 3500, "hello"), Word(3550, 3900, "world") };
+            Frame repFrame = RoundTrip(rep.Encode());
+            Check(repFrame.Type == MessageType.PreviewReply && (byte)repFrame.Type == 0x89 && repFrame.Type != MessageType.DiarizeReply, "preview reply opcode is 0x89 (distinct from diarize reply)");
+            AsrPreviewResult decRep = AsrPreviewResult.Decode(repFrame);
+            Check(decRep.Id == 101 && decRep.Revision == 7 && decRep.WindowStartMs == 3200 && decRep.Ok
+                && decRep.Text == "hello world" && !decRep.Aborted && Math.Abs(decRep.RunMs - 142.5) < 1e-6
+                && Math.Abs(decRep.EncodeMs - 88.2) < 1e-6 && decRep.Words.Length == 2
+                && decRep.Words[1].StartMs == 3550 && decRep.Words[1].EndMs == 3900 && decRep.Words[1].Text == "world", "preview reply round trip");
+
+            // Malformed preview payloads.
+            PreviewRequest bad = new PreviewRequest { Id = 1, Revision = 1, WindowStartMs = -10, Pcm = new float[] { 0.1f }, WireFormat = AsrPcmFormat.Float32 };
+            ExpectProtocolError(delegate { PreviewRequest.Decode(bad.Encode()); }, "negative window start rejected");
+            bad.WindowStartMs = 0;
+            bad.Pcm = new float[] { Single.NaN };
+            ExpectProtocolError(delegate { PreviewRequest.Decode(bad.Encode()); }, "preview NaN rejected");
+        }
+
+        private static void TestLocalAgreementCommitter()
+        {
+            LocalAgreementCommitter committer = new LocalAgreementCommitter();
+
+            // Update 1 at 2.5 s: no prior hypothesis -> nothing committed yet, all tentative.
+            LiveAgreementUpdate u1 = committer.Update(new[] {
+                Word(200, 500, "Best"), Word(550, 950, "hiking"), Word(1000, 1450, "trails"), Word(1500, 2350, "near")
+            }, null, 0, 2500, 10000);
+            Check(!u1.CommittedChanged && u1.CommittedText == "" && u1.TentativeText == "Best hiking trails near", "update 1 stays tentative: " + u1.TentativeText);
+
+            // Update 2 at 3.7 s: agrees on "Best hiking trails near"; "tahoe" ends at 3550 (> 3400 stability margin) so stays tentative.
+            LiveAgreementUpdate u2 = committer.Update(new[] {
+                Word(200, 500, "Best"), Word(550, 950, "hiking"), Word(1000, 1450, "trails"),
+                Word(1500, 2350, "near"), Word(2400, 2900, "Lake"), Word(3000, 3550, "Tahoe")
+            }, null, 0, 3700, 10000);
+            Check(u2.CommittedChanged && u2.CommittedText == "Best hiking trails near"
+                && u2.NewlyCommittedText == "Best hiking trails near" && u2.CommittedEndMs == 2350
+                && u2.TentativeText == "Lake Tahoe", "update 2 commits agreed prefix: " + u2.CommittedText + " | " + u2.TentativeText);
+
+            // Update 3 at 4.9 s: rolling window starts at 1350 (1 s overlap) and repeats "trails near" before "Lake Tahoe in".
+            // Overlap words and punctuation/case differences on agreement are handled cleanly; committed is append-only.
+            LiveAgreementUpdate u3 = committer.Update(new[] {
+                Word(1400, 1800, "trails"), Word(1850, 2350, "near"),
+                Word(2400, 2900, "lake,"), Word(3000, 3550, "Tahoe"), Word(3600, 4100, "in"), Word(4200, 4750, "October")
+            }, null, 1350, 4900, 10000);
+            Check(u3.CommittedChanged && u3.NewlyCommittedText == "lake, Tahoe"
+                && u3.CommittedText == "Best hiking trails near lake, Tahoe"
+                && u3.TentativeText == "in October", "update 3 deduplicates overlap & appends: " + u3.CommittedText + " | " + u3.TentativeText);
+
+            // Tail stability margin: a word ending within 300 ms of windowEndMs cannot commit even if it agreed.
+            LocalAgreementCommitter tailTest = new LocalAgreementCommitter();
+            tailTest.Update(new[] { Word(100, 500, "hello"), Word(600, 2400, "world") }, null, 0, 2500, 10000);
+            LiveAgreementUpdate tailU2 = tailTest.Update(new[] { Word(100, 500, "hello"), Word(600, 2400, "world") }, null, 0, 2550, 10000);
+            Check(tailU2.CommittedText == "hello" && tailU2.TentativeText == "world", "300 ms live-edge word stays tentative");
+
+            // Forced commit when window hits W_max with non-agreeing hypotheses so rolling window slides.
+            LocalAgreementCommitter forced = new LocalAgreementCommitter();
+            forced.Update(new[] { Word(100, 1000, "alpha"), Word(1100, 2000, "beta") }, null, 0, 5000, 10000);
+            LiveAgreementUpdate f2 = forced.Update(new[] { Word(100, 1000, "gamma"), Word(1100, 2000, "delta"), Word(9800, 10100, "tail") }, null, 0, 10200, 10000);
+            Check(f2.ForcedCommit && f2.CommittedText == "gamma delta" && f2.TentativeText == "tail", "forced commit at W_max");
+
+            // Fallback when model returns text without word timestamps.
+            LocalAgreementCommitter noTs = new LocalAgreementCommitter();
+            noTs.Update(null, "one two three", 0, 3000, 10000);
+            LiveAgreementUpdate noTs2 = noTs.Update(null, "one two three four", 0, 4200, 10000);
+            Check(noTs2.CommittedText.StartsWith("one two", StringComparison.Ordinal), "fallback text without timestamps still commits");
+        }
+
+        private static void TestLivePreviewSchedulerAndGuardrails()
+        {
+            // Tier selection.
+            LivePreviewProfile cpu2B = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Cpu, -1);
+            Check(!cpu2B.Allowed, "2B on CPU is disabled");
+
+            LivePreviewProfile gpu2B = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000);
+            Check(gpu2B.Allowed && gpu2B.WindowMs == 8000 && gpu2B.StrideMs == 1200 && gpu2B.FirstPreviewMs == 2500, "GPU 2B: 8s/1.2s, first at 2.5s");
+
+            LivePreviewProfile igpuNano = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Vulkan, 2048);
+            Check(igpuNano.Allowed && igpuNano.WindowMs == 6000 && igpuNano.StrideMs == 1500 && igpuNano.FirstPreviewMs == 2500, "iGPU Nano: 6s/1.5s");
+
+            LivePreviewProfile cpuNano = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Cpu, -1);
+            Check(cpuNano.Allowed && cpuNano.WindowMs == 5000 && cpuNano.StrideMs == 2000 && cpuNano.FirstPreviewMs == 2500, "CPU Nano: 5s/2.0s");
+
+            // Power guardrails with injectable IPowerStateProvider.
+            FakePowerProvider power = new FakePowerProvider();
+            LivePreviewScheduler sched = new LivePreviewScheduler(power, false);
+            string reason;
+
+            power.Current = new PowerState { OnAc = false, BatteryPercent = 80, BatterySaver = false };
+            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("battery"), "disabled on battery");
+
+            power.Current = new PowerState { OnAc = true, BatteryPercent = 90, BatterySaver = true };
+            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("Battery Saver"), "disabled on Battery Saver");
+
+            power.Current = new PowerState { OnAc = true, BatteryPercent = 24, BatterySaver = false };
+            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("25%"), "disabled below 25% battery");
+
+            power.Current = new PowerState { OnAc = true, BatteryPercent = 50, BatterySaver = false };
+            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, true, out reason), "disabled during meeting");
+            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "allowed on AC with >= 25% battery");
+
+            // First preview at 2.5 s, stride 1.2 s, overlap 1.0 s.
+            Check(!sched.PlanNext(2400, 0, false, false).ShouldRun, "no preview before 2.5 s");
+            PreviewWindowPlan p1 = sched.PlanNext(2500, 0, false, false);
+            Check(p1.ShouldRun && p1.WindowStartMs == 0 && p1.WindowEndMs == 2500 && p1.SampleCount == 40000, "first preview at 2.5 s");
+            Check(!sched.PlanNext(3200, 0, false, false).ShouldRun, "waits for 1.2 s stride");
+            Check(!sched.PlanNext(4000, 0, true, false).ShouldRun, "skips while preview in flight");
+            PreviewWindowPlan p2 = sched.PlanNext(3800, 2000, false, false);
+            Check(p2.ShouldRun && p2.WindowStartMs == 1000 && p2.WindowEndMs == 3800, "1 s overlap before committedEndMs");
+
+            // Mid-take unplugging pauses preview immediately.
+            power.Current = new PowerState { OnAc = false, BatteryPercent = 50, BatterySaver = false };
+            Check(!sched.PlanNext(5500, 2000, false, false).ShouldRun && sched.DisabledForTake, "unplugging mid-take disables preview");
+
+            // Duty > 30% backoff: increases stride, then shrinks window, then disables.
+            power.Current = new PowerState { OnAc = true, BatteryPercent = 100, BatterySaver = false };
+            LivePreviewScheduler dutySched = new LivePreviewScheduler(power, false);
+            Check(dutySched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "duty test start");
+            int initialStride = dutySched.CurrentStrideMs;
+            int initialWindow = dutySched.CurrentWindowMs;
+            dutySched.RecordObservation(450.0, 5000.0, true, false); // 450 / 1200 = 37.5% > 30%
+            Check(dutySched.CurrentStrideMs > initialStride && !dutySched.DisabledForTake, "high duty backs off stride");
+            // Short initial 2.5 s window with fixed overhead must calibrate cleanly without tripping drift.
+            LivePreviewScheduler calibSched = new LivePreviewScheduler(power, false);
+            Check(calibSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "calib test start");
+            calibSched.RecordObservation(400.0, 2500.0, true, false); // update 1: calibrates (0.08) & backs off stride for >30% duty
+            calibSched.RecordObservation(380.0, 3800.0, true, false); // update 2: refines baseline to 0.076
+            Check(!calibSched.DisabledForTake && calibSched.CurrentStrideMs > 1200, "calibration adapts without false drift disable");
+            // Sustained mild drift (> 1.5x calibrated) for 3 consecutive updates backs off stride.
+            int strideBeforeMild = calibSched.CurrentStrideMs;
+            calibSched.RecordObservation(650.0, 5000.0, true, false); // 0.13 > 0.114 (streak 1)
+            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 2
+            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 3 -> backoff
+            Check(calibSched.CurrentStrideMs > strideBeforeMild, "3x mild drift backs off stride");
+
+            // Sustained severe RTF drift (> 2.5x calibrated) disables after 2 updates.
+            LivePreviewScheduler driftSched = new LivePreviewScheduler(power, false);
+            Check(driftSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "drift test start");
+            driftSched.RecordObservation(140.0, 5000.0, true, false); // calibrate at 0.028
+            driftSched.RecordObservation(140.0, 5000.0, true, false);
+            driftSched.RecordObservation(420.0, 5000.0, true, false); // 0.084 = 3x baseline (streak 1)
+            Check(!driftSched.DisabledForTake, "single spike does not kill session");
+            driftSched.RecordObservation(420.0, 5000.0, true, false); // streak 2 -> disabled
+            Check(driftSched.DisabledForTake, "2 consecutive > 2.5x RTF spikes disable preview");
+        }
+
+        private static void TestPreviewAbortAtKeyUp()
+        {
+            // Happy path on fake "ok" worker: preview returns words shifted by WindowStartMs.
+            using (AsrClient okClient = Fake("ok"))
+            {
+                Check(okClient.Load(LoadFor(AsrBackend.Cpu)).Ok, "preview ok load");
+                AsrPreviewResult res = okClient.Preview(new float[16000 * 3], 2000, 1, new[] { "Murmur" }, 5000);
+                Check(res.Ok && !res.Aborted && res.Revision == 1 && res.WindowStartMs == 2000
+                    && res.Words.Length >= 2 && res.Words[0].StartMs >= 2000, "preview returns shifted word timestamps");
+            }
+
+            // Abort-at-key-up path: preview runs slowly (10 s unless aborted), final Transcribe is fast.
+            // Calling Transcribe (or CancelPreview + Transcribe) aborts the in-flight preview quickly so final is not delayed.
+            using (AsrClient client = Fake("preview-slow"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "preview-slow load");
+                AsrPreviewResult previewRes = null;
+                ManualResetEventSlim started = new ManualResetEventSlim(false);
+                Thread previewThread = new Thread(delegate ()
+                {
+                    started.Set();
+                    previewRes = client.Preview(new float[16000 * 3], 0, 1, null, 15000);
+                });
+                previewThread.Start();
+                started.Wait(5000);
+                Thread.Sleep(250); // preview is now inside FakeEngine.RunPreview loop
+
+                Stopwatch keyUp = Stopwatch.StartNew();
+                client.CancelPreview();
+                AsrTranscription finalRes = client.Transcribe(new float[16000 * 2], null);
+                keyUp.Stop();
+                Check(previewThread.Join(5000), "aborted preview thread exited");
+                Check(previewRes != null && previewRes.Aborted && previewRes.Error == AsrError.Cancelled,
+                    "in-flight preview was aborted: " + (previewRes == null ? "null" : previewRes.Error + " aborted=" + previewRes.Aborted));
+                Check(finalRes.Ok && finalRes.Text.StartsWith("chunk", StringComparison.Ordinal),
+                    "final transcribe succeeded right after abort: " + finalRes.Error + " " + finalRes.Message);
+                Check(keyUp.ElapsedMilliseconds < 2500, "abort + final completed rapidly: " + keyUp.ElapsedMilliseconds + " ms");
+            }
+        }
+
         // ---- Live (opt-in) ------------------------------------------------------------------------------
 
         private static void Live()
@@ -1337,6 +1564,8 @@ namespace Murmur.Tests.App
                 Check(outcome.Ok && outcome.Text.Length > 20, "live controller transcribe");
             }
 
+            LivePreviewVulkanBenchmark(runtime, models, wav, take);
+
             if (Environment.GetEnvironmentVariable("MURMUR_LIVE_VALIDATE") == "1")
             {
                 string scratch = Path.Combine(Path.GetTempPath(), "murmur-bench-live");
@@ -1350,6 +1579,139 @@ namespace Murmur.Tests.App
                         validation.Cpu == null ? "-" : validation.Cpu.Status, validation.Cpu == null ? 0 : validation.Cpu.LatencyMs);
                     Console.WriteLine("LIVE VALIDATE bench.json: " + File.ReadAllText(Path.Combine(scratch, BenchStore.FileName)));
                 }
+            }
+        }
+
+        // Streams take1.wav at real-time pace into the rolling-window preview engine on Vulkan,
+        // measuring commit lag, preview duty, and final transcript delay against the no-preview baseline.
+        private static void LivePreviewVulkanBenchmark(string runtime, string models, string wav, float[] take)
+        {
+            string modelPath = Path.Combine(models, "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf");
+            LocalModelTier tier = LocalModelTier.Cohere2B;
+            if (!File.Exists(modelPath))
+            {
+                modelPath = Path.Combine(models, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf");
+                tier = LocalModelTier.CohereNano;
+            }
+            if (!File.Exists(modelPath)) { Console.WriteLine("LIVE PREVIEW: no model found; skipping."); return; }
+
+            AsrClientOptions options = new AsrClientOptions();
+            options.WorkerPath = self;
+            options.RuntimeDirectory = runtime;
+            using (AsrClient client = new AsrClient(options))
+            {
+                AsrLoadRequest load = new AsrLoadRequest();
+                load.ModelPath = modelPath;
+                load.Backend = AsrBackend.Vulkan;
+                load.Threads = 6;
+                load.Style = AsrStyle.Clean;
+                load.MaxSystemRamPercent = 90;
+                AsrLoadResult loaded = client.Load(load);
+                Check(loaded.Ok, "live preview load: " + loaded.Error + " " + loaded.Message);
+
+                // Warm up once, then measure no-preview final baseline.
+                Check(client.Transcribe(take, null).Ok, "live preview warmup transcribe");
+                Stopwatch baseClock = Stopwatch.StartNew();
+                AsrTranscription baseline = client.Transcribe(take, null);
+                baseClock.Stop();
+                Check(baseline.Ok, "live preview baseline transcribe");
+
+                // Stream take1.wav at real-time 1.0x pace into the preview scheduler + committer.
+                FakePowerProvider ac = new FakePowerProvider { Current = new PowerState { OnAc = true, BatteryPercent = 100, BatterySaver = false } };
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(ac, false);
+                string why;
+                AsrBackend actualBackend = String.Equals(loaded.BackendUsed, "vulkan", StringComparison.OrdinalIgnoreCase) ? AsrBackend.Vulkan : AsrBackend.Cpu;
+                Check(scheduler.BeginTake(tier, actualBackend, 6000, false, out why), "live preview scheduler begin: " + why);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter();
+
+                long totalAudioMs = take.Length * 1000L / TranscribeRequest.SampleRate;
+                List<double> commitLags = new List<double>();
+                List<double> previewRunMs = new List<double>();
+                ulong revision = 0;
+                int abortedCount = 0;
+                int committedBefore = 0;
+
+                Stopwatch takeClock = Stopwatch.StartNew();
+                while (true)
+                {
+                    long elapsedMs = takeClock.ElapsedMilliseconds;
+                    if (elapsedMs >= totalAudioMs) break;
+                    PreviewWindowPlan plan = scheduler.PlanNext(elapsedMs, committer.CommittedEndMs, false, false);
+                    if (plan.ShouldRun)
+                    {
+                        int availableSamples = Math.Min(take.Length, plan.StartSample + plan.SampleCount);
+                        int count = availableSamples - plan.StartSample;
+                        if (count > 0)
+                        {
+                            float[] slice = new float[count];
+                            Array.Copy(take, plan.StartSample, slice, 0, count);
+                            AsrPreviewResult res = client.Preview(slice, plan.WindowStartMs, ++revision, null, 8000);
+                            if (res.Aborted) abortedCount++;
+                            else if (res.Ok)
+                            {
+                                previewRunMs.Add(res.RunMs);
+                                scheduler.RecordObservation(res.RunMs, res.AudioMs, res.Ok, res.Aborted);
+                                LiveAgreementUpdate upd = committer.Update(res.Words, res.Text, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                                if (upd.CommittedChanged && committer.CommittedWordCount > committedBefore)
+                                {
+                                    long nowMs = takeClock.ElapsedMilliseconds;
+                                    double lagMs = Math.Max(0, nowMs - upd.CommittedEndMs);
+                                    commitLags.Add(lagMs);
+                                    committedBefore = committer.CommittedWordCount;
+                                }
+                            }
+                        }
+                    }
+                    Thread.Sleep(40);
+                }
+
+                // Simulate key-up with an in-flight preview: launch one last preview on a background thread,
+                // wait briefly so it enters native decode, then abort at key-up and run final Transcribe.
+                int lastStart = Math.Max(0, take.Length - 8 * TranscribeRequest.SampleRate);
+                float[] tailSlice = new float[take.Length - lastStart];
+                Array.Copy(take, lastStart, tailSlice, 0, tailSlice.Length);
+                AsrPreviewResult keyUpPreview = null;
+                ManualResetEventSlim keyUpStarted = new ManualResetEventSlim(false);
+                Thread keyUpThread = new Thread(delegate ()
+                {
+                    keyUpStarted.Set();
+                    keyUpPreview = client.Preview(tailSlice, lastStart * 1000L / TranscribeRequest.SampleRate, ++revision, null, 8000);
+                });
+                keyUpThread.Start();
+                keyUpStarted.Wait(2000);
+                Thread.Sleep(50);
+
+                Stopwatch finalClock = Stopwatch.StartNew();
+                client.CancelPreview();
+                AsrTranscription finalRes = client.Transcribe(take, null);
+                finalClock.Stop();
+                keyUpThread.Join(5000);
+                if (keyUpPreview != null && keyUpPreview.Aborted) abortedCount++;
+                Check(finalRes.Ok, "live preview final transcribe: " + finalRes.Error + " " + finalRes.Message);
+
+                double avgRun = 0, avgLag = 0, maxLag = 0, medianLag = 0;
+                for (int i = 0; i < previewRunMs.Count; i++) avgRun += previewRunMs[i];
+                if (previewRunMs.Count > 0) avgRun /= previewRunMs.Count;
+                for (int i = 0; i < commitLags.Count; i++) { avgLag += commitLags[i]; if (commitLags[i] > maxLag) maxLag = commitLags[i]; }
+                if (commitLags.Count > 0)
+                {
+                    avgLag /= commitLags.Count;
+                    commitLags.Sort();
+                    medianLag = commitLags[commitLags.Count / 2];
+                }
+                double dutyPct = totalAudioMs > 0 ? 100.0 * (avgRun * previewRunMs.Count) / totalAudioMs : 0;
+
+                Console.WriteLine("LIVE PREVIEW ({0}, backend={1}, audio={2:F2}s): updates={3} avgPreviewMs={4:F1} duty={5:F1}% commits={6} medianCommitLagMs={7:F0} avgCommitLagMs={8:F0} maxCommitLagMs={9:F0} aborted={10} stride={11}ms window={12}ms disabled={13} ({14})",
+                    Path.GetFileName(modelPath), loaded.BackendUsed, totalAudioMs / 1000.0, previewRunMs.Count, avgRun, dutyPct, commitLags.Count, medianLag, avgLag, maxLag, abortedCount,
+                    scheduler.CurrentStrideMs, scheduler.CurrentWindowMs, scheduler.DisabledForTake, scheduler.DisabledReason);
+                Console.WriteLine("LIVE PREVIEW FINAL DELAY: baseline={0:F0} ms, afterPreview={1:F0} ms, delta={2:+0;-0;0} ms (keyUpPreview={3})",
+                    baseClock.ElapsedMilliseconds, finalClock.ElapsedMilliseconds, finalClock.ElapsedMilliseconds - baseClock.ElapsedMilliseconds,
+                    keyUpPreview == null ? "none" : (keyUpPreview.Aborted ? "aborted" : keyUpPreview.Error.ToString()));
+                Console.WriteLine("LIVE PREVIEW COMMITTED: " + committer.CommittedText);
+                Console.WriteLine("LIVE PREVIEW TENTATIVE: " + committer.TentativeText);
+                Console.WriteLine("LIVE PREVIEW FINAL:     " + finalRes.Text);
+                Check(previewRunMs.Count >= 10 && committer.CommittedText.Length > 100,
+                    "live preview streamed and committed across take1.wav: updates=" + previewRunMs.Count + " committedLen=" + committer.CommittedText.Length);
             }
         }
     }
@@ -1426,6 +1788,26 @@ namespace Murmur.Tests.App
             StringBuilder text = new StringBuilder("chunk" + calls++);
             if (vocabulary != null && vocabulary.Length > 0) text.Append(" vocab" + vocabulary.Length);
             output.Text = text.ToString();
+            return output;
+        }
+
+        public ChunkOutput RunPreview(float[] pcm, int offset, int count, string[] vocabulary, Func<bool> abort)
+        {
+            if (count > 35 * 16000) throw new AsrException(AsrError.BadAudio, "fake: preview over 35 s");
+            ChunkOutput output = new ChunkOutput();
+            if (mode == "preview-slow" || mode == "slow")
+            {
+                for (int i = 0; i < 200; i++)
+                {
+                    if (abort()) { output.Aborted = true; output.Text = ""; return output; }
+                    Thread.Sleep(25);
+                }
+            }
+            output.Text = "preview hello world";
+            output.EncodeMs = 12.0;
+            output.Words.Add(new AsrWord { StartMs = 100, EndMs = 450, Text = "preview" });
+            output.Words.Add(new AsrWord { StartMs = 500, EndMs = 900, Text = "hello" });
+            output.Words.Add(new AsrWord { StartMs = 950, EndMs = 1400, Text = "world" });
             return output;
         }
 

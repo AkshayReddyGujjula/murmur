@@ -17,6 +17,8 @@ namespace Murmur.App.Local
         public const long LargeModelBytes = 1024L * 1024 * 1024;
         public const uint LargeModelLimitMB = 3584;   // Cohere 2B class
         public const uint DefaultLimitMB = 1536;
+        // Extra KV + scheduler scratch budget for the second (preview) session sharing model weights.
+        public const uint PreviewSessionHeadroomMB = 256;
 
         // Physical RAM the worker is expected to add when it loads this model.
         public static long EstimateLoadBytes(long modelFileBytes, AsrBackend backend)
