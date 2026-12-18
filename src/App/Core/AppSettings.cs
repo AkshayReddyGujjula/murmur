@@ -66,6 +66,20 @@ namespace Murmur.App.Core
         Both = 3
     }
 
+    public enum PunctuationMode
+    {
+        Balanced = 0,
+        FewerBreaks = 1,
+        Minimal = 2
+    }
+
+    public enum TakeBackupPolicy
+    {
+        Off = 0,
+        FailuresOnly = 1,
+        ArchiveAll = 2
+    }
+
     // 3-mode local model preset (Auto picks from hardware; Fastest/BestQuality pick the tier;
     // Specific keeps the explicit LocalModelId).
     public enum LocalModelMode
@@ -127,6 +141,9 @@ namespace Murmur.App.Core
         public int SetupPrompts = 0;            // automatic setup offers so far (clamp 0..9; the tray offers twice)
         public bool KeepStats = true;           // local usage totals only; default on
         public int StatsTypingWpm = 40;         // clamp 10..200; estimate for time saved
+        public PunctuationMode PunctuationMode = PunctuationMode.FewerBreaks;
+        public TakeBackupPolicy TakeBackupPolicy = TakeBackupPolicy.ArchiveAll;
+        public int TakeBackupRetentionDays = 3; // clamp 1..30; rolling archive of takes
 
         public static readonly ShortcutBinding DefaultDictation = ShortcutBinding.Parse("Ctrl+Space");
         public static readonly ShortcutBinding DefaultPasteLast = ShortcutBinding.Parse("Ctrl+Alt+V");
@@ -456,6 +473,21 @@ namespace Murmur.App.Core
                             int parsedWpm;
                             if (int.TryParse(value, out parsedWpm)) result.StatsTypingWpm = parsedWpm;
                         }
+                        else if (string.Equals(key, "PunctuationMode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            PunctuationMode parsedPunctuation = (PunctuationMode)Enum.Parse(typeof(PunctuationMode), value, true);
+                            if (Enum.IsDefined(typeof(PunctuationMode), parsedPunctuation)) result.PunctuationMode = parsedPunctuation;
+                        }
+                        else if (string.Equals(key, "TakeBackupPolicy", StringComparison.OrdinalIgnoreCase))
+                        {
+                            TakeBackupPolicy parsedBackup = (TakeBackupPolicy)Enum.Parse(typeof(TakeBackupPolicy), value, true);
+                            if (Enum.IsDefined(typeof(TakeBackupPolicy), parsedBackup)) result.TakeBackupPolicy = parsedBackup;
+                        }
+                        else if (string.Equals(key, "TakeBackupRetentionDays", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedRetentionDays;
+                            if (int.TryParse(value, out parsedRetentionDays)) result.TakeBackupRetentionDays = parsedRetentionDays;
+                        }
                         else if (string.Equals(key, "ClaudeOptIn", StringComparison.OrdinalIgnoreCase))
                         {
                             bool parsedOptIn;
@@ -500,6 +532,7 @@ namespace Murmur.App.Core
                 result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
                 result.SetupPrompts = Clamp(result.SetupPrompts, 0, 9);
                 result.StatsTypingWpm = Clamp(result.StatsTypingWpm, 10, 200);
+                result.TakeBackupRetentionDays = Clamp(result.TakeBackupRetentionDays, 1, 30);
                 result.NormalizeShortcuts();
                 return result;
             }
@@ -519,6 +552,7 @@ namespace Murmur.App.Core
             MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
             SetupPrompts = Clamp(SetupPrompts, 0, 9);
             StatsTypingWpm = Clamp(StatsTypingWpm, 10, 200);
+            TakeBackupRetentionDays = Clamp(TakeBackupRetentionDays, 1, 30);
             NormalizeShortcuts();
             List<string> lines = new List<string>();
             HotkeyChoice preset;
@@ -580,6 +614,9 @@ namespace Murmur.App.Core
             lines.Add("SetupPrompts=" + SetupPrompts.ToString());
             lines.Add("KeepStats=" + KeepStats.ToString());
             lines.Add("StatsTypingWpm=" + StatsTypingWpm.ToString());
+            lines.Add("PunctuationMode=" + PunctuationMode.ToString());
+            lines.Add("TakeBackupPolicy=" + TakeBackupPolicy.ToString());
+            lines.Add("TakeBackupRetentionDays=" + TakeBackupRetentionDays.ToString());
             string directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {

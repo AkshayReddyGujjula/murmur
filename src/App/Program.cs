@@ -285,6 +285,426 @@ namespace Murmur.App
         }
     }
 
+    // "Recording" is shown only once the microphone really delivers audio for this take.
+    internal static class MicReadiness
+    {
+        public static bool PromoteToRecording(int capturedTakeId, int currentTakeId, bool localTake, bool stopping)
+        {
+            return capturedTakeId != 0 && capturedTakeId == currentTakeId && localTake && !stopping;
+        }
+    }
+
+    internal static class TakeBackupRules
+    {
+        // A clean delivery keeps its recording only when every take is archived. Anything else
+        // (failed, partial, refused or suspect) always stays recoverable.
+        public static TakeBackupState Outcome(bool deliveredCleanly, TakeBackupPolicy policy, out bool deleteNow)
+        {
+            deleteNow = deliveredCleanly && policy != TakeBackupPolicy.ArchiveAll;
+            return deliveredCleanly ? TakeBackupState.Completed : TakeBackupState.Failed;
+        }
+    }
+
+    // Runs work in order on pool threads, one item at a time, without keeping a thread while idle.
+    internal sealed class OrderedWorkLane
+    {
+        private readonly object _sync = new object();
+        private readonly Queue<Action> _queue = new Queue<Action>();
+        private readonly Action<Exception> _onError;
+        private bool _running;
+
+        public OrderedWorkLane(Action<Exception> onError)
+        {
+            _onError = onError;
+        }
+
+        public void Enqueue(Action work)
+        {
+            lock (_sync)
+            {
+                _queue.Enqueue(work);
+                if (_running) return;
+                _running = true;
+            }
+            ThreadPool.QueueUserWorkItem(delegate { Drain(); });
+        }
+
+        private void Drain()
+        {
+            while (true)
+            {
+                Action work;
+                lock (_sync)
+                {
+                    if (_queue.Count == 0)
+                    {
+                        _running = false;
+                        Monitor.PulseAll(_sync);
+                        return;
+                    }
+                    work = _queue.Dequeue();
+                }
+                try { work(); }
+                catch (Exception error) { if (_onError != null) _onError(error); }
+            }
+        }
+
+        public bool WaitIdle(int timeoutMs)
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            lock (_sync)
+            {
+                while (_running)
+                {
+                    int left = timeoutMs - (int)waited.ElapsedMilliseconds;
+                    if (left <= 0) return false;
+                    Monitor.Wait(_sync, left);
+                }
+                return true;
+            }
+        }
+    }
+
+    // One crash-safe recording per take, from the press until its text is delivered. Sealing,
+    // marking and deleting wait on the disk, so they run in order on a background lane; the UI
+    // thread and the capture thread never wait for it.
+    internal sealed class TakeBackupLifecycle
+    {
+        private const int SealTimeoutMs = 2000;
+
+        private sealed class Ticket
+        {
+            public int TakeId;
+            public TakeBackupRecord Record;
+            public TakeBackupRecord Sealed;   // lane only
+            public bool SealQueued;
+            public bool Uncertain;
+        }
+
+        private readonly TakeBackupRecorder _recorder;
+        private readonly string _directory;
+        private readonly Action<string> _log;
+        private readonly Action<TakeBackupRecord, bool> _settled;
+        private readonly OrderedWorkLane _lane;
+        private readonly object _sync = new object();
+        private readonly Dictionary<int, Ticket> _tickets = new Dictionary<int, Ticket>();
+        private volatile int _capturingTakeId;
+
+        // settled (background thread): a take's backup got its final state; true = delivered cleanly.
+        public TakeBackupLifecycle(TakeBackupRecorder recorder, string directory, Action<string> log, Action<TakeBackupRecord, bool> settled)
+        {
+            _recorder = recorder;
+            _directory = directory;
+            _log = log;
+            _settled = settled;
+            _lane = new OrderedWorkLane(delegate(Exception error) { Log("Dictation backup work failed (" + error.GetType().Name + ")."); });
+        }
+
+        private void Log(string line)
+        {
+            if (_log != null) _log(line);
+        }
+
+        // Before the microphone starts. A backup problem never stops the dictation itself.
+        public bool Begin(int takeId)
+        {
+            if (takeId <= 0) return false;
+            Ticket ticket = new Ticket();
+            ticket.TakeId = takeId;
+            try { ticket.Record = _recorder.BeginTake(takeId, _directory); }
+            catch (Exception error)
+            {
+                Log("Dictation backup could not start (" + error.GetType().Name + ").");
+                return false;
+            }
+            lock (_sync) _tickets[takeId] = ticket;
+            _capturingTakeId = takeId;
+            return true;
+        }
+
+        // Capture thread. Uses its own take id: the microphone's last packets arrive after the
+        // tray has already cleared the active take.
+        public void Enqueue(short[] samples, int count)
+        {
+            int takeId = _capturingTakeId;
+            if (takeId != 0) _recorder.EnqueueSamples(takeId, samples, 0, count);
+        }
+
+        // After the microphone has stopped.
+        public void Seal(int takeId)
+        {
+            if (_capturingTakeId == takeId) _capturingTakeId = 0;
+            Ticket ticket;
+            lock (_sync)
+            {
+                if (!_tickets.TryGetValue(takeId, out ticket) || ticket.SealQueued) return;
+                ticket.SealQueued = true;
+            }
+            _lane.Enqueue(delegate { SealNow(ticket); });
+        }
+
+        private void SealNow(Ticket ticket)
+        {
+            if (ticket.Sealed == null) ticket.Sealed = _recorder.EndTakeAndSeal(ticket.TakeId, SealTimeoutMs);
+        }
+
+        // The transcript may be incomplete (repetition guard, truncation), so even a successful
+        // delivery keeps the recording.
+        public void MarkUncertain(int takeId)
+        {
+            Ticket ticket;
+            lock (_sync) if (_tickets.TryGetValue(takeId, out ticket)) ticket.Uncertain = true;
+        }
+
+        private Ticket Claim(int takeId)
+        {
+            if (_capturingTakeId == takeId) _capturingTakeId = 0;
+            lock (_sync)
+            {
+                Ticket ticket;
+                if (!_tickets.TryGetValue(takeId, out ticket)) return null;
+                _tickets.Remove(takeId);
+                return ticket;
+            }
+        }
+
+        // The take's explicit end. Only the first call for a take counts.
+        public void Complete(int takeId, bool deliveredCleanly, TakeBackupPolicy policy)
+        {
+            Ticket ticket = Claim(takeId);
+            if (ticket == null) return;
+            bool clean = deliveredCleanly && !ticket.Uncertain;
+            _lane.Enqueue(delegate
+            {
+                SealNow(ticket);
+                TakeBackupRecord record = ticket.Sealed;
+                if (record == null) return;
+                if (record.SampleCount <= 0 && String.IsNullOrEmpty(record.Error))
+                {
+                    _recorder.MarkOutcome(record.Id, record.BackupRoot, TakeBackupState.Cancelled, true); // nothing was captured
+                    return;
+                }
+                bool deleteNow;
+                record.State = TakeBackupRules.Outcome(clean, policy, out deleteNow);
+                if (!_recorder.MarkOutcome(record.Id, record.BackupRoot, record.State, deleteNow))
+                    Log("Dictation backup for take " + takeId + " could not be " + (deleteNow ? "deleted" : "marked " + record.State) + ".");
+                if (_settled != null) _settled(record, clean);
+            });
+        }
+
+        // The user cancelled: the recording is gone for good, sealed or not.
+        public void Cancel(int takeId)
+        {
+            Ticket ticket = Claim(takeId);
+            if (ticket == null) return;
+            _lane.Enqueue(delegate
+            {
+                if (ticket.Sealed == null && _recorder.CancelAndDelete(takeId)) return;
+                if (!_recorder.MarkOutcome(ticket.Record.Id, ticket.Record.BackupRoot, TakeBackupState.Cancelled, true))
+                    Log("Cancelled dictation backup for take " + takeId + " could not be deleted.");
+            });
+        }
+
+        public void SetOutcome(TakeBackupRecord record, TakeBackupState state, bool deleteNow)
+        {
+            _lane.Enqueue(delegate { _recorder.MarkOutcome(record.Id, record.BackupRoot, state, deleteNow); });
+        }
+
+        // recovered (background thread): how many recordings an earlier crash had interrupted.
+        public void RecoverInterrupted(Action<int> recovered)
+        {
+            _lane.Enqueue(delegate
+            {
+                int count = _recorder.RecoverInterrupted(_directory).Count;
+                if (count > 0) recovered(count);
+            });
+        }
+
+        public void Prune(int retentionDays)
+        {
+            _lane.Enqueue(delegate
+            {
+                string activeId = null;
+                Ticket active;
+                lock (_sync) if (_tickets.TryGetValue(_capturingTakeId, out active)) activeId = active.Record.Id;
+                TakeBackupPruneResult result = _recorder.PruneExpired(_directory, retentionDays, DateTime.UtcNow, activeId);
+                if (result.Deleted > 0 || result.Failed > 0)
+                    Log("Dictation backups past retention: " + result.Deleted + " deleted" + (result.Failed > 0 ? ", " + result.Failed + " could not be deleted." : "."));
+            });
+        }
+
+        public bool WaitIdle(int timeoutMs)
+        {
+            return _lane.WaitIdle(timeoutMs);
+        }
+    }
+
+    // Reads a backup recording in bounded blocks, so a 15-minute take is never held in memory.
+    internal sealed class BackupAudioReader
+    {
+        private const int BlockSamples = 4 * TranscribeRequest.SampleRate;
+        private readonly string _wavPath;
+        public readonly int SampleCount;
+        public bool Incomplete;   // part of the file could not be read
+
+        public BackupAudioReader(string wavPath)
+        {
+            _wavPath = wavPath;
+            SampleCount = (int)Math.Min(Int32.MaxValue, Math.Max(0, Murmur.App.Audio.CrashSafeWavWriter.GetSampleCountFromFile(wavPath)));
+        }
+
+        // May be replayed. The engine was promised SampleCount samples, so an unreadable part is
+        // sent as silence and reported instead of breaking the stream to the worker.
+        public void Emit(Action<short[], int, int> emit)
+        {
+            short[] block = new short[BlockSamples];
+            int position = 0;
+            while (position < SampleCount)
+            {
+                int wanted = Math.Min(BlockSamples, SampleCount - position);
+                int read;
+                try { read = Murmur.App.Audio.CrashSafeWavWriter.ReadInt16Range(_wavPath, position, block, 0, wanted); }
+                catch (IOException) { read = 0; }
+                catch (UnauthorizedAccessException) { read = 0; }
+                if (read < wanted)
+                {
+                    Incomplete = true;
+                    Array.Clear(block, Math.Max(0, read), wanted - Math.Max(0, read));
+                }
+                emit(block, 0, wanted);
+                position += wanted;
+            }
+        }
+    }
+
+    // Finds the delivered dictation inside the text before the caret, so a correction check only
+    // ever compares the user's edit with Murmur's own words, never with the surrounding document.
+    internal static class CorrectionAlignment
+    {
+        private const int MaxDeliveredChars = 400;   // leaves room in the 512-char tail for text typed afterwards
+
+        internal struct Region
+        {
+            public string Delivered;
+            public string Edited;          // null: unchanged, or no safe match
+            public bool StartAnchored;
+            public bool EndAnchored;
+        }
+
+        public static Region Align(string deliveredText, string tailText)
+        {
+            Region region = new Region();
+            bool wholeDelivery;
+            string[] delivered = Words(BoundedSuffix(deliveredText ?? "", out wholeDelivery));
+            string[] tail = Words(tailText ?? "");
+            region.Delivered = String.Join(" ", delivered);
+            int count = delivered.Length;
+            if (count < 2 || tail.Length == 0) return region;
+
+            for (int start = tail.Length - count; start >= 0; start--)
+                if (CommonPrefix(delivered, tail, start, count) == count) return region; // still as delivered
+
+            // Nearest the caret first. A changed span is 1-2 words on both sides, as the learner accepts.
+            int[] lengths = { count, count + 1, count - 1 };
+            for (int end = tail.Length; end > 0; end--)
+                foreach (int length in lengths)
+                {
+                    int start = end - length;
+                    if (length <= 0 || start < 0) continue;
+                    int prefix = CommonPrefix(delivered, tail, start, length);
+                    int suffix = CommonSuffix(delivered, tail, start, length, prefix);
+                    int oldWords = count - prefix - suffix, newWords = length - prefix - suffix;
+                    if (oldWords < 1 || oldWords > 2 || newWords < 1 || newWords > 2) continue;
+                    bool atCaret = end == tail.Length;
+                    bool accepted = false;
+                    if (prefix >= 1 && suffix >= 1) accepted = prefix + suffix >= 3 || atCaret;
+                    else if (length == count && oldWords == 1 && newWords == 1 && count >= 3)
+                    {
+                        // One-sided: only where the delivery itself ends or starts cleanly.
+                        if (suffix == 0 && (atCaret || EndsSentence(tail[end - 1])))
+                            accepted = region.EndAnchored = true;
+                        else if (prefix == 0 && wholeDelivery && (start == 0 || EndsSentence(tail[start - 1])))
+                            accepted = region.StartAnchored = true;
+                    }
+                    if (!accepted) continue;
+                    region.Edited = String.Join(" ", tail, start, length);
+                    return region;
+                }
+            return region;
+        }
+
+        private static string BoundedSuffix(string text, out bool whole)
+        {
+            whole = text.Length <= MaxDeliveredChars;
+            if (whole) return text;
+            int start = text.Length - MaxDeliveredChars;
+            while (start < text.Length && !Char.IsWhiteSpace(text[start])) start++;
+            return text.Substring(start);
+        }
+
+        private static string[] Words(string text)
+        {
+            return text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        private static int CommonPrefix(string[] delivered, string[] tail, int start, int length)
+        {
+            int limit = Math.Min(delivered.Length, length), n = 0;
+            while (n < limit && SameWord(delivered[n], tail[start + n])) n++;
+            return n;
+        }
+
+        private static int CommonSuffix(string[] delivered, string[] tail, int start, int length, int prefix)
+        {
+            int limit = Math.Min(delivered.Length, length) - prefix, n = 0;
+            while (n < limit && SameWord(delivered[delivered.Length - 1 - n], tail[start + length - 1 - n])) n++;
+            return n;
+        }
+
+        private static bool SameWord(string a, string b)
+        {
+            return String.Equals(Core(a), Core(b), StringComparison.Ordinal);
+        }
+
+        // Punctuation edits are not word corrections.
+        private static string Core(string word)
+        {
+            int start = 0, end = word.Length;
+            while (start < end && !Char.IsLetterOrDigit(word[start])) start++;
+            while (end > start && !Char.IsLetterOrDigit(word[end - 1])) end--;
+            return start == end ? word : word.Substring(start, end - start);
+        }
+
+        private static bool EndsSentence(string word)
+        {
+            char last = word[word.Length - 1];
+            return last == '.' || last == '!' || last == '?';
+        }
+    }
+
+    internal static class CorrectionPolls
+    {
+        private const int GiveUpSeconds = 120;   // a check that could not run for this long is stale
+
+        public static bool IsDue(PendingCorrectionCheck check, DateTime utcNow)
+        {
+            return check != null && !check.Expired && utcNow >= check.NextPollUtc;
+        }
+
+        public static bool IsStale(PendingCorrectionCheck check, DateTime utcNow)
+        {
+            return !check.Expired && (utcNow - check.DeliveredUtc).TotalSeconds > GiveUpSeconds;
+        }
+
+        // Only a read that is certainly of the same logical editor may be learned from.
+        public static bool IsUsable(UiaTextTailResult tail, string editorRuntimeId)
+        {
+            return tail.Supported && !tail.TimedOut && !tail.IsPassword && !tail.HasSelection && tail.IdentityVerified
+                && !String.IsNullOrEmpty(editorRuntimeId)
+                && UiaPasswordCheck.EditorIdentityMatches(editorRuntimeId, tail.ElementRuntimeId);
+        }
+    }
+
     internal sealed partial class TrayApp : IDisposable
     {
         private readonly string _dataDir, _settingsPath, _historyPath, _claudePath, _textRulesPath;
@@ -361,16 +781,29 @@ namespace Murmur.App
         private string _takeTextBeforeCaret;
         private IntPtr _takeContextWindow;
         private IntPtr _takeContextFocus;
+        private string _takeEditorRuntimeId;   // the logical editor the take started in; memory only
+        private bool _takeCaptureStarted;      // the microphone delivered audio for this take
         private bool _takeClippingNotified;
         private int _prewarmAfterProbePending;
         // Post-dictation correction learning: in-memory only, candidates never logged.
         private readonly CorrectionLearner _correctionLearner = new CorrectionLearner();
-        private object _correctionLock = new object();
         private CorrectionSuggestion _pendingLearnSuggestion;
-        private System.Windows.Forms.Timer _correctionTimer;
-        private IntPtr _correctionExpectedWindow;
-        private IntPtr _correctionExpectedFocus;
-        private string _correctionDeliveredText;
+        private System.Windows.Forms.Timer _correctionTimer;   // runs only while a check is pending
+        private bool _correctionReadRunning;
+        private long _nextDeliveryId;
+        private int _readyCorrections;
+        // Crash-safe recordings of takes, kept locally until the text is delivered (or archived).
+        private readonly string _backupDir;
+        private readonly TakeBackupRecorder _backupRecorder;
+        private readonly TakeBackupLifecycle _backups;
+        private System.Windows.Forms.Timer _backupPruneTimer;
+        private TakeBackupRecord _lastFailedBackup;
+        private int _pendingDeliveryTakeId;   // a paste or tail patch of this take has not finished yet
+        private int _backupWarnedTake;
+        private bool _backupWarningShown, _retryRunning;
+        private int _extraTranscriptions;     // Teach a word / backup recovery runs on _local
+        private Form _trayDialog;
+        private bool _dialogPausesShortcuts;  // a word is being taught
         private MeetingSession _meeting;
         private bool _meetingLabelsSpeakers;            // this meeting runs a speaker-labelling pass while Finishing
         private System.Windows.Forms.Timer _meetingUiTimer;
@@ -409,8 +842,17 @@ namespace Murmur.App
             _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
             _takeAudio = new TakeAudioBuffer();
             _takeAudio.Diagnostic += delegate(string message) { _log.Info(message); };
+            // Raised on the capture thread: remember the take here, act on the UI thread.
+            _takeAudio.ApproachingCap += delegate { int take = Volatile.Read(ref _takeId); Post(delegate { OnTakeApproachingCap(take); }); };
+            _takeAudio.ReachedCap += delegate { int take = Volatile.Read(ref _takeId); Post(delegate { OnTakeReachedCap(take); }); };
+            _backupDir = Path.Combine(_dataDir, "backups");
+            _backupRecorder = new TakeBackupRecorder();
+            _backupRecorder.BackupWarning += OnBackupWarning;
+            _backups = new TakeBackupLifecycle(_backupRecorder, _backupDir, delegate(string line) { _log.Info(line); }, OnBackupSettled);
             _mic = new MicLevelMeter(_takeAudio);
             _mic.EnableDsp = _settings.AdaptiveMicDsp;
+            _mic.BackupSink = _backups.Enqueue;
+            _mic.CaptureStarted += delegate { int take = Volatile.Read(ref _takeId); Post(delegate { OnMicCaptureStarted(take); }); };
             _mic.ClippingDetected += delegate
             {
                 int clippedTake = Volatile.Read(ref _takeId);
@@ -532,6 +974,7 @@ namespace Murmur.App
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             ScheduleIdleCheck();
             StartMeetingMaintenance();
+            StartBackupMaintenance();
             ThreadPool.QueueUserWorkItem(delegate { Murmur.App.Files.FileTranscriptionEngine.SweepStaleScratch(Murmur.App.Files.FileTranscriptionEngine.LegacyScratchDirectory()); });
             ApplyMeetingDetection();
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
@@ -684,7 +1127,7 @@ namespace Murmur.App
         private void ApplyShortcutSettings()
         {
             _settings.NormalizeShortcuts();
-            if (_input != null && !_shortcutsSuspended)
+            if (_input != null && !_shortcutsSuspended && !_dialogPausesShortcuts)
             {
                 _input.Configure(ShortcutConfig.From(_settings));
                 RegisterHotKeysBesideHook();
@@ -721,6 +1164,10 @@ namespace Murmur.App
                     _log.Info("Usage stats reset from settings.");
                     return true;
                 };
+                // Posted: the Settings process is waiting for this message to return.
+                _messages.OpenTeachWord = delegate { Post(ShowTeachWordDialog); };
+                _messages.OpenCorrectionReview = delegate { Post(ShowCorrectionReviewDialog); };
+                _messages.OpenBackupRecovery = delegate { Post(ShowBackupRecoveryDialog); };
             }
             catch (Exception error)
             {
@@ -786,6 +1233,7 @@ namespace Murmur.App
             _localConfigured = false;
             AppSettings fresh = AppSettings.Load(_settingsPath);
             if (_stats != null) _stats.Enabled = fresh.KeepStats;
+            if (!fresh.AutoLearnCorrections) ClearCorrectionLearning();
             Murmur.App.Settings.SettingsChange change = Murmur.App.Settings.SettingsDiff.Compare(_settings, fresh);
             if (change == Murmur.App.Settings.SettingsChange.None)
             {
@@ -799,6 +1247,7 @@ namespace Murmur.App
             ApplyMicDspSetting();
             _log.Info("Settings changed in the settings window (" + change + ").");
             if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) { SyncClaudeSkillFile(); ApplyMeetingDetection(); }
+            if ((change & Murmur.App.Settings.SettingsChange.Backups) != 0) PruneBackups();
             if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
             if ((change & Murmur.App.Settings.SettingsChange.Overlay) != 0) _overlay.PlaceAtTop = _settings.Placement == OverlayPlacement.TopCenter;
             if ((change & Murmur.App.Settings.SettingsChange.KeepHistory) != 0 && !_settings.KeepHistory)
@@ -843,7 +1292,7 @@ namespace Murmur.App
 
         private void ReapplyShortcuts()
         {
-            if (_shortcutsSuspended) return; // ResumeShortcuts applies the newest settings
+            if (_shortcutsSuspended || _dialogPausesShortcuts) return; // resuming applies the newest settings
             if (_input != null) ApplyShortcutSettings();
             else
             {
@@ -892,6 +1341,12 @@ namespace Murmur.App
             timeout.Start();
             if (_shortcutsSuspended) return;
             _shortcutsSuspended = true;
+            if (!_dialogPausesShortcuts) PauseShortcutInput();
+            _log.Info("Shortcuts paused while Settings records a shortcut.");
+        }
+
+        private void PauseShortcutInput()
+        {
             if (_input != null)
             {
                 ShortcutConfig paused = ShortcutConfig.From(_settings);
@@ -902,7 +1357,6 @@ namespace Murmur.App
                 _input.Configure(paused);
             }
             _hotkeys.Unregister();
-            _log.Info("Shortcuts paused while Settings records a shortcut.");
         }
 
         private void ResumeShortcuts()
@@ -992,6 +1446,11 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
                 return;
             }
+            if (_dialogPausesShortcuts && _takeId == 0)
+            {
+                if (_tray != null) _tray.Notify("Teach a word is open", "Close it before dictating.");
+                return;
+            }
             if (IsMeetingRecording)
             {
                 if (_tray != null) _tray.Notify("Dictation paused during meeting", "Stop the meeting recording (" + _settings.MeetingShortcut.Label + ") before dictating.");
@@ -1023,10 +1482,11 @@ namespace Murmur.App
                 _takeRescued = _takeLocal && ClaudeAllowed;
                 _rescueReason = claudeWhy;
                 _takeTarget = TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
-                _overlay.ShowMode(_takeLocal ? OverlayMode.Recording : OverlayMode.Starting, "");
+                // Recording is shown only when the microphone (or Claude) really listens.
+                _overlay.ShowMode(OverlayMode.Starting, "");
                 if (_overlayFailed) return;
                 SetCancelKey(true);
-                StopCorrectionCheck();
+                _takeCaptureStarted = false;
                 _takeClippingNotified = false;
                 bool audioStarted = false;
                 if (_takeLocal)
@@ -1037,8 +1497,10 @@ namespace Murmur.App
                     // capture is immediate and the first phoneme is never dropped while the
                     // local engine (re)configures or warms.
                     _takeAudio.Begin(_takeId);
+                    BeginTakeBackup(_takeId);
                     _mic.Start();
                     audioStarted = true;
+                    CancelExtraTranscriptions();
                     LocalTranscriber local = EnsureLocal();
                     ConfigureLocal();
                     local.Prewarm();
@@ -1059,31 +1521,65 @@ namespace Murmur.App
                 if (!audioStarted)
                 {
                     _takeAudio.Begin(_takeId);
+                    BeginTakeBackup(_takeId);
                     _mic.Start();
+                    CancelExtraTranscriptions();
                 }
                 if (_takeLocal) StartLocalLivePreview(_takeId);
                 ScheduleIdleCheck();
                 return;
             }
             if (_stopping) return; // already finishing; Esc still cancels
+            StopTake();
+        }
+
+        // Ends the recording of the active take and starts its final transcription.
+        private void StopTake()
+        {
             if (_takeLocal) { FinishLocalTake(null); return; }
             EngineState state = CurrentEngineState();
             if (!_takeRecording && (state == EngineState.Starting || state == EngineState.Stopped || state == EngineState.Faulted))
             {
                 // Claude never started listening. In Auto, what Murmur's mic heard still counts.
                 if (RescueBeforeClaudeListened(state)) return;
-                OnCancel();
+                CancelTake(true);
                 return;
             }
             // Recording, or hold already started but "listening" not yet seen: finalize normally.
             _stopping = true;
             _mic.Stop();
+            SealTakeBackup(_takeId);
             _takeAudio.End();
             StopTakeClock();
             _overlay.ShowMode(OverlayMode.Working, "");
             if (_overlayFailed) return;
             EnsureEngine().EndTake(_takeId);
-            _log.Info("Take " + _takeId + " stopped by shortcut.");
+            _log.Info("Take " + _takeId + " stopped.");
+        }
+
+        private void OnMicCaptureStarted(int capturedTakeId)
+        {
+            if (_disposed || capturedTakeId == 0 || capturedTakeId != _takeId) return;
+            _takeCaptureStarted = true;
+            if (MicReadiness.PromoteToRecording(capturedTakeId, _takeId, _takeLocal, _stopping) && !_overlayFailed)
+                _overlay.ShowMode(OverlayMode.Recording, "");
+        }
+
+        private void OnTakeApproachingCap(int takeId)
+        {
+            if (_disposed || takeId == 0 || takeId != _takeId || _stopping) return;
+            _log.Info("Take " + takeId + " passed 14 minutes.");
+            if (_tray != null) _tray.Notify("Murmur", "14 min reached — auto-finishing at 15 min");
+        }
+
+        // The take buffer is full: finish with everything that was said instead of dropping
+        // words silently from here on.
+        private void OnTakeReachedCap(int takeId)
+        {
+            if (_disposed || takeId == 0 || takeId != _takeId || _stopping) return;
+            _log.Info("Take reached 15-minute cap; auto-finalizing cleanly.");
+            _resultNote = (_resultNote ?? "") + " · auto-finished at 15 min";
+            StopTake();
         }
 
         private void StopTakeClock()
@@ -1094,12 +1590,21 @@ namespace Murmur.App
             _takeSpokenMs = elapsed < 0 ? 0 : elapsed;
         }
 
+        // The user threw the take away, so its recording is deleted for good.
         private void OnCancel()
+        {
+            CancelTake(false);
+        }
+
+        // keepBackup: Murmur gave up on the take, not the user, so its recording stays recoverable.
+        private void CancelTake(bool keepBackup)
         {
             if (_takeId == 0) return;
             int id = _takeId;
             CancelTakeEngines(id);
             EndTakeUi(true);
+            if (keepBackup) CompleteTakeBackupDelivery(id, false);
+            else if (_backups != null) _backups.Cancel(id);
             _takeAudio.Discard();
             _rescueExpiresUtc = null;
             _log.Info("Take " + id + " cancelled.");
@@ -1107,9 +1612,12 @@ namespace Murmur.App
             ScheduleIdleCheck();
         }
 
-        private void EndTakeUi(bool hideOverlay)
+        // keepDeliveryWatch: a final tail patch follows at once and the caller has already switched
+        // foreign-input detection to the delivery watch, which must not be interrupted.
+        private void EndTakeUi(bool hideOverlay, bool keepDeliveryWatch = false)
         {
-            CancelPendingPaste();
+            int endedTakeId = _takeId;
+            CancelPendingPasteCore(keepDeliveryWatch);
             ResetLocalLivePreviewUi();
             _takeVocabulary = null;
             _takeGlobalVocabulary = null;
@@ -1117,6 +1625,7 @@ namespace Murmur.App
             _takeTextBeforeCaret = null;
             _takeContextWindow = IntPtr.Zero;
             _takeContextFocus = IntPtr.Zero;
+            _takeEditorRuntimeId = null;
             _takeTarget = null;
             _takeId = 0;
             _takeRecording = false;
@@ -1127,6 +1636,7 @@ namespace Murmur.App
             _takeLocal = false;
             _takeRescued = false;
             _mic.Stop();
+            SealTakeBackup(endedTakeId);
             SetCancelKey(false);
             if (hideOverlay) _overlay.ShowMode(OverlayMode.Hidden, "");
             if (wasLocal && _tray != null)
@@ -1190,7 +1700,7 @@ namespace Murmur.App
             _overlayFailed = true;
             bool cancelled = _takeId != 0;
             _log.Info("Voice indicator unavailable: " + message);
-            if (cancelled) OnCancel();
+            if (cancelled) CancelTake(true);
             if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again.");
             StartupFailure.ShowMessage("Murmur could not display the voice indicator.\r\n\r\n" +
                 (cancelled ? "The current take was cancelled.\r\n" : "") +
@@ -1213,6 +1723,7 @@ namespace Murmur.App
         private void DeliverTake(int id, string text)
         {
             TakeTarget origin = _takeTarget;
+            string editorRuntimeId = _takeEditorRuntimeId;
             bool rescued = _takeLocal && _takeRescued;
             bool pressEnter = false;
             bool hasLineBreakCommand = false;
@@ -1229,7 +1740,7 @@ namespace Murmur.App
             }
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
             // Caret-aware formatting (Astra Q10): the same formatting live typing applied to
-            // its first text, so the live prefix and this final text stay aligned.
+            // everything it typed, so the live prefix and this final text stay aligned.
             text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
             // A bare line-break command is delivered to normal targets, but terminals flatten
             // newlines, so there it is "No text" rather than an Enter.
@@ -1251,6 +1762,7 @@ namespace Murmur.App
                 _log.Info("Take " + id + " has no text after text rules.");
                 _lastResultNotice = "No text";
                 EndTakeUi(false);
+                CompleteTakeBackupDelivery(id, true); // the rules removed it on purpose
                 _takeAudio.Discard();
                 _rescueExpiresUtc = null;
                 _overlay.ShowResult(false, "No text");
@@ -1276,7 +1788,7 @@ namespace Murmur.App
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try
             {
-                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption);
+                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId);
             }
             finally
             {
@@ -1310,7 +1822,10 @@ namespace Murmur.App
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
         // origin: where the take started (TargetRestore), or null for the current window.
-        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false, string finalCaption = null)
+        // takeId: the take this text belongs to (0 = none); its backup is settled when the
+        // delivery has really ended, which for a paste is later than this call.
+        private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false, string finalCaption = null,
+            int takeId = 0, string editorRuntimeId = null)
         {
             CancelPendingPaste();
             string error;
@@ -1350,6 +1865,7 @@ namespace Murmur.App
                         {
                             _lastResultNotice = "No text";
                             _overlay.ShowResult(false, "No text");
+                            CompleteTakeBackupDelivery(takeId, true);
                             return;
                         }
                     }
@@ -1361,6 +1877,7 @@ namespace Murmur.App
                 _lastResultNotice = "Not pasted into a password field - copy it from Recent";
                 _overlay.ShowResult(false, "Not pasted into a password field");
                 if (_overlayFailed && _tray != null) _tray.Notify("Not pasted", "The focused field is a password box. Copy the transcript from Recent in the Murmur tray menu.");
+                CompleteTakeBackupDelivery(takeId, false);
             }
             else if (_clipboardRestore.TryWrite(clipboardText, _settings.PrivateClipboard, _settings.RestoreClipboardAfterPaste,
                 decision == null || window == IntPtr.Zero ? (PasteRoute?)null : decision.Route,
@@ -1372,16 +1889,21 @@ namespace Murmur.App
                 // clipboard still holds this write when the paste is sent.
                 if (decision != null)
                 {
-                    bool takeDelivery = what != null && what.StartsWith("take ", StringComparison.Ordinal);
+                    // The editor id describes the window the take started in, no other one.
+                    if (origin == null || window != origin.Window) editorRuntimeId = null;
                     BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption,
-                        takeDelivery ? clipboardText : null);
+                        takeId != 0 ? clipboardText : null, takeId, editorRuntimeId);
                 }
-                else if (switchedCopy)
+                else
                 {
-                    _lastResultNotice = "Copied - press Ctrl+V to paste";
-                    _overlay.ShowResult(true, _lastResultNotice);
+                    if (switchedCopy)
+                    {
+                        _lastResultNotice = "Copied - press Ctrl+V to paste";
+                        _overlay.ShowResult(true, _lastResultNotice);
+                    }
+                    else _overlay.ShowResult(true, "Copied" + _resultNote, finalCaption);
+                    CompleteTakeBackupDelivery(takeId, true);
                 }
-                else _overlay.ShowResult(true, "Copied" + _resultNote, finalCaption);
             }
             else
             {
@@ -1389,17 +1911,23 @@ namespace Murmur.App
                 _lastResultNotice = "Couldn't copy - open Recent to try again";
                 _overlay.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
                 if (_tray != null) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
+                CompleteTakeBackupDelivery(takeId, false);
             }
         }
 
         private void CancelPendingPaste()
+        {
+            CancelPendingPasteCore(false);
+        }
+
+        private void CancelPendingPasteCore(bool keepDeliveryWatch)
         {
             _clipboardRestore.CancelUnsent();
             System.Windows.Forms.Timer timer = _pasteTimer;
             _pasteTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
             CancelPendingReturn();
-            CancelPendingLivePatch();
+            CancelPendingLivePatchCore(keepDeliveryWatch); // also settles a delivery that was still waiting
         }
 
         private void CancelPendingReturn()
@@ -1409,12 +1937,20 @@ namespace Murmur.App
             if (back != null) { back.Stop(); back.Dispose(); }
         }
 
+        // Every dictation pipeline carries the punctuation choice from Settings.
+        private TextPipeline NewTextPipeline(TextRules rules)
+        {
+            TextPipeline pipeline = new TextPipeline(rules);
+            if (_settings != null) pipeline.SetPunctuationMode(_settings.PunctuationMode);
+            return pipeline;
+        }
+
         private void ReloadTextRules(bool buildPipeline)
         {
             DateTime lastWrite = File.GetLastWriteTimeUtc(_textRulesPath);
             if (_textRulesWriteTimeUtc == lastWrite && _textRules != null)
             {
-                if (buildPipeline && _textPipeline == null) _textPipeline = new TextPipeline(_textRules);
+                if (buildPipeline && _textPipeline == null) _textPipeline = NewTextPipeline(_textRules);
                 return;
             }
             TextRules rules;
@@ -1424,11 +1960,11 @@ namespace Murmur.App
                 // write time uncached so the next take retries.
                 _log.Info("Word rules are busy; keeping the previous rules.");
                 if (_textRules == null) _textRules = new TextRules();
-                if (buildPipeline && _textPipeline == null) _textPipeline = new TextPipeline(_textRules);
+                if (buildPipeline && _textPipeline == null) _textPipeline = NewTextPipeline(_textRules);
                 return;
             }
             _textRules = rules;
-            _textPipeline = buildPipeline ? new TextPipeline(rules) : null;
+            _textPipeline = buildPipeline ? NewTextPipeline(rules) : null;
             _textRulesWriteTimeUtc = lastWrite;
         }
 
@@ -1444,7 +1980,8 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption, string deliveredText = null)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption, string deliveredText = null,
+            int takeId = 0, string editorRuntimeId = null)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -1454,6 +1991,7 @@ namespace Murmur.App
                 _lastResultNotice = "Copied - this app runs as administrator; press " + chord;
                 _overlay.ShowResult(true, _lastResultNotice);
                 if (_tray != null) _tray.Notify("Transcript copied", "Windows blocks automatic paste into apps running as administrator. Press " + chord + " to paste.");
+                CompleteTakeBackupDelivery(takeId, true);
                 return;
             }
             if (decision.Route == PasteRoute.ClipboardOnlyUnknown)
@@ -1463,16 +2001,23 @@ namespace Murmur.App
                 _lastResultNotice = "Copied - press " + chord + " to paste";
                 _overlay.ShowResult(true, _lastResultNotice);
                 if (_tray != null) _tray.Notify("Transcript copied", "Murmur could not check this app, so it did not paste. Press " + chord + " to paste.");
+                CompleteTakeBackupDelivery(takeId, true);
                 return;
             }
             TakeTarget previous = null;
             if (restore != null)
             {
                 if (_settings.ReturnToPreviousWindow) previous = TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
-                if (!SwitchBack(restore, target, decision, chord, previous)) return;
+                bool refusedPassword;
+                if (!SwitchBack(restore, target, decision, chord, previous, out refusedPassword))
+                {
+                    CompleteTakeBackupDelivery(takeId, !refusedPassword); // still copied, but never into a password field
+                    return;
+                }
             }
             System.Windows.Forms.Timer paste = new System.Windows.Forms.Timer();
             _pasteTimer = paste;
+            _pendingDeliveryTakeId = takeId;
             paste.Interval = 25;
             Stopwatch elapsed = Stopwatch.StartNew();
             AutoPasteDelivery delivery = new AutoPasteDelivery();
@@ -1486,12 +2031,14 @@ namespace Murmur.App
                     delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, true, out message); }, out error);
                 if (progress == PasteProgress.WaitingForKeys) return;
                 _clipboardRestore.FinishPaste(progress, _log);
+                _pendingDeliveryTakeId = 0; // it has ended; the outcome is settled below
                 CancelPendingPaste();
                 if (progress == PasteProgress.Sent)
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote, finalCaption);
+                    CompleteTakeBackupDelivery(takeId, true);
                     if (!decision.IsTerminal && !String.IsNullOrEmpty(deliveredText))
-                        ScheduleCorrectionCheck(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle), deliveredText);
+                        TrackCorrectionDelivery(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle), deliveredText, editorRuntimeId);
                     // Never into terminals: Enter there runs the pasted text as a command.
                     if (DeliveryRules.ShouldSendEnter(_settings.AutoPaste, explicitPaste, _settings.SendEnterAfterPaste, voiceEnter, decision.IsTerminal))
                         BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), explicitPaste, voiceEnter, decision.IsTerminal, previous);
@@ -1506,6 +2053,7 @@ namespace Murmur.App
                     // marker before telling the user Ctrl+V is available.
                     bool stillCopied = ClipboardWriter.HasMarker(target.ClipboardMarker);
                     bool password = error == AutoPaste.PasswordError;
+                    CompleteTakeBackupDelivery(takeId, stillCopied && !password);
                     _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
                         : password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
                     _overlay.ShowResult(stillCopied, _lastResultNotice);
@@ -1530,10 +2078,9 @@ namespace Murmur.App
         // The user switched windows while the take finished: bring the start window and
         // its focused control back, then run the delivery guards again against it. Any
         // failure leaves the transcript copied and never pastes elsewhere.
-        private bool SwitchBack(TakeTarget restore, AutoPasteTarget target, PasteDecision decision, string chord, TakeTarget previous)
+        private bool SwitchBack(TakeTarget restore, AutoPasteTarget target, PasteDecision decision, string chord, TakeTarget previous, out bool password)
         {
             string why;
-            bool password;
             if (TargetRestore.TrySwitchBack(TargetRestore.Native, restore, _settings.RestoreMinimizedTarget, decision.Chord,
                 delegate(IntPtr window) { return AutoPaste.Decide(AutoPaste.Inspect(window)); }, out password, out why)) return true;
             _log.Info("Auto-paste skipped after switching back: " + why);
@@ -1603,6 +2150,7 @@ namespace Murmur.App
             if (allowRescue && RescueAfterClaude(id, message, true)) return;
             _lastResultNotice = message;
             EndTakeUi(false);
+            CompleteTakeBackupDelivery(id, false);
             _takeAudio.KeepForRescue(id);
             if (_takeAudio.HasRescueAudio)
             {
@@ -1622,6 +2170,7 @@ namespace Murmur.App
             // Claude heard nothing after the stop; Murmur's own copy may still hold speech.
             if (_stopping && RescueAfterClaude(id, "Claude heard no speech", false)) return;
             EndTakeUi(true);
+            CompleteTakeBackupDelivery(id, false);
             _takeAudio.Discard();
             _rescueExpiresUtc = null;
             UnloadIfOnDemand();
@@ -1921,8 +2470,8 @@ namespace Murmur.App
             return merged.ToArray();
         }
 
-        // Per-take snapshot + bounded non-blocking context/caret probe (pool thread, 60 ms
-        // UIA timeout). The UI thread never waits: whatever has landed by the first preview
+        // Per-take snapshot + bounded non-blocking context/caret probe (pool thread, 60 ms for
+        // the password check, 180 ms for the tail). The UI thread never waits: whatever has landed by the first preview
         // (at least ~400 ms after key-down) is used, and the probe is long done by then.
         // Privacy: tail/title stay in memory for this take only and are never logged.
         private void BeginTakeContextSnapshot(int takeId)
@@ -1933,6 +2482,7 @@ namespace Murmur.App
             _takeVocabulary = _takeGlobalVocabulary;
             _takeContextTerms = null;
             _takeTextBeforeCaret = null;
+            _takeEditorRuntimeId = null;
             _takeContextWindow = _takeTarget != null ? _takeTarget.Window : IntPtr.Zero;
             _takeContextFocus = _takeTarget != null ? _takeTarget.Focus : IntPtr.Zero;
             if (_settings == null || takeId == 0) return;
@@ -1943,6 +2493,7 @@ namespace Murmur.App
             IntPtr window = _takeContextWindow;
             IntPtr focus = _takeContextFocus;
             string[] globalSnapshot = _takeGlobalVocabulary;
+            PendingCorrectionCheck dueCorrection = DueCorrectionFor(window, focus);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -1964,7 +2515,7 @@ namespace Murmur.App
                     {
                         Post(delegate
                         {
-                            if (takeId == _takeId && !_stopping)
+                            if (takeId == _takeId && !_stopping && !_liveCaretContextLocked)
                             {
                                 _takeTextBeforeCaret = null;
                                 _takeContextTerms = null;
@@ -1973,13 +2524,13 @@ namespace Murmur.App
                         return;
                     }
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        window, focus, UiaPasswordCheck.MaxTailChars, 60);
+                        window, focus, UiaPasswordCheck.MaxTailChars, 180);
                     if (Volatile.Read(ref _takeId) != takeId) return;
                     if (tail.IsPassword)
                     {
                         Post(delegate
                         {
-                            if (takeId == _takeId && !_stopping)
+                            if (takeId == _takeId && !_stopping && !_liveCaretContextLocked)
                             {
                                 _takeTextBeforeCaret = null;
                                 _takeContextTerms = null;
@@ -1987,6 +2538,8 @@ namespace Murmur.App
                         });
                         return;
                     }
+                    if (dueCorrection != null && CorrectionPolls.IsUsable(tail, dueCorrection.EditorRuntimeId))
+                        Post(delegate { OnCorrectionTailRead(dueCorrection, tail); });
                     string title = UiaPasswordCheck.GetWindowTitleSafe(window);
                     if (Volatile.Read(ref _takeId) != takeId) return;
                     // The tail text may be used (caret formatting or context
@@ -2006,10 +2559,13 @@ namespace Murmur.App
                     }
                     if (Volatile.Read(ref _takeId) != takeId) return;
                     // Publish the immutable snapshot atomically on the UI thread;
-                    // the pool worker never writes the shared take fields.
+                    // the pool worker never writes the shared take fields. Once live typing
+                    // has begun the context stays what that text was formatted with.
+                    string editorRuntimeId = tailUsable ? tail.ElementRuntimeId : null;
                     Post(delegate
                     {
-                        if (takeId == _takeId && !_stopping)
+                        if (takeId == _takeId) _takeEditorRuntimeId = editorRuntimeId;
+                        if (takeId == _takeId && !_stopping && !_liveCaretContextLocked)
                         {
                             _takeTextBeforeCaret = textBeforeCaret;
                             _takeContextTerms = contextTerms;
@@ -2024,17 +2580,18 @@ namespace Murmur.App
         // Caret formatting for the authoritative final text (Astra Q10): applied only when
         // caret-aware insertion is on, a verified caret tail was captured this take, the
         // take is not verbatim, the text is not a bare line-break command, and delivery
-        // still targets the original window (no switch away). Live typing formats its
-        // first text through the same helper so prefix and final stay aligned.
+        // still targets the original window (no switch away). Live typing formats everything
+        // it types through the same helper so prefix and final stay aligned.
         private string FormatDeliveryTextForCaret(string text, bool hasLineBreakCommand)
         {
             if (String.IsNullOrEmpty(text) || String.IsNullOrWhiteSpace(text)) return text;
             if (_settings == null || !_settings.CaretAwareInsertion) return text;
-            string beforeCaret = _takeTextBeforeCaret;
-            if (beforeCaret == null) return text;
-            if (IsVerbatimTake()) return text;
+            if (_takeTextBeforeCaret == null) return text;
             TakeTarget origin = _takeTarget;
-            if (origin != null && origin.Window != IntPtr.Zero)
+            // Text typed live is already in the document with this formatting, so the final text
+            // must keep it wherever the focus is now, or the two would no longer line up.
+            bool typedWithContext = _liveCaretContextLocked && HasLiveTypedText();
+            if (!typedWithContext && origin != null && origin.Window != IntPtr.Zero)
             {
                 IntPtr foreground = AutoPaste.CaptureTarget().WindowHandle;
                 if (foreground != origin.Window)
@@ -2052,7 +2609,14 @@ namespace Murmur.App
                     }
                 }
             }
-            return CaretInsertionFormatter.FormatForCaret(text, beforeCaret, false, _textRules);
+            return FormatTextForTakeCaret(text);
+        }
+
+        private string FormatTextForTakeCaret(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text) || _settings == null || !_settings.CaretAwareInsertion) return text;
+            if (_takeTextBeforeCaret == null || IsVerbatimTake()) return text;
+            return CaretInsertionFormatter.FormatForCaret(text, _takeTextBeforeCaret, false, _textRules);
         }
 
         // Stop pressed on a local take (or a take that moved to the local engine).
@@ -2064,11 +2628,12 @@ namespace Murmur.App
             string frozenTentative;
             StopLocalLivePreviewForFinal(out frozenCommitted, out frozenTentative);
             _mic.Stop();
+            SealTakeBackup(id);
             _takeAudio.End();
             StopTakeClock();
             _overlay.FreezeLiveCaptionForFinal(frozenCommitted, frozenTentative);
             if (_overlayFailed) return;
-            _log.Info("Take " + id + " stopped by shortcut (local engine).");
+            _log.Info("Take " + id + " stopped (local engine).");
             if (pcm != null)
             {
                 // Explicit float32 caller (rescue paths/tests): keep the float32 final.
@@ -2361,7 +2926,8 @@ namespace Murmur.App
                 + (outcome.Suspect ? " (repetition guard)" : "") + (outcome.Truncated ? " (truncated)" : "") + (outcome.RetriedOnCpu ? " (retried on CPU)" : "")
                 + (outcome.Ok ? "" : " - " + outcome.Message));
             if (id != _takeId || !_takeLocal) return; // cancelled or superseded
-            if (outcome.Truncated) _resultNote = " · partial (audio loop trimmed)";
+            if ((outcome.Suspect || outcome.Truncated) && _backups != null) _backups.MarkUncertain(id);
+            if (outcome.Truncated) _resultNote = (_resultNote ?? "") + " · partial (audio loop trimmed)";
             if (outcome.Ok && !String.IsNullOrWhiteSpace(outcome.Text)) { DeliverTake(id, outcome.Text); return; }
             if (outcome.Error == AsrError.Cancelled) return;
             FailLocalTake(id, outcome.Ok ? "No speech heard" : "Local transcription failed: " + Shorten(outcome.Message));
@@ -2373,6 +2939,7 @@ namespace Murmur.App
             if (id != _takeId) return;
             _lastResultNotice = message;
             EndTakeUi(false);
+            CompleteTakeBackupDelivery(id, false);
             _takeAudio.KeepForRescue(id);
             if (_takeAudio.HasRescueAudio) _rescueExpiresUtc = DateTime.UtcNow + TakeAudioBuffer.DefaultRescueRetention;
             _overlay.ShowResult(false, message);
@@ -2415,7 +2982,7 @@ namespace Murmur.App
                 _takeLocal = true;
                 _takeRescued = true;
                 _takeRecording = true;
-                _overlay.ShowMode(OverlayMode.Recording, "");
+                _overlay.ShowMode(_takeCaptureStarted ? OverlayMode.Recording : OverlayMode.Starting, "");
                 LocalTranscriber local = EnsureLocal();
                 ConfigureLocal();
                 local.Prewarm();
@@ -2580,6 +3147,11 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
                 return;
             }
+            if (_dialogPausesShortcuts)
+            {
+                if (_tray != null) _tray.Notify("Teach a word is open", "Close it before starting a meeting recording.");
+                return;
+            }
             LocalTranscriber local = EnsureLocal();
             ConfigureLocal();
             string whyNotReady;
@@ -2666,6 +3238,7 @@ namespace Murmur.App
                 _lastMeetingCaption = "00:00";
                 _lastMeetingTooltip = "Murmur - Recording meeting (00:00)";
                 session.Start();
+                CancelExtraTranscriptions();
                 if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Meeting, "00:00");
                 if (_tray != null) _tray.SetState(true, _lastMeetingTooltip);
                 StartMeetingUiTimer();
@@ -2806,110 +3379,466 @@ namespace Murmur.App
             return elapsed.Minutes.ToString("00") + ":" + elapsed.Seconds.ToString("00");
         }
 
-        // ---- Post-dictation correction learning (AutoLearnCorrections) ----
-        // One single-shot 7 s check per delivered take. Delivered text and the observed tail
-        // suffix live only in memory for the check; neither is ever logged or persisted.
+        // ---- Crash-safe dictation backups (see TakeBackupLifecycle) ----
 
-        private object CorrectionLock()
+        private void OnBackupWarning(string message)
         {
-            object existing = _correctionLock;
-            if (existing != null) return existing;
-            _correctionLock = new object();
-            return _correctionLock;
-        }
-
-        private void ScheduleCorrectionCheck(IntPtr window, IntPtr focus, string deliveredText)
-        {
-            try
+            int take = Volatile.Read(ref _takeId);
+            Post(delegate
             {
-                if (_disposed || _settings == null || !_settings.AutoLearnCorrections) return;
-                if (window == IntPtr.Zero || String.IsNullOrEmpty(deliveredText)) return;
-                if (_correctionTimer == null)
-                {
-                    _correctionTimer = new System.Windows.Forms.Timer();
-                    _correctionTimer.Tick += OnCorrectionTimerTick;
-                }
-                _correctionTimer.Stop();
-                _correctionExpectedWindow = window;
-                _correctionExpectedFocus = focus;
-                _correctionDeliveredText = deliveredText;
-                _correctionTimer.Interval = 7000;
-                _correctionTimer.Start();
-            }
-            catch (Exception) { }
-        }
-
-        private void StopCorrectionCheck()
-        {
-            try
-            {
-                if (_correctionTimer != null) _correctionTimer.Stop();
-                _correctionExpectedWindow = IntPtr.Zero;
-                _correctionExpectedFocus = IntPtr.Zero;
-                _correctionDeliveredText = null;
-            }
-            catch (Exception) { }
-        }
-
-        private void OnCorrectionTimerTick(object sender, EventArgs e)
-        {
-            if (_correctionTimer != null) _correctionTimer.Stop();
-            if (_disposed || _takeId != 0) return;
-            IntPtr window = _correctionExpectedWindow;
-            IntPtr focus = _correctionExpectedFocus;
-            string delivered = _correctionDeliveredText;
-            _correctionExpectedWindow = IntPtr.Zero;
-            _correctionExpectedFocus = IntPtr.Zero;
-            _correctionDeliveredText = null;
-            if (window == IntPtr.Zero || String.IsNullOrEmpty(delivered)) return;
-            // The user must still be in the delivery window/focus; any switch ignores the check.
-            if (AutoPaste.CaptureTarget().WindowHandle != window) return;
-            if (focus != IntPtr.Zero && AutoPaste.FocusOf(window) != focus) return;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus,
-                        Math.Min(UiaPasswordCheck.MaxTailChars, delivered.Length + 64), 60);
-                    if (!tail.Supported || tail.IsPassword || tail.HasSelection || !tail.IdentityVerified) return;
-                    string observed = CorrectionObservedSuffix(delivered, tail.TailText);
-                    if (String.IsNullOrEmpty(observed)) return;
-                    List<CorrectionSuggestion> ready = null;
-                    CorrectionLearner learner = _correctionLearner;
-                    if (learner != null)
-                    {
-                        lock (CorrectionLock()) ready = learner.ObserveEdit(delivered, observed);
-                    }
-                    if (ready == null || ready.Count == 0) return;
-                    CorrectionSuggestion suggestion = ready[ready.Count - 1];
-                    Post(delegate
-                    {
-                        if (!_disposed && _takeId == 0) _pendingLearnSuggestion = suggestion;
-                    });
-                }
-                catch (Exception) { }
+                if (_backupWarnedTake != take || take == 0) _log.Info("Dictation backup warning: " + message);
+                _backupWarnedTake = take;
+                if (_backupWarningShown || _tray == null) return;
+                _backupWarningShown = true; // once per launch is enough to act on
+                _tray.Notify("Dictation backup problem", message);
             });
         }
 
-        // The observed suffix corresponding to the delivered region: the last N words of the
-        // caret tail, where N is the delivered word count. Word-count alignment survives a
-        // replacement of a different length; appending extra words after delivery simply
-        // yields no anchored correction (a safe false negative, never a wrong one).
-        private static string CorrectionObservedSuffix(string deliveredText, string tailText)
+        private void StartBackupMaintenance()
         {
-            if (String.IsNullOrEmpty(deliveredText) || String.IsNullOrEmpty(tailText)) return "";
-            string[] deliveredWords = deliveredText.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-            if (deliveredWords.Length == 0) return "";
-            string[] tailWords = tailText.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-            if (tailWords.Length == 0) return "";
-            if (tailWords.Length <= deliveredWords.Length) return tailText.Trim();
-            int start = tailWords.Length - deliveredWords.Length;
-            return String.Join(" ", tailWords, start, deliveredWords.Length);
+            if (_backups == null) return;
+            _backups.RecoverInterrupted(delegate(int count)
+            {
+                _log.Info("Recovered " + count + " interrupted recording(s).");
+                Post(delegate
+                {
+                    if (_tray != null) _tray.Notify("Murmur", "Recovered " + count + " interrupted recording(s) — open Recover backups in the tray menu.");
+                });
+            });
+            PruneBackups();
+            _backupPruneTimer = new System.Windows.Forms.Timer();
+            _backupPruneTimer.Interval = 6 * 60 * 60 * 1000;
+            _backupPruneTimer.Tick += delegate { PruneBackups(); };
+            _backupPruneTimer.Start();
         }
 
+        private void PruneBackups()
+        {
+            if (_backups != null) _backups.Prune(_settings.TakeBackupRetentionDays);
+        }
+
+        private void BeginTakeBackup(int takeId)
+        {
+            if (_backups != null && _settings.TakeBackupPolicy != TakeBackupPolicy.Off) _backups.Begin(takeId);
+        }
+
+        private void SealTakeBackup(int takeId)
+        {
+            if (_backups != null) _backups.Seal(takeId);
+        }
+
+        // The explicit end of a take's delivery. deliveredCleanly: the whole text reached the
+        // document or the clipboard; everything else keeps the recording for recovery.
+        private void CompleteTakeBackupDelivery(int takeId, bool deliveredCleanly)
+        {
+            if (_backups != null && takeId != 0) _backups.Complete(takeId, deliveredCleanly, _settings.TakeBackupPolicy);
+        }
+
+        // A paste or tail patch that was still waiting when something else took over never
+        // reached the document.
+        private void ResolveCancelledDelivery()
+        {
+            int takeId = _pendingDeliveryTakeId;
+            if (takeId == 0) return;
+            _pendingDeliveryTakeId = 0;
+            CompleteTakeBackupDelivery(takeId, false);
+        }
+
+        private void OnBackupSettled(TakeBackupRecord record, bool clean)
+        {
+            if (!clean) _log.Info("Kept the recording of take " + record.TakeId + " for recovery.");
+            Post(delegate { _lastFailedBackup = clean ? null : record; });
+        }
+
+        // ---- Extra work on the tray's one local engine: Teach a word and backup recovery ----
+
+        private static LocalOutcome FailedOutcome(AsrError error, string message)
+        {
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.Error = error;
+            outcome.Message = message;
+            return outcome;
+        }
+
+        private bool DictationOrMeetingActive()
+        {
+            MeetingSession meeting = Volatile.Read(ref _meeting);
+            return Volatile.Read(ref _takeId) != 0 || (meeting != null
+                && (meeting.State == MeetingSessionState.Recording || meeting.State == MeetingSessionState.Finishing));
+        }
+
+        // Pool thread. Dictation and meetings always come first: extra work is refused while one
+        // runs, and CancelExtraTranscriptions stops it when one starts. The counter is published
+        // before the second check, so a take that starts in between sees one or the other.
+        // Keep the original epoch through preparation, including opening a backup file.
+        private LocalOutcome RunExtraTranscription(LocalTranscriber local, Func<long, LocalOutcome> run)
+        {
+            const string busy = "Murmur is busy with a dictation or meeting. Try again when it's done";
+            long epoch = local.CurrentCancelEpoch;
+            if (_disposed || DictationOrMeetingActive()) return FailedOutcome(AsrError.Cancelled, busy);
+            Interlocked.Increment(ref _extraTranscriptions);
+            try
+            {
+                if (DictationOrMeetingActive()) return FailedOutcome(AsrError.Cancelled, busy);
+                return run(epoch);
+            }
+            catch (Exception error) { return FailedOutcome(AsrError.RunFailed, error.GetType().Name); }
+            finally { Interlocked.Decrement(ref _extraTranscriptions); }
+        }
+
+        // Only right after _takeId or _meeting was set, before that take's own engine work.
+        private void CancelExtraTranscriptions()
+        {
+            LocalTranscriber local = _local;
+            if (local != null && Volatile.Read(ref _extraTranscriptions) > 0) local.Cancel();
+        }
+
+        // Pool thread; the engine was configured on the UI thread when the request was made.
+        private LocalOutcome TranscribeBackupFile(TakeBackupRecord record)
+        {
+            LocalTranscriber local;
+            lock (_localLock) local = _local;
+            if (record == null || local == null) return FailedOutcome(AsrError.NotLoaded, "The offline engine isn't available");
+            return RunExtraTranscription(local, delegate(long epoch)
+            {
+                BackupAudioReader audio = new BackupAudioReader(record.WavPath);
+                if (audio.SampleCount <= 0) return FailedOutcome(AsrError.RunFailed, "The recording is empty or unreadable");
+                LocalOutcome outcome = local.TranscribeInt16(audio.Emit, audio.SampleCount, VocabularyTerms(), epoch);
+                return audio.Incomplete && outcome.Ok
+                    ? FailedOutcome(AsrError.RunFailed, "Part of the recording could not be read") : outcome;
+            });
+        }
+
+        // Word rules for recovered audio: the same replacements, vocabulary and punctuation as
+        // dictation, but a spoken command in an old recording is never carried out.
+        private string CleanRecoveredText(string raw)
+        {
+            TextRules rules;
+            if (TextRulesReader.Read(_textRulesPath, _log, out rules) == TextRulesReadStatus.Busy || rules == null) rules = new TextRules();
+            TextRules safe = MeetingTextRules.CreateSafeRules(rules);
+            safe.RemoveFillers = rules.RemoveFillers;
+            return NewTextPipeline(safe).Apply(raw);
+        }
+
+        private string PreviewDictatedText(string raw)
+        {
+            TextRules rules;
+            if (TextRulesReader.Read(_textRulesPath, _log, out rules) == TextRulesReadStatus.Busy || rules == null) return raw;
+            return NewTextPipeline(rules).Apply(raw);
+        }
+
+        private bool PrepareLocalForExtraWork(out LocalTranscriber local)
+        {
+            local = EnsureLocal();
+            ConfigureLocal();
+            string why;
+            return local.IsReady(out why);
+        }
+
+        // ---- Tray-hosted dialogs: one at a time, reusing the tray's warm engine ----
+
+        private void ShowTeachWordDialog()
+        {
+            if (_disposed || ActivateTrayDialog()) return;
+            if (DictationOrMeetingActive())
+            {
+                if (_tray != null) _tray.Notify("Teach a word", "Finish the current dictation or meeting first.");
+                return;
+            }
+            ShowTrayDialog("Teach a word", true, delegate
+            {
+                LocalTranscriber local;
+                Func<float[], LocalOutcome> transcribe = null;
+                if (PrepareLocalForExtraWork(out local))
+                {
+                    transcribe = delegate(float[] pcm)
+                    {
+                        return RunExtraTranscription(local, delegate(long epoch) { return local.Transcribe(pcm, null, epoch); });
+                    };
+                    ThreadPool.QueueUserWorkItem(delegate { try { local.Prewarm(); } catch (Exception) { } });
+                }
+                return new Murmur.App.Settings.TeachWordDialog(_settings, _textRulesPath, transcribe, PreviewDictatedText,
+                    delegate(string notice) { OnWordRulesSavedByDialog(); }, null);
+            });
+        }
+
+        private void ShowCorrectionReviewDialog()
+        {
+            if (_disposed || ActivateTrayDialog()) return;
+            ShowTrayDialog("Suggested words", false, delegate
+            {
+                return new Murmur.App.Settings.CorrectionReviewDialog(_correctionLearner, _textRulesPath, OnWordRulesSavedByDialog);
+            });
+        }
+
+        private void ShowBackupRecoveryDialog()
+        {
+            if (_disposed || ActivateTrayDialog()) return;
+            ShowTrayDialog("Recover backups", false, delegate
+            {
+                LocalTranscriber local;
+                Func<TakeBackupRecord, LocalOutcome> transcribe = null;
+                if (PrepareLocalForExtraWork(out local)) transcribe = TranscribeBackupFile;
+                return new Murmur.App.Settings.BackupRecoveryDialog(_backupDir, transcribe, CleanRecoveredText, DeleteBackup,
+                    _settings.PrivateClipboard);
+            });
+        }
+
+        private bool DeleteBackup(TakeBackupRecord record)
+        {
+            if (!_backupRecorder.MarkOutcome(record.Id, record.BackupRoot, TakeBackupState.Cancelled, true)) return false;
+            if (_lastFailedBackup != null && _lastFailedBackup.Id == record.Id) _lastFailedBackup = null;
+            return true;
+        }
+
+        private bool ActivateTrayDialog()
+        {
+            Form open = _trayDialog;
+            if (open == null) return false;
+            BringToFront(open);
+            return true;
+        }
+
+        // Opened on behalf of the Settings process, the tray may not take the foreground; the
+        // topmost flip still puts the dialog above the other windows.
+        private static void BringToFront(Form dialog)
+        {
+            dialog.TopMost = true;
+            dialog.TopMost = false;
+            dialog.Activate();
+        }
+
+        // Not modal: a modal loop would disable Murmur's own indicator and meeting prompt.
+        private void ShowTrayDialog(string name, bool pauseShortcuts, Func<Form> create)
+        {
+            Form dialog = null;
+            try
+            {
+                dialog = create();
+                _trayDialog = dialog;
+                if (pauseShortcuts) PauseShortcutsForDialog();
+                Form shown = dialog;
+                dialog.FormClosed += delegate { OnTrayDialogClosed(shown); };
+                dialog.Show();
+                BringToFront(dialog);
+            }
+            catch (Exception error)
+            {
+                _log.Info("Could not open " + name + " (" + error.GetType().Name + ").");
+                OnTrayDialogClosed(dialog);
+                if (dialog != null) dialog.Dispose();
+                if (_tray != null) _tray.Notify("Murmur", "Could not open " + name + ".");
+            }
+        }
+
+        private void OnTrayDialogClosed(Form dialog)
+        {
+            if (_trayDialog != dialog) return;
+            _trayDialog = null;
+            if (_disposed) return;
+            RefreshReadyCorrections(false);
+            if (!_dialogPausesShortcuts) return;
+            _dialogPausesShortcuts = false;
+            ReapplyShortcuts(); // stays paused while Settings is recording a shortcut
+            _log.Info("Shortcuts resumed.");
+        }
+
+        private void PauseShortcutsForDialog()
+        {
+            _dialogPausesShortcuts = true;
+            if (!_shortcutsSuspended) PauseShortcutInput();
+            _log.Info("Shortcuts paused while a word is being taught.");
+        }
+
+        private void OnWordRulesSavedByDialog()
+        {
+            OnSettingsFileChanged();
+            try { ReloadTextRules(true); }
+            catch (Exception error) { LogTextRulesError("Could not reload word rules", error); }
+            if (_tray != null) _tray.Notify("Murmur", "Word rules saved");
+        }
+
+        // The last take that failed, transcribed again from its recording. The result is copied,
+        // never pasted: by now the user may be in a different window.
+        private void RetryLastTake()
+        {
+            TakeBackupRecord record = _lastFailedBackup;
+            if (record == null || _retryRunning) return;
+            if (DictationOrMeetingActive())
+            {
+                if (_tray != null) _tray.Notify("Retry last take", "Finish the current dictation or meeting first.");
+                return;
+            }
+            LocalTranscriber local;
+            if (!File.Exists(record.WavPath) || !PrepareLocalForExtraWork(out local))
+            {
+                if (_tray != null) _tray.Notify("Retry last take", File.Exists(record.WavPath) ? "The offline model isn't ready. See Settings > Models." : "That recording is no longer available.");
+                return;
+            }
+            _retryRunning = true;
+            _log.Info("Retrying take " + record.TakeId + " from its recording.");
+            if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Working, "");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                LocalOutcome outcome = TranscribeBackupFile(record);
+                string text = null;
+                if (outcome.Ok)
+                {
+                    try { text = CleanRecoveredText(outcome.Text ?? ""); }
+                    catch (Exception) { text = outcome.Text; }
+                }
+                Post(delegate { OnRetryFinished(record, outcome, text); });
+            });
+        }
+
+        private void OnRetryFinished(TakeBackupRecord record, LocalOutcome outcome, string text)
+        {
+            _retryRunning = false;
+            bool dictating = _takeId != 0; // the indicator and the clipboard belong to that take now
+            if (!outcome.Ok || String.IsNullOrWhiteSpace(text))
+            {
+                _log.Info("Retry of take " + record.TakeId + " gave no text (" + outcome.Error + ").");
+                if (!dictating && !_overlayFailed) _overlay.ShowResult(false, outcome.Ok ? "No speech heard" : "Couldn't retry the last take");
+                return;
+            }
+            if (_settings.KeepHistory) EnsureHistory().Add(text);
+            else _lastTranscript = text;
+            string error;
+            bool copied = !dictating && ClipboardWriter.TrySetText(text, _settings.PrivateClipboard, out error);
+            _lastResultNotice = copied ? "Copied - press Ctrl+V to paste" : "Last take recovered - copy it from Recent";
+            if (!dictating && !_overlayFailed) _overlay.ShowResult(true, _lastResultNotice);
+            else if (_tray != null) _tray.Notify("Murmur", _lastResultNotice);
+            _log.Info("Retry of take " + record.TakeId + " recovered " + text.Length + " chars.");
+            if (outcome.Suspect || outcome.Truncated) return; // keep it: the text may be incomplete
+            bool deleteNow;
+            TakeBackupState state = TakeBackupRules.Outcome(true, _settings.TakeBackupPolicy, out deleteNow);
+            _backups.SetOutcome(record, state, deleteNow);
+            if (_lastFailedBackup != null && _lastFailedBackup.Id == record.Id) _lastFailedBackup = null;
+        }
+
+        // ---- Post-dictation correction learning (AutoLearnCorrections) ----
+        // Every delivered take is checked about 7 s and 25 s later, and when the next take starts
+        // in the same window. Delivered text, editor ids and observed tails live only in memory;
+        // neither they nor unaccepted candidates are ever logged or persisted. The learner is
+        // touched on the UI thread only; UI Automation is read on pool threads.
+
+        private const int CorrectionPollIntervalMs = 3000;
+
+        private void TrackCorrectionDelivery(IntPtr window, IntPtr focus, string deliveredText, string editorRuntimeId)
+        {
+            if (_disposed || _correctionLearner == null || _settings == null || !_settings.AutoLearnCorrections) return;
+            if (window == IntPtr.Zero || String.IsNullOrWhiteSpace(deliveredText)) return;
+            _correctionLearner.TrackDelivery(++_nextDeliveryId, deliveredText, window, focus, editorRuntimeId);
+            if (_correctionTimer == null)
+            {
+                _correctionTimer = new System.Windows.Forms.Timer();
+                _correctionTimer.Interval = CorrectionPollIntervalMs;
+                _correctionTimer.Tick += delegate { PollCorrections(); };
+            }
+            _correctionTimer.Start();
+        }
+
+        // Turning the setting off forgets everything that was not accepted yet, at once.
+        private void ClearCorrectionLearning()
+        {
+            if (_correctionTimer != null) _correctionTimer.Stop();
+            if (_correctionLearner != null) _correctionLearner.ClearPending();
+            _pendingLearnSuggestion = null;
+            _readyCorrections = 0;
+        }
+
+        private void PollCorrections()
+        {
+            if (_disposed) return;
+            if (!_settings.AutoLearnCorrections) { ClearCorrectionLearning(); return; }
+            DateTime now = DateTime.UtcNow;
+            bool waiting = false;
+            PendingCorrectionCheck due = null;
+            foreach (PendingCorrectionCheck check in _correctionLearner.PendingChecks)
+            {
+                if (check.Expired) continue;
+                if (CorrectionPolls.IsStale(check, now)) { ObserveCorrection(check, null); continue; }
+                waiting = true;
+                if (due == null && CorrectionPolls.IsDue(check, now)) due = check;
+            }
+            if (!waiting) { _correctionTimer.Stop(); return; }
+            // Dictation, delivery and live typing own UI Automation; a due check simply waits.
+            if (due == null || _takeId != 0 || _livePatchTimer != null || _pasteTimer != null
+                || _correctionReadRunning || UiaPasswordCheck.IsUiaTailBusy) return;
+            if (!IsInFront(due.WindowHandle, due.FocusHandle)) { ObserveCorrection(due, null); return; }
+
+            _correctionReadRunning = true;
+            PendingCorrectionCheck reading = due;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                UiaTextTailResult tail = new UiaTextTailResult();
+                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(reading.WindowHandle, reading.FocusHandle, UiaPasswordCheck.MaxTailChars, 250, true); }
+                catch (Exception) { }
+                Post(delegate
+                {
+                    _correctionReadRunning = false;
+                    OnCorrectionTailRead(reading, tail);
+                });
+            });
+        }
+
+        private static bool IsInFront(IntPtr window, IntPtr focus)
+        {
+            return AutoPaste.CaptureTarget().WindowHandle == window
+                && (focus == IntPtr.Zero || AutoPaste.FocusOf(window) == focus);
+        }
+
+        // The check a new take can settle on its way in: due, and delivered into the window the
+        // take starts in. Its own caret-context read is reused, so this adds no UIA call.
+        private PendingCorrectionCheck DueCorrectionFor(IntPtr window, IntPtr focus)
+        {
+            if (_correctionLearner == null || _settings == null || !_settings.AutoLearnCorrections || window == IntPtr.Zero) return null;
+            DateTime now = DateTime.UtcNow;
+            PendingCorrectionCheck newest = null;
+            foreach (PendingCorrectionCheck check in _correctionLearner.PendingChecks)
+                if (CorrectionPolls.IsDue(check, now) && check.WindowHandle == window
+                    && (check.FocusHandle == IntPtr.Zero || check.FocusHandle == focus)) newest = check;
+            return newest;
+        }
+
+        private void OnCorrectionTailRead(PendingCorrectionCheck check, UiaTextTailResult tail)
+        {
+            // The setting may have been turned off (or the queue cleared) while UIA was reading.
+            if (_disposed || _correctionLearner == null || _settings == null || !_settings.AutoLearnCorrections) return;
+            bool pending = false;
+            foreach (PendingCorrectionCheck known in _correctionLearner.PendingChecks)
+                if (known.DeliveryId == check.DeliveryId && !known.Expired) pending = true;
+            if (pending) ObserveCorrection(check, CorrectionPolls.IsUsable(tail, check.EditorRuntimeId) ? tail.TailText : null);
+        }
+
+        // tailText null: nothing trustworthy was read, which only uses up one of the two polls.
+        private void ObserveCorrection(PendingCorrectionCheck check, string tailText)
+        {
+            CorrectionAlignment.Region region = CorrectionAlignment.Align(check.DeliveredSuffix, tailText);
+            _correctionLearner.ObserveDelivery(check.DeliveryId, region.Delivered, region.Edited, region.StartAnchored, region.EndAnchored);
+            RefreshReadyCorrections(true);
+        }
+
+        private void RefreshReadyCorrections(bool notify)
+        {
+            if (_correctionLearner == null) return;
+            int ready = _correctionLearner.ReadySuggestionCount;
+            List<CorrectionSuggestion> repeated = _correctionLearner.PendingSuggestions;
+            _pendingLearnSuggestion = repeated.Count == 0 ? null : repeated[repeated.Count - 1];
+            bool more = ready > _readyCorrections;
+            _readyCorrections = ready;
+            // The count only: candidate words are shown in the menu and the review dialog.
+            if (notify && more && _tray != null)
+                _tray.Notify("Murmur", ready + (ready == 1 ? " word correction ready to review" : " word corrections ready to review"));
+        }
         private void AcceptLearnedCorrection(CorrectionSuggestion suggestion)
         {
             if (suggestion == null) return;
+            if (VocabularyTeaching.IsCommonWordWarningNeeded(suggestion.Heard))
+            {
+                ShowCorrectionReviewDialog();
+                return;
+            }
             bool saved = false;
             try
             {
@@ -2922,6 +3851,7 @@ namespace Murmur.App
                         if (existing != null && String.Equals(existing.From, suggestion.Heard, StringComparison.OrdinalIgnoreCase)
                             && String.Equals(existing.To, suggestion.Replacement, StringComparison.Ordinal))
                         {
+                            existing.Enabled = true;
                             exists = true;
                             break;
                         }
@@ -2939,12 +3869,8 @@ namespace Murmur.App
                 }
             }
             catch (Exception) { saved = false; }
-            CorrectionLearner learner = _correctionLearner;
-            if (learner != null)
-            {
-                lock (CorrectionLock()) learner.MarkAccepted(suggestion.Heard, suggestion.Replacement);
-            }
-            if (Object.ReferenceEquals(_pendingLearnSuggestion, suggestion)) _pendingLearnSuggestion = null;
+            if (saved && _correctionLearner != null) _correctionLearner.MarkAccepted(suggestion.Heard, suggestion.Replacement);
+            RefreshReadyCorrections(false);
             if (saved)
             {
                 try { ReloadTextRules(true); }
@@ -2957,12 +3883,8 @@ namespace Murmur.App
         private void DismissLearnedCorrection(CorrectionSuggestion suggestion)
         {
             if (suggestion == null) return;
-            CorrectionLearner learner = _correctionLearner;
-            if (learner != null)
-            {
-                lock (CorrectionLock()) learner.MarkDismissed(suggestion.Heard, suggestion.Replacement);
-            }
-            if (Object.ReferenceEquals(_pendingLearnSuggestion, suggestion)) _pendingLearnSuggestion = null;
+            if (_correctionLearner != null) _correctionLearner.MarkDismissed(suggestion.Heard, suggestion.Replacement);
+            RefreshReadyCorrections(false);
         }
 
         // ---- Tray menu ----
@@ -2992,6 +3914,11 @@ namespace Murmur.App
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
             menu.Add(Item("Transcribe a file…", OpenTranscribeFiles));
+            menu.Add(Item("Teach a word…", ShowTeachWordDialog));
+            int readyCorrections = _correctionLearner == null ? 0 : _correctionLearner.ReadySuggestionCount;
+            if (readyCorrections > 0) menu.Add(Item("Review suggested words (" + readyCorrections + ")…", ShowCorrectionReviewDialog));
+            if (_lastFailedBackup != null) menu.Add(Item("Retry last take", RetryLastTake));
+            menu.Add(Item("Recover backups…", ShowBackupRecoveryDialog));
             menu.Add(Choice("Auto paste", _settings.AutoPaste, delegate {
                 _settings.AutoPaste = !_settings.AutoPaste;
                 CancelPendingPasteFromSettings(); Save();
@@ -3072,7 +3999,7 @@ namespace Murmur.App
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
-            if (cancelled != 0) { _takeAudio.Discard(); _rescueExpiresUtc = null; }
+            if (cancelled != 0) { CompleteTakeBackupDelivery(cancelled, false); _takeAudio.Discard(); _rescueExpiresUtc = null; }
             if (_engine != null) _engine.Unload();
             if (_settings.Engine != EngineMode.OnDemand) WarmEngine();
             _log.Info("Engine restarted from menu.");
@@ -3184,7 +4111,7 @@ namespace Murmur.App
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
-            if (cancelled != 0) { _takeAudio.Discard(); _rescueExpiresUtc = null; }
+            if (cancelled != 0) { CompleteTakeBackupDelivery(cancelled, false); _takeAudio.Discard(); _rescueExpiresUtc = null; }
             _accountPending = true;
             _accountLogin = login;
             EnsureEngine().Suspend(); // continues in OnSuspended
@@ -3299,8 +4226,9 @@ namespace Murmur.App
             if (_disposed) return;
             _disposed = true;
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
-            StopCorrectionCheck();
             if (_correctionTimer != null) { _correctionTimer.Dispose(); _correctionTimer = null; }
+            if (_backupPruneTimer != null) { _backupPruneTimer.Dispose(); _backupPruneTimer = null; }
+            if (_trayDialog != null) { _trayDialog.Dispose(); _trayDialog = null; }
             CancelPendingPaste();
             DisposeLocalLivePreview();
             _clipboardRestore.Dispose();
@@ -3314,6 +4242,8 @@ namespace Murmur.App
             if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();
+            CompleteTakeBackupDelivery(_takeId, false); // quitting mid-take keeps what was said
+            if (!_backups.WaitIdle(2500)) _log.Info("Dictation backups were still being written at exit.");
             _takeAudio.Discard();
             if (_stats != null) _stats.Dispose();
             if (_meetingDetector != null) { _meetingDetector.Dispose(); _meetingDetector = null; }

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -21,6 +22,7 @@ namespace Murmur.App.Core
         public bool TimedOut;
         public bool IsPassword;
         public bool IdentityVerified;
+        public string ElementRuntimeId;
 
         public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut)
             : this(supported, hasSelection, tailText, timedOut, false, false)
@@ -29,6 +31,12 @@ namespace Murmur.App.Core
 
         public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut,
             bool isPassword, bool identityVerified)
+            : this(supported, hasSelection, tailText, timedOut, isPassword, identityVerified, "")
+        {
+        }
+
+        public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut,
+            bool isPassword, bool identityVerified, string elementRuntimeId)
         {
             Supported = supported;
             HasSelection = hasSelection;
@@ -36,6 +44,7 @@ namespace Murmur.App.Core
             TimedOut = timedOut;
             IsPassword = isPassword;
             IdentityVerified = identityVerified;
+            ElementRuntimeId = elementRuntimeId ?? "";
         }
     }
 
@@ -133,7 +142,12 @@ namespace Murmur.App.Core
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IUIAutomationElement
         {
-            void _00(); void _01(); void _02(); void _03(); void _04();
+            void _SetFocus();
+
+            [PreserveSig]
+            int GetRuntimeId([MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_I4)] out int[] runtimeId);
+
+            void _02(); void _03(); void _04();
             void _05(); void _06(); void _07(); void _08(); void _09();
             void _10(); void _11(); void _12();
 
@@ -192,8 +206,7 @@ namespace Murmur.App.Core
             [PreserveSig]
             int GetText(int maxLength, [MarshalAs(UnmanagedType.BStr)] out string text);
 
-            [PreserveSig]
-            int Move(int unit, int count, out int moved);
+            void _Move();
 
             [PreserveSig]
             int MoveEndpointByUnit(int endpoint, int unit, int count, out int moved);
@@ -280,6 +293,7 @@ namespace Murmur.App.Core
 
         private static Thread tailWorkerThread;
         private static TailRequest activeTailRequest;
+        private static int liveTailWaiters;
         private static bool tailWorkerBusy;
 
         private static IntPtr cachedWindow;
@@ -523,46 +537,54 @@ namespace Murmur.App.Core
 
         internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs)
         {
+            return TryReadTailBeforeCaret(window, focus, maxChars, timeoutMs, false);
+        }
+
+        internal static bool IsUiaTailBusy
+        {
+            get { lock (Sync) { return tailWorkerBusy || liveTailWaiters > 0; } }
+        }
+
+        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
+            bool lowPriority)
+        {
             if (window == IntPtr.Zero) return UnsupportedTail();
             if (maxChars <= 0) return UnsupportedTail();
             int boundedMax = maxChars > MaxTailChars ? MaxTailChars : maxChars;
             int wait = timeoutMs > 0 ? timeoutMs : DefaultTailTimeoutMilliseconds;
             Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe = TailProbeOverride;
             Stopwatch elapsed = Stopwatch.StartNew();
-            TailRequest request = null;
+            TailRequest request;
 
-            while (true)
+            lock (Sync)
             {
-                bool started = false;
-                lock (Sync)
+                if (lowPriority && (tailWorkerBusy || liveTailWaiters > 0)) return TimedOutTail();
+                if (!lowPriority) liveTailWaiters++;
+                try
                 {
-                    if (!tailWorkerBusy)
+                    while (tailWorkerBusy)
                     {
-                        EnsureTailWorkerLocked();
-                        request = new TailRequest(window, focus, boundedMax, customProbe);
-                        activeTailRequest = request;
-                        tailWorkerBusy = true;
-                        started = true;
-                        WakeTailWorker.Set();
+                        int remaining = wait - (int)elapsed.ElapsedMilliseconds;
+                        if (remaining <= 0 || !Monitor.Wait(Sync, remaining)) return TimedOutTail();
                     }
+                    if (elapsed.ElapsedMilliseconds >= wait) return TimedOutTail();
+                    EnsureTailWorkerLocked();
+                    request = new TailRequest(window, focus, boundedMax, customProbe);
+                    activeTailRequest = request;
+                    tailWorkerBusy = true;
+                    WakeTailWorker.Set();
                 }
-                if (started) break;
-
-                int remaining = wait - (int)elapsed.ElapsedMilliseconds;
-                if (remaining <= 0) return TimedOutTail();
-                lock (Sync)
+                finally
                 {
-                    if (!tailWorkerBusy) continue;
-                    Monitor.Wait(Sync, remaining);
-                    if (!tailWorkerBusy) continue;
+                    if (!lowPriority) liveTailWaiters--;
                 }
-                if (elapsed.ElapsedMilliseconds >= wait) return TimedOutTail();
             }
 
             int requestWait = wait - (int)elapsed.ElapsedMilliseconds;
             if (requestWait <= 0) requestWait = 1;
             if (!request.Wait(requestWait)) return TimedOutTail();
             UiaTextTailResult result = request.Result;
+            if (result.ElementRuntimeId == null) result.ElementRuntimeId = "";
             if (result.IsPassword)
             {
                 // Never surface text read from a password control to callers.
@@ -574,6 +596,12 @@ namespace Murmur.App.Core
             if (result.TailText == null) result.TailText = "";
             if (result.TailText.Length > boundedMax) result.TailText = result.TailText.Substring(0, boundedMax);
             return result;
+        }
+
+        internal static bool EditorIdentityMatches(string expectedRuntimeId, string actualRuntimeId)
+        {
+            return String.IsNullOrEmpty(expectedRuntimeId)
+                || String.Equals(expectedRuntimeId, actualRuntimeId, StringComparison.Ordinal);
         }
 
         internal static bool ProcessMatchesWindow(int elementPid, uint windowPid)
@@ -697,11 +725,52 @@ namespace Murmur.App.Core
             return result;
         }
 
-        private static UiaTextTailResult TailResult(bool identityVerified, bool supported, bool hasSelection, string text, bool timedOut)
+        private static string ReadElementRuntimeId(IUIAutomationElement element)
         {
-            UiaTextTailResult result = new UiaTextTailResult(supported, hasSelection, text, timedOut);
-            result.IdentityVerified = identityVerified;
-            return result;
+            try
+            {
+                int[] id;
+                if (element.GetRuntimeId(out id) != 0 || id == null) return "";
+                return String.Join(",", Array.ConvertAll(id, part => part.ToString(CultureInfo.InvariantCulture)));
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        internal static UiaTextTailResult ReadTailForSelectionCount(int hrLength, int count, bool identityVerified,
+            string runtimeId, Func<UiaTextTailResult> readSingleSelection)
+        {
+            if (hrLength != 0 || count <= 0) return UnsupportedTail();
+            if (count > 1) return new UiaTextTailResult(true, true, "", false, false, identityVerified, runtimeId);
+            return readSingleSelection();
+        }
+
+        private static UiaTextTailResult ReadSingleSelectionTail(IUIAutomationTextRangeArray ranges, int maxChars,
+            bool identityVerified, string runtimeId)
+        {
+            IUIAutomationTextRange range;
+            int hrElement = ranges.GetElement(0, out range);
+            try
+            {
+                if (hrElement != 0 || range == null) return UnsupportedTail();
+                string selected;
+                if (range.GetText(1, out selected) != 0) return UnsupportedTail();
+                if (!String.IsNullOrEmpty(selected))
+                    return new UiaTextTailResult(true, true, "", false, false, identityVerified, runtimeId);
+
+                int moved;
+                // Expand only the start endpoint. The end stays at the caret.
+                if (range.MoveEndpointByUnit(0, 0, -maxChars, out moved) != 0) return UnsupportedTail();
+                string tail;
+                if (range.GetText(maxChars, out tail) != 0) return UnsupportedTail();
+                return new UiaTextTailResult(true, false, tail, false, false, identityVerified, runtimeId);
+            }
+            finally
+            {
+                ReleaseComObject(range);
+            }
         }
 
         private static UiaTextTailResult QueryTailBeforeCaret(IUIAutomation uia, IntPtr window, IntPtr focus, int maxChars)
@@ -723,12 +792,12 @@ namespace Murmur.App.Core
                 try { hrPassword = element.get_CurrentIsPassword(out isPassword); }
                 catch { return PasswordTail(identityVerified); }
                 if (hrPassword != 0 || isPassword != 0) return PasswordTail(identityVerified);
-
                 IUIAutomationTextPattern pattern;
                 int hrPattern = element.GetCurrentPattern(UiaTextPatternId, out pattern);
                 if (hrPattern != 0 || pattern == null) return UnsupportedTail();
                 try
                 {
+                    string runtimeId = ReadElementRuntimeId(element);
                     IUIAutomationTextRangeArray ranges;
                     int hrSelection = pattern.GetSelection(out ranges);
                     if (hrSelection != 0 || ranges == null) return UnsupportedTail();
@@ -736,35 +805,8 @@ namespace Murmur.App.Core
                     {
                         int count;
                         int hrLength = ranges.get_Length(out count);
-                        if (hrLength != 0 || count <= 0) return TailResult(identityVerified, true, false, "", false);
-                        IUIAutomationTextRange range;
-                        int hrElement = ranges.GetElement(0, out range);
-                        if (hrElement != 0 || range == null) return UnsupportedTail();
-                        try
-                        {
-                            string selected;
-                            int hrSelected = range.GetText(1, out selected);
-                            if (hrSelected == 0 && !String.IsNullOrEmpty(selected))
-                                return TailResult(identityVerified, true, true, "", false);
-
-                            int moved;
-                            // Move the start endpoint back by maxChars text units so the range covers
-                            // the text immediately before the caret; the end stays at the caret.
-                            int hrMove = range.MoveEndpointByUnit(0, 0, -maxChars, out moved);
-                            if (hrMove != 0)
-                            {
-                                int hrFallback = range.Move(0, -maxChars, out moved);
-                                if (hrFallback != 0) return TailResult(identityVerified, true, false, "", false);
-                            }
-                            string tail;
-                            int hrText = range.GetText(maxChars, out tail);
-                            if (hrText != 0) return TailResult(identityVerified, true, false, "", false);
-                            return TailResult(identityVerified, true, false, tail ?? "", false);
-                        }
-                        finally
-                        {
-                            ReleaseComObject(range);
-                        }
+                        return ReadTailForSelectionCount(hrLength, count, identityVerified, runtimeId,
+                            delegate { return ReadSingleSelectionTail(ranges, maxChars, identityVerified, runtimeId); });
                     }
                     finally
                     {

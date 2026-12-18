@@ -42,8 +42,8 @@ namespace Murmur.App.Core
 
             if (boundary == '.' || boundary == '!' || boundary == '?')
             {
-                if (hasTrailingSpace) return text;
-                return " " + text;
+                bool prepend = !hasTrailingSpace && !char.IsWhiteSpace(text[0]) && !IsLeftAttachingPunctuation(text[0]);
+                return prepend ? " " + text : text;
             }
 
             if (IsMidSentenceBoundary(boundary))

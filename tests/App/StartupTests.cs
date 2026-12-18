@@ -1,8 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using System.Runtime.Serialization;
 using System.Text;
 using System.Threading;
 using Murmur.App;
+using Murmur.App.Audio;
+using Murmur.App.Core;
+using Murmur.App.Ui;
 
 namespace Murmur.Tests.App
 {
@@ -27,7 +33,10 @@ namespace Murmur.Tests.App
                 CheckFailureFormatting();
                 CheckReportWriting();
                 CheckSelfInstall();
-                Console.WriteLine("PASS: Startup argument boundaries, duplicate signaling and error reporting (" + checks + " checks).");
+                CheckMicReadiness();
+                CheckBackupLifecycle();
+                CheckCancelledDeliveryKeepsBackup();
+                Console.WriteLine("PASS: Startup argument boundaries, duplicate signaling, error reporting, honest mic readiness and the take backup lifecycle (" + checks + " checks).");
                 return 0;
             }
             catch (Exception error)
@@ -36,6 +45,152 @@ namespace Murmur.Tests.App
                 return 1;
             }
         }
+
+        private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        private static void Set(TrayApp app, string field, object value)
+        {
+            typeof(TrayApp).GetField(field, Private).SetValue(app, value);
+        }
+
+        // The pill says "Recording" only after the microphone delivered audio for this very take.
+        private static void CheckMicReadiness()
+        {
+            Check(MicReadiness.PromoteToRecording(4, 4, true, false), "captured audio promotes the local take");
+            Check(!MicReadiness.PromoteToRecording(3, 4, true, false), "audio of an older take promotes nothing");
+            Check(!MicReadiness.PromoteToRecording(0, 0, true, false), "audio without a take promotes nothing");
+            Check(!MicReadiness.PromoteToRecording(4, 4, false, false), "a Claude take waits for Claude to listen");
+            Check(!MicReadiness.PromoteToRecording(4, 4, true, true), "a take that is finishing stays in Working");
+
+            TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            using (OverlayWindow overlay = new OverlayWindow())
+            {
+                Set(app, "_overlay", overlay);
+                Set(app, "_takeId", 4);
+                Set(app, "_takeLocal", true);
+                overlay.ShowMode(OverlayMode.Starting, "");
+                MethodInfo started = typeof(TrayApp).GetMethod("OnMicCaptureStarted", Private);
+                started.Invoke(app, new object[] { 3 });
+                Check(overlay.Mode == OverlayMode.Starting, "a stale capture event leaves the pill on Starting");
+                started.Invoke(app, new object[] { 4 });
+                Check(overlay.Mode == OverlayMode.Recording, "CaptureStarted moves the pill from Starting to Recording");
+            }
+        }
+
+        private static TakeBackupState? StateOf(TakeBackupRecorder recorder, string root, int takeId)
+        {
+            foreach (TakeBackupRecord record in recorder.ListBackups(root))
+                if (record.Id == ids[takeId]) return record.State;
+            return null;
+        }
+
+        private static readonly Dictionary<int, string> ids = new Dictionary<int, string>();
+
+        private static void Record(TakeBackupLifecycle backups, int takeId, int samples)
+        {
+            Check(backups.Begin(takeId), "backup " + takeId + " starts");
+            if (samples > 0) backups.Enqueue(new short[samples], samples);
+        }
+
+        private static int FilesIn(string root)
+        {
+            return Directory.Exists(root) ? Directory.GetFiles(root).Length : 0;
+        }
+
+        private static void CheckBackupLifecycle()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-backups-" + Guid.NewGuid().ToString("N"));
+            TakeBackupRecorder recorder = new TakeBackupRecorder();
+            List<string> settled = new List<string>();
+            TakeBackupLifecycle backups = new TakeBackupLifecycle(recorder, root, null, delegate(TakeBackupRecord record, bool clean)
+            {
+                ids[record.TakeId] = record.Id;
+                lock (settled) settled.Add(record.TakeId + ":" + clean);
+            });
+            try
+            {
+                // Esc while recording, and Esc after the recording was sealed: gone for good.
+                Record(backups, 1, 1600);
+                backups.Cancel(1);
+                Record(backups, 2, 1600);
+                backups.Seal(2);
+                backups.Cancel(2);
+                backups.Complete(2, false, TakeBackupPolicy.ArchiveAll);
+                Check(backups.WaitIdle(8000) && FilesIn(root) == 0, "cancelling deletes the recording and its metadata");
+
+                // Archive all: kept, marked Completed. Samples after the seal belong to no take.
+                Record(backups, 3, 1600);
+                backups.Seal(3);
+                backups.Enqueue(new short[1600], 1600);
+                backups.Complete(3, true, TakeBackupPolicy.ArchiveAll);
+                Check(backups.WaitIdle(8000) && StateOf(recorder, root, 3) == TakeBackupState.Completed, "ArchiveAll keeps a delivered take as Completed");
+                Check(recorder.ListBackups(root)[0].SampleCount == 1600, "the sealed recording holds exactly the take's audio");
+                backups.Complete(3, false, TakeBackupPolicy.ArchiveAll);
+                Check(backups.WaitIdle(8000) && StateOf(recorder, root, 3) == TakeBackupState.Completed, "only the first outcome of a take counts");
+
+                // Failures only: deleted after a clean delivery, kept after anything else.
+                Record(backups, 4, 1600);
+                backups.Complete(4, true, TakeBackupPolicy.FailuresOnly);
+                Check(backups.WaitIdle(8000) && StateOf(recorder, root, 4) == null && FilesIn(root) == 2, "FailuresOnly deletes a delivered take");
+                Record(backups, 5, 1600);
+                backups.Complete(5, false, TakeBackupPolicy.FailuresOnly);
+                Record(backups, 6, 1600);
+                backups.MarkUncertain(6);
+                backups.Complete(6, true, TakeBackupPolicy.FailuresOnly);
+                Record(backups, 7, 0);
+                backups.Complete(7, false, TakeBackupPolicy.FailuresOnly);
+                Check(backups.WaitIdle(8000), "the background lane finishes");
+                Check(StateOf(recorder, root, 5) == TakeBackupState.Failed, "FailuresOnly keeps a failed take");
+                Check(StateOf(recorder, root, 6) == TakeBackupState.Failed, "a suspect transcript keeps its recording even when it was delivered");
+                Check(FilesIn(root) == 6, "a take without any audio leaves no file");
+                Check(String.Join(",", settled.ToArray()) == "3:True,4:True,5:False,6:False", "outcomes are reported in order (got " + String.Join(",", settled.ToArray()) + ")");
+
+                // Reading a recording back in blocks gives every sample once, and may be replayed.
+                BackupAudioReader reader = new BackupAudioReader(Path.Combine(root, ids[5] + ".wav"));
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    int total = 0;
+                    reader.Emit(delegate(short[] block, int offset, int count) { total += count; });
+                    Check(total == 1600 && reader.SampleCount == 1600 && !reader.Incomplete, "a backup replays completely");
+                }
+
+                backups.Prune(3);
+                Check(backups.WaitIdle(8000) && FilesIn(root) == 6, "recordings inside the retention time stay");
+            }
+            finally
+            {
+                backups.WaitIdle(8000);
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch (Exception) { }
+            }
+        }
+
+        // A paste that never happened must not count as delivered.
+        private static void CheckCancelledDeliveryKeepsBackup()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-backups-" + Guid.NewGuid().ToString("N"));
+            TakeBackupRecorder recorder = new TakeBackupRecorder();
+            TakeBackupLifecycle backups = new TakeBackupLifecycle(recorder, root, null, delegate(TakeBackupRecord record, bool clean) { ids[record.TakeId] = record.Id; });
+            try
+            {
+                AppSettings settings = new AppSettings();
+                settings.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly;
+                TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+                Set(app, "_backups", backups);
+                Set(app, "_settings", settings);
+                Set(app, "_clipboardRestore", new ClipboardRestore());
+                Record(backups, 21, 1600);
+                Set(app, "_pendingDeliveryTakeId", 21);
+                typeof(TrayApp).GetMethod("CancelPendingPaste", Private).Invoke(app, null); // the next take starts
+                typeof(TrayApp).GetMethod("CancelPendingPaste", Private).Invoke(app, null);
+                Check(backups.WaitIdle(8000) && StateOf(recorder, root, 21) == TakeBackupState.Failed, "a cancelled paste keeps the recording as Failed");
+            }
+            finally
+            {
+                backups.WaitIdle(8000);
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch (Exception) { }
+            }
+        }
+
 
         private static void CheckSelfInstall()
         {

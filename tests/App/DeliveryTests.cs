@@ -63,6 +63,10 @@ namespace Murmur.Tests.App
                 TestWindowTitleAndExtendedTail();
                 TestLiveTypingReviewFindings();
                 TestLiveSendTargetRecheck();
+                TestLiveCaretSpacing();
+                TestSpeculativeOverhangAndRebase();
+                TestReconciliationWordAlignment();
+                TestUiaEditorContinuity();
                 Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, narrowing, tiers, patcher, tail-patch retry, UIA password/tail and IME checks.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
@@ -1204,6 +1208,10 @@ namespace Murmur.Tests.App
             Check(guard.ContainsCommandOrCorrection("hello, sorry, hi"), "full guard keeps self-correction pauses");
             Check(guard.ContainsHardCommand("thanks my sign off") && guard.ContainsHardCommand("please scratch that")
                 && guard.ContainsHardCommand("first sentence new line"), "hard commands detect commands and anywhere snippets");
+            Check(!guard.ContainsHardCommand("scratch") && !guard.ContainsHardCommand("that")
+                && guard.ContainsHardCommandAcross("scratch", "that")
+                && guard.ContainsHardCommandAcross("scratch", " that")
+                && !guard.ContainsHardCommandAcross("scratch", "this"), "hard commands cross the live text boundary");
             Check(!guard.ContainsHardCommand("hello, sorry, hi") && !guard.ContainsHardCommand("this is actually great")
                 && !guard.ContainsHardCommand("I mean it") && !guard.ContainsHardCommand("no wait maybe")
                 && !guard.ContainsHardCommand("wait no"), "hard commands ignore correction cues");
@@ -1460,6 +1468,155 @@ namespace Murmur.Tests.App
             plan = p.PlanUpdate("hello", "", LiveTargetTier.TierB_Guarded, true, out diverged);
             Check(plan.IsNoOp && p.CommittedText == "hello world",
                 "Tier B committed boundary never shrinks on later revisions");
+        }
+
+        private static void TestLiveCaretSpacing()
+        {
+            foreach (char terminator in new[] { '.', '!', '?' })
+            {
+                string before = "Previous sentence" + terminator;
+                Check(CaretInsertionFormatter.FormatForCaret(" Next", before, false) == " Next"
+                    && CaretInsertionFormatter.FormatForCaret("\tNext", before, false) == "\tNext",
+                    "sentence boundary preserves incoming whitespace");
+                Check(CaretInsertionFormatter.FormatForCaret(".", before, false) == "."
+                    && CaretInsertionFormatter.FormatForCaret(", more", before, false) == ", more",
+                    "sentence boundary leaves left-attaching punctuation adjacent");
+                Check(CaretInsertionFormatter.FormatForCaret("Next", before, false) == " Next",
+                    "sentence boundary still adds missing space");
+            }
+            LiveSpeculativePatcher patcher = new LiveSpeculativePatcher();
+            bool diverged;
+            LivePatchPlan plan = patcher.PlanUpdate("", " First", LiveTargetTier.TierA_Verified, true, out diverged, 0);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " First", "first tentative preserves the caret space");
+            patcher.RecordApplied(plan.Backspaces, plan.InsertText);
+            plan = patcher.PlanUpdate("First", "word", LiveTargetTier.TierA_Verified, true, out diverged, 0);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " word" && plan.StopReason == LivePatchStopReason.None,
+                "promotion preserves the caret space and appends with zero verified characters");
+            patcher.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(patcher.TypedText == " First word" && patcher.CommittedText == " First", "caret space stays in both typed zones");
+        }
+
+        private static void TestSpeculativeOverhangAndRebase()
+        {
+            const string overhang = "123456 123456 123456 123456 123456 123456";
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded })
+            {
+                bool diverged;
+                bool verified = tier == LiveTargetTier.TierA_Verified;
+                int cap = verified ? LiveSpeculativePatcher.VerifiedMaxBackspaces : LiveSpeculativePatcher.GuardedMaxBackspaces;
+                string expected = verified ? " 123456 123456 123456 123456 123456" : " 123456 123456";
+                LiveSpeculativePatcher patcher = new LiveSpeculativePatcher("start", "start");
+                LivePatchPlan plan = patcher.PlanUpdate("start", overhang, tier, true, out diverged);
+                Check(!diverged && plan.InsertText == expected, "tentative budget counts the separating space and keeps complete words");
+                string longWord = new string('a', cap - 1);
+                plan = patcher.PlanUpdate("start", longWord + " more", tier, true, out diverged);
+                Check(!diverged && plan.InsertText == " " + longWord, "an oversized first word can use the hard cap on its own");
+                plan = patcher.PlanUpdate("start", longWord + "a more", tier, true, out diverged);
+                Check(!diverged && plan.IsNoOp && plan.StopReason == LivePatchStopReason.NoOp,
+                    "an oversized first word beyond the hard cap is held");
+            }
+
+            CheckLiveLockedRebase("All right", "Alright");
+            CheckLiveLockedRebase("one off", "one-off");
+            CheckLiveLockedRebase("well, then", "well then");
+
+            string shared = " and review the rest of the document together in the morning";
+            string withoutPunctuation = "All right" + shared;
+            LiveSpeculativePatcher punctuation = new LiveSpeculativePatcher(withoutPunctuation, withoutPunctuation);
+            bool punctuationDiverged;
+            LivePatchPlan finish = punctuation.PlanUpdate("Alright" + shared + ".", "", LiveTargetTier.TierA_Verified, true,
+                out punctuationDiverged, 0);
+            Check(!punctuationDiverged && finish.Backspaces == 0 && finish.InsertText == ".", "rebasing can append missing punctuation");
+            punctuation.RecordApplied(finish.Backspaces, finish.InsertText);
+            LivePatchPlan continueTyping = punctuation.PlanUpdate("Alright" + shared + ".", "Then", LiveTargetTier.TierA_Verified, true,
+                out punctuationDiverged, 0);
+            Check(!punctuationDiverged && continueTyping.Backspaces == 0 && continueTyping.InsertText == " Then",
+                "a rebase followed by punctuation keeps a usable word boundary");
+
+            string typed = "do not delete" + shared;
+            LiveSpeculativePatcher guarded = new LiveSpeculativePatcher(typed, typed);
+            bool rejected;
+            LivePatchPlan refusal = guarded.PlanUpdate("delete" + shared, "please", LiveTargetTier.TierA_Verified, true, out rejected);
+            Check(rejected && refusal.Diverged && refusal.IsNoOp && refusal.StopReason == LivePatchStopReason.ExceedsBudget
+                && guarded.TypedText == typed, "a rebase never skips a semantic or negation change");
+        }
+
+        private static void CheckLiveLockedRebase(string original, string revised)
+        {
+            const string shared = " we can review the discussion notes together first thing tomorrow";
+            string typedBase = original + shared;
+            string desiredBase = revised + shared;
+            LiveSpeculativePatcher patcher = new LiveSpeculativePatcher(typedBase, typedBase + " later");
+            bool diverged;
+            LivePatchPlan first = patcher.PlanUpdate(desiredBase, "today", LiveTargetTier.TierA_Verified, true, out diverged, 6);
+            Check(!diverged && first.Backspaces == 6 && first.InsertText == " today", "the rebase only replaces the verified tail");
+            LivePatchPlan retry = patcher.PlanUpdate(desiredBase, "today", LiveTargetTier.TierA_Verified, true, out diverged, 6);
+            Check(!diverged && retry.Backspaces == first.Backspaces && retry.InsertText == first.InsertText
+                && patcher.TypedText == typedBase + " later" && patcher.CommittedText == typedBase,
+                "an unsent rebase leaves both text zones intact and can be retried");
+            patcher.RecordApplied(retry.Backspaces, retry.InsertText);
+            Check(patcher.TypedText == typedBase + " today" && patcher.CommittedText == typedBase,
+                "rebased text and boundary use editor coordinates");
+            typedBase += " today";
+            desiredBase += ", today";
+            for (int i = 0; i < 12; i++)
+            {
+                string nextWord = " update" + i;
+                LivePatchPlan append = patcher.PlanUpdate(desiredBase + nextWord, "", LiveTargetTier.TierA_Verified, true, out diverged, 0);
+                Check(!diverged && append.Backspaces == 0 && append.InsertText == nextWord, "locked prefix permits successive pure appends");
+                patcher.RecordApplied(append.Backspaces, append.InsertText);
+                typedBase += nextWord;
+                desiredBase += nextWord;
+                Check(patcher.TypedText == typedBase && patcher.CommittedText == typedBase, "rebased appends preserve all words");
+            }
+            LivePatchPlan changed = patcher.PlanUpdate("Cancel" + shared, "", LiveTargetTier.TierA_Verified, true, out diverged, 0);
+            Check(diverged && changed.StopReason == LivePatchStopReason.ExceedsBudget, "later speech must still agree with the locked words");
+        }
+
+        private static void TestReconciliationWordAlignment()
+        {
+            string[,] equivalent = {
+                { "one-off", "one off" }, { "all right", "alright" }, { "well known", "well-known" },
+                { "real-time", "real time" }, { "auto paste", "auto-paste" }, { "anymore", "any more" },
+                { "everyday", "every day" }, { "sometime", "some time" }, { "hello, world", "hello world" }
+            };
+            for (int i = 0; i < equivalent.GetLength(0); i++)
+            {
+                int typedEnd, finalEnd;
+                string typed = equivalent[i, 0], final = equivalent[i, 1];
+                Check(LiveTypingReconciler.AlignWords(typed, final, out typedEnd, out finalEnd)
+                    && typedEnd == typed.Length && finalEnd == final.Length, "word alignment accepts conservative compounds and punctuation");
+            }
+            string[,] different = {
+                { "do not delete", "delete" }, { "apart", "a part" }, { "is", "it's" }, { "maybe", "may be" },
+                { "42", "43" }, { ".5", "5" }, { "x-1", "x 1" }, { "re-sign", "res ign" },
+                { "Alice", "Alex" }, { "foo.Bar", "foo.Baz" }, { "!enabled", "enabled" }, { ".gitignore", "gitignore" }
+            };
+            for (int i = 0; i < different.GetLength(0); i++)
+            {
+                int typedEnd, finalEnd;
+                Check(!LiveTypingReconciler.AlignWords(different[i, 0], different[i, 1], out typedEnd, out finalEnd),
+                    "word alignment refuses semantic and unsafe compound changes");
+            }
+
+            const string oldText = "hello, we have a longer typed agreement already";
+            const string finalText = "hello we have a longer typed agreement already and more.";
+            ReconcilePlan append = LiveTypingReconciler.Plan(oldText, finalText, false, true, false, false, true, 0);
+            Check(append.Action == ReconcileAction.TailPatch && append.Backspaces == 0 && append.TypeText == " and more."
+                && append.PreservedEarlierWording, "early punctuation can be preserved with zero verified backspaces");
+            ReconcilePlan tail = LiveTypingReconciler.Plan(oldText + " extra", finalText, false, true, false, false, true, 6);
+            Check(tail.Action == ReconcileAction.TailPatch && tail.Backspaces == 6 && tail.TypeText == " and more."
+                && tail.PreservedEarlierWording, "early punctuation can be preserved while correcting a verified tail");
+            ReconcilePlan compound = LiveTypingReconciler.Plan("All right", "Alright.", false, true, false, false, true, 0);
+            Check(compound.Action == ReconcileAction.TailPatch && compound.Backspaces == 0 && compound.TypeText == "."
+                && compound.PreservedEarlierWording, "compound alignment still appends missing final punctuation");
+            ReconcilePlan punctuation = LiveTypingReconciler.Plan("hello world.", "hello world, how are you?", false, true, false, false, true, 1);
+            Check(punctuation.Action == ReconcileAction.TailPatch && punctuation.Backspaces == 1
+                && punctuation.TypeText == ", how are you?" && !punctuation.PreservedEarlierWording,
+                "within-budget tail patch uses authoritative final punctuation");
+            ReconcilePlan clipboard = LiveTypingReconciler.Plan("old", "new", false, true, false, true);
+            Check(!clipboard.PreservedEarlierWording && clipboard.OverlayMessage == "Final text copied \u2014 replace typed text manually",
+                "clipboard fallback asks the user to replace typed text manually");
         }
 
         private static void TestLiveTypingTailVerifiedUia()
@@ -1754,6 +1911,62 @@ namespace Murmur.Tests.App
             }
         }
 
+        private static void TestUiaEditorContinuity()
+        {
+            const string editorId = "42,7";
+            UiaTextTailResult verifiedTail = new UiaTextTailResult(true, false, "draft", false, false, true, editorId);
+            bool verified, diverged;
+            int chars;
+            LiveTypingReconciler.VerifyUiaTail("draft", verifiedTail, editorId, out verified, out diverged, out chars);
+            Check(verified && !diverged && chars == 5, "the same logical editor can verify the typed tail");
+            LiveTypingReconciler.VerifyUiaTail("draft", verifiedTail, "42,8", out verified, out diverged, out chars);
+            Check(!verified && diverged && chars == 0, "identical text in a different logical editor still diverges");
+            UiaTextTailResult missingId = new UiaTextTailResult(true, false, "draft", false, false, true, null);
+            LiveTypingReconciler.VerifyUiaTail("draft", missingId, editorId, out verified, out diverged, out chars);
+            Check(!verified && diverged && chars == 0 && missingId.ElementRuntimeId == "", "a missing known runtime ID fails closed");
+            LiveTypingReconciler.VerifyUiaTail("draft", missingId, null, out verified, out diverged, out chars);
+            Check(verified && !diverged && chars == 5, "takes started without a runtime ID retain suffix verification");
+
+            int singleReads = 0;
+            Func<UiaTextTailResult> read = delegate { singleReads++; return verifiedTail; };
+            Check(!UiaPasswordCheck.ReadTailForSelectionCount(0, 0, true, editorId, read).Supported
+                && !UiaPasswordCheck.ReadTailForSelectionCount(0, -1, true, editorId, read).Supported
+                && !UiaPasswordCheck.ReadTailForSelectionCount(-1, 1, true, editorId, read).Supported,
+                "failed length reads and missing caret ranges are unsupported");
+            UiaTextTailResult multiple = UiaPasswordCheck.ReadTailForSelectionCount(0, 2, true, editorId, read);
+            Check(multiple.Supported && multiple.HasSelection && multiple.IdentityVerified
+                && multiple.ElementRuntimeId == editorId && multiple.TailText == "" && singleReads == 0,
+                "multiple selections never read the first selection as a caret");
+            Check(UiaPasswordCheck.ReadTailForSelectionCount(0, 1, true, editorId, read).TailText == "draft" && singleReads == 1,
+                "one selection delegates to the caret range reader");
+
+            LiveTypingTarget chrome = new LiveTypingTarget(new IntPtr(0x5101), new IntPtr(0x5102), null,
+                "chrome.exe", "Chrome_WidgetWin_1");
+            LiveTypingTarget withIdentity = new LiveTypingTarget(chrome.WindowHandle, chrome.FocusHandle, chrome.Decision,
+                chrome.ProcessName, chrome.ClassName, editorId);
+            Check(chrome.EditorRuntimeId == null && withIdentity.EditorRuntimeId == editorId, "target can retain a take's logical editor ID");
+            try
+            {
+                ImeState.ProbeOverride = delegate { return false; };
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, false, "", false, false, false, editorId); };
+                string captured;
+                Check(LiveTargetClassifier.Classify(chrome, out captured) == LiveTargetTier.TierB_Guarded && captured == "",
+                    "unverified browser read cannot upgrade the target or supply an initial editor ID");
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, false, "", false, true, true, editorId); };
+                Check(LiveTargetClassifier.Classify(chrome, out captured) == LiveTargetTier.TierB_Guarded && captured == "",
+                    "password read cannot upgrade the target");
+                int reads = 0;
+                UiaPasswordCheck.TailProbeOverride = delegate { reads++; return verifiedTail; };
+                Check(LiveTargetClassifier.Classify(chrome, out captured) == LiveTargetTier.TierA_Verified
+                    && captured == editorId && reads == 1, "verified target tier and ID come from one tail read");
+            }
+            finally
+            {
+                ImeState.ProbeOverride = null;
+                UiaPasswordCheck.TailProbeOverride = null;
+            }
+        }
+
         private static void TestUiaSeparateWorkersAndTailResolution()
         {
             IntPtr w1 = new IntPtr(0x5101), f1 = new IntPtr(0x5102);
@@ -1780,6 +1993,12 @@ namespace Murmur.Tests.App
                 tailCaller.Start();
                 Check(tailStarted.WaitOne(1500), "tail worker entered its hung probe");
 
+                Check(UiaPasswordCheck.IsUiaTailBusy, "active tail read marks UIA busy");
+                Stopwatch backgroundWait = Stopwatch.StartNew();
+                UiaTextTailResult yielded = UiaPasswordCheck.TryReadTailBeforeCaret(w2, f2, 12, 1000, true);
+                Check(yielded.TimedOut && !yielded.Supported && backgroundWait.ElapsedMilliseconds < 500,
+                    "low priority tail read yields immediately while live UIA is busy");
+
                 int probes = 0;
                 UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { probes++; return PasswordCheckResult.NotPassword; };
                 Stopwatch sw = Stopwatch.StartNew();
@@ -1795,6 +2014,9 @@ namespace Murmur.Tests.App
                 Check(tailCaller.Join(1500), "tail caller finishes after release");
                 Check(tailResult.Supported && !tailResult.TimedOut && tailResult.TailText == "tail",
                     "tail result returned independently");
+                Check(!UiaPasswordCheck.IsUiaTailBusy, "finished tail read clears UIA busy state");
+                UiaTextTailResult idle = UiaPasswordCheck.TryReadTailBeforeCaret(w2, f2, 12, 500, true);
+                Check(idle.Supported && !idle.TimedOut, "low priority tail read can use an idle worker");
             }
             finally
             {
@@ -2082,6 +2304,11 @@ namespace Murmur.Tests.App
             Check(!verified && !diverged, "unsupported tail is unknown, not diverged");
             LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "", true), out verified, out diverged);
             Check(!verified && !diverged, "timed-out tail is unknown, not diverged");
+            int timedOutChars;
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(false, false, "", true, false, false, ""), "42,100", out verified, out diverged, out timedOutChars);
+            Check(!verified && !diverged && timedOutChars == 0, "timed-out tail with expected runtime ID is unknown, not diverged");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(false, false, "", false, false, false, ""), "42,100", out verified, out diverged, out timedOutChars);
+            Check(!verified && !diverged && timedOutChars == 0, "unsupported tail with expected runtime ID is unknown, not diverged");
             LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, true, "", false, false, true), out verified, out diverged);
             Check(!verified && diverged, "selection tail diverged");
             LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "", false, false, true), out verified, out diverged);

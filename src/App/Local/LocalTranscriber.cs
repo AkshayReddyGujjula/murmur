@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Threading;
 
 namespace Murmur.App.Local
@@ -307,6 +306,14 @@ namespace Murmur.App.Local
             return Transcribe(pcm16k, vocabulary, AsrTimestamps.None);
         }
 
+        internal long CurrentCancelEpoch { get { return Interlocked.Read(ref cancelEpoch); } }
+
+        internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, long expectedCancelEpoch)
+        {
+            return Transcribe(pcm16k, vocabulary, AsrTimestamps.None,
+                config == null ? AsrStyle.Clean : config.Style, expectedCancelEpoch);
+        }
+
         internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps)
         {
             return Transcribe(pcm16k, vocabulary, timestamps, config == null ? AsrStyle.Clean : config.Style);
@@ -314,14 +321,19 @@ namespace Murmur.App.Local
 
         internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps, AsrStyle style)
         {
+            return Transcribe(pcm16k, vocabulary, timestamps, style, CurrentCancelEpoch);
+        }
+
+        private LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps, AsrStyle style, long epoch)
+        {
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.AudioSeconds = pcm16k == null ? 0 : pcm16k.Length / (double)TranscribeRequest.SampleRate;
+            if (Cancelled(epoch)) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
             CancelPreview();
-            long epoch = Interlocked.Read(ref cancelEpoch);
             lock (gate)
             {
-                LocalOutcome outcome = new LocalOutcome();
-                outcome.AudioSeconds = pcm16k == null ? 0 : pcm16k.Length / (double)TranscribeRequest.SampleRate;
-                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
                 if (Cancelled(epoch)) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
+                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
                 LocalEngineConfig c = config;
                 LocalPlan plan;
                 string message;
@@ -401,10 +413,16 @@ namespace Murmur.App.Local
         }
 
         // Direct Int16 transcription: a single slice up to 10 minutes streams through the
-        // segment writer with no float[] (and no combined short[]) ever allocated; longer
-        // takes chunk through range writers over the same source segments.
+        // segment writer without a PCM copy. Longer takes use a float snapshot of each
+        // boundary search and range writers over the original segments for transcription.
         public LocalOutcome TranscribeInt16(Int16SegmentWriter segments, int sampleCount, string[] vocabulary,
             AsrStyle? styleOverride = null, AsrTimestamps? timestampsOverride = null)
+        {
+            return TranscribeInt16(segments, sampleCount, vocabulary, CurrentCancelEpoch, styleOverride, timestampsOverride);
+        }
+
+        internal LocalOutcome TranscribeInt16(Int16SegmentWriter segments, int sampleCount, string[] vocabulary,
+            long expectedCancelEpoch, AsrStyle? styleOverride = null, AsrTimestamps? timestampsOverride = null)
         {
             AsrStyle style = styleOverride.HasValue ? styleOverride.Value : (config == null ? AsrStyle.Clean : config.Style);
             AsrTimestamps timestamps = timestampsOverride.HasValue ? timestampsOverride.Value : AsrTimestamps.None;
@@ -413,12 +431,13 @@ namespace Murmur.App.Local
                 segments = delegate(Action<short[], int, int> emit) { };
                 sampleCount = 0;
             }
-            return TranscribeInt16Core(segments, sampleCount, vocabulary, style, timestamps);
+            return TranscribeInt16Core(segments, sampleCount, vocabulary, style, timestamps, expectedCancelEpoch);
         }
 
         public LocalOutcome TranscribeInt16(short[] pcm16, int offset, int count, string[] vocabulary,
             AsrStyle? styleOverride = null, AsrTimestamps? timestampsOverride = null)
         {
+            long epoch = CurrentCancelEpoch;
             AsrStyle style = styleOverride.HasValue ? styleOverride.Value : (config == null ? AsrStyle.Clean : config.Style);
             AsrTimestamps timestamps = timestampsOverride.HasValue ? timestampsOverride.Value : AsrTimestamps.None;
             Int16SegmentWriter writer;
@@ -436,20 +455,20 @@ namespace Murmur.App.Local
                 writer = delegate(Action<short[], int, int> emit) { };
                 sampleCount = 0;
             }
-            return TranscribeInt16Core(writer, sampleCount, vocabulary, style, timestamps);
+            return TranscribeInt16Core(writer, sampleCount, vocabulary, style, timestamps, epoch);
         }
 
         private LocalOutcome TranscribeInt16Core(Int16SegmentWriter source, int sampleCount, string[] vocabulary,
-            AsrStyle style, AsrTimestamps timestamps)
+            AsrStyle style, AsrTimestamps timestamps, long epoch)
         {
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.AudioSeconds = sampleCount < 0 ? 0 : sampleCount / (double)TranscribeRequest.SampleRate;
+            if (Cancelled(epoch)) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
             CancelPreview();
-            long epoch = Interlocked.Read(ref cancelEpoch);
             lock (gate)
             {
-                LocalOutcome outcome = new LocalOutcome();
-                outcome.AudioSeconds = sampleCount < 0 ? 0 : sampleCount / (double)TranscribeRequest.SampleRate;
-                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
                 if (Cancelled(epoch)) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
+                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
                 LocalEngineConfig c = config;
                 LocalPlan plan;
                 string message;
@@ -542,33 +561,30 @@ namespace Murmur.App.Local
             if (!load.Ok) { Fail(outcome, load.Error, load.Message); return; }
             outcome.Backend = load.BackendUsed ?? outcome.Backend;
             if (source == null || sampleCount <= 0) { Fail(outcome, AsrError.BadAudio, "No audio was recorded."); return; }
-            StringBuilder text = new StringBuilder();
+            string text = "";
+            int prevSeamSilenceMs = -1;
             List<AsrWord> words = timestamps == AsrTimestamps.Word ? new List<AsrWord>() : null;
-            for (long offset = 0; offset < sampleCount; offset += TranscribeRequest.MaxSamples)
+            for (int coreStart = 0; coreStart < sampleCount;)
             {
                 if (Cancelled(epoch)) { Fail(outcome, AsrError.Cancelled, "Cancelled."); return; }
-                int count = (int)Math.Min((long)TranscribeRequest.MaxSamples, sampleCount - offset);
-                Int16SegmentWriter chunkWriter = offset == 0 && count == sampleCount
+                AudioChunk piece = PlanRequestChunk(null, source, sampleCount, coreStart);
+                Int16SegmentWriter chunkWriter = piece.Start == 0 && piece.Length == sampleCount
                     ? source
-                    : SegmentRangeWriter(source, offset, count);
-                AsrTranscription result = client.Transcribe(chunkWriter, count, vocabulary, style, timestamps);
+                    : SegmentRangeWriter(source, piece.Start, piece.Length);
+                AsrTranscription result = client.Transcribe(chunkWriter, piece.Length, vocabulary, style, timestamps);
                 if (!result.Ok) { Fail(outcome, result.Error, result.Message); return; }
                 outcome.RunMs += result.RunMs;
                 outcome.Suspect |= result.Suspect;
                 outcome.Truncated |= result.Truncated;
                 if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
-                string part = (result.Text ?? "").Trim();
-                if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
-                if (words != null)
-                {
-                    long offsetMs = offset * 1000 / TranscribeRequest.SampleRate;
-                    foreach (AsrWord word in result.Words)
-                        words.Add(new AsrWord { StartMs = word.StartMs + offsetMs, EndMs = word.EndMs + offsetMs, Text = word.Text });
-                }
+                text = TextJoin.Join(text, result.Text, prevSeamSilenceMs);
+                prevSeamSilenceMs = String.IsNullOrWhiteSpace(result.Text) ? -1 : piece.SeamSilenceMs;
+                if (words != null) AppendRequestWords(words, result.Words, piece, sampleCount);
+                coreStart = piece.CoreEnd;
             }
             outcome.Ok = true;
             outcome.Error = AsrError.Ok;
-            outcome.Text = text.ToString();
+            outcome.Text = text;
             if (words != null) outcome.Words = words.ToArray();
         }
 
@@ -710,7 +726,7 @@ namespace Murmur.App.Local
 
         private bool Cancelled(long epoch)
         {
-            return Interlocked.Read(ref cancelEpoch) != epoch;
+            return CurrentCancelEpoch != epoch;
         }
 
         private bool Plan(LocalEngineConfig c, out LocalPlan plan, out string message)
@@ -830,17 +846,18 @@ namespace Murmur.App.Local
             if (!load.Ok) { Fail(outcome, load.Error, load.Message); return; }
             outcome.Backend = load.BackendUsed ?? outcome.Backend;   // "cpu" after a Vulkan fallback counts as a strike in Transcribe
             if (pcm == null || pcm.Length == 0) { Fail(outcome, AsrError.BadAudio, "No audio was recorded."); return; }
-            StringBuilder text = new StringBuilder();
+            string text = "";
+            int prevSeamSilenceMs = -1;
             List<AsrWord> words = timestamps == AsrTimestamps.Word ? new List<AsrWord>() : null;
-            for (int offset = 0; offset < pcm.Length; offset += TranscribeRequest.MaxSamples)
+            for (int coreStart = 0; coreStart < pcm.Length;)
             {
                 if (Cancelled(epoch)) { Fail(outcome, AsrError.Cancelled, "Cancelled."); return; }
-                int count = Math.Min(TranscribeRequest.MaxSamples, pcm.Length - offset);
+                AudioChunk chunk = PlanRequestChunk(pcm, null, pcm.Length, coreStart);
                 float[] piece = pcm;
-                if (offset != 0 || count != pcm.Length)
+                if (chunk.Start != 0 || chunk.Length != pcm.Length)
                 {
-                    piece = new float[count];
-                    Array.Copy(pcm, offset, piece, 0, count);
+                    piece = new float[chunk.Length];
+                    Array.Copy(pcm, chunk.Start, piece, 0, chunk.Length);
                 }
                 AsrTranscription result = client.Transcribe(piece, vocabulary, style, timestamps);
                 if (!result.Ok) { Fail(outcome, result.Error, result.Message); return; }
@@ -848,19 +865,67 @@ namespace Murmur.App.Local
                 outcome.Suspect |= result.Suspect;
                 outcome.Truncated |= result.Truncated;
                 if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
-                string part = (result.Text ?? "").Trim();
-                if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
-                if (words != null)
-                {
-                    long offsetMs = (long)offset * 1000 / TranscribeRequest.SampleRate;
-                    foreach (AsrWord word in result.Words)
-                        words.Add(new AsrWord { StartMs = word.StartMs + offsetMs, EndMs = word.EndMs + offsetMs, Text = word.Text });
-                }
+                text = TextJoin.Join(text, result.Text, prevSeamSilenceMs);
+                prevSeamSilenceMs = String.IsNullOrWhiteSpace(result.Text) ? -1 : chunk.SeamSilenceMs;
+                if (words != null) AppendRequestWords(words, result.Words, chunk, pcm.Length);
+                coreStart = chunk.CoreEnd;
             }
             outcome.Ok = true;
             outcome.Error = AsrError.Ok;
-            outcome.Text = text.ToString();
+            outcome.Text = text;
             if (words != null) outcome.Words = words.ToArray();
+        }
+
+        internal static AudioChunk PlanRequestChunk(float[] pcm, Int16SegmentWriter source, int total, int coreStart)
+        {
+            int sampleRate = TranscribeRequest.SampleRate;
+            int pad = sampleRate / 8; // 125 ms on either side gives 250 ms of shared audio
+            AudioChunk chunk = new AudioChunk { CoreStart = coreStart, Start = Math.Max(0, coreStart - pad) };
+            int maxSamples = TranscribeRequest.MaxSamples;
+            if (total - chunk.Start <= maxSamples)
+            {
+                chunk.CoreEnd = total;
+                chunk.Length = total - chunk.Start;
+                return chunk;
+            }
+
+            int searchLimit = chunk.Start + maxSamples - pad;
+            int searchStart = searchLimit - 5 * sampleRate;
+            int searchEnd = searchLimit - sampleRate / 10;
+            if (pcm != null)
+            {
+                chunk.CoreEnd = AudioChunker.FindQuietSplitWithSilence(pcm, searchStart, searchEnd, sampleRate,
+                    out chunk.SeamSilenceMs);
+            }
+            else
+            {
+                float[] search = new float[searchLimit - searchStart];
+                int written = 0;
+                SegmentRangeWriter(source, searchStart, search.Length)(delegate(short[] segment, int offset, int count)
+                {
+                    for (int i = 0; i < count; i++) search[written++] = segment[offset + i] / 32768.0f;
+                });
+                // Let the request report an invalid or stale audio source if it cannot supply
+                // the search range. Do not treat the unwritten buffer as measured silence.
+                chunk.CoreEnd = written == search.Length
+                    ? searchStart + AudioChunker.FindQuietSplitWithSilence(search, 0, searchEnd - searchStart,
+                        sampleRate, out chunk.SeamSilenceMs)
+                    : searchLimit;
+            }
+            chunk.Length = chunk.CoreEnd + pad - chunk.Start;
+            return chunk;
+        }
+
+        private static void AppendRequestWords(List<AsrWord> words, AsrWord[] requestWords, AudioChunk chunk, int total)
+        {
+            int sampleRate = TranscribeRequest.SampleRate;
+            long offsetMs = chunk.Start * 1000L / sampleRate;
+            foreach (AsrWord word in requestWords)
+            {
+                long middle = chunk.Start + (word.StartMs + word.EndMs) * sampleRate / 2000L;
+                if (middle >= chunk.CoreStart && (middle < chunk.CoreEnd || chunk.CoreEnd == total))
+                    words.Add(new AsrWord { StartMs = word.StartMs + offsetMs, EndMs = word.EndMs + offsetMs, Text = word.Text });
+            }
         }
 
         private void Strike(LocalEngineConfig c, string modelId, string reason)

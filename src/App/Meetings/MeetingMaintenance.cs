@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using CrashSafeWavWriter = Murmur.App.Audio.CrashSafeWavWriter;
 
 namespace Murmur.App.Meetings
 {

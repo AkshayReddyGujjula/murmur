@@ -89,324 +89,43 @@ namespace Murmur.App.Meetings
         }
     }
 
-    // Crash-safe 16 kHz mono 16-bit PCM WAV writer. Rewrites the 44-byte RIFF/data header every
-    // 30 s (configurable) with current sizes and supports reading samples back by offset via a
-    // separate FileShare.ReadWrite stream without duplicating audio in RAM.
+    // Compatibility shim forwarder: the implementation now lives in Murmur.App.Audio.
+    // Kept so existing Meetings/Files callers and tests continue to resolve the same type.
     public sealed class CrashSafeWavWriter : IDisposable
     {
-        public const int SampleRate = 16000;
-        public const int Channels = 1;
-        public const int BitsPerSample = 16;
-        public const int BytesPerSample = 2;
-        public const int HeaderBytes = 44;
-        public const int DefaultHeaderRewriteMs = 30000;
+        private readonly Murmur.App.Audio.CrashSafeWavWriter inner;
 
-        private readonly object gate = new object();
-        private readonly string filePath;
-        private readonly int rewriteIntervalMs;
-        private readonly Stopwatch rewriteClock = Stopwatch.StartNew();
-        private FileStream stream;
-        private byte[] writeBuffer = new byte[8192];
-        private readonly byte[] headerBuffer = new byte[HeaderBytes];
-        private long dataBytes;
-        private int headerRewriteCount;
-        private bool disposed;
+        public const int SampleRate = Murmur.App.Audio.CrashSafeWavWriter.SampleRate;
+        public const int Channels = Murmur.App.Audio.CrashSafeWavWriter.Channels;
+        public const int BitsPerSample = Murmur.App.Audio.CrashSafeWavWriter.BitsPerSample;
+        public const int BytesPerSample = Murmur.App.Audio.CrashSafeWavWriter.BytesPerSample;
+        public const int HeaderBytes = Murmur.App.Audio.CrashSafeWavWriter.HeaderBytes;
+        public const int DefaultHeaderRewriteMs = Murmur.App.Audio.CrashSafeWavWriter.DefaultHeaderRewriteMs;
 
         public CrashSafeWavWriter(string path)
-            : this(path, DefaultHeaderRewriteMs)
         {
+            inner = new Murmur.App.Audio.CrashSafeWavWriter(path);
         }
 
         public CrashSafeWavWriter(string path, int headerRewriteIntervalMs)
         {
-            if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Path is required.", "path");
-            filePath = path;
-            rewriteIntervalMs = headerRewriteIntervalMs > 0 ? headerRewriteIntervalMs : DefaultHeaderRewriteMs;
-            string dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 16384);
-            WriteHeaderLocked(0, true);
+            inner = new Murmur.App.Audio.CrashSafeWavWriter(path, headerRewriteIntervalMs);
         }
 
-        public string FilePath { get { return filePath; } }
+        public string FilePath { get { return inner.FilePath; } }
+        public long SamplesWritten { get { return inner.SamplesWritten; } }
+        public int HeaderRewriteCount { get { return inner.HeaderRewriteCount; } }
 
-        public long SamplesWritten
-        {
-            get { lock (gate) { return dataBytes / BytesPerSample; } }
-        }
+        public void Write(short[] samples, int offset, int count) { inner.Write(samples, offset, count); }
+        public void FlushData() { inner.FlushData(); }
+        public void RewriteHeaderNow(bool flushToDisk) { inner.RewriteHeaderNow(flushToDisk); }
+        public void Dispose() { inner.Dispose(); }
 
-        public int HeaderRewriteCount
-        {
-            get { lock (gate) { return headerRewriteCount; } }
-        }
-
-        public void Write(short[] samples, int offset, int count)
-        {
-            if (samples == null || count <= 0) return;
-            if (offset < 0 || offset + count > samples.Length) throw new ArgumentOutOfRangeException("count");
-
-            lock (gate)
-            {
-                if (disposed || stream == null) return;
-                int neededBytes = count * BytesPerSample;
-                if (writeBuffer.Length < neededBytes)
-                {
-                    writeBuffer = new byte[neededBytes];
-                }
-                if (BitConverter.IsLittleEndian)
-                {
-                    Buffer.BlockCopy(samples, offset * BytesPerSample, writeBuffer, 0, neededBytes);
-                }
-                else
-                {
-                    for (int i = 0, b = 0; i < count; i++, b += 2)
-                    {
-                        short s = samples[offset + i];
-                        writeBuffer[b] = (byte)(s & 0xFF);
-                        writeBuffer[b + 1] = (byte)((s >> 8) & 0xFF);
-                    }
-                }
-                stream.Write(writeBuffer, 0, neededBytes);
-                dataBytes += neededBytes;
-
-                if (rewriteClock.ElapsedMilliseconds >= rewriteIntervalMs)
-                {
-                    WriteHeaderLocked(dataBytes, true);
-                    headerRewriteCount++;
-                    rewriteClock.Restart();
-                }
-            }
-        }
-
-        // Flushes buffered PCM data so an asynchronous reader can read up to SamplesWritten.
-        public void FlushData()
-        {
-            lock (gate)
-            {
-                if (disposed || stream == null) return;
-                stream.Flush(false);
-            }
-        }
-
-        public void RewriteHeaderNow(bool flushToDisk)
-        {
-            lock (gate)
-            {
-                if (disposed || stream == null) return;
-                WriteHeaderLocked(dataBytes, flushToDisk);
-                headerRewriteCount++;
-                rewriteClock.Restart();
-            }
-        }
-
-        public void Dispose()
-        {
-            lock (gate)
-            {
-                if (disposed) return;
-                disposed = true;
-                if (stream != null)
-                {
-                    try { WriteHeaderLocked(dataBytes, true); }
-                    catch (Exception) { }
-                    try { stream.Dispose(); }
-                    catch (Exception) { }
-                    stream = null;
-                }
-            }
-        }
-
-        private void WriteHeaderLocked(long currentDataBytes, bool flushToDisk)
-        {
-            long pos = stream.Position;
-            FillHeader(headerBuffer, currentDataBytes);
-            stream.Position = 0;
-            stream.Write(headerBuffer, 0, HeaderBytes);
-            stream.Position = pos < HeaderBytes ? HeaderBytes : pos;
-            stream.Flush(flushToDisk);
-        }
-
-        public static byte[] BuildHeader(long dataByteCount)
-        {
-            byte[] h = new byte[HeaderBytes];
-            FillHeader(h, dataByteCount);
-            return h;
-        }
-
-        private static void FillHeader(byte[] h, long dataByteCount)
-        {
-            if (dataByteCount < 0) dataByteCount = 0;
-            uint clampedData = dataByteCount > (long)(uint.MaxValue - 36u)
-                ? (uint.MaxValue - 36u)
-                : (uint)dataByteCount;
-            uint riffSize = 36u + clampedData;
-            // "RIFF"
-            h[0] = (byte)'R'; h[1] = (byte)'I'; h[2] = (byte)'F'; h[3] = (byte)'F';
-            WriteUInt32(h, 4, riffSize);
-            // "WAVE"
-            h[8] = (byte)'W'; h[9] = (byte)'A'; h[10] = (byte)'V'; h[11] = (byte)'E';
-            // "fmt "
-            h[12] = (byte)'f'; h[13] = (byte)'m'; h[14] = (byte)'t'; h[15] = (byte)' ';
-            WriteUInt32(h, 16, 16u);                                  // PCM fmt chunk size
-            WriteUInt16(h, 20, 1);                                    // PCM format tag
-            WriteUInt16(h, 22, (ushort)Channels);
-            WriteUInt32(h, 24, (uint)SampleRate);
-            WriteUInt32(h, 28, (uint)(SampleRate * Channels * BytesPerSample));
-            WriteUInt16(h, 32, (ushort)(Channels * BytesPerSample));  // block align
-            WriteUInt16(h, 34, (ushort)BitsPerSample);
-            // "data"
-            h[36] = (byte)'d'; h[37] = (byte)'a'; h[38] = (byte)'t'; h[39] = (byte)'a';
-            WriteUInt32(h, 40, clampedData);
-        }
-
-        // Repairs a truncated or stale WAV header from actual file length. Returns total valid samples.
-        public static long RepairHeader(string wavPath)
-        {
-            if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath)) return 0;
-            using (FileStream fs = new FileStream(wavPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
-            {
-                if (fs.Length < HeaderBytes)
-                {
-                    byte[] empty = BuildHeader(0);
-                    fs.Position = 0;
-                    fs.Write(empty, 0, HeaderBytes);
-                    fs.SetLength(HeaderBytes);
-                    fs.Flush(true);
-                    return 0;
-                }
-                long rawData = fs.Length - HeaderBytes;
-                long alignedData = rawData & ~1L;
-                if (alignedData != rawData)
-                {
-                    fs.SetLength(HeaderBytes + alignedData);
-                }
-                byte[] header = BuildHeader(alignedData);
-                fs.Position = 0;
-                fs.Write(header, 0, HeaderBytes);
-                fs.Flush(true);
-                return alignedData / BytesPerSample;
-            }
-        }
-
-        public static long GetSampleCountFromFile(string wavPath)
-        {
-            if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath)) return 0;
-            long len = new FileInfo(wavPath).Length;
-            if (len <= HeaderBytes) return 0;
-            return ((len - HeaderBytes) & ~1L) / BytesPerSample;
-        }
-
-        public static float[] ReadSamplesAsFloat(string wavPath, long startSample, int sampleCount)
-        {
-            if (string.IsNullOrEmpty(wavPath) || sampleCount <= 0 || !File.Exists(wavPath)) return new float[0];
-            if (startSample < 0) startSample = 0;
-            using (FileStream fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            {
-                long byteOffset = HeaderBytes + startSample * BytesPerSample;
-                if (byteOffset >= fs.Length) return new float[0];
-                long availableBytes = (fs.Length - byteOffset) & ~1L;
-                int bytesToRead = (int)Math.Min(availableBytes, (long)sampleCount * BytesPerSample);
-                if (bytesToRead <= 0) return new float[0];
-                fs.Position = byteOffset;
-
-                int maxSamples = bytesToRead / BytesPerSample;
-                float[] result = new float[maxSamples];
-                const int ChunkBytes = 16384; // 8,192 samples, well below LOH
-                const float Inv32768 = 1f / 32768f;
-                byte[] buf = new byte[Math.Min(bytesToRead, ChunkBytes)];
-                int outPos = 0;
-                int remaining = bytesToRead;
-                int carryLen = 0;
-                while (remaining > 0)
-                {
-                    int want = Math.Min(remaining, buf.Length - carryLen);
-                    int r = fs.Read(buf, carryLen, want);
-                    if (r <= 0) break;
-                    remaining -= r;
-                    int total = carryLen + r;
-                    int pairs = total / BytesPerSample;
-                    for (int i = 0, b = 0; i < pairs; i++, b += 2)
-                    {
-                        short s = (short)(buf[b] | (buf[b + 1] << 8));
-                        result[outPos++] = s * Inv32768;
-                    }
-                    carryLen = total & 1;
-                    if (carryLen == 1) buf[0] = buf[total - 1];
-                }
-                if (outPos == maxSamples) return result;
-                float[] trimmed = new float[outPos];
-                Array.Copy(result, 0, trimmed, 0, outPos);
-                return trimmed;
-            }
-        }
-
-        public static short[] ReadSamplesAsInt16(string wavPath, long startSample, int sampleCount)
-        {
-            if (string.IsNullOrEmpty(wavPath) || sampleCount <= 0 || !File.Exists(wavPath)) return new short[0];
-            if (startSample < 0) startSample = 0;
-            using (FileStream fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            {
-                long byteOffset = HeaderBytes + startSample * BytesPerSample;
-                if (byteOffset >= fs.Length) return new short[0];
-                long availableBytes = (fs.Length - byteOffset) & ~1L;
-                int bytesToRead = (int)Math.Min(availableBytes, (long)sampleCount * BytesPerSample);
-                if (bytesToRead <= 0) return new short[0];
-                fs.Position = byteOffset;
-
-                int maxSamples = bytesToRead / BytesPerSample;
-                short[] samples = new short[maxSamples];
-                const int ChunkBytes = 16384;
-                byte[] buf = new byte[Math.Min(bytesToRead, ChunkBytes)];
-                int outPos = 0;
-                int remaining = bytesToRead;
-                int carryLen = 0;
-                bool littleEndian = BitConverter.IsLittleEndian;
-                while (remaining > 0)
-                {
-                    int want = Math.Min(remaining, buf.Length - carryLen);
-                    int r = fs.Read(buf, carryLen, want);
-                    if (r <= 0) break;
-                    remaining -= r;
-                    int total = carryLen + r;
-                    int pairs = total / BytesPerSample;
-                    if (pairs > 0)
-                    {
-                        if (littleEndian)
-                        {
-                            Buffer.BlockCopy(buf, 0, samples, outPos * BytesPerSample, pairs * BytesPerSample);
-                            outPos += pairs;
-                        }
-                        else
-                        {
-                            for (int i = 0, b = 0; i < pairs; i++, b += 2)
-                            {
-                                samples[outPos++] = (short)(buf[b] | (buf[b + 1] << 8));
-                            }
-                        }
-                    }
-                    carryLen = total & 1;
-                    if (carryLen == 1) buf[0] = buf[total - 1];
-                }
-                if (outPos == maxSamples) return samples;
-                short[] trimmed = new short[outPos];
-                Array.Copy(samples, 0, trimmed, 0, outPos);
-                return trimmed;
-            }
-        }
-
-        private static void WriteUInt16(byte[] buf, int offset, ushort value)
-        {
-            buf[offset] = (byte)(value & 0xFF);
-            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
-        }
-
-        private static void WriteUInt32(byte[] buf, int offset, uint value)
-        {
-            buf[offset] = (byte)(value & 0xFF);
-            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
-            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
-            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
-        }
+        public static byte[] BuildHeader(long dataByteCount) { return Murmur.App.Audio.CrashSafeWavWriter.BuildHeader(dataByteCount); }
+        public static long RepairHeader(string wavPath) { return Murmur.App.Audio.CrashSafeWavWriter.RepairHeader(wavPath); }
+        public static long GetSampleCountFromFile(string wavPath) { return Murmur.App.Audio.CrashSafeWavWriter.GetSampleCountFromFile(wavPath); }
+        public static float[] ReadSamplesAsFloat(string wavPath, long startSample, int sampleCount) { return Murmur.App.Audio.CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, startSample, sampleCount); }
+        public static short[] ReadSamplesAsInt16(string wavPath, long startSample, int sampleCount) { return Murmur.App.Audio.CrashSafeWavWriter.ReadSamplesAsInt16(wavPath, startSample, sampleCount); }
     }
 
     public sealed class MeetingGap

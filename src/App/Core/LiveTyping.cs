@@ -13,6 +13,7 @@ namespace Murmur.App.Core
         public readonly PasteDecision Decision;
         public readonly string ProcessName;
         public readonly string ClassName;
+        public readonly string EditorRuntimeId;
 
         public LiveTypingTarget(IntPtr windowHandle, IntPtr focusHandle, PasteDecision decision)
             : this(windowHandle, focusHandle, decision, null, null)
@@ -20,12 +21,19 @@ namespace Murmur.App.Core
         }
 
         public LiveTypingTarget(IntPtr windowHandle, IntPtr focusHandle, PasteDecision decision, string processName, string className)
+            : this(windowHandle, focusHandle, decision, processName, className, null)
+        {
+        }
+
+        public LiveTypingTarget(IntPtr windowHandle, IntPtr focusHandle, PasteDecision decision, string processName,
+            string className, string editorRuntimeId)
         {
             WindowHandle = windowHandle;
             FocusHandle = focusHandle;
             Decision = decision;
             ProcessName = processName;
             ClassName = className;
+            EditorRuntimeId = editorRuntimeId;
         }
     }
 
@@ -324,6 +332,11 @@ namespace Murmur.App.Core
             return ContainsAnyPhrase(hardPhrases, text);
         }
 
+        public bool ContainsHardCommandAcross(string committed, string tentative)
+        {
+            return ContainsHardCommand(LiveSpeculativePatcher.JoinParts(committed, tentative));
+        }
+
         // Self-correction cues count only once a following word exists (not a trailing cue),
         // and "actually" only counts in a correction-style comma/sentence frame, never as a
         // casual adverb in tentative text (e.g. "this is actually good").
@@ -530,6 +543,13 @@ namespace Murmur.App.Core
 
         public static LiveTargetTier Classify(LiveTypingTarget target)
         {
+            string editorRuntimeId;
+            return Classify(target, out editorRuntimeId);
+        }
+
+        public static LiveTargetTier Classify(LiveTypingTarget target, out string editorRuntimeId)
+        {
+            editorRuntimeId = "";
             if (target == null) return LiveTargetTier.TierC_CommittedOnly;
             string process = target.ProcessName;
             string cls = target.ClassName;
@@ -561,7 +581,8 @@ namespace Murmur.App.Core
                 {
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
                         target.WindowHandle, target.FocusHandle, 1, UiaPasswordCheck.DefaultTailTimeoutMilliseconds);
-                    uiaAvailable = tail.Supported && !tail.TimedOut;
+                    uiaAvailable = tail.Supported && !tail.TimedOut && !tail.IsPassword && tail.IdentityVerified;
+                    if (uiaAvailable) editorRuntimeId = tail.ElementRuntimeId;
                 }
             }
             return Classify(target.Decision, process, cls, ime, uiaAvailable);
@@ -642,17 +663,30 @@ namespace Murmur.App.Core
         }
     }
 
+    public enum LivePatchStopReason
+    {
+        None,
+        NoOp,
+        ForbiddenChars,
+        UnsafeUnicode,
+        ExceedsBudget,
+        MissingVerification,
+        DocumentDiverged
+    }
+
     public struct LivePatchPlan
     {
         public int Backspaces;
         public string InsertText;
         public bool Diverged;
+        public LivePatchStopReason StopReason;
 
         public LivePatchPlan(int backspaces, string insertText)
         {
             Backspaces = backspaces < 0 ? 0 : backspaces;
             InsertText = insertText ?? "";
             Diverged = false;
+            StopReason = Backspaces == 0 && InsertText.Length == 0 ? LivePatchStopReason.NoOp : LivePatchStopReason.None;
         }
 
         public bool IsNoOp
@@ -674,6 +708,8 @@ namespace Murmur.App.Core
     {
         public const int VerifiedMaxBackspaces = 48;
         public const int GuardedMaxBackspaces = 16;
+        public const int VerifiedMaxTentativeChars = 36;
+        public const int GuardedMaxTentativeChars = 14;
         public const int VerifiedRecentCommittedChars = 24;
         public const int GuardedRecentCommittedChars = 0;
         private const string AntiTriggerChars = "([{\"'@#:";
@@ -684,6 +720,10 @@ namespace Murmur.App.Core
 
         private bool hasPendingCommitted;
         private string pendingCommitted;
+        private int lockedTypedLength;
+        private int lockedDesiredLength;
+        private int pendingLockedTypedLength;
+        private int pendingLockedDesiredLength;
 
         public LiveSpeculativePatcher()
         {
@@ -724,104 +764,161 @@ namespace Murmur.App.Core
             string rawCommitted = desiredCommitted ?? "";
             string rawTentative = desiredTentative ?? "";
             bool speculative = allowSpeculative && tier != LiveTargetTier.TierC_CommittedOnly;
-            if (!speculative)
-            {
-                rawTentative = "";
-            }
-            else if (tier == LiveTargetTier.TierB_Guarded)
-            {
-                rawTentative = HoldBackAntiTriggerTentative(rawTentative);
-            }
             if (LiveTypingReconciler.ContainsLineBreakOrTab(rawCommitted)
                 || (speculative && LiveTypingReconciler.ContainsLineBreakOrTab(rawTentative)))
-            {
-                diverged = true;
-                return new LivePatchPlan(0, "");
-            }
-
-            string desiredFull = UnicodeTextInjector.SanitizeForTyping(JoinParts(rawCommitted, rawTentative));
-            string stableCommitted = UnicodeTextInjector.SanitizeForTyping(rawCommitted);
-            if (stableCommitted.Length > desiredFull.Length
-                || !desiredFull.StartsWith(stableCommitted, StringComparison.Ordinal))
-            {
-                stableCommitted = desiredFull;
-            }
+                return Stop(LivePatchStopReason.ForbiddenChars, out diverged);
 
             string typed = TypedText ?? "";
+            string stableCommitted = UnicodeTextInjector.SanitizeForTyping(rawCommitted);
+            string tentative = speculative ? UnicodeTextInjector.SanitizeForTyping(rawTentative) : "";
+            // The caller formats the first send. Carry its caret space into later hypotheses
+            // when the first tentative word becomes committed.
+            if (typed.Length > 0 && typed[0] == ' ')
+            {
+                if (stableCommitted.Length > 0 && NeedsLeadingCaretSpace(stableCommitted))
+                    stableCommitted = " " + stableCommitted;
+                else if (stableCommitted.Length == 0 && NeedsLeadingCaretSpace(tentative))
+                    tentative = " " + tentative;
+            }
+
+            int hardCap = tier == LiveTargetTier.TierA_Verified ? VerifiedMaxBackspaces : GuardedMaxBackspaces;
+            if (speculative)
+            {
+                int maxTentative = tier == LiveTargetTier.TierA_Verified ? VerifiedMaxTentativeChars : GuardedMaxTentativeChars;
+                tentative = TruncateTentativeAtWordBoundary(stableCommitted, tentative, maxTentative);
+                if (tier == LiveTargetTier.TierB_Guarded) tentative = HoldBackAntiTriggerTentative(tentative);
+            }
+            string desiredFull = JoinParts(stableCommitted, tentative);
             string committedState = _committedText ?? "";
-            int common = LiveTypingReconciler.CommonPrefixLength(typed, desiredFull);
-            int backspaces = typed.Length - common;
-            string insertText = desiredFull.Substring(common);
+            int typedPrefix = 0, desiredPrefix = 0;
+            if (TryMapLockedPrefix(typed, desiredFull, out desiredPrefix)) typedPrefix = lockedTypedLength;
+            int common = typedPrefix == 0 ? LiveTypingReconciler.CommonPrefixLength(typed, desiredFull)
+                : LiveTypingReconciler.CommonPrefixLength(typed.Substring(typedPrefix), desiredFull.Substring(desiredPrefix));
+            int typedKeep = typedPrefix + common;
+            int desiredKeep = desiredPrefix + common;
+            int backspaces = typed.Length - typedKeep;
+            string insertText = desiredFull.Substring(desiredKeep);
+            int nextLockedTypedLength = typedPrefix, nextLockedDesiredLength = desiredPrefix;
 
             if (!speculative)
             {
-                // Committed-only targets never receive backspaces: append new committed text only.
                 if (backspaces > 0)
+                    return Stop(LivePatchStopReason.DocumentDiverged, out diverged);
+            }
+            else if (backspaces > 0)
+            {
+                int provisionalTail = typed.StartsWith(committedState, StringComparison.Ordinal)
+                    ? typed.Length - committedState.Length : 0;
+                int recentCommitted = tier == LiveTargetTier.TierA_Verified ? VerifiedRecentCommittedChars : GuardedRecentCommittedChars;
+                int allowedBackspaces = Math.Min(hardCap, provisionalTail + recentCommitted);
+                if (tier == LiveTargetTier.TierA_Verified && verifiedTailChars >= 0)
+                    allowedBackspaces = Math.Min(allowedBackspaces, verifiedTailChars);
+
+                if (backspaces > allowedBackspaces)
                 {
-                    diverged = true;
-                    return new LivePatchPlan(0, "");
+                    int alignedTypedEnd, alignedDesiredEnd;
+                    if (!LiveTypingReconciler.AlignWords(typed, desiredFull, out alignedTypedEnd, out alignedDesiredEnd)
+                        || alignedTypedEnd <= lockedTypedLength
+                        || typed.Length - alignedTypedEnd > allowedBackspaces
+                        || LiveTypingReconciler.ContainsSurrogateOrCombiningMark(typed, alignedTypedEnd))
+                        return Stop(LivePatchStopReason.ExceedsBudget, out diverged);
+
+                    typedKeep = nextLockedTypedLength = alignedTypedEnd;
+                    desiredKeep = nextLockedDesiredLength = alignedDesiredEnd;
+                    backspaces = typed.Length - typedKeep;
+                    insertText = desiredFull.Substring(desiredKeep);
                 }
-                if (insertText.Length > 0)
-                {
-                    hasPendingCommitted = true;
-                    pendingCommitted = stableCommitted;
-                    return new LivePatchPlan(0, insertText);
-                }
-                // Zero-input no-op can never fail in SendInput, so the committed boundary must
-                // advance now; callers skip RecordApplied when IsNoOp is true.
-                AdvanceCommittedOnNoOp(stableCommitted);
-                return new LivePatchPlan(0, "");
+                if (LiveTypingReconciler.ContainsSurrogateOrCombiningMark(typed, typedKeep))
+                    return Stop(LivePatchStopReason.UnsafeUnicode, out diverged);
             }
 
-            if (LiveTypingReconciler.ContainsLineBreakOrTab(insertText))
+            // Keep the committed boundary in actual editor coordinates after a spelling rebase.
+            if (nextLockedTypedLength > 0)
             {
-                diverged = true;
-                return new LivePatchPlan(0, "");
+                stableCommitted = stableCommitted.Length >= nextLockedDesiredLength
+                    ? typed.Substring(0, nextLockedTypedLength) + stableCommitted.Substring(nextLockedDesiredLength)
+                    : "";
             }
-            if (backspaces > 0 && LiveTypingReconciler.ContainsSurrogateOrCombiningMark(typed, common))
-            {
-                diverged = true;
-                return new LivePatchPlan(0, "");
-            }
+
             if (backspaces == 0 && insertText.Length == 0)
             {
                 AdvanceCommittedOnNoOp(stableCommitted);
                 return new LivePatchPlan(0, "");
             }
-
-            int hardCap = tier == LiveTargetTier.TierA_Verified ? VerifiedMaxBackspaces : GuardedMaxBackspaces;
-            int allowedBackspaces;
-            if (tier == LiveTargetTier.TierA_Verified)
-            {
-                int provisionalTail = 0;
-                if (typed.StartsWith(committedState, StringComparison.Ordinal))
-                    provisionalTail = typed.Length - committedState.Length;
-                allowedBackspaces = Math.Min(hardCap, provisionalTail + VerifiedRecentCommittedChars);
-                if (verifiedTailChars >= 0)
-                {
-                    int verifiedCap = Math.Min(VerifiedMaxBackspaces, verifiedTailChars);
-                    if (allowedBackspaces > verifiedCap) allowedBackspaces = verifiedCap;
-                }
-            }
-            else
-            {
-                // Tier B is unverified by UIA: never backspace into CommittedText, only the
-                // provisional tail in the target window, capped at GuardedMaxBackspaces.
-                allowedBackspaces = typed.StartsWith(committedState, StringComparison.Ordinal)
-                    ? Math.Min(hardCap, typed.Length - committedState.Length)
-                    : 0;
-            }
-            if (backspaces > allowedBackspaces)
-            {
-                // Too destructive to patch live: hold it back for final reconciliation.
-                diverged = true;
-                return new LivePatchPlan(0, "");
-            }
-
-            LivePatchPlan plan = new LivePatchPlan(backspaces, insertText);
             hasPendingCommitted = true;
             pendingCommitted = stableCommitted;
-            return plan;
+            // AlignWords can leave missing punctuation in the insertion. Once it is sent,
+            // the lock must end at the full token boundary in both strings.
+            if (nextLockedTypedLength > lockedTypedLength)
+            {
+                while (nextLockedDesiredLength < desiredFull.Length && !Char.IsWhiteSpace(desiredFull[nextLockedDesiredLength]))
+                {
+                    nextLockedTypedLength++;
+                    nextLockedDesiredLength++;
+                }
+            }
+            pendingLockedTypedLength = nextLockedTypedLength;
+            pendingLockedDesiredLength = nextLockedDesiredLength;
+            return new LivePatchPlan(backspaces, insertText);
+        }
+
+        private bool TryMapLockedPrefix(string typed, string desired, out int mappedDesiredLength)
+        {
+            mappedDesiredLength = 0;
+            if (lockedTypedLength == 0 || lockedTypedLength > typed.Length
+                || (lockedTypedLength < typed.Length && !Char.IsWhiteSpace(typed[lockedTypedLength])))
+                return false;
+
+            string typedLocked = typed.Substring(0, lockedTypedLength);
+            int typedEnd, desiredEnd;
+            if (lockedDesiredLength <= desired.Length
+                && (lockedDesiredLength == desired.Length || Char.IsWhiteSpace(desired[lockedDesiredLength]))
+                && LiveTypingReconciler.AlignWordTokens(typedLocked, desired.Substring(0, lockedDesiredLength), out typedEnd, out desiredEnd)
+                && typedEnd == lockedTypedLength && desiredEnd == lockedDesiredLength)
+            {
+                mappedDesiredLength = lockedDesiredLength;
+                return true;
+            }
+
+            // A punctuation or compound edit can move the boundary without changing the
+            // locked words. Align all those words again before using the new offset.
+            if (!LiveTypingReconciler.AlignWordTokens(typedLocked, desired, out typedEnd, out desiredEnd)
+                || typedEnd != lockedTypedLength)
+                return false;
+            mappedDesiredLength = desiredEnd;
+            return true;
+        }
+
+        private static LivePatchPlan Stop(LivePatchStopReason reason, out bool diverged)
+        {
+            diverged = true;
+            return new LivePatchPlan(0, "") { Diverged = true, StopReason = reason };
+        }
+
+        private static bool NeedsLeadingCaretSpace(string text)
+        {
+            return text.Length != 0 && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]);
+        }
+
+        public static string TruncateTentativeAtWordBoundary(string committed, string tentative, int maxTentativeChars)
+        {
+            string text = UnicodeTextInjector.SanitizeForTyping(tentative);
+            if (text.Length == 0 || maxTentativeChars <= 0) return "";
+            int separator = !String.IsNullOrEmpty(committed) && !Char.IsWhiteSpace(committed[committed.Length - 1])
+                && NeedsLeadingCaretSpace(text) ? 1 : 0;
+            int limit = maxTentativeChars - separator;
+            if (text.Length <= limit) return text;
+
+            int wordEnd = 0;
+            while (wordEnd < text.Length && Char.IsWhiteSpace(text[wordEnd])) wordEnd++;
+            while (wordEnd < text.Length && !Char.IsWhiteSpace(text[wordEnd])) wordEnd++;
+            int hardCap = maxTentativeChars == GuardedMaxTentativeChars ? GuardedMaxBackspaces : VerifiedMaxBackspaces;
+            if (wordEnd > limit) return wordEnd + separator <= hardCap ? text.Substring(0, wordEnd) : "";
+
+            int end = limit;
+            while (end > wordEnd && !Char.IsWhiteSpace(text[end])) end--;
+            while (end > wordEnd && Char.IsWhiteSpace(text[end - 1])) end--;
+            return text.Substring(0, end);
         }
 
         // A no-op plan sent zero SendInput events, so it cannot fail; advance the committed
@@ -851,6 +948,8 @@ namespace Murmur.App.Core
             {
                 string committed = pendingCommitted ?? "";
                 ApplyCommittedAfterSend(next, committed);
+                lockedTypedLength = pendingLockedTypedLength;
+                lockedDesiredLength = pendingLockedDesiredLength;
                 hasPendingCommitted = false;
                 pendingCommitted = null;
             }
@@ -881,10 +980,7 @@ namespace Murmur.App.Core
             string t = tentative ?? "";
             if (t.Length == 0) return c;
             if (c.Length == 0) return t;
-            if (Char.IsWhiteSpace(c[c.Length - 1]) || Char.IsWhiteSpace(t[0])
-                || UnicodeTextInjector.AttachesLeftForTyping(t[0]))
-                return c + t;
-            return c + " " + t;
+            return !Char.IsWhiteSpace(c[c.Length - 1]) && NeedsLeadingCaretSpace(t) ? c + " " + t : c + t;
         }
 
         private static string HoldBackAntiTriggerTentative(string tentative)
@@ -937,6 +1033,7 @@ namespace Murmur.App.Core
         public string PasteText = "";
         public string ClipboardText = "";
         public string OverlayMessage = "";
+        public bool PreservedEarlierWording;
     }
 
     // Pure reconciliation between what was typed live and the final TextPipeline output.
@@ -947,6 +1044,7 @@ namespace Murmur.App.Core
         public const int VerifiedMaxTailFixChars = 80;
         public const int VerifiedMaxDirectAppendChars = 160;
         public const string EmptyLeftInPlaceMessage = "Typed text left in place - press Ctrl+Z to undo";
+        public const string DivergedClipboardOnlyMessage = "Final text copied — replace typed text manually";
         private static readonly string[] StandaloneFillers = { "um", "uh", "erm", "uhm", "er", "ah", "hmm" };
 
         // Counts trailing standalone filler words (ignoring outer punctuation and case) so
@@ -986,6 +1084,12 @@ namespace Murmur.App.Core
 
         public static void VerifyUiaTail(string typedText, UiaTextTailResult tail, out bool verified, out bool diverged, out int verifiedChars)
         {
+            VerifyUiaTail(typedText, tail, null, out verified, out diverged, out verifiedChars);
+        }
+
+        public static void VerifyUiaTail(string typedText, UiaTextTailResult tail, string expectedRuntimeId,
+            out bool verified, out bool diverged, out int verifiedChars)
+        {
             verified = false;
             diverged = false;
             verifiedChars = 0;
@@ -994,6 +1098,11 @@ namespace Murmur.App.Core
             // unsupported, password, timed-out and unverified window-level tails are refused
             // without reporting divergence.
             if (tail.TimedOut || !tail.Supported || tail.IsPassword || !tail.IdentityVerified) return;
+            if (!UiaPasswordCheck.EditorIdentityMatches(expectedRuntimeId, tail.ElementRuntimeId))
+            {
+                diverged = true;
+                return;
+            }
             if (tail.HasSelection)
             {
                 diverged = true;
@@ -1127,7 +1236,7 @@ namespace Murmur.App.Core
                 {
                     plan.Action = ReconcileAction.DivergedClipboardOnly;
                     plan.ClipboardText = final;
-                    plan.OverlayMessage = "Final text copied - Ctrl+Z to replace";
+                    plan.OverlayMessage = DivergedClipboardOnlyMessage;
                 }
                 return plan;
             }
@@ -1170,15 +1279,6 @@ namespace Murmur.App.Core
             {
                 plan.Action = ReconcileAction.ExactMatch;
                 plan.OverlayMessage = "Typed";
-                return plan;
-            }
-
-            // Never authorize deleting more characters than UIA actually verified.
-            if (backspaces > 0 && tailVerifiedByUia && verifiedTailChars >= 0 && backspaces > verifiedTailChars)
-            {
-                plan.Action = ReconcileAction.DivergedClipboardOnly;
-                plan.ClipboardText = final;
-                plan.OverlayMessage = "Final text copied - Ctrl+Z to replace";
                 return plan;
             }
 
@@ -1232,6 +1332,7 @@ namespace Murmur.App.Core
                 bool typeable = !ContainsLineBreakOrTab(tail) && tail.Length <= maxDirectAppendChars;
                 if (tailBackspaces == 0)
                 {
+                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
                     plan.Action = tail.Length == 0 ? ReconcileAction.ExactMatch
                         : typeable ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
                     if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = tail;
@@ -1241,6 +1342,7 @@ namespace Murmur.App.Core
                 }
                 if (tailBackspaces <= maxTailFixChars && typeable && !ContainsSurrogateOrCombiningMark(typed, typedEnd))
                 {
+                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
                     plan.Action = ReconcileAction.TailPatch;
                     plan.Backspaces = tailBackspaces;
                     plan.TypeText = tail;
@@ -1251,13 +1353,31 @@ namespace Murmur.App.Core
 
             plan.Action = ReconcileAction.DivergedClipboardOnly;
             plan.ClipboardText = final;
-            plan.OverlayMessage = "Final text copied - Ctrl+Z to replace";
+            plan.OverlayMessage = DivergedClipboardOnlyMessage;
             return plan;
         }
 
-        // Longest run of leading words that are equal apart from case and surrounding punctuation.
-        // The ends point just past the last agreeing word, its punctuation included.
+        private static bool PrefixesDiffer(string typed, string final, int typedEnd, int finalEnd)
+        {
+            return typedEnd != finalEnd || String.CompareOrdinal(typed, 0, final, 0, typedEnd) != 0;
+        }
+
         internal static bool AlignWords(string typed, string final, out int typedEnd, out int finalEnd)
+        {
+            if (!AlignWordTokens(typed, final, out typedEnd, out finalEnd)) return false;
+            // Typed "change" against a final "change.": the full stop still belongs to the tail.
+            if (typedEnd == typed.Length && !IsSentencePunctuation(typed[typedEnd - 1]))
+            {
+                int finalStart = WordStart(final, finalEnd);
+                while (finalEnd > finalStart && UnicodeTextInjector.AttachesLeftForTyping(final[finalEnd - 1])
+                    && IsSentencePunctuation(final[finalEnd - 1]))
+                    finalEnd--;
+            }
+            return true;
+        }
+
+        // The ends are full token boundaries, so a later update can validate a locked prefix.
+        internal static bool AlignWordTokens(string typed, string final, out int typedEnd, out int finalEnd)
         {
             typedEnd = 0;
             finalEnd = 0;
@@ -1265,19 +1385,53 @@ namespace Murmur.App.Core
             while (true)
             {
                 string typedWord = NextWord(typed, ref t), finalWord = NextWord(final, ref f);
-                if (typedWord == null || finalWord == null
-                    || !String.Equals(typedWord, finalWord, StringComparison.OrdinalIgnoreCase)) break;
+                if (typedWord == null || finalWord == null) break;
+                if (!String.Equals(typedWord, finalWord, StringComparison.OrdinalIgnoreCase))
+                {
+                    int next = f;
+                    if (IsEquivalentCompound(typedWord, finalWord, NextWord(final, ref next)))
+                        f = next;
+                    else
+                    {
+                        next = t;
+                        if (!IsEquivalentCompound(finalWord, typedWord, NextWord(typed, ref next))) break;
+                        t = next;
+                    }
+                }
                 typedEnd = t;
                 finalEnd = f;
             }
-            if (typedEnd == 0) return false;
-            // Typed "change" against a final "change.": the full stop still belongs to the tail.
-            int typedStart = WordStart(typed, typedEnd), finalStart = WordStart(final, finalEnd);
-            int typedLength = typedEnd - typedStart;
-            if (typedEnd == typed.Length && typedLength < finalEnd - finalStart
-                && String.CompareOrdinal(typed, typedStart, final, finalStart, typedLength) == 0)
-                finalEnd = finalStart + typedLength;
+            return typedEnd != 0;
+        }
+
+        private static bool IsEquivalentCompound(string single, string first, string second)
+        {
+            if (second == null) return false;
+            switch (single.ToLowerInvariant())
+            {
+                case "alright": return WordsEqual(first, "all") && WordsEqual(second, "right");
+                case "anymore": return WordsEqual(first, "any") && WordsEqual(second, "more");
+                case "everyday": return WordsEqual(first, "every") && WordsEqual(second, "day");
+                case "sometime": return WordsEqual(first, "some") && WordsEqual(second, "time");
+            }
+            int hyphen = single.IndexOf('-');
+            if (hyphen != first.Length || !IsCompoundPart(first) || !IsCompoundPart(second))
+                return false;
+            return WordsEqual(single, first + "-" + second);
+        }
+
+        private static bool IsCompoundPart(string word)
+        {
+            if (WordsEqual(word, "no") || WordsEqual(word, "not") || WordsEqual(word, "never") || WordsEqual(word, "non"))
+                return false;
+            for (int i = 0; i < word.Length; i++)
+                if (!Char.IsLetter(word[i])) return false;
             return true;
+        }
+
+        private static bool WordsEqual(string a, string b)
+        {
+            return String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
 
         private static int WordStart(string text, int end)
@@ -1295,7 +1449,8 @@ namespace Murmur.App.Core
             int start = index;
             while (index < text.Length && !Char.IsWhiteSpace(text[index])) index++;
             int first = start, last = index;
-            while (first < last && IsSentencePunctuation(text[first])) first++;
+            // Retain leading operators and decimal points, such as !enabled and .5.
+            while (first < last && (text[first] == '"' || text[first] == '\u201C' || text[first] == '\u201D')) first++;
             while (last > first && IsSentencePunctuation(text[last - 1])) last--;
             return first < last ? text.Substring(first, last - first) : text.Substring(start, index - start);
         }

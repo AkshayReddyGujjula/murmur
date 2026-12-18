@@ -8,6 +8,8 @@ using System.Text;
 using System.Windows.Forms;
 using Murmur.App;
 using Murmur.App.Core;
+using Murmur.App.Local;
+using Thread = System.Threading.Thread;
 
 namespace Murmur.Tests.App
 {
@@ -45,6 +47,16 @@ namespace Murmur.Tests.App
                 Wave3ActivityPauseTriggersSpeculativeAndResumeCancels();
                 StreamOwnershipAndRecoveryGuards();
                 CorrectionLearnerTraySuggestionAndSave();
+                ExtraTranscriptionsHonorCancelEpoch();
+                CaretPrefixSurvivesTicksAndLateContext();
+                CleanHypothesisSplit();
+                EditorIdentityGuardsBackspaces();
+                TailPatchNeverDuplicatesAndKeepsWatching();
+                ChunkRunTokenAndPausePreference();
+                CorrectionAlignmentFindsOnlyTheDelivery();
+                CorrectionQueueSurvivesNewTakes();
+                PunctuationSettingReachesThePipeline();
+                TrayDialogsOpenOnceAndPauseShortcuts();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
                 return 0;
             }
@@ -54,6 +66,374 @@ namespace Murmur.Tests.App
                 return 1;
             }
         }
+
+        private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        private static void Set(TrayApp app, string field, object value)
+        {
+            typeof(TrayApp).GetField(field, Private).SetValue(app, value);
+        }
+
+        private static T Get<T>(TrayApp app, string field)
+        {
+            return (T)typeof(TrayApp).GetField(field, Private).GetValue(app);
+        }
+
+        private static object Call(TrayApp app, string method, params object[] arguments)
+        {
+            return typeof(TrayApp).GetMethod(method, Private).Invoke(app, arguments);
+        }
+
+        private static void Check(bool condition, string name)
+        {
+            if (!condition) throw new Exception(name);
+        }
+
+        // The caret space and casing of the first tick must survive every later tick and the final
+        // text, and a context read that lands late must not change them.
+        private static void CaretPrefixSurvivesTicksAndLateContext()
+        {
+            List<string> captured = new List<string>();
+            TrayApp app = NewSpeculativeApp(captured);
+            Set(app, "_textRules", new TextRules());
+            Set(app, "_takeTextBeforeCaret", "Dear team");
+            UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+            {
+                return new UiaTextTailResult(false, false, "", true); // every UIA read times out
+            };
+            try
+            {
+                using (Timer typeTimer = new Timer())
+                {
+                    Set(app, "_liveTypeTimer", typeTimer);
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("", "Hello", "", false));
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("Hello world", "", "Hello world", true));
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("Hello world", "and more", "", false));
+                }
+                Check(String.Join("#", captured.ToArray()) == "0| hello#0| world#0| and more",
+                    "each tick appends to the same caret-formatted prefix, also while UIA times out (got " + String.Join("#", captured.ToArray()) + ")");
+                Check(!Get<bool>(app, "_liveTypingDiverged"), "a timed-out tail read never ends live typing");
+                Check(Get<bool>(app, "_liveCaretContextLocked"), "the first live send freezes the caret context");
+
+                // The user is in another window at key-up: the text typed live keeps its formatting.
+                TakeTarget elsewhere = new TakeTarget();
+                elsewhere.Window = new IntPtr(0x7777);
+                Set(app, "_takeTarget", elsewhere);
+                Check((string)Call(app, "FormatDeliveryTextForCaret", "Hello world and more", false) == " hello world and more",
+                    "final text keeps the caret formatting of the text typed live");
+
+                // Committed-only typing keeps the caret space although it queues single words.
+                List<string> words = new List<string>();
+                TrayApp committed = NewSpeculativeApp(words);
+                Set(committed, "_textRules", new TextRules());
+                Set(committed, "_takeTextBeforeCaret", "Dear team");
+                Set(committed, "_liveUseSpeculative", false);
+                using (Timer typeTimer = new Timer())
+                {
+                    Set(committed, "_liveTypeTimer", typeTimer);
+                    Call(committed, "ApplyLivePreviewUpdate", LiveUpdate("Hello world", "", "Hello world", true));
+                    TrayApp.LiveInputSender sender = Get<TrayApp.LiveInputSender>(committed, "_liveSenderOverride");
+                    for (int i = 0; i < 20 && Get<Queue<string>>(committed, "_liveTypeQueue").Count > 0; i++) committed.SendNextLiveTypeRun(sender);
+                    // Punctuation confirmed one preview later attaches to the word that is typed already.
+                    Call(committed, "ApplyLivePreviewUpdate", LiveUpdate("Hello world.", "", ".", true));
+                    for (int i = 0; i < 20 && Get<Queue<string>>(committed, "_liveTypeQueue").Count > 0; i++) committed.SendNextLiveTypeRun(sender);
+                }
+                Check(Get<StringBuilder>(committed, "_liveTypedBuilder").ToString() == " hello world.",
+                    "committed-only typing keeps the leading caret space and attaches late punctuation (got \"" + Get<StringBuilder>(committed, "_liveTypedBuilder") + "\")");
+
+                // A context probe that lands after live typing began is ignored completely.
+                TrayApp late = NewContextProbeApp(typeof(TrayApp), Private);
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+                {
+                    return new UiaTextTailResult(true, false, "Dear team", false, false, true, "7.1");
+                };
+                UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { return "Program.cs - Editor"; };
+                Call(late, "BeginTakeContextSnapshot", 9);
+                Set(late, "_liveCaretContextLocked", true);
+                for (int i = 0; i < 60 && Get<string>(late, "_takeEditorRuntimeId") == null; i++)
+                {
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(20);
+                }
+                Check(Get<string>(late, "_takeEditorRuntimeId") == "7.1", "the context probe ran and remembers the editor");
+                Check(Get<string>(late, "_takeTextBeforeCaret") == null && Get<string[]>(late, "_takeContextTerms") == null,
+                    "a late context snapshot must not change the take once live typing began");
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+                UiaPasswordCheck.WindowTitleOverride = null;
+            }
+
+            Check(TrayApp.TrimTrailingWords(" hello big\nworld  ", 1) == " hello big", "trimming words keeps the leading space");
+            Check(TrayApp.TrimTrailingWords(" hello", 3) == "", "trimming more words than there are leaves nothing");
+        }
+
+        // The combined hypothesis is cleaned once; the split must never put a space inside a token.
+        private static void CleanHypothesisSplit()
+        {
+            string committed, tentative;
+            TrayApp.SplitCleanHypothesis("send it", "send it tomorrow", "", out committed, out tentative);
+            Check(committed == "send it" && tentative == "tomorrow", "plain split");
+            TrayApp.SplitCleanHypothesis("send it", "send it, please", "", out committed, out tentative);
+            Check(committed == "send it" && tentative == ", please", "left-attaching punctuation stays with the tentative part");
+            TrayApp.SplitCleanHypothesis("open src", "open src/app now", "", out committed, out tentative);
+            Check(committed == "open" && tentative == "src/app now", "a token across the seam moves to the tentative part whole");
+            TrayApp.SplitCleanHypothesis("use wasapi", "use WASAPI loopback", "loopback", out committed, out tentative);
+            Check(committed == "use wasapi" && tentative == "loopback", "a rewritten committed word leaves the stable text alone");
+            TrayApp.SplitCleanHypothesis("", "maybe later", "", out committed, out tentative);
+            Check(committed == "" && tentative == "maybe later", "nothing committed yet");
+        }
+
+        // Only a real identity or text mismatch ends live typing; "unknown" skips one patch.
+        private static void EditorIdentityGuardsBackspaces()
+        {
+            List<string> captured = new List<string>();
+            TrayApp app = NewSpeculativeApp(captured);
+            Set(app, "_liveTarget", new LiveTypingTarget(new IntPtr(111), new IntPtr(222), null, "chrome.exe", "Chrome_WidgetWin_1", "42.1"));
+            try
+            {
+                using (Timer typeTimer = new Timer())
+                {
+                    Set(app, "_liveTypeTimer", typeTimer);
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "xyz", "hello world", true));
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { return new UiaTextTailResult(false, false, "", true); };
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "abc", "", false));
+                    Check(captured.Count == 1 && !Get<bool>(app, "_liveTypingDiverged"), "a timed-out read carries no editor id and is not a different editor");
+
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { return new UiaTextTailResult(true, false, "hello world xyz", false, false, true, "42.1"); };
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "abc", "", false));
+                    Check(captured.Count == 2 && captured[1] == "3|abc", "the same editor allows the patch");
+
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { return new UiaTextTailResult(true, false, "hello world abc", false, false, true, "42.9"); };
+                    Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "def", "", false));
+                    Check(captured.Count == 2 && Get<bool>(app, "_liveTypingDiverged"), "another editor in the same window ends live typing without backspaces");
+                }
+            }
+            finally { UiaPasswordCheck.TailProbeOverride = null; }
+        }
+
+        private static ReconcilePlan AppendPlan(string text)
+        {
+            ReconcilePlan plan = new ReconcilePlan();
+            plan.Action = ReconcileAction.TailPatch;
+            plan.TypeText = text;
+            return plan;
+        }
+
+        // A tail patch that was partly typed, aborted or aimed at another editor must never be
+        // pasted as well, and foreign input is watched without a gap from key-up to the patch.
+        private static void TailPatchNeverDuplicatesAndKeepsWatching()
+        {
+            Check(TrayApp.MayRetryFailedAppend(0, false, LiveSendResult.InputFailed), "nothing was typed: the append may be pasted instead");
+            Check(!TrayApp.MayRetryFailedAppend(0, true, LiveSendResult.InputFailed), "a partial insert is never pasted again");
+            Check(!TrayApp.MayRetryFailedAppend(0, false, LiveSendResult.Aborted), "an aborted patch is never pasted");
+            Check(!TrayApp.MayRetryFailedAppend(0, false, LiveSendResult.TargetChanged), "a changed editor is never pasted into");
+            Check(!TrayApp.MayRetryFailedAppend(2, false, LiveSendResult.InputFailed), "a rewrite is never pasted as an append");
+
+            ReconcilePlan rewrite = AppendPlan("now");
+            rewrite.Backspaces = 5;
+            Check(TrayApp.TextAfterTailPatch("send it later", rewrite) == "send it now", "corrections are learned against what the document holds");
+
+            ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { });
+            using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+            using (Murmur.App.Audio.MicLevelMeter mic = new Murmur.App.Audio.MicLevelMeter(new Murmur.App.Audio.TakeAudioBuffer()))
+            {
+                try
+                {
+                    TrayApp app = NewSpeculativeApp(new List<string>());
+                    AppSettings settings = new AppSettings();
+                    settings.RestoreClipboardAfterPaste = true; // the fallback then only shows a notice
+                    Set(app, "_settings", settings);
+                    Set(app, "_input", hook);
+                    Set(app, "_mic", mic);
+                    Set(app, "_overlay", overlay);
+                    Set(app, "_clipboardRestore", new ClipboardRestore());
+                    Set(app, "_cachedChunkLock", new object());
+
+                    hook.SetTakeActive(true);
+                    hook.SetDeliveryWatch(true);
+                    long generation = hook.ForeignInputGeneration;
+                    Call(app, "EndTakeUi", false, true);
+                    Check(hook.DeliveryWatchActive, "ending the take UI keeps the delivery watch on for the tail patch");
+                    InvokeHookKeyboardForWiring(hook, 0x43); // the user types exactly in between
+                    Check(hook.ForeignInputGeneration != generation, "input between the take end and the tail patch is still seen");
+
+                    Call(app, "BeginLiveTailPatch", 5, null, AppendPlan(" tail"), "typed", "typed tail", null, "", false, false, null, generation);
+                    Check(Get<string>(app, "_lastResultNotice") == "Couldn't finish typing - copy final text from Recent",
+                        "the aborted patch leaves the text in Recent instead of pasting it");
+                    Check(!hook.DeliveryWatchActive, "the watch ends with the patch");
+
+                    foreach (LiveSendResult result in new[] { LiveSendResult.InputFailed, LiveSendResult.TargetChanged })
+                    {
+                        Set(app, "_lastResultNotice", null);
+                        Call(app, "HandleTailPatchFailure", 5, AppendPlan(" tail"), "typed tail", null, "", false, false, result, "test", true, null);
+                        string notice = Get<string>(app, "_lastResultNotice");
+                        Check(notice != null && notice.EndsWith("copy final text from Recent", StringComparison.Ordinal), result + ": a partial insert only shows the notice");
+                    }
+
+                    hook.SetDeliveryWatch(true);
+                    Call(app, "EndTakeUi", false, false);
+                    Check(!hook.DeliveryWatchActive, "any other take end turns the watch off");
+                }
+                finally { hook.Dispose(); }
+            }
+        }
+
+        // A chunk worker from an older run may finish late, but changes nothing any more.
+        private static void ChunkRunTokenAndPausePreference()
+        {
+            Type entryType = typeof(TrayApp).GetNestedType("CachedChunkEntry", BindingFlags.NonPublic);
+            TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+            System.Collections.IList cache = NewCachedEntryList(entryType);
+            Set(app, "_cachedChunks", cache);
+            Set(app, "_cachedChunkLock", new object());
+            object entry = NewCachedEntry(entryType, 5, 0, 1000, "one", false, false);
+
+            int stale = (int)Call(app, "BeginCachedChunkRunLocked");
+            Call(app, "ResetCachedChunkState");
+            int current = (int)Call(app, "BeginCachedChunkRunLocked");
+            Call(app, "SealCachedChunk", stale, entry);
+            Call(app, "FailCachedChunkRun", stale);
+            Call(app, "EndCachedChunkRun", stale);
+            Check(cache.Count == 0, "a stale chunk worker cannot add its text to a newer take");
+            Check(!Get<bool>(app, "_cachedChunkFailed") && Get<bool>(app, "_cachedChunkDecodeInFlight"), "a stale worker cannot fail or end the current run");
+            Call(app, "SealCachedChunk", current, entry);
+            Call(app, "EndCachedChunkRun", current);
+            Check(cache.Count == 1 && Get<int>(app, "_cachedChunkNextCoreStart") == 1000 && !Get<bool>(app, "_cachedChunkDecodeInFlight"), "the current run seals its chunk");
+
+            const int ready = 30 * 16000;
+            Check(!TrayApp.ShouldStartChunkDecode(ready - 1, ready, true), "never before the chunk and its padding are captured");
+            Check(TrayApp.ShouldStartChunkDecode(ready, ready, true), "a pause starts the chunk at once");
+            Check(!TrayApp.ShouldStartChunkDecode(ready + 47999, ready, false), "mid-sentence it waits for a pause");
+            Check(TrayApp.ShouldStartChunkDecode(ready + 48000, ready, false), "after 3 s it starts anyway");
+
+            // The measured seam silence reaches TextJoin: a short gap is no sentence end.
+            System.Collections.IList seam = NewCachedEntryList(entryType);
+            seam.Add(Activator.CreateInstance(entryType, 5, 0, 1000, "we walked home.", "fake-model", "vulkan", Murmur.App.Local.AsrStyle.Clean, false, false, 100));
+            seam.Add(NewCachedEntry(entryType, 5, 1000, 2000, "and then slept", false, false));
+            string joined = (string)typeof(TrayApp).GetMethod("JoinCachedChunkTexts", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { seam });
+            Check(joined == Murmur.App.Local.TextJoin.Join("we walked home.", "and then slept", 100) && joined == "we walked home and then slept",
+                "the seam silence decides the join (got \"" + joined + "\")");
+        }
+
+        private static void CorrectionAlignmentFindsOnlyTheDelivery()
+        {
+            CorrectionAlignment.Region region = CorrectionAlignment.Align("Please use wasapi today", "some earlier document text Please use WASAPI today");
+            Check(region.Edited == "Please use WASAPI today" && region.Delivered == "Please use wasapi today", "document text before the delivery is ignored");
+            Check(CorrectionAlignment.Align("Please use wasapi today", "Earlier. Please use wasapi today").Edited == null, "unchanged text is no observation");
+            Check(CorrectionAlignment.Align("Please use wasapi today", "Please use wasapi, today!").Edited == null, "punctuation is no word correction");
+            Check(CorrectionAlignment.Align("Please use wasapi today", "Please use WASAPI today and then call me back").Edited == "Please use WASAPI today", "text typed afterwards is ignored");
+            Check(CorrectionAlignment.Align("Please use wasapi today", "a completely different paragraph was written here").Edited == null, "unrelated text never matches");
+            Check(CorrectionAlignment.Align("Please use wasapi today", null).Edited == null, "no tail, no observation");
+            region = CorrectionAlignment.Align("we use wasapi", "Notes. we use WASAPI");
+            Check(region.Edited == "we use WASAPI" && region.EndAnchored && !region.StartAnchored, "a corrected last word needs the delivery to end at the caret");
+            region = CorrectionAlignment.Align("cooper netties is great", "Done. Kubernetes is great");
+            Check(region.Edited == null, "an uncertain start is skipped rather than swallowing document text");
+        }
+
+        // Every delivery stays queued when another take follows; turning the setting off forgets all.
+        private static void CorrectionQueueSurvivesNewTakes()
+        {
+            TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+            CorrectionLearner learner = new CorrectionLearner();
+            AppSettings settings = new AppSettings();
+            string settingsPath = Path.Combine(Path.GetTempPath(), "murmur-wiring-settings-" + Guid.NewGuid().ToString("N") + ".ini");
+            Set(app, "_correctionLearner", learner);
+            Set(app, "_settings", settings);
+            Set(app, "_settingsPath", settingsPath);
+            Set(app, "_takeAudio", new Murmur.App.Audio.TakeAudioBuffer());
+            IntPtr window = new IntPtr(0x777), focus = new IntPtr(0x778);
+            try
+            {
+                Call(app, "TrackCorrectionDelivery", window, focus, "I use wasapi for audio", "7.1");
+                Set(app, "_takeId", 12); // the next take starts right away
+                Call(app, "TrackCorrectionDelivery", window, focus, "Please use wasapi today", "7.1");
+                List<PendingCorrectionCheck> checks = learner.PendingChecks;
+                Check(checks.Count == 2 && checks[0].DeliveryId != checks[1].DeliveryId && !checks[0].Expired && !checks[1].Expired,
+                    "a new take or delivery never drops an earlier check");
+                Check(Get<Timer>(app, "_correctionTimer").Enabled, "the poll timer runs while checks are pending");
+
+                // Not due yet, then due: the new take settles it only in the same window.
+                Check(Call(app, "DueCorrectionFor", window, focus) == null, "a check is not due right after the delivery");
+                Check(CorrectionPolls.IsDue(checks[0], DateTime.UtcNow.AddSeconds(8)) && !CorrectionPolls.IsDue(checks[0], DateTime.UtcNow), "due about 7 s after the delivery");
+                Check(CorrectionPolls.IsStale(checks[0], DateTime.UtcNow.AddSeconds(200)), "a check that could never run is given up");
+
+                Call(app, "OnCorrectionTailRead", checks[0], new UiaTextTailResult(true, false, "x I use WASAPI for audio", false, false, true, "9.9"));
+                Check(learner.ReadySuggestionCount == 0 && learner.PendingSuggestions.Count == 0, "another editor's text is never learned from");
+                Check(!CorrectionPolls.IsUsable(new UiaTextTailResult(true, false, "x I use WASAPI for audio",
+                    false, false, true, "7.1"), null), "correction learning requires a captured editor identity");
+                Call(app, "OnCorrectionTailRead", checks[0], new UiaTextTailResult(true, false, "x I use WASAPI for audio", false, false, true, "7.1"));
+                Call(app, "OnCorrectionTailRead", checks[1], new UiaTextTailResult(true, false, "Please use WASAPI today", false, false, true, "7.1"));
+                Check(Get<int>(app, "_readyCorrections") == 1 && Get<CorrectionSuggestion>(app, "_pendingLearnSuggestion") != null, "two deliveries make one suggestion");
+                bool review = false, teach = false, recover = false, retry = false;
+                foreach (Murmur.App.Ui.TrayItem item in (List<Murmur.App.Ui.TrayItem>)Call(app, "BuildMenu"))
+                {
+                    review |= item.Text == "Review suggested words (1)\u2026";
+                    teach |= item.Text == "Teach a word\u2026";
+                    recover |= item.Text == "Recover backups\u2026";
+                    retry |= item.Text == "Retry last take";
+                }
+                Check(review && teach && recover && !retry, "the menu offers teaching, the review and recovery, and a retry only after a failure");
+
+                settings.AutoLearnCorrections = false;
+                settings.Save(settingsPath);
+                Call(app, "OnSettingsFileChanged");
+                Check(learner.PendingChecks.Count == 0 && learner.ReadySuggestionCount == 0 && Get<CorrectionSuggestion>(app, "_pendingLearnSuggestion") == null
+                    && !Get<Timer>(app, "_correctionTimer").Enabled, "turning auto-learn off clears every pending check and candidate at once");
+                Call(app, "TrackCorrectionDelivery", window, focus, "Please use wasapi today", "7.1");
+                Check(learner.PendingChecks.Count == 0, "nothing is tracked while auto-learn is off");
+            }
+            finally
+            {
+                Timer timer = Get<Timer>(app, "_correctionTimer");
+                if (timer != null) timer.Dispose();
+                try { File.Delete(settingsPath); } catch (Exception) { }
+            }
+        }
+
+        // One tray dialog at a time; teaching pauses the shortcuts, and closing it must not end a
+        // pause that the settings window asked for.
+        private static void TrayDialogsOpenOnceAndPauseShortcuts()
+        {
+            TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+            Set(app, "_settings", new AppSettings());
+            Set(app, "_correctionLearner", new CorrectionLearner());
+            Set(app, "_shortcutsSuspended", true); // also keeps this test from registering real hotkeys
+            Form form = new Form();
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new System.Drawing.Point(-30000, -30000);
+            form.ShowInTaskbar = false;
+            try
+            {
+                Call(app, "ShowTrayDialog", "Test", true, (Func<Form>)delegate { return form; });
+                Check(Get<Form>(app, "_trayDialog") == form && form.Visible && !form.Modal, "the dialog is open and not modal");
+                Check(Get<bool>(app, "_dialogPausesShortcuts"), "teaching pauses the shortcuts");
+                Call(app, "ShowTeachWordDialog");
+                Call(app, "ShowBackupRecoveryDialog");
+                Check(Get<Form>(app, "_trayDialog") == form, "a second request brings the open dialog to the front");
+                form.Close();
+                Check(Get<Form>(app, "_trayDialog") == null && !Get<bool>(app, "_dialogPausesShortcuts"), "closing ends the dialog's own pause");
+                Check(Get<bool>(app, "_shortcutsSuspended"), "the settings window's pause outlives the dialog");
+                Call(app, "ShowTrayDialog", "Test", false, (Func<Form>)delegate { throw new InvalidOperationException(); });
+                Check(Get<Form>(app, "_trayDialog") == null, "a dialog that cannot be created leaves nothing open");
+            }
+            finally { form.Dispose(); }
+        }
+
+        private static void PunctuationSettingReachesThePipeline()
+        {
+            TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+            AppSettings settings = new AppSettings();
+            Set(app, "_settings", settings);
+            FieldInfo mode = typeof(TextPipeline).GetField("punctuationMode", Private);
+            foreach (PunctuationMode wanted in (PunctuationMode[])Enum.GetValues(typeof(PunctuationMode)))
+            {
+                settings.PunctuationMode = wanted;
+                Check((PunctuationMode)mode.GetValue(Call(app, "NewTextPipeline", new TextRules())) == wanted, "punctuation mode " + wanted + " reaches the pipeline");
+            }
+        }
+
 
         // Caption pill / Both feed the caption card (committed + tentative); live typing only never
         // shows a caption; typing only ever queues committed words, never the tentative tail.
@@ -1165,17 +1545,14 @@ namespace Murmur.Tests.App
             if (ready.Count != 1 || ready[0].Heard != "wasapi" || ready[0].Replacement != "WASAPI" || ready[0].Count < 2)
                 throw new Exception("a twice-observed correction must suggest exactly once");
 
-            // Suffix alignment used by the 7 s check: last delivered-word-count tail words.
-            MethodInfo suffixMethod = type.GetMethod("CorrectionObservedSuffix", BindingFlags.NonPublic | BindingFlags.Static);
-            string observed = (string)suffixMethod.Invoke(null, new object[] {
-                "Please use wasapi today", "some earlier document text Please use WASAPI today" });
-            if (observed != "Please use WASAPI today")
-                throw new Exception("correction suffix must align by delivered word count (got \"" + observed + "\")");
+
 
             string rulesPath = Path.Combine(Path.GetTempPath(), "murmur-wiring-rules-" + Guid.NewGuid().ToString("N") + ".json");
             try
             {
-                new Murmur.App.Core.TextRules().Save(rulesPath);
+                TextRules rules = new TextRules();
+                rules.Replacements.Add(new ReplacementRule { From = "wasapi", To = "WASAPI", Enabled = false });
+                rules.Save(rulesPath);
                 TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(type);
                 type.GetField("_correctionLearner", fields).SetValue(app, learner);
                 type.GetField("_pendingLearnSuggestion", fields).SetValue(app, ready[0]);
@@ -1204,12 +1581,74 @@ namespace Murmur.Tests.App
                 bool found = false;
                 foreach (Murmur.App.Core.ReplacementRule rule in saved.Replacements)
                     if (rule.From == "wasapi" && rule.To == "WASAPI" && rule.Enabled) found = true;
-                if (!found) throw new Exception("accepting a suggestion must save a clean replacement rule");
+                Check(found && saved.Replacements.Count == 1, "tray Learn re-enables an existing disabled rule without duplicating it");
+
+                learner.ObserveEdit("please say mama now", "please say Murmur now");
+                ready = learner.ObserveEdit("please open mama today", "please open Murmur today");
+                Check(ready.Count == 1 && ready[0].Heard == "mama", "a repeated common word is offered in the tray");
+                Set(app, "_pendingLearnSuggestion", ready[0]);
+                string beforeReview = File.ReadAllText(rulesPath);
+                learnItem = ((List<Murmur.App.Ui.TrayItem>)Call(app, "BuildMenu")).Find(
+                    delegate(Murmur.App.Ui.TrayItem item) { return item.Text != null && item.Text.StartsWith("Learn:", StringComparison.Ordinal); });
+                Check(learnItem != null, "the common word appears in the Learn menu item");
+                try
+                {
+                    learnItem.OnClick();
+                    Check(Get<Form>(app, "_trayDialog") is Murmur.App.Settings.CorrectionReviewDialog,
+                        "tray Learn opens review for a common word");
+                    Check(File.ReadAllText(rulesPath) == beforeReview && learner.PendingSuggestions.Count == 1,
+                        "opening review leaves the rules and the pending common word intact");
+                }
+                finally
+                {
+                    Form review = Get<Form>(app, "_trayDialog");
+                    if (review != null) review.Close();
+                }
             }
             finally
             {
                 try { File.Delete(rulesPath); }
                 catch (Exception) { }
+            }
+        }
+
+        private static void ExtraTranscriptionsHonorCancelEpoch()
+        {
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                Int16SegmentWriter source = delegate { throw new Exception("cancelled audio must not be read"); };
+                object gate = typeof(LocalTranscriber).GetField("gate", Private).GetValue(local);
+                long staleEpoch = local.CurrentCancelEpoch;
+                local.Cancel();
+                LocalOutcome staleFloat = null, staleInt16 = null;
+                Thread stale = new Thread(delegate()
+                {
+                    staleFloat = local.Transcribe(new float[100], null, staleEpoch);
+                    staleInt16 = local.TranscribeInt16(source, 100, null, staleEpoch);
+                });
+                lock (gate)
+                {
+                    stale.Start();
+                    Check(stale.Join(3000), "stale supplemental transcription returns without waiting for the engine gate");
+                }
+                Check(staleFloat.Error == AsrError.Cancelled && staleInt16.Error == AsrError.Cancelled,
+                    "both supplemental audio forms honor cancellation from before transcription");
+
+                long queuedEpoch = local.CurrentCancelEpoch;
+                LocalOutcome queued = null;
+                Thread waiter = new Thread(delegate() { queued = local.TranscribeInt16(source, 100, null, queuedEpoch); });
+                bool reachedGate;
+                lock (gate)
+                {
+                    waiter.Start();
+                    reachedGate = System.Threading.SpinWait.SpinUntil(delegate
+                    {
+                        return (waiter.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0;
+                    }, 3000);
+                    local.Cancel();
+                }
+                Check(waiter.Join(3000) && reachedGate && queued.Error == AsrError.Cancelled,
+                    "supplemental transcription rechecks cancellation after waiting for the engine gate");
             }
         }
 

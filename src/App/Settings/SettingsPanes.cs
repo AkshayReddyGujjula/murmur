@@ -600,6 +600,25 @@ namespace Murmur.App.Settings
             "Best quality (highest accuracy — Cohere 2B)",
             "Specific model…" };
 
+        // The dictation backup policy picker: archive every take, keep failures only, or keep
+        // audio in memory only (no backup files at all).
+        internal static readonly TakeBackupPolicy[] BackupPolicyOrder = { TakeBackupPolicy.ArchiveAll, TakeBackupPolicy.FailuresOnly, TakeBackupPolicy.Off };
+        internal static readonly string[] BackupPolicyLabels = {
+            "Keep all dictations for 3 days (rolling archive)",
+            "Failed and interrupted takes only",
+            "Off (keep audio in memory only)" };
+
+        internal static int BackupPolicyIndex(TakeBackupPolicy policy)
+        {
+            int index = Array.IndexOf(BackupPolicyOrder, policy);
+            return index < 0 ? 0 : index;
+        }
+
+        internal static string BackupRoot(string dataDirectory)
+        {
+            return String.IsNullOrEmpty(dataDirectory) ? "backups" : Path.Combine(dataDirectory, "backups");
+        }
+
         // Shown before Claude or Auto is first turned on, in Settings and in setup. Claude dictation
         // runs Claude Code's voice mode with the user's own Claude.ai account and never submits a
         // prompt; Anthropic's terms may not allow that, so it is never on without this yes.
@@ -653,9 +672,10 @@ namespace Murmur.App.Settings
         }
         private RadioButton _always, _sleep, _demand;
         private NumericUpDown _minutes, _localIdle;
-        private ComboBox _transcriber, _modelMode, _model, _backend, _style, _livePreview;
+        private ComboBox _transcriber, _modelMode, _model, _backend, _style, _livePreview, _backupPolicy;
+        private NumericUpDown _backupRetentionDays;
         private CheckBox _liveSpeculativeTyping, _adaptiveMicDsp;
-        private Label _transcriberNote, _modelResolvedNote, _modelCaption, _runtime, _runtimeProblem, _minutesInline, _testResult;
+        private Label _transcriberNote, _modelResolvedNote, _modelCaption, _runtime, _runtimeProblem, _minutesInline, _testResult, _backupRetentionCaption, _backupRetentionInline;
         private FlowLayoutPanel _modelRow;
         private Button _test;
         private readonly List<string> _modelIds = new List<string>();
@@ -724,6 +744,24 @@ namespace Murmur.App.Settings
             Row("Live preview (offline)", _livePreview);
             _liveSpeculativeTyping = Check("Type words as I speak and correct in place", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.LiveSpeculativeTyping = on; }); });
             Note("Offline mode only (Claude mode has no interim text). Runs identically on AC and battery.");
+            Section("Backup recordings");
+            _backupPolicy = Combo("Backup recordings", BackupPolicyLabels, delegate(int index)
+            {
+                TakeBackupPolicy policy = BackupPolicyOrder[index];
+                Host.UpdateSettings(delegate(AppSettings s) { s.TakeBackupPolicy = policy; });
+                SetBackupRetentionEnabled(policy != TakeBackupPolicy.Off);
+            });
+            _backupPolicy.Width = Host.Px(340);
+            Row("Backup recordings", _backupPolicy);
+            _backupRetentionDays = Number("Backup retention in days", 1, 30, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.TakeBackupRetentionDays = value; }); });
+            _backupRetentionInline = Inline("days (auto-deleted permanently, bypassing Recycle Bin)");
+            _backupRetentionCaption = RowCaption(Row("Keep backups for", _backupRetentionDays, _backupRetentionInline));
+            Note("Backups are stored as plain WAVs in a private folder accessible only to your Windows account (and administrators). Pressing Esc to cancel permanently deletes that recording.");
+            Add(MakeButton("Recover backups…", delegate
+            {
+                if (SettingsIpc.Post(SettingsIpc.OpenBackupRecovery, IntPtr.Zero)) return;
+                Host.OpenFolder(BackupRoot(Host.DataDirectory));
+            }));
             _localIdle = Number("Minutes the local engine stays loaded", 1, 240, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalIdleMinutes = value; }); });
             Row("Keep loaded for", _localIdle, Inline("minutes after the last take"));
             Note("Then the engine process exits and all its memory returns to Windows.");
@@ -805,6 +843,9 @@ namespace Murmur.App.Settings
                 _adaptiveMicDsp.Checked = s.AdaptiveMicDsp;
                 SetLivePreviewEnabled(s.LivePreview);
                 SetNumber(_localIdle, s.LocalIdleMinutes);
+                Select(_backupPolicy, BackupPolicyIndex(s.TakeBackupPolicy));
+                SetNumber(_backupRetentionDays, s.TakeBackupRetentionDays);
+                SetBackupRetentionEnabled(s.TakeBackupPolicy != TakeBackupPolicy.Off);
 
                 string root = ModelsPane.StoreRoot(s);
                 _installedModels.Clear();
@@ -848,6 +889,14 @@ namespace Murmur.App.Settings
         private void SetLivePreviewEnabled(LivePreviewMode mode)
         {
             _liveSpeculativeTyping.Enabled = mode == LivePreviewMode.TypeLive || mode == LivePreviewMode.Both;
+        }
+
+        private void SetBackupRetentionEnabled(bool enabled)
+        {
+            if (_backupRetentionDays == null) return;
+            _backupRetentionDays.Enabled = enabled;
+            DimCaption(_backupRetentionCaption, enabled);
+            DimHint(_backupRetentionInline, enabled);
         }
 
         private void UpdateModelMode(LocalModelMode mode)

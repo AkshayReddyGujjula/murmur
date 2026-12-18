@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -14,6 +15,7 @@ namespace Murmur.App.Audio
         public event Action<string> Error;
         public event Action<string> Diagnostic;
         public event Action ClippingDetected;
+        public event Action CaptureStarted;
 
         private const uint WhdrDone = 0x1;
         private const int BufferCount = 4;
@@ -45,6 +47,7 @@ namespace Murmur.App.Audio
             public Thread Worker;
             public bool ReleaseFailed;
             public bool FaultReported;
+            public bool CaptureStartedRaised;
         }
 
         // If a driver refuses Close it may still signal this callback handle.
@@ -60,6 +63,7 @@ namespace Murmur.App.Audio
         private bool disposed;
         private bool running;
         private volatile bool enableDsp = true;
+        private volatile Action<short[], int> backupSink;
         private Session current;
         private Session active;
         private Session blocked;
@@ -129,6 +133,19 @@ namespace Murmur.App.Audio
         {
             get { return enableDsp; }
             set { enableDsp = value; }
+        }
+
+        // Optional synchronous sink for each published 16 kHz PCM packet (including the
+        // resampler flush tail). Implementations must copy and must not perform disk I/O.
+        public Action<short[], int> BackupSink
+        {
+            get { return backupSink; }
+            set { backupSink = value; }
+        }
+
+        public void SetBackupSink(Action<short[], int> sink)
+        {
+            backupSink = sink;
         }
 
         public void Start()
@@ -320,6 +337,7 @@ namespace Murmur.App.Audio
                 AudioFormat format;
                 string openError;
                 int openResult;
+                Stopwatch openClock = Stopwatch.StartNew();
                 try
                 {
                     openResult = wasapi.Open(ready, out format, out openError);
@@ -330,6 +348,7 @@ namespace Murmur.App.Audio
                     format = null;
                     openError = "WASAPI open threw " + ex.GetType().Name + ".";
                 }
+                double openMs = openClock.Elapsed.TotalMilliseconds;
 
                 if (IsCancelled(session))
                 {
@@ -345,6 +364,7 @@ namespace Murmur.App.Audio
                 }
 
                 int startResult;
+                Stopwatch startClock = Stopwatch.StartNew();
                 try
                 {
                     startResult = wasapi.Start();
@@ -354,6 +374,7 @@ namespace Murmur.App.Audio
                     FallbackFromWasapi(session, "WASAPI start threw " + ex.GetType().Name + ".");
                     return false;
                 }
+                double startMs = startClock.Elapsed.TotalMilliseconds;
 
                 if (IsCancelled(session))
                 {
@@ -367,7 +388,7 @@ namespace Murmur.App.Audio
 
                 RaiseDiagnostic("WASAPI capture started (" + format.ToString() + ").");
 
-                if (WasapiCaptureLoop(session, wasapi, format, ready))
+                if (WasapiCaptureLoop(session, wasapi, format, ready, openMs, startMs))
                 {
                     faultReported = true;
                 }
@@ -404,7 +425,7 @@ namespace Murmur.App.Audio
             }
         }
 
-        private bool WasapiCaptureLoop(Session session, IWasapiCapture wasapi, AudioFormat format, AutoResetEvent ready)
+        private bool WasapiCaptureLoop(Session session, IWasapiCapture wasapi, AudioFormat format, AutoResetEvent ready, double openMs, double startMs)
         {
             PcmResampler resampler = new PcmResampler(format.SampleRate, TakeAudioBuffer.SampleRate);
             MicAudioProcessor dsp = null;
@@ -429,6 +450,9 @@ namespace Murmur.App.Audio
             {
                 return false;
             }
+            RaiseCaptureStarted(session);
+            Stopwatch firstPacketClock = Stopwatch.StartNew();
+            bool readinessLogged = false;
 
             try
             {
@@ -506,6 +530,15 @@ namespace Murmur.App.Audio
                             if (frameCount <= 0)
                             {
                                 continue;
+                            }
+                            if (!readinessLogged)
+                            {
+                                readinessLogged = true;
+                                double firstPacketMs = firstPacketClock.Elapsed.TotalMilliseconds;
+                                RaiseDiagnostic("WASAPI readiness: openMs="
+                                    + openMs.ToString("0.0", CultureInfo.InvariantCulture)
+                                    + ", startMs=" + startMs.ToString("0.0", CultureInfo.InvariantCulture)
+                                    + ", firstPacketMs=" + firstPacketMs.ToString("0.0", CultureInfo.InvariantCulture) + ".");
                             }
 
                             if (mono.Length < frameCount)
@@ -635,6 +668,21 @@ namespace Murmur.App.Audio
                     }
                     catch (Exception)
                     {
+                    }
+                }
+
+                if (sampleCount > 0)
+                {
+                    Action<short[], int> sink = backupSink;
+                    if (sink != null)
+                    {
+                        try
+                        {
+                            sink(pcm16, sampleCount);
+                        }
+                        catch (Exception)
+                        {
+                        }
                     }
                 }
 
@@ -1050,6 +1098,28 @@ namespace Murmur.App.Audio
                 {
                 }
             }
+        }
+
+        private void RaiseCaptureStarted(Session session)
+        {
+            bool raise = false;
+            lock (gate)
+            {
+                if (!disposed
+                    && current == session
+                    && !session.Sealed
+                    && (running || session.OutputActive)
+                    && !session.CaptureStartedRaised)
+                {
+                    session.CaptureStartedRaised = true;
+                    raise = true;
+                }
+            }
+            if (!raise) return;
+            Action handler = CaptureStarted;
+            if (handler == null) return;
+            try { handler(); }
+            catch (Exception) { }
         }
 
         private void RaiseErrorIfLive(Session session, string message)

@@ -32,10 +32,12 @@ namespace Murmur.Tests.App
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
                 TestWave2Settings(baseDir);
+                TestWave1Settings(baseDir);
                 TestCaretInsertionFormatter();
                 TestContextVocabulary();
                 TestContextPipeline();
                 TestCorrectionLearner();
+                TestCorrectionLearnerV2();
                 Console.WriteLine("PASS: wave-2 settings, caret-aware formatting, context vocabulary and correction learner.");
                 TestTextReplacements();
                 TestTextVocabulary();
@@ -44,6 +46,8 @@ namespace Murmur.Tests.App
                 TestTextSelfCorrections();
                 TestTechnicalTextFormatting();
                 TestTextLiveSafe();
+                TestTextPunctuation(baseDir);
+                TestVocabularyTeachingV2();
                 TestTextRulesPersistence(baseDir);
                 TestParseTextRules();
                 TestTextPipelineEquivalence();
@@ -218,6 +222,45 @@ namespace Murmur.Tests.App
                 "invalid wave-2 values keep defaults");
             Check(AppSettings.Load(Path.Combine(baseDir, "missing-wave2.ini")).LocalModelMode == LocalModelMode.Auto,
                 "missing file defaults to Auto");
+        }
+
+        private static void TestWave1Settings(string baseDir)
+        {
+            AppSettings defaults = new AppSettings();
+            Check(defaults.PunctuationMode == PunctuationMode.FewerBreaks, "punctuation mode defaults to FewerBreaks");
+            Check(defaults.TakeBackupPolicy == TakeBackupPolicy.ArchiveAll, "take backup policy defaults to ArchiveAll");
+            Check(defaults.TakeBackupRetentionDays == 3, "take backup retention defaults to 3 days");
+
+            string path = Path.Combine(baseDir, "wave1-settings.ini");
+            AppSettings settings = new AppSettings();
+            settings.PunctuationMode = PunctuationMode.Minimal;
+            settings.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly;
+            settings.TakeBackupRetentionDays = 7;
+            settings.Save(path);
+            string saved = File.ReadAllText(path);
+            Check(saved.Contains("PunctuationMode=Minimal") && saved.Contains("TakeBackupPolicy=FailuresOnly")
+                && saved.Contains("TakeBackupRetentionDays=7"), "wave-1 settings keys saved");
+            AppSettings loaded = AppSettings.Load(path);
+            Check(loaded.PunctuationMode == PunctuationMode.Minimal && loaded.TakeBackupPolicy == TakeBackupPolicy.FailuresOnly
+                && loaded.TakeBackupRetentionDays == 7, "wave-1 settings roundtrip");
+
+            string legacy = Path.Combine(baseDir, "wave1-legacy.ini");
+            File.WriteAllText(legacy, "Hotkey=CtrlSpace\nPunctuationMode=Bogus\nTakeBackupPolicy=Nope\nTakeBackupRetentionDays=abc\n", new UTF8Encoding(false));
+            AppSettings legacyLoaded = AppSettings.Load(legacy);
+            Check(legacyLoaded.PunctuationMode == PunctuationMode.FewerBreaks && legacyLoaded.TakeBackupPolicy == TakeBackupPolicy.ArchiveAll
+                && legacyLoaded.TakeBackupRetentionDays == 3, "missing or unknown wave-1 values keep defaults");
+
+            string clamp = Path.Combine(baseDir, "wave1-clamp.ini");
+            File.WriteAllText(clamp, "TakeBackupRetentionDays=0\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(clamp).TakeBackupRetentionDays == 1, "take backup retention clamps low");
+            File.WriteAllText(clamp, "TakeBackupRetentionDays=999\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(clamp).TakeBackupRetentionDays == 30, "take backup retention clamps high");
+            AppSettings toSave = new AppSettings();
+            toSave.TakeBackupRetentionDays = 999;
+            toSave.Save(clamp);
+            Check(File.ReadAllText(clamp).Contains("TakeBackupRetentionDays=30"), "take backup retention clamped on save");
+            Check(AppSettings.Load(Path.Combine(baseDir, "missing-wave1.ini")).PunctuationMode == PunctuationMode.FewerBreaks,
+                "missing file defaults punctuation to FewerBreaks");
         }
 
         private static void TestCaretInsertionFormatter()
@@ -530,6 +573,277 @@ namespace Murmur.Tests.App
             }
             Check(bounded.PendingSuggestions.Count > 0 && bounded.PendingSuggestions.Count <= 64,
                 "correction candidates are bounded to 64 recent pairs");
+        }
+
+        private static void TestCorrectionLearnerV2()
+        {
+            CorrectionLearner dedup = new CorrectionLearner();
+            for (int poll = 0; poll < 3; poll++)
+            {
+                List<CorrectionSuggestion> ready = dedup.ObserveDelivery(101, "I use momo for audio today", "I use Murmur for audio today", false, false);
+                Check(ready.Count == 0, "same delivery poll does not become ready");
+            }
+            Check(dedup.PendingSuggestions.Count == 0 && dedup.GroupedSuggestions.Count == 0 && dedup.ReadySuggestionCount == 0,
+                "repeated polls of one delivery count as one observation");
+            dedup.ObserveDelivery(102, "We use momo here now please", "We use Murmur here now please", false, false);
+            Check(dedup.PendingSuggestions.Count == 1 && dedup.PendingSuggestions[0].Count == 2,
+                "second distinct delivery makes the alias ready");
+            Check(dedup.ReadySuggestionCount == 1 && dedup.GroupedSuggestions.Count == 1, "ready alias forms one grouped suggestion");
+            Check(dedup.PendingChecks.Count == 2, "pending queue holds both deliveries");
+
+            CorrectionLearner grouped = new CorrectionLearner();
+            grouped.ObserveDelivery(201, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            grouped.ObserveDelivery(202, "We use mama here now please", "We use Murmur here now please", false, false);
+            Check(grouped.PendingSuggestions.Count == 0, "single observations are not alias-ready");
+            Check(grouped.ReadySuggestionCount == 1 && grouped.GroupedSuggestions.Count == 1, "two mishearings group under one target");
+            GroupedCorrectionSuggestion group = grouped.GroupedSuggestions[0];
+            Check(group.TargetTerm == "Murmur" && group.Aliases.Count == 2, "group lists both mishearings");
+            bool sawMamaCommon = false;
+            bool sawMomoPlain = false;
+            for (int i = 0; i < group.Aliases.Count; i++)
+            {
+                if (group.Aliases[i].Heard == "mama")
+                    sawMamaCommon = group.Aliases[i].IsCommonWord && !group.Aliases[i].SelectedByDefault;
+                if (group.Aliases[i].Heard == "momo")
+                    sawMomoPlain = !group.Aliases[i].IsCommonWord && group.Aliases[i].ObservationCount == 1;
+            }
+            Check(sawMamaCommon && sawMomoPlain, "common mishearing is flagged and not preselected");
+            grouped.MarkAccepted("Murmur", new string[] { "momo" });
+            Check(grouped.GroupedSuggestions.Count == 0 && grouped.ReadySuggestionCount == 0,
+                "accepting one alias un-readies single-alias group");
+            Check(grouped.ObserveDelivery(203, "I use momo for audio today", "I use Murmur for audio today", false, false).Count == 0
+                && grouped.ObserveDelivery(204, "We use momo here now please", "We use Murmur here now please", false, false).Count == 0
+                && grouped.GroupedSuggestions.Count == 0, "accepted grouped alias stays silent");
+
+            CorrectionLearner dismisser = new CorrectionLearner();
+            dismisser.ObserveDelivery(301, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            dismisser.ObserveDelivery(302, "We use mama here now please", "We use Murmur here now please", false, false);
+            dismisser.DismissAlias("mama", "Murmur");
+            Check(dismisser.GroupedSuggestions.Count == 0, "dismissing one alias leaves a single-alias group unready");
+
+            CorrectionLearner targetDismiss = new CorrectionLearner();
+            targetDismiss.ObserveDelivery(401, "I use momo for audio today", "I use WASAPI for audio today", false, false);
+            targetDismiss.ObserveDelivery(402, "We use momo here now please", "We use WASAPI here now please", false, false);
+            Check(targetDismiss.ReadySuggestionCount == 1, "target ready before dismiss target");
+            targetDismiss.DismissTarget("WASAPI");
+            Check(targetDismiss.GroupedSuggestions.Count == 0 && targetDismiss.PendingSuggestions.Count == 0,
+                "dismiss target clears the whole group");
+
+            CorrectionLearner start = new CorrectionLearner();
+            start.ObserveDelivery(501, "mama is really great today", "Murmur is really great today", true, false);
+            start.ObserveDelivery(502, "mama works really well today", "Murmur works really well today", true, false);
+            Check(start.PendingSuggestions.Count == 1 && start.PendingSuggestions[0].Heard == "mama",
+                "sentence-start boundary anchor with two right words learns");
+
+            CorrectionLearner end = new CorrectionLearner();
+            end.ObserveDelivery(601, "I really like mama", "I really like Murmur", false, true);
+            end.ObserveDelivery(602, "We really like mama", "We really like Murmur", false, true);
+            Check(end.PendingSuggestions.Count == 1 && end.PendingSuggestions[0].Replacement == "Murmur",
+                "sentence-end boundary anchor with two left words learns");
+
+            CorrectionLearner noBoundary = new CorrectionLearner();
+            noBoundary.ObserveDelivery(701, "mama is really great today", "Murmur is really great today", false, false);
+            noBoundary.ObserveDelivery(702, "mama works really well today", "Murmur works really well today", false, false);
+            Check(noBoundary.PendingSuggestions.Count == 0, "boundary correction without verified boundary is ignored");
+
+            CorrectionLearner appended = new CorrectionLearner();
+            appended.ObserveDelivery(801, "I really like mama", "I really like mama at home today", false, true);
+            appended.ObserveDelivery(802, "We really like mama", "We really like mama at home today", false, true);
+            Check(appended.PendingSuggestions.Count == 0, "appended typing after unchanged dictation is not a correction");
+
+            CorrectionLearner endAppend = new CorrectionLearner();
+            endAppend.ObserveDelivery(901, "I really like mama", "I really like Murmur and then typed more", false, true);
+            endAppend.ObserveDelivery(902, "We really like mama", "We really like Murmur and then typed more", false, true);
+            Check(endAppend.PendingSuggestions.Count == 1, "end boundary tolerates typing appended after the correction");
+
+            CorrectionLearner queue = new CorrectionLearner();
+            string longDelivered = new string('x', 600);
+            queue.TrackDelivery(1, longDelivered, new IntPtr(10), new IntPtr(11), "editor-1");
+            for (long id = 2; id <= 9; id++) queue.TrackDelivery(id, "short delivered text " + id, IntPtr.Zero, IntPtr.Zero, null);
+            Check(queue.PendingChecks.Count == 8, "pending queue is bounded to eight deliveries");
+            bool sawFirst = false;
+            bool sawNinth = false;
+            for (int i = 0; i < queue.PendingChecks.Count; i++)
+            {
+                if (queue.PendingChecks[i].DeliveryId == 1) sawFirst = true;
+                if (queue.PendingChecks[i].DeliveryId == 9) sawNinth = true;
+            }
+            Check(!sawFirst && sawNinth, "oldest pending delivery is evicted without clobbering newer ones");
+
+            CorrectionLearner suffix = new CorrectionLearner();
+            suffix.TrackDelivery(1, longDelivered, IntPtr.Zero, IntPtr.Zero, null);
+            Check(suffix.PendingChecks.Count == 1 && suffix.PendingChecks[0].DeliveredSuffix.Length == 512,
+                "delivered suffix is bounded to 512 chars");
+            Check(suffix.PendingChecks[0].PollCount == 0
+                && suffix.PendingChecks[0].NextPollUtc - suffix.PendingChecks[0].DeliveredUtc == TimeSpan.FromSeconds(7),
+                "first poll is scheduled seven seconds out");
+            suffix.ObserveDelivery(1, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            Check(suffix.PendingChecks[0].PollCount == 1
+                && suffix.PendingChecks[0].NextPollUtc - suffix.PendingChecks[0].DeliveredUtc == TimeSpan.FromSeconds(25),
+                "second poll is scheduled twenty-five seconds out");
+
+            CorrectionLearner cleared = new CorrectionLearner();
+            cleared.ObserveDelivery(1001, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            cleared.ObserveDelivery(1002, "We use mama here now please", "We use Murmur here now please", false, false);
+            Check(cleared.ReadySuggestionCount == 1 && cleared.PendingChecks.Count == 2, "group ready before clear");
+            cleared.ClearPending();
+            Check(cleared.PendingChecks.Count == 0 && cleared.PendingSuggestions.Count == 0
+                && cleared.GroupedSuggestions.Count == 0 && cleared.ReadySuggestionCount == 0,
+                "clear pending invalidates in-flight checks and suggestions");
+            cleared.ObserveDelivery(1001, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            Check(cleared.PendingSuggestions.Count == 0 && cleared.GroupedSuggestions.Count == 0,
+                "cleared delivery observation starts fresh");
+        }
+
+        private static void TestTextPunctuation(string baseDir)
+        {
+            TextRules balancedRules = new TextRules();
+            Check(balancedRules.PunctuationMode == PunctuationMode.Balanced, "text rules punctuation defaults to Balanced");
+            TextPipeline balanced = new TextPipeline(balancedRules);
+            Check(balanced.Apply("between dictation. and okay") == "between dictation and okay", "balanced repairs seam before lowercase and");
+            Check(balanced.Apply("in terms of. corrections") == "in terms of corrections", "balanced repairs seam after of");
+            Check(balanced.Apply("what I had to do. to fix it") == "what I had to do to fix it", "balanced repairs seam before to");
+            Check(balanced.Apply("Yes. That works.") == "Yes. That works.", "balanced keeps crisp sentences");
+            Check(balanced.Apply("Stop. And listen.") == "Stop. And listen.", "balanced keeps imperative");
+            Check(balanced.Apply("Install Node.js. then restart.") == "Install Node.js. then restart.", "balanced keeps protected technical token");
+            Check(balanced.Apply("Version 2.0. That works.") == "Version 2.0. That works.", "balanced keeps version number");
+            Check(balanced.Apply("So far, so good, but.") == "So far, so good, but.", "balanced leaves trailing incomplete clause");
+            Check(balanced.Apply("Dr. Smith went home. He smiled.") == "Dr. Smith went home. He smiled.", "balanced keeps abbreviation");
+
+            TextRules fewerRules = new TextRules();
+            fewerRules.PunctuationMode = PunctuationMode.FewerBreaks;
+            TextPipeline fewer = new TextPipeline(fewerRules);
+            Check(fewer.Apply("So far, so good, but. Sometimes I wonder.") == "So far, so good, but sometimes I wonder.",
+                "fewer breaks softens incomplete but before safe lowercase starter");
+            Check(fewer.Apply("in terms of. corrections") == "in terms of corrections", "fewer breaks repairs seam before lowercase");
+            Check(fewer.Apply("That is what the money is for. James will pay it.") == "That is what the money is for. James will pay it.",
+                "fewer breaks preserves sentence ending in preposition and proper name");
+            Check(fewer.Apply("I know who she works with. Sarah told me.") == "I know who she works with. Sarah told me.",
+                "fewer breaks preserves sentence ending in with and proper name");
+            Check(fewer.Apply("I think it's working. And sometimes it pauses.") == "I think it's working, and sometimes it pauses.",
+                "fewer breaks downgrades continuation And");
+            Check(fewer.Apply("It stops typing. Because I spoke fast.") == "It stops typing, because I spoke fast.",
+                "fewer breaks downgrades Because");
+            Check(fewer.Apply("Stop. And listen.") == "Stop. And listen.", "fewer breaks keeps one-word imperative break");
+            Check(fewer.Apply("Yes. That works.") == "Yes. That works.", "fewer breaks keeps crisp yes");
+            Check(fewer.Apply("Install Node.js. then restart.") == "Install Node.js. then restart.", "fewer breaks keeps protected token");
+            Check(fewer.Apply("It was made of. I think so.") == "It was made of. I think so.", "fewer breaks respects pronoun I");
+            StringBuilder longSentence = new StringBuilder();
+            for (int w = 0; w < 30; w++)
+            {
+                if (w > 0) longSentence.Append(' ');
+                longSentence.Append('w');
+                longSentence.Append((char)('a' + w / 26));
+                longSentence.Append((char)('a' + w % 26));
+            }
+            string longInput = longSentence.ToString() + ". And more text follows here.";
+            Check(fewer.Apply(longInput) == longInput, "fewer breaks avoids very long run-ons");
+
+            TextRules minimalRules = new TextRules();
+            minimalRules.PunctuationMode = PunctuationMode.Minimal;
+            TextPipeline minimal = new TextPipeline(minimalRules);
+            Check(minimal.Apply("I think it works. Sometimes it pauses.") == "I think it works, sometimes it pauses.",
+                "minimal softens mid-take period before safe starter");
+            Check(minimal.Apply("I went to the shop. London was really cold.") == "I went to the shop. London was really cold.",
+                "minimal never lowercases proper names like London");
+            Check(minimal.Apply("Please do not delete the file. Stop the server now.") == "Please do not delete the file. Stop the server now.",
+                "minimal never merges imperative Stop sentence");
+            Check(minimal.Apply("Yes. That works.") == "Yes. That works.", "minimal keeps one-word sentence break");
+            Check(minimal.Apply("Really? Yes it works. Now we ship!") == "Really? Yes it works, now we ship!",
+                "minimal keeps question and exclamation");
+            Check(minimal.Apply("Install Node.js. then restart.") == "Install Node.js. then restart.", "minimal keeps protected token");
+
+            TextRules replacementProtect = new TextRules();
+            replacementProtect.Replacements.Add(new ReplacementRule { From = "alex tag", To = "Alex. npm rocks." });
+            TextPipeline replacementPipeline = new TextPipeline(replacementProtect);
+            Check(replacementPipeline.Apply("alex tag") == "Alex. npm rocks.",
+                "balanced punctuation stage protects replacement literal spans");
+            Check(replacementPipeline.ApplyLiveSafe("alex tag") == "Alex. npm rocks.",
+                "live-safe punctuation stage protects replacement literal spans");
+
+            TextRules verbatimRules = new TextRules();
+            verbatimRules.Verbatim = true;
+            verbatimRules.PunctuationMode = PunctuationMode.Minimal;
+            TextPipeline verbatimPipeline = new TextPipeline(verbatimRules);
+            Check(verbatimPipeline.Apply("between dictation. and okay") == "between dictation. and okay",
+                "verbatim leaves punctuation untouched");
+            Check(balanced.ApplyLiveSafe("between dictation. and okay") == "between dictation and okay",
+                "live safe applies balanced seam repair");
+            Check(balanced.ApplyLiveSafe(balanced.ApplyLiveSafe("between dictation. and okay")) == "between dictation and okay",
+                "live safe punctuation is idempotent");
+            Check(fewer.ApplyLiveSafe("I think it's working. And sometimes it pauses.") == "I think it's working. And sometimes it pauses.",
+                "live safe does not merge conjunction sentences");
+            Check(TextPipeline.ApplyPunctuation("between dictation. and okay", PunctuationMode.Balanced) == "between dictation and okay",
+                "static punctuation stage repairs seam");
+
+            TextRules fuzzyRules = new TextRules();
+            fuzzyRules.Vocabulary.Add(new VocabularyRule { Term = "Murmur" });
+            TextPipeline fuzzy = new TextPipeline(fuzzyRules);
+            Check(fuzzy.Apply("the murma app works") == "the Murmur app works", "fuzzy widened match finds Murmur from murma");
+            Check(fuzzy.Apply("mama said murma today") == "mama said Murmur today", "fuzzy widening leaves common word mama alone");
+            Check(TextPipeline.IsCommonEnglishWord("More") && TextPipeline.IsCommonEnglishWord("mama")
+                && TextRules.IsCommonEnglishWord("mama")
+                && !TextPipeline.IsCommonEnglishWord("murma") && !TextPipeline.IsCommonEnglishWord("momo"),
+                "common english word check");
+
+            string jsonPath = Path.Combine(baseDir, "punctuation-rules.json");
+            TextRules jsonRules = new TextRules();
+            jsonRules.PunctuationMode = PunctuationMode.Minimal;
+            jsonRules.Save(jsonPath);
+            Check(TextRules.Load(jsonPath).PunctuationMode == PunctuationMode.Minimal,
+                "text rules punctuation mode roundtrips through JSON");
+            TextRules parsed;
+            string parseError;
+            Check(TextRules.TryParse("{}", out parsed, out parseError) && parsed.PunctuationMode == PunctuationMode.Balanced,
+                "text rules without punctuation mode default to Balanced");
+            Check(TextRules.TryParse("{\"PunctuationMode\":\"FewerBreaks\"}", out parsed, out parseError)
+                && parsed.PunctuationMode == PunctuationMode.FewerBreaks, "text rules parse punctuation mode");
+        }
+
+        private static void TestVocabularyTeachingV2()
+        {
+            Check(VocabularyTeaching.IsCommonWordWarningNeeded("mama"), "common word warning for mama");
+            Check(VocabularyTeaching.IsCommonWordWarningNeeded("More"), "common word warning for more");
+            Check(VocabularyTeaching.IsCommonWordWarningNeeded("order"), "common word warning for order");
+            Check(!VocabularyTeaching.IsCommonWordWarningNeeded("momo"), "no common warning for momo");
+            Check(!VocabularyTeaching.IsCommonWordWarningNeeded("murma"), "no common warning for murma");
+            Check(!VocabularyTeaching.IsCommonWordWarningNeeded("open mama"), "phrase alias needs no common warning");
+            Check(!VocabularyTeaching.IsCommonWordWarningNeeded(null) && !VocabularyTeaching.IsCommonWordWarningNeeded(""),
+                "empty alias needs no warning");
+
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open mama") == "mama",
+                "extract variant from prompted phrase");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur now", "Murmur", "open mama now") == "mama",
+                "extract variant with anchors both sides");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "close mama") == null,
+                "anchor mismatch is ambiguous");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open the mama") == null,
+                "word count mismatch is ambiguous");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("Murmur met Murmur", "Murmur", "mama met momo") == null,
+                "repeated target is ambiguous");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open Murmur") == null,
+                "correct hearing extracts nothing");
+
+            TextRules rules = new TextRules();
+            VocabularyMergeResult created = VocabularyTeaching.MergeVocabularyAliases(rules, "Murmur", new string[] { "momo", "Mama", "momo" });
+            Check(created.CreatedTerm && created.AddedAliases.Count == 2 && created.SkippedAlreadyKnown.Count == 0
+                && !created.AtCap && created.Error == null, "merge creates term with deduped aliases");
+            Check(rules.Vocabulary.Count == 1 && rules.Vocabulary[0].SoundsLike.Length == 2, "merge saves aliases on the rule");
+            VocabularyMergeResult again = VocabularyTeaching.MergeVocabularyAliases(rules, "murmur", new string[] { "MOMO", "murmur" });
+            Check(!again.CreatedTerm && again.AddedAliases.Count == 0 && again.SkippedAlreadyKnown.Count == 1,
+                "merge skips known aliases and strips term-identical alias");
+            VocabularyMergeResult spellingOnly = VocabularyTeaching.MergeVocabularyAliases(rules, "Zebra", new string[0]);
+            Check(spellingOnly.CreatedTerm && spellingOnly.AddedAliases.Count == 0 && rules.Vocabulary.Count == 2
+                && rules.Vocabulary[1].SoundsLike.Length == 0, "merge supports spelling-only term with no aliases");
+
+            TextRules cappedRules = new TextRules();
+            string[] fifteen = new string[15];
+            for (int i = 0; i < fifteen.Length; i++) fifteen[i] = "alias " + i;
+            cappedRules.Vocabulary.Add(new VocabularyRule { Term = "Capped", SoundsLike = fifteen });
+            VocabularyMergeResult capped = VocabularyTeaching.MergeVocabularyAliases(cappedRules, "Capped",
+                new string[] { "first extra", "second extra" });
+            Check(capped.AtCap && capped.AddedAliases.Count == 1 && cappedRules.Vocabulary[0].SoundsLike.Length == 16,
+                "merge reports cap and adds up to sixteen");
         }
 
         private static void TestTextReplacements()
@@ -1412,10 +1726,15 @@ namespace Murmur.Tests.App
             private readonly System.Collections.Generic.Dictionary<char, P[]> aliases, casing, replacements;
             private readonly System.Collections.Generic.Dictionary<int, System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<FT>>> fuzzy =
                 new System.Collections.Generic.Dictionary<int, System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<FT>>>();
+            private readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<FT>> fuzzySkeleton =
+                new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<FT>>(StringComparer.Ordinal);
             private readonly int maxFuzzyWords;
+            private readonly PunctuationMode punctuationMode;
 
             public ReferenceTextPipeline(TextRules rules)
             {
+                punctuationMode = Enum.IsDefined(typeof(PunctuationMode), rules.PunctuationMode)
+                    ? rules.PunctuationMode : PunctuationMode.Balanced;
                 var sl = new System.Collections.Generic.List<P>();
                 var terms = new System.Collections.Generic.List<P>();
                 var infl = new System.Collections.Generic.List<P>();
@@ -1445,6 +1764,18 @@ namespace Murmur.Tests.App
                     System.Collections.Generic.List<FT> list;
                     if (!codes.TryGetValue(code, out list)) codes.Add(code, list = new System.Collections.Generic.List<FT>());
                     list.Add(ft);
+                    string skeleton = Skeleton(ft.Letters);
+                    if (skeleton.Length > 0)
+                    {
+                        int minPrefix = skeleton.Length >= 3 ? 3 : skeleton.Length;
+                        for (int p = minPrefix; p <= skeleton.Length; p++)
+                        {
+                            string key = w.Length + "|" + skeleton.Substring(0, p);
+                            System.Collections.Generic.List<FT> skeletonList;
+                            if (!fuzzySkeleton.TryGetValue(key, out skeletonList)) fuzzySkeleton.Add(key, skeletonList = new System.Collections.Generic.List<FT>());
+                            if (!skeletonList.Contains(ft)) skeletonList.Add(ft);
+                        }
+                    }
                     maxFuzzyWords = Math.Max(maxFuzzyWords, w.Length);
                 }
                 aliases = Index(sl);
@@ -1473,7 +1804,7 @@ namespace Murmur.Tests.App
                 }
                 AppendPart(text, start, text.Length, res, lit, ref rem);
                 text = Tidy(res.ToString(), lit);
-                return FormatTechnical(text, lit);
+                return TextPipeline.ApplyPunctuation(FormatTechnical(text, lit), punctuationMode);
             }
 
             private void AppendPart(string text, int start, int end, StringBuilder res, System.Collections.Generic.List<Sp> lit, ref int rem)
@@ -1632,7 +1963,8 @@ namespace Murmur.Tests.App
                         if (letters.Length < 4 || !fuzzy.TryGetValue(words.Count, out codes)) continue;
                         string joined = letters.ToString();
                         System.Collections.Generic.List<FT> ts;
-                        if (!codes.TryGetValue(Soundex(joined), out ts)) continue;
+                        if (!codes.TryGetValue(Soundex(joined), out ts)) ts = SkeletonTerms(words.Count, joined);
+                        if (ts == null) continue;
                         FT m = Nearest(ts, words, ew, joined, row);
                         if (m == null) continue;
                         best = m; bestEnd = end;
@@ -1650,6 +1982,9 @@ namespace Murmur.Tests.App
                 foreach (FT t in ts)
                 {
                     int len = Math.Max(t.Letters.Length, joined.Length), lim = len / 5;
+                    if (lim < 2 && t.Letters.Length >= 6 && joined.Length >= 5
+                        && t.Letters[0] == joined[0] && t.Letters[1] == joined[1] && t.Letters[2] == joined[2]
+                        && SkeletonPrefixRelated(Skeleton(t.Letters), Skeleton(joined))) lim = 2;
                     if (Math.Abs(t.Letters.Length - joined.Length) > lim) continue;
                     if (joined.Length == t.Letters.Length + 1 && joined[joined.Length - 1] == 's' && joined.StartsWith(t.Letters, StringComparison.Ordinal)) continue;
                     bool blocked = false;
@@ -1666,6 +2001,40 @@ namespace Murmur.Tests.App
                 }
                 if (second != null && 20 * (sd * bl - bd * sl) < bl * sl) return null;
                 return best;
+            }
+            private System.Collections.Generic.List<FT> SkeletonTerms(int wordCount, string joined)
+            {
+                string skeleton = Skeleton(joined);
+                if (skeleton.Length == 0) return null;
+                System.Collections.Generic.List<FT> merged = null;
+                int minPrefix = skeleton.Length >= 3 ? 3 : skeleton.Length;
+                for (int p = minPrefix; p <= skeleton.Length; p++)
+                {
+                    System.Collections.Generic.List<FT> ts;
+                    if (!fuzzySkeleton.TryGetValue(wordCount + "|" + skeleton.Substring(0, p), out ts)) continue;
+                    if (merged == null) merged = new System.Collections.Generic.List<FT>();
+                    foreach (FT t in ts) if (!merged.Contains(t)) merged.Add(t);
+                }
+                return merged;
+            }
+            private static string Skeleton(string letters)
+            {
+                if (String.IsNullOrEmpty(letters)) return "";
+                var sb = new StringBuilder(letters.Length);
+                sb.Append(letters[0]);
+                for (int i = 1; i < letters.Length; i++)
+                {
+                    char c = letters[i];
+                    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') continue;
+                    if (sb.Length > 0 && sb[sb.Length - 1] == c) continue;
+                    sb.Append(c);
+                }
+                return sb.ToString();
+            }
+            private static bool SkeletonPrefixRelated(string a, string b)
+            {
+                return !String.IsNullOrEmpty(a) && !String.IsNullOrEmpty(b)
+                    && (a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal));
             }
             private static string Soundex(string letters)
             {

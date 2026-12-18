@@ -68,6 +68,14 @@ namespace Murmur.App
         private int _speculativePauseEpoch;
         private int _speculativeAttemptedEpoch = -1;
         private LiveStreamTakeState _liveStreamState;
+        // Caret context is frozen by the first live input of a take: every later tick and the
+        // final text format against the same snapshot, so they always share the typed prefix.
+        private bool _liveCaretContextLocked;
+        // Committed-only typing splits text into words, so the caret space that belongs before
+        // the first word is remembered until that word has been sent.
+        private bool _liveCaretLeadingSpacePending;
+        private int _liveStopReasonsLogged;        // one bit per LivePatchStopReason
+        private bool _liveTailUnverifiedLogged;
         // Signalled by the stream worker's finally block (Astra L5) so key-up finalization
         // waits on a real completion signal instead of polling _liveInFlight.
         private ManualResetEventSlim _liveStreamDone;
@@ -85,9 +93,16 @@ namespace Murmur.App
             public readonly AsrStyle Style;
             public readonly bool Suspect;
             public readonly bool Truncated;
+            public readonly int SeamSilenceMs;   // quiet span around CoreEnd, -1 when unknown
 
             public CachedChunkEntry(int takeId, int coreStartSample, int coreEndSample, string text,
                 string modelId, string backend, AsrStyle style, bool suspect, bool truncated)
+                : this(takeId, coreStartSample, coreEndSample, text, modelId, backend, style, suspect, truncated, -1)
+            {
+            }
+
+            public CachedChunkEntry(int takeId, int coreStartSample, int coreEndSample, string text,
+                string modelId, string backend, AsrStyle style, bool suspect, bool truncated, int seamSilenceMs)
             {
                 TakeId = takeId;
                 CoreStartSample = coreStartSample;
@@ -98,15 +113,20 @@ namespace Murmur.App
                 Style = style;
                 Suspect = suspect;
                 Truncated = truncated;
+                SeamSilenceMs = seamSilenceMs;
             }
         }
 
         private const int ChunkCacheThresholdSamples = 552000; // 34.5 s at 16 kHz
+        private const int ChunkPauseGraceSamples = 3 * TranscribeRequest.SampleRate;
         private readonly List<CachedChunkEntry> _cachedChunks = new List<CachedChunkEntry>();
         private object _cachedChunkLock = new object();
         private int _cachedChunkNextCoreStart;
         private bool _cachedChunkDecodeInFlight;
         private bool _cachedChunkFailed;
+        // Identifies the newest background decode. A worker from an older run or take finds a
+        // different token and may not touch the in-flight flag, the failure flag or the cache.
+        private int _cachedChunkRunToken;
 
         // Immutable per-run speculative pause decode: identity/samples/epoch never change, the
         // outcome is published exactly once (Outcome before Completed), and Done is always set
@@ -228,7 +248,7 @@ namespace Murmur.App
                 catch (Exception) { }
                 try
                 {
-                    if (_textPipeline == null && _textRules != null) _textPipeline = new TextPipeline(_textRules);
+                    if (_textPipeline == null && _textRules != null) _textPipeline = NewTextPipeline(_textRules);
                 }
                 catch (Exception) { }
                 _liveCommandGuard = new LiveTypingCommandGuard(_textRules);
@@ -241,7 +261,16 @@ namespace Murmur.App
                 {
                     _log.Info("Live typing disabled for take " + takeId + ": " + targetReason);
                 }
-                _liveTargetTier = _liveTarget != null ? LiveTargetClassifier.Classify(_liveTarget) : LiveTargetTier.TierC_CommittedOnly;
+                _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
+                if (_liveTarget != null)
+                {
+                    // The logical editor's id (in memory only) ties every later tail read to the
+                    // editor the take started in, even inside one shared browser window.
+                    string editorRuntimeId;
+                    _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId);
+                    _liveTarget = new LiveTypingTarget(_liveTarget.WindowHandle, _liveTarget.FocusHandle, _liveTarget.Decision,
+                        _liveTarget.ProcessName, _liveTarget.ClassName, editorRuntimeId);
+                }
                 bool speculativeSetting = _settings != null && _settings.LiveSpeculativeTyping;
                 // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
                 // committed-only typing, zero mid-speech backspaces.
@@ -932,7 +961,8 @@ namespace Murmur.App
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
-            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs);
+            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs,
+                _livePauseDetected, result.Words != null && result.Words.Length > 0);
             if (update.CommittedChanged)
             {
                 _liveCommitCount++;
@@ -964,7 +994,7 @@ namespace Murmur.App
                 TextPipeline pipeline = _textPipeline;
                 if (pipeline == null && _textRules != null)
                 {
-                    pipeline = new TextPipeline(_textRules);
+                    pipeline = NewTextPipeline(_textRules);
                     _textPipeline = pipeline;
                 }
                 if (pipeline == null) return text;
@@ -987,17 +1017,82 @@ namespace Murmur.App
             return _livePatcher != null && !String.IsNullOrEmpty(_livePatcher.TypedText);
         }
 
-        // Caret formatting for the FIRST live-typed text only (Astra Q10): the same
-        // FormatForCaret the final delivery applies in DeliverTake, so the live prefix
-        // and the authoritative final text stay aligned from the first character.
-        private string FormatFirstLiveTypedText(string text)
+        // Caret formatting for the COMPLETE desired live text, on every update: the first tick
+        // types " hello", so every later hypothesis needs the same leading space and casing or it
+        // no longer shares a prefix with the document. The context is frozen, not the result, so a
+        // tentative "The" that becomes "Tuesday" or "TypeScript" still gets its own casing.
+        private string FormatLiveDesiredText(string text)
         {
             if (String.IsNullOrEmpty(text)) return text;
-            if (_liveTypedBuilder != null && _liveTypedBuilder.Length > 0) return text;
-            if (_livePatcher != null && !String.IsNullOrEmpty(_livePatcher.TypedText)) return text;
-            if (_liveTypeQueue != null && _liveTypeQueue.Count > 0) return text;
-            if (_liveQueuedCommittedText != null && _liveQueuedCommittedText.Length > 0) return text;
+            if (_liveCaretContextLocked) return FormatTextForTakeCaret(text);
             return FormatDeliveryTextForCaret(text, false);
+        }
+
+        // Splits one caret-formatted hypothesis back into its committed and tentative parts.
+        // Formatting only ever touches the first character and may prepend one space, so the
+        // boundary moves by that difference. Neither part is trimmed afterwards.
+        private void FormatLivePartsForCaret(ref string committed, ref string tentative)
+        {
+            committed = committed ?? "";
+            tentative = tentative ?? "";
+            if (committed.Length == 0)
+            {
+                tentative = FormatLiveDesiredText(tentative);
+                return;
+            }
+            string joined = LiveSpeculativePatcher.JoinParts(committed, tentative);
+            string formatted = FormatLiveDesiredText(joined);
+            committed = formatted.Substring(0, committed.Length + formatted.Length - joined.Length);
+        }
+
+        // Derives the tentative part of the combined hypothesis, which was cleaned in a single
+        // pass over the raw text (cleaning already-clean text again can apply a second, unrelated
+        // replacement to words that are typed already).
+        internal static void SplitCleanHypothesis(string cleanCommitted, string cleanedCombined, string cleanedTentative,
+            out string committed, out string tentative)
+        {
+            committed = cleanCommitted ?? "";
+            string combined = cleanedCombined ?? "";
+            if (committed.Length == 0)
+            {
+                tentative = combined;
+                return;
+            }
+            if (!combined.StartsWith(committed, StringComparison.Ordinal))
+            {
+                // Cleaning changed a committed word across the seam: keep the committed text
+                // stable and let the final pass reconcile that word.
+                tentative = cleanedTentative ?? "";
+                return;
+            }
+            string rest = combined.Substring(committed.Length);
+            if (rest.Length > 0 && !Char.IsWhiteSpace(rest[0]) && !UnicodeTextInjector.AttachesLeftForTyping(rest[0]))
+            {
+                // The seam fell inside one token ("src" + "/app"): the whole token is tentative,
+                // otherwise joining the parts again would put a space inside it.
+                int tokenStart = committed.Length;
+                while (tokenStart > 0 && !Char.IsWhiteSpace(committed[tokenStart - 1])) tokenStart--;
+                rest = combined.Substring(tokenStart);
+                committed = committed.Substring(0, tokenStart).TrimEnd();
+            }
+            tentative = rest.TrimStart();
+        }
+
+        // VerifyUiaTail compares the editor identity before it looks at timeouts, and a timed-out
+        // or unsupported read carries no identity. That is "unknown", never proof of another
+        // editor: one slow read must not end live typing for the whole take.
+        internal static void VerifyLiveTail(string typedText, UiaTextTailResult tail, string editorRuntimeId,
+            out bool verified, out bool diverged, out int verifiedChars)
+        {
+            if (tail.TimedOut || !tail.Supported || tail.IsPassword || !tail.IdentityVerified
+                || (!String.IsNullOrEmpty(editorRuntimeId) && String.IsNullOrEmpty(tail.ElementRuntimeId)))
+            {
+                verified = false;
+                diverged = false;
+                verifiedChars = 0;
+                return;
+            }
+            LiveTypingReconciler.VerifyUiaTail(typedText ?? "", tail, editorRuntimeId, out verified, out diverged, out verifiedChars);
         }
 
         // Astra Q3: every live send re-checks foreign input (flag + generation) inside the
@@ -1026,46 +1121,29 @@ namespace Murmur.App
             bool typingMode = _liveActiveMode == LivePreviewMode.TypeLive || _liveActiveMode == LivePreviewMode.Both;
             bool typingActive = typingMode && IsLiveTypingActive();
 
-            // Single-pass cleanup: clean committed once, then clean the combined hypothesis
-            // (committed + tentative) once and derive the tentative tail from that result,
-            // instead of re-cleaning committed/tentative/newly/combined separately (the seam
-            // filler between committed and tentative is dropped by the combined pass).
+            // The raw committed text and the raw combined hypothesis are each cleaned exactly
+            // once; the tentative tail comes from the combined result (the seam filler between
+            // committed and tentative is dropped there).
             string[] contextTerms = _takeContextTerms;
-            string cleanCommitted = ApplyLiveSafeText(update.CommittedText, contextTerms);
-            string combinedRaw = LiveSpeculativePatcher.JoinParts(cleanCommitted, update.TentativeText ?? "");
-            string cleanedCombined = ApplyLiveSafeText(combinedRaw, contextTerms);
+            string stableCommitted = ApplyLiveSafeText(update.CommittedText, contextTerms);
+            string cleanedCombined = ApplyLiveSafeText(
+                LiveSpeculativePatcher.JoinParts(update.CommittedText ?? "", update.TentativeText ?? ""), contextTerms);
+            string cleanedTentative = cleanedCombined.StartsWith(stableCommitted, StringComparison.Ordinal)
+                ? "" : ApplyLiveSafeText(update.TentativeText, contextTerms);
+            string cleanCommitted;
             string cleanTentative;
-            if (cleanedCombined.StartsWith(cleanCommitted, StringComparison.Ordinal))
-                cleanTentative = cleanedCombined.Substring(cleanCommitted.Length).TrimStart();
-            else if (String.IsNullOrEmpty(cleanCommitted))
-            {
-                cleanTentative = cleanedCombined;
-                cleanCommitted = "";
-            }
-            else
-                cleanTentative = ApplyLiveSafeText(update.TentativeText, contextTerms);
-
-            // Caret formatting applies to typing only (caption shows the cleaned hypothesis);
-            // only the first typed text is formatted so the final delivery stays aligned.
-            string typedCommitted = cleanCommitted;
-            string typedTentative = cleanTentative;
-            if (typingActive)
-            {
-                if (!String.IsNullOrEmpty(typedCommitted))
-                    typedCommitted = FormatFirstLiveTypedText(typedCommitted);
-                else if (!String.IsNullOrEmpty(typedTentative))
-                    typedTentative = FormatFirstLiveTypedText(typedTentative);
-            }
+            SplitCleanHypothesis(stableCommitted, cleanedCombined, cleanedTentative, out cleanCommitted, out cleanTentative);
 
             if (typingActive)
             {
                 // Narrowed guard: hard voice commands / anywhere snippets anywhere in the cleaned
-                // text, plus an active self-correction in committed text only. A casual tentative
-                // "actually"/"sorry" never pauses typing for the whole take.
+                // text (also one split across the committed/tentative seam), plus an active
+                // self-correction in committed text only. A casual tentative "actually"/"sorry"
+                // never pauses typing for the whole take.
                 if (_liveCommandGuard != null
-                    && (_liveCommandGuard.ContainsHardCommand(cleanCommitted)
-                        || _liveCommandGuard.ContainsHardCommand(cleanTentative)
-                        || _liveCommandGuard.ContainsActiveCorrection(cleanCommitted)))
+                    && (_liveCommandGuard.ContainsHardCommandAcross(cleanCommitted, cleanTentative)
+                        || _liveCommandGuard.ContainsHardCommand(stableCommitted)
+                        || _liveCommandGuard.ContainsActiveCorrection(stableCommitted)))
                 {
                     _liveTypingPausedForCommand = true;
                     _liveHeldPrefixWords.Clear();
@@ -1076,19 +1154,17 @@ namespace Murmur.App
                 }
                 else if (_liveUseSpeculative && _livePatcher != null)
                 {
-                    ApplySpeculativeUpdate(typedCommitted, typedTentative);
+                    ApplySpeculativeUpdate(cleanCommitted, cleanTentative);
                 }
-                else if (update.CommittedChanged && !String.IsNullOrWhiteSpace(cleanCommitted)
+                else if (update.CommittedChanged && !String.IsNullOrWhiteSpace(stableCommitted)
                     && !String.IsNullOrWhiteSpace(update.NewlyCommittedText))
                 {
-                    // The delta is only needed when re-cleaning changed the committed prefix;
-                    // EnqueueCleanCommittedForTyping derives it from the prefix in the common case.
-                    string cleanDelta = typedCommitted.StartsWith(_liveQueuedCommittedText ?? "", StringComparison.Ordinal)
-                        ? "" : ApplyLiveSafeText(update.NewlyCommittedText, contextTerms);
-                    EnqueueCleanCommittedForTyping(typedCommitted, cleanDelta);
+                    // Caret formatting applies to typing only; the caption shows the cleaned text.
+                    string typedCommitted = FormatLiveDesiredText(stableCommitted);
+                    _liveCaretContextLocked = true;
+                    EnqueueCleanCommittedForTyping(typedCommitted, "");
                 }
             }
-
             if (_liveActiveMode == LivePreviewMode.CaptionPill || _liveActiveMode == LivePreviewMode.Both)
             {
                 int strideMs = _liveScheduler != null ? _liveScheduler.CurrentStrideMs : 0;
@@ -1097,70 +1173,60 @@ namespace Murmur.App
             }
         }
 
-        private static string TrimTrailingWords(string text, int wordCount)
+        // Removes trailing words in place: leading and inner whitespace stays exactly as it was.
+        internal static string TrimTrailingWords(string text, int wordCount)
         {
             if (String.IsNullOrEmpty(text) || wordCount <= 0) return text ?? "";
-            string[] words = text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-            if (wordCount >= words.Length) return "";
-            return String.Join(" ", words, 0, words.Length - wordCount);
+            int end = text.Length;
+            for (int i = 0; i < wordCount; i++)
+            {
+                while (end > 0 && Char.IsWhiteSpace(text[end - 1])) end--;
+                while (end > 0 && !Char.IsWhiteSpace(text[end - 1])) end--;
+            }
+            while (end > 0 && Char.IsWhiteSpace(text[end - 1])) end--;
+            return text.Substring(0, end);
+        }
+
+        // Holds back trailing words that may still become a voice command, counted over the
+        // combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too.
+        internal static void HoldTrailingCommandPrefix(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
+        {
+            if (guard == null) return;
+            string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
+                .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            int hold = guard.TrailingCommandPrefixWordCount(words);
+            if (hold <= 0) return;
+            int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
+            tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
+            if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);
+        }
+
+        // Reason-coded and at most once per reason and take; never contains text.
+        private void NoteLivePatchDeferred(LivePatchStopReason reason)
+        {
+            if (reason == LivePatchStopReason.None || reason == LivePatchStopReason.NoOp) return;
+            int bit = 1 << (int)reason;
+            if ((_liveStopReasonsLogged & bit) != 0) return;
+            _liveStopReasonsLogged |= bit;
+            if (_log != null) _log.Info("Live typing patch deferred (reason=" + reason + ").");
         }
 
         private void ApplySpeculativeUpdate(string cleanCommitted, string cleanTentative)
         {
+            if (_liveTarget == null) return;
+            // Every trim happens on the cleaned text BEFORE caret formatting, so the space that
+            // separates the dictation from the text before the caret can never be stripped.
             string plannedCommitted = cleanCommitted ?? "";
             string plannedTentative = cleanTentative ?? "";
-            if (_liveCommandGuard != null)
-            {
-                int holdTentative = _liveCommandGuard.TrailingCommandPrefixWordCount(plannedTentative);
-                if (holdTentative > 0)
-                {
-                    plannedTentative = TrimTrailingWords(plannedTentative, holdTentative);
-                }
-                else if (String.IsNullOrWhiteSpace(plannedTentative))
-                {
-                    int holdCommitted = _liveCommandGuard.TrailingCommandPrefixWordCount(plannedCommitted);
-                    if (holdCommitted > 0) plannedCommitted = TrimTrailingWords(plannedCommitted, holdCommitted);
-                }
-            }
-
-            // The caller already live-cleaned the combined hypothesis once, so the parts are
-            // only trimmed here (JoinParts re-joins with AttachesLeftForTyping spacing).
-            plannedCommitted = (plannedCommitted ?? "").TrimEnd();
-            plannedTentative = (plannedTentative ?? "").TrimStart();
-
-            if (_liveTarget == null) return;
-
-            // Astra Q1/Q2: on TierA verify the UIA tail BEFORE planning, and cap the patch to
-            // the chars UIA actually verified so Murmur never backspaces more than verified.
-            int verifiedChars = -1;
-            if (_liveTargetTier == LiveTargetTier.TierA_Verified
-                && _liveTypedBuilder != null && _liveTypedBuilder.Length > 0)
-            {
-                int tailChars = Math.Min(Math.Max(_liveTypedBuilder.Length + 16, 32), 160);
-                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                    _liveTarget.WindowHandle, _liveTarget.FocusHandle, tailChars, 40);
-                bool tailVerified;
-                bool tailDiverged;
-                LiveTypingReconciler.VerifyUiaTail(_liveTypedBuilder.ToString(), tail, out tailVerified, out tailDiverged, out verifiedChars);
-                if (tailDiverged)
-                {
-                    _liveTypingDiverged = true;
-                    StopLiveTypeTimer();
-                    if (_log != null) _log.Info("Live typing stopped: document tail does not match typed text.");
-                    return;
-                }
-                if (!tailVerified)
-                {
-                    // Unverified (unsupported/timeout): never backspace blind. Skip this
-                    // patch; the next preview tick replans and retries the tail read.
-                    return;
-                }
-            }
+            HoldTrailingCommandPrefix(_liveCommandGuard, ref plannedCommitted, ref plannedTentative);
+            plannedCommitted = plannedCommitted.TrimEnd();
+            plannedTentative = plannedTentative.TrimStart();
+            FormatLivePartsForCaret(ref plannedCommitted, ref plannedTentative);
 
             bool patchDiverged;
-            LivePatchPlan patch = _livePatcher.PlanUpdate(plannedCommitted, plannedTentative, _liveTargetTier, true, out patchDiverged, verifiedChars);
-            if (patchDiverged || patch.IsNoOp) return;
-
+            LivePatchPlan patch = _livePatcher.PlanUpdate(plannedCommitted, plannedTentative, _liveTargetTier, true, out patchDiverged, -1);
+            if (patchDiverged) { NoteLivePatchDeferred(patch.StopReason); return; }
+            if (patch.IsNoOp) return;
             if (patch.Backspaces > 0)
             {
                 IntPtr focusHandle = _liveTarget.FocusHandle;
@@ -1179,12 +1245,53 @@ namespace Murmur.App
                 }
             }
 
+            // Only a destructive patch needs the document tail (TierA). A pure append removes
+            // nothing and goes straight to the guarded send, which still checks the foreground
+            // window, focus, password state and foreign input.
+            if (patch.Backspaces > 0 && _liveTargetTier == LiveTargetTier.TierA_Verified)
+            {
+                string typedText = _liveTypedBuilder.ToString();
+                int tailChars = Math.Min(Math.Max(typedText.Length + 16, 32), 160);
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
+                    _liveTarget.WindowHandle, _liveTarget.FocusHandle, tailChars, 40, false);
+                bool tailVerified;
+                bool tailDiverged;
+                int verifiedChars;
+                VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out verifiedChars);
+                if (tailDiverged)
+                {
+                    _liveTypingDiverged = true;
+                    StopLiveTypeTimer();
+                    if (_log != null) _log.Info("Live typing stopped: document tail or editor identity diverged.");
+                    return;
+                }
+                if (!tailVerified)
+                {
+                    // Never backspace blind: skip only this patch. The next tick plans again.
+                    if (!_liveTailUnverifiedLogged)
+                    {
+                        _liveTailUnverifiedLogged = true;
+                        if (_log != null) _log.Info("Live typing patch deferred (reason=" + (tail.TimedOut ? "TailTimedOut" : "TailUnverified") + ").");
+                    }
+                    return;
+                }
+                if (patch.Backspaces > verifiedChars)
+                {
+                    // Plan again within what UIA verified; the patch that is sent must be the last
+                    // one planned, because RecordApplied consumes that plan's state.
+                    patch = _livePatcher.PlanUpdate(plannedCommitted, plannedTentative, _liveTargetTier, true, out patchDiverged, verifiedChars);
+                    if (patchDiverged) { NoteLivePatchDeferred(patch.StopReason); return; }
+                    if (patch.IsNoOp) return;
+                }
+            }
+
             if (HasForeignInputNow())
             {
                 HandleForeignInputDuringTakeOnUi();
                 return;
             }
 
+            _liveCaretContextLocked = true;
             bool partialInsert;
             string error;
             Stopwatch sendWatch = Stopwatch.StartNew();
@@ -1222,7 +1329,7 @@ namespace Murmur.App
                 _liveTypingFocusLost = true;
                 _log.Info("Live typing stopped: " + error);
             }
-            else if (result == LiveSendResult.FocusLost)
+            else if (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged)
             {
                 _liveTypingFocusLost = true;
                 _log.Info("Live typing stopped: " + error);
@@ -1253,7 +1360,36 @@ namespace Murmur.App
             if (cleanCommitted.Length == queued.Length) return true;
             char next = cleanCommitted[queued.Length];
             char last = queued.Length > 0 ? queued[queued.Length - 1] : ' ';
-            return Char.IsWhiteSpace(next) || Char.IsWhiteSpace(last);
+            // Sentence punctuation is confirmed one preview after its word and is typed without a
+            // separating space, so it extends the queued text as well.
+            return Char.IsWhiteSpace(next) || Char.IsWhiteSpace(last) || UnicodeTextInjector.AttachesLeftForTyping(next);
+        }
+
+        private static bool TryGetCommittedTextDelta(string queued, string cleanCommitted, out string delta)
+        {
+            delta = null;
+            if (queued == null || cleanCommitted == null) return false;
+            if (IsCommittedTextExtension(queued, cleanCommitted))
+            {
+                delta = cleanCommitted.Substring(queued.Length);
+                return true;
+            }
+            // If committed-only queued text ended with a trailing '.' (e.g. "I went there.")
+            // and live-safe seam repair later stripped that '.' once lowercase continuation
+            // arrived ("I went there and then left"), keep typing the new words cleanly
+            // instead of disabling live typing for the rest of the take.
+            if (queued.Length >= 2 && queued[queued.Length - 1] == '.' && queued[queued.Length - 2] != '.')
+            {
+                string withoutDot = queued.Substring(0, queued.Length - 1);
+                if (cleanCommitted.StartsWith(withoutDot, StringComparison.Ordinal)
+                    && cleanCommitted.Length > withoutDot.Length
+                    && Char.IsWhiteSpace(cleanCommitted[withoutDot.Length]))
+                {
+                    delta = cleanCommitted.Substring(withoutDot.Length);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void EnqueueCleanCommittedForTyping(string cleanCommitted, string cleanDelta)
@@ -1261,9 +1397,14 @@ namespace Murmur.App
             string queued = _liveQueuedCommittedText ?? "";
             string delta;
             if (String.IsNullOrEmpty(queued))
+            {
                 delta = cleanCommitted;
-            else if (IsCommittedTextExtension(queued, cleanCommitted))
-                delta = cleanCommitted.Substring(queued.Length);
+                _liveCaretLeadingSpacePending = !String.IsNullOrEmpty(cleanCommitted) && cleanCommitted[0] == ' ';
+            }
+            else if (TryGetCommittedTextDelta(queued, cleanCommitted, out delta))
+            {
+                // Delta derived from committed prefix (or trailing seam-period repair).
+            }
             else
             {
                 // Prefix break (stream snapshot rewrote already-queued committed
@@ -1294,7 +1435,13 @@ namespace Murmur.App
                 ready.AddRange(_liveHeldPrefixWords);
                 _liveHeldPrefixWords.Clear();
             }
-            for (int i = 0; i < words.Length; i++) ready.Add(words[i]);
+            for (int i = 0; i < words.Length; i++)
+            {
+                // Punctuation confirmed after its word was held back still belongs to that word.
+                if (i == 0 && ready.Count > 0 && UnicodeTextInjector.AttachesLeftForTyping(words[0][0]))
+                    ready[ready.Count - 1] += words[0];
+                else ready.Add(words[i]);
+            }
 
             string readyText = String.Join(" ", ready.ToArray());
             if (_liveCommandGuard != null
@@ -1374,7 +1521,8 @@ namespace Murmur.App
             if (_liveTypeWord == null)
             {
                 string word = _liveTypeQueue.Peek();
-                _liveTypeWord = _liveTypedBuilder.Length > 0 && !UnicodeTextInjector.AttachesLeftForTyping(word[0]) ? " " + word : word;
+                bool leadingSpace = _liveTypedBuilder.Length > 0 || _liveCaretLeadingSpacePending;
+                _liveTypeWord = leadingSpace && !UnicodeTextInjector.AttachesLeftForTyping(word[0]) ? " " + word : word;
             }
             int runLength = LiveTypingPace.RunLength(_liveTypeWord, _liveTypeOffset);
             string chunk = _liveTypeWord.Substring(_liveTypeOffset, runLength);
@@ -1396,6 +1544,7 @@ namespace Murmur.App
             {
                 _liveModifierWaitWatch = null;
                 _liveTypedBuilder.Append(chunk);
+                _liveCaretLeadingSpacePending = false;
                 _liveTypeOffset += runLength;
                 if (_liveTypeOffset < _liveTypeWord.Length)
                 {
@@ -1436,7 +1585,7 @@ namespace Murmur.App
                 _liveTypingFocusLost = true;
                 _log.Info("Live typing stopped: " + error);
             }
-            else if (result == LiveSendResult.FocusLost)
+            else if (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged)
             {
                 _liveTypingFocusLost = true;
                 _log.Info("Live typing stopped: " + error);
@@ -1569,6 +1718,10 @@ namespace Murmur.App
             if (id != _livePreviewTakeId || (_liveTypedBuilder.Length == 0 && !_liveTypingDiverged))
                 return false;
 
+            // Captured before any check below: every foreign key or click from here on changes the
+            // generation, and this one value guards the whole way to the final tail patch.
+            long expectedGen = _input != null ? _input.ForeignInputGeneration : 0;
+
             // Final delivery owns the caret now: no queued run may interleave with reconciliation.
             StopLiveTypeTimer();
             string typedText = _liveTypedBuilder.ToString();
@@ -1583,7 +1736,7 @@ namespace Murmur.App
                 LiveSendResult liveCheck = UnicodeTextInjector.CheckTargetLive(_liveTarget, false, false, out reason);
                 if (liveCheck == LiveSendResult.Sent) targetValid = true;
                 else if (liveCheck == LiveSendResult.PasswordField) targetPassword = true;
-                else if (liveCheck == LiveSendResult.FocusLost) focusLost = true;
+                else if (liveCheck == LiveSendResult.FocusLost || liveCheck == LiveSendResult.TargetChanged) focusLost = true;
                 else if (liveCheck == LiveSendResult.UiaTimeout)
                 {
                     _log.Info("Live typing reconciliation UIA check timed out: " + reason);
@@ -1603,7 +1756,7 @@ namespace Murmur.App
                 bool tailVerified;
                 bool tailDiverged;
                 int tailVerifiedChars;
-                LiveTypingReconciler.VerifyUiaTail(typedText, tail, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                 if (tailDiverged) inputDiverged = true;
                 else if (tailVerified)
                 {
@@ -1628,10 +1781,11 @@ namespace Murmur.App
             }
             LiveTypingTarget target = _liveTarget;
             string finalCaption = HasLiveCaptionForTake(id) ? final : null;
-            // Keep foreign-input watch live through the pending final tail patch: enable it
-            // BEFORE EndTakeUi turns hook take-active off (BeginLiveTailPatch re-asserts it).
-            if (plan.Action == ReconcileAction.TailPatch && _input != null) _input.SetDeliveryWatch(true);
-            EndTakeUi(false);
+            // Foreign-input detection must not have a gap: the delivery watch goes on BEFORE
+            // EndTakeUi turns the hook's take-active state off, and stays on into the tail patch.
+            bool tailPatch = plan.Action == ReconcileAction.TailPatch;
+            if (tailPatch && _input != null) _input.SetDeliveryWatch(true);
+            EndTakeUi(false, tailPatch);
             if (rescued && final.Length > 0) NoteRescue();
             if (!_settings.KeepHistory && final.Length > 0) _lastTranscript = final;
 
@@ -1642,12 +1796,14 @@ namespace Murmur.App
                     _log.Info("Live typing reconciliation refused: password field.");
                     _lastResultNotice = "Not pasted into a password field - copy it from Recent";
                     _overlay.ShowResult(false, "Not pasted into a password field");
+                    CompleteTakeBackupDelivery(id, false);
                 }
                 else if (plan.Action == ReconcileAction.EmptyLeftInPlace)
                 {
                     _log.Info("Live typing final text is empty; typed text left in place.");
                     _lastResultNotice = plan.OverlayMessage;
                     _overlay.ShowResult(false, plan.OverlayMessage);
+                    CompleteTakeBackupDelivery(id, true);
                 }
                 else if (plan.Action == ReconcileAction.ExactMatch)
                 {
@@ -1655,13 +1811,13 @@ namespace Murmur.App
                     if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     _lastResultNotice = null;
                     _overlay.ShowResult(true, plan.OverlayMessage + note, finalCaption);
-                    if (target != null && target.WindowHandle != IntPtr.Zero
-                        && !(target.Decision != null && target.Decision.IsTerminal))
-                        ScheduleCorrectionCheck(target.WindowHandle, target.FocusHandle, final);
+                    CompleteTakeBackupDelivery(id, true);
+                    // Learn only against what is in the document.
+                    TrackLiveCorrectionDelivery(target, typedText);
                 }
                 else if (plan.Action == ReconcileAction.TailPatch)
                 {
-                    BeginLiveTailPatch(id, target, plan, typedText, final, origin, note, pressEnter, hasLineBreakCommand, finalCaption);
+                    BeginLiveTailPatch(id, target, plan, typedText, final, origin, note, pressEnter, hasLineBreakCommand, finalCaption, expectedGen);
                 }
                 else if (plan.Action == ReconcileAction.FocusLostDeliverRemainder)
                 {
@@ -1670,7 +1826,7 @@ namespace Murmur.App
                     _log.Info("Live typing stopped on focus change; delivering remainder (" + plan.PasteText.Length + " chars) via Deliver.");
                     _resultNote = note.Length > 0 ? note : null;
                     _voiceEnter = pressEnter;
-                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", false, hasLineBreakCommand, finalCaption); }
+                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", false, hasLineBreakCommand, finalCaption, id, target != null ? target.EditorRuntimeId : null); }
                     finally { _voiceEnter = false; }
                 }
                 else if (plan.Action == ReconcileAction.PasteRemainder)
@@ -1678,7 +1834,7 @@ namespace Murmur.App
                     _log.Info("Live typing pasting remainder (" + plan.PasteText.Length + " chars).");
                     _resultNote = note.Length > 0 ? note : null;
                     _voiceEnter = pressEnter;
-                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", true, hasLineBreakCommand, finalCaption); }
+                    try { Deliver(plan.PasteText, origin, "take " + id + " remainder", true, hasLineBreakCommand, finalCaption, id, target != null ? target.EditorRuntimeId : null); }
                     finally { _voiceEnter = false; }
                 }
                 else
@@ -1686,6 +1842,7 @@ namespace Murmur.App
                     // DivergedClipboardOnly
                     _log.Info("Live typing reconciliation clipboard fallback (" + plan.Action + ").");
                     CopyFallbackAware(plan.ClipboardText, plan.OverlayMessage + note);
+                    CompleteTakeBackupDelivery(id, false);
                 }
             }
             finally
@@ -1699,15 +1856,37 @@ namespace Murmur.App
             return true;
         }
 
-        private void BeginLiveTailPatch(int id, LiveTypingTarget target, ReconcilePlan plan, string typedText, string finalText,
-            TakeTarget origin, string note, bool pressEnter, bool hasLineBreakCommand, string finalCaption)
+        // What the document holds after a tail patch: an unchanged earlier wording stays in it,
+        // so correction learning must not compare against the final transcript.
+        internal static string TextAfterTailPatch(string typedText, ReconcilePlan plan)
         {
-            CancelPendingLivePatch();
-            // Astra Q3: foreign-input watch stays active through the pending tail patch.
-            // Capture the generation after enabling the watch; the shouldAbort callback
-            // below aborts the send if any foreign input lands before SendInput.
-            if (_input != null) _input.SetDeliveryWatch(true);
-            long expectedGen = _input != null ? _input.ForeignInputGeneration : 0;
+            string typed = typedText ?? "";
+            return typed.Substring(0, Math.Max(0, typed.Length - plan.Backspaces)) + (plan.TypeText ?? "");
+        }
+
+        private void TrackLiveCorrectionDelivery(LiveTypingTarget target, string documentText)
+        {
+            if (target == null || (target.Decision != null && target.Decision.IsTerminal)) return;
+            TrackCorrectionDelivery(target.WindowHandle, target.FocusHandle, documentText, target.EditorRuntimeId);
+        }
+
+        // Whether a failed final append may go through the normal paste instead. Never when some
+        // characters may already be in the document, when the user typed or clicked, or when the
+        // editor changed: pasting then duplicates text or puts it in the wrong place.
+        internal static bool MayRetryFailedAppend(int backspaces, bool partialInsert, LiveSendResult result)
+        {
+            return backspaces == 0 && !partialInsert
+                && result != LiveSendResult.Aborted && result != LiveSendResult.TargetChanged;
+        }
+
+        // expectedGen: the foreign-input generation from before the take UI ended. The delivery
+        // watch is already on and is never toggled here, so nothing typed in between is missed.
+        private void BeginLiveTailPatch(int id, LiveTypingTarget target, ReconcilePlan plan, string typedText, string finalText,
+            TakeTarget origin, string note, bool pressEnter, bool hasLineBreakCommand, string finalCaption, long expectedGen)
+        {
+            CancelPendingLivePatchCore(true);
+            _pendingDeliveryTakeId = id;
+            string editorRuntimeId = target != null ? target.EditorRuntimeId : null;
             ShortcutHook inputAtPatch = _input;
             Func<bool> shouldAbort = delegate { return inputAtPatch != null && inputAtPatch.ForeignInputGeneration != expectedGen; };
             System.Windows.Forms.Timer patchTimer = new System.Windows.Forms.Timer();
@@ -1724,7 +1903,7 @@ namespace Murmur.App
                 // destructive backspace: foreign flag plus a strict UIA tail match. Append-only
                 // patches (Backspaces == 0) remain non-destructive.
                 string abortError = null;
-                if (HasForeignInputNow()) abortError = "Foreign input during final tail patch.";
+                if (HasForeignInputNow() || shouldAbort()) abortError = "Foreign input during final tail patch.";
                 else if (plan.Backspaces > 0 && target != null)
                 {
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
@@ -1733,7 +1912,7 @@ namespace Murmur.App
                     bool tailVerified;
                     bool tailDiverged;
                     int tailVerifiedChars;
-                    LiveTypingReconciler.VerifyUiaTail(typedText ?? "", tail, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                    VerifyLiveTail(typedText, tail, editorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                     if (tailDiverged) abortError = "UIA tail mismatch during final tail patch.";
                     else if (!tailVerified) abortError = "UIA tail unverified during final tail patch.";
                     else if (tailVerifiedChars < plan.Backspaces) abortError = "UIA tail too short during final tail patch.";
@@ -1741,9 +1920,10 @@ namespace Murmur.App
                 if (abortError != null)
                 {
                     _log.Info("Live typing tail patch aborted: " + abortError);
+                    _pendingDeliveryTakeId = 0;
                     CancelPendingLivePatch();
                     HandleTailPatchFailure(id, plan, finalText, origin, note, pressEnter, hasLineBreakCommand,
-                        LiveSendResult.FocusLost, abortError);
+                        LiveSendResult.Aborted, abortError, false, editorRuntimeId);
                     return;
                 }
                 LiveSendResult sendResult;
@@ -1756,9 +1936,11 @@ namespace Murmur.App
                     },
                     out sendResult, out patchError);
                 if (progress == TailPatchProgress.WaitingForKeys) return;
+                _pendingDeliveryTakeId = 0;
                 CancelPendingLivePatch();
                 if (progress == TailPatchProgress.Sent)
                 {
+                    CompleteTakeBackupDelivery(id, true);
                     _log.Info("Live typing tail reconciled (" + plan.Backspaces + " bs, +" + plan.TypeText.Length + " chars).");
                     if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     if (String.IsNullOrEmpty(finalText))
@@ -1770,14 +1952,13 @@ namespace Murmur.App
                     {
                         _lastResultNotice = null;
                         _overlay.ShowResult(true, plan.OverlayMessage + note, finalCaption);
-                        if (target != null && target.WindowHandle != IntPtr.Zero
-                            && !(target.Decision != null && target.Decision.IsTerminal))
-                            ScheduleCorrectionCheck(target.WindowHandle, target.FocusHandle, finalText);
+                        TrackLiveCorrectionDelivery(target, TextAfterTailPatch(typedText, plan));
                     }
                 }
                 else
                 {
-                    HandleTailPatchFailure(id, plan, finalText, origin, note, pressEnter, hasLineBreakCommand, sendResult, patchError);
+                    HandleTailPatchFailure(id, plan, finalText, origin, note, pressEnter, hasLineBreakCommand, sendResult, patchError,
+                        partialInsert, editorRuntimeId);
                 }
             };
             patchTimer.Tick += attempt;
@@ -1786,13 +1967,15 @@ namespace Murmur.App
         }
 
         private void HandleTailPatchFailure(int id, ReconcilePlan plan, string finalText, TakeTarget origin,
-            string note, bool pressEnter, bool hasLineBreakCommand, LiveSendResult sendResult, string patchError)
+            string note, bool pressEnter, bool hasLineBreakCommand, LiveSendResult sendResult, string patchError,
+            bool partialInsert, string editorRuntimeId)
         {
             if (sendResult == LiveSendResult.PasswordField)
             {
                 _log.Info("Live typing tail patch refused: password field.");
                 _lastResultNotice = "Not pasted into a password field - copy it from Recent";
                 _overlay.ShowResult(false, "Not pasted into a password field");
+                CompleteTakeBackupDelivery(id, false);
                 return;
             }
             if (String.IsNullOrEmpty(finalText))
@@ -1800,33 +1983,36 @@ namespace Murmur.App
                 _log.Info("Live typing erase fell back to notice (" + sendResult + "): " + patchError);
                 _lastResultNotice = LiveTypingReconciler.EmptyLeftInPlaceMessage;
                 _overlay.ShowResult(false, _lastResultNotice);
+                CompleteTakeBackupDelivery(id, true);
                 return;
             }
-            if (plan.Backspaces == 0)
+            if (MayRetryFailedAppend(plan.Backspaces, partialInsert, sendResult))
             {
                 _log.Info("Live typing final append fell back to Deliver (" + sendResult + "): " + patchError);
                 _resultNote = note.Length > 0 ? note : null;
                 _voiceEnter = pressEnter;
-                try { Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand); }
+                try { Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand, null, id, editorRuntimeId); }
                 finally { _voiceEnter = false; }
                 return;
             }
 
-            _log.Info("Live typing tail patch failed (" + sendResult + "): " + patchError);
+            _log.Info("Live typing tail patch failed (" + sendResult + (partialInsert ? ", partial" : "") + "): " + patchError);
+            CompleteTakeBackupDelivery(id, false);
+            bool focusMoved = sendResult == LiveSendResult.FocusLost || sendResult == LiveSendResult.TargetChanged;
             if (_settings.RestoreClipboardAfterPaste)
             {
                 // Preserve the user's clipboard instead of clobbering it without a restore path.
                 string notice = _settings.KeepHistory
-                    ? (sendResult == LiveSendResult.FocusLost ? "Focus changed - copy final text from Recent" : "Couldn't finish typing - copy final text from Recent")
-                    : (sendResult == LiveSendResult.FocusLost ? "Focus changed - use Paste last to replace" : "Couldn't finish typing - use Paste last to replace");
+                    ? (focusMoved ? "Focus changed - copy final text from Recent" : "Couldn't finish typing - copy final text from Recent")
+                    : (focusMoved ? "Focus changed - use Paste last to replace" : "Couldn't finish typing - use Paste last to replace");
                 _lastResultNotice = notice;
                 _overlay.ShowResult(false, notice);
             }
             else
             {
-                CopyFallbackAware(finalText, sendResult == LiveSendResult.FocusLost
+                CopyFallbackAware(finalText, focusMoved
                     ? "Focus changed - final text copied"
-                    : "Final text copied - Ctrl+Z to replace");
+                    : LiveTypingReconciler.DivergedClipboardOnlyMessage);
             }
         }
 
@@ -1870,12 +2056,18 @@ namespace Murmur.App
 
         private void CancelPendingLivePatch()
         {
+            CancelPendingLivePatchCore(false);
+        }
+
+        private void CancelPendingLivePatchCore(bool keepDeliveryWatch)
+        {
             System.Windows.Forms.Timer timer = _livePatchTimer;
             _livePatchTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
+            ResolveCancelledDelivery();
             // The delivery watch only lives for a pending tail patch; cancelling (or
-            // finishing) the patch always turns it back off.
-            if (_input != null) _input.SetDeliveryWatch(false);
+            // finishing) the patch turns it back off, unless the patch is about to begin.
+            if (_input != null && !keepDeliveryWatch) _input.SetDeliveryWatch(false);
         }
 
         private void ClearLiveTakeState()
@@ -1898,6 +2090,10 @@ namespace Murmur.App
             _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
             _liveUseSpeculative = false;
             _liveQueuedCommittedText = "";
+            _liveCaretContextLocked = false;
+            _liveCaretLeadingSpacePending = false;
+            _liveStopReasonsLogged = 0;
+            _liveTailUnverifiedLogged = false;
             _liveSenderOverride = null;
             _liveStreamingWanted = false;
             _liveStreamingBegun = false;
@@ -1983,6 +2179,7 @@ namespace Murmur.App
             {
                 CachedChunksList().Clear();
                 _cachedChunkNextCoreStart = 0;
+                _cachedChunkRunToken++;
                 _cachedChunkDecodeInFlight = false;
                 _cachedChunkFailed = false;
             }
@@ -2055,10 +2252,21 @@ namespace Murmur.App
         private static string JoinCachedChunkTexts(List<CachedChunkEntry> entries)
         {
             string text = "";
+            int seamSilenceMs = -1;
             if (entries != null)
                 foreach (CachedChunkEntry entry in entries)
-                    text = TextJoin.Join(text, entry == null ? "" : entry.Text);
+                {
+                    text = TextJoin.Join(text, entry == null ? "" : entry.Text, seamSilenceMs);
+                    seamSilenceMs = SeamSilenceAfter(entry);
+                }
             return text;
+        }
+
+        // The measured silence after a chunk only says something about a sentence break when that
+        // chunk produced text (the worker's own chunked decode uses the same rule).
+        private static int SeamSilenceAfter(CachedChunkEntry entry)
+        {
+            return entry == null || String.IsNullOrWhiteSpace(entry.Text) ? -1 : entry.SeamSilenceMs;
         }
 
         private static long LocalMaxAudioMs(LocalTranscriber local)
@@ -2098,8 +2306,17 @@ namespace Murmur.App
             return (int)(AudioChunker.DefaultPaddingSeconds * TranscribeRequest.SampleRate);
         }
 
+        // A chunk decode keeps the worker busy, so it waits up to 3 s for a natural pause instead
+        // of interrupting live typing in the middle of a sentence.
+        internal static bool ShouldStartChunkDecode(int totalSamples, int chunkReadyAtSample, bool pauseDetected)
+        {
+            if (totalSamples < chunkReadyAtSample) return false;
+            return pauseDetected || totalSamples - chunkReadyAtSample >= ChunkPauseGraceSamples;
+        }
+
         // Starts at most one background chunk decode. Returns true when a decode is running
         // (started now or already in flight) so the preview tick never contends with it.
+
         private bool MaybeStartBackgroundChunkDecode(int takeId, int totalSamples, LocalTranscriber local)
         {
             if (totalSamples < ChunkCacheThresholdSamples) return false;
@@ -2108,6 +2325,7 @@ namespace Murmur.App
             int nextCoreStart;
             double chunkSeconds;
             int maxChunkSamples;
+            int runId;
             lock (CachedChunkLock())
             {
                 if (_cachedChunkDecodeInFlight) return true;
@@ -2118,11 +2336,11 @@ namespace Murmur.App
                 int padSamples = ChunkPadSamples();
                 int maxCoreSamples = Math.Max(1, maxChunkSamples - 2 * padSamples);
                 // Only seal a chunk whose full right padding is already captured.
-                if (totalSamples < nextCoreStart + maxCoreSamples + padSamples) return false;
+                if (!ShouldStartChunkDecode(totalSamples, nextCoreStart + maxCoreSamples + padSamples, _livePauseDetected)) return false;
                 // Never contend with a speculative pause decode on the same worker gate.
                 SpeculativeFinalRun speculative = _speculativeFinal;
                 if (speculative != null && !speculative.Completed && !speculative.Cancelled) return false;
-                _cachedChunkDecodeInFlight = true;
+                runId = BeginCachedChunkRunLocked();
             }
             string[] vocabulary = TakeVocabularyTerms();
             AsrStyle style = StreamStyleForTake();
@@ -2131,18 +2349,43 @@ namespace Murmur.App
             {
                 try
                 {
-                    RunBackgroundChunkDecode(takeId, triggerTotalSamples, nextCoreStart, chunkSeconds, vocabulary, style, local);
+                    RunBackgroundChunkDecode(takeId, triggerTotalSamples, nextCoreStart, chunkSeconds, vocabulary, style, local, runId);
                 }
-                finally
-                {
-                    lock (CachedChunkLock()) _cachedChunkDecodeInFlight = false;
-                }
+                finally { EndCachedChunkRun(runId); }
             });
             return true;
         }
 
+        private int BeginCachedChunkRunLocked()
+        {
+            _cachedChunkDecodeInFlight = true;
+            return ++_cachedChunkRunToken;
+        }
+
+        private void EndCachedChunkRun(int runId)
+        {
+            lock (CachedChunkLock())
+                if (runId == _cachedChunkRunToken) _cachedChunkDecodeInFlight = false;
+        }
+
+        private void FailCachedChunkRun(int runId)
+        {
+            lock (CachedChunkLock())
+                if (runId == _cachedChunkRunToken) _cachedChunkFailed = true;
+        }
+
+        private void SealCachedChunk(int runId, CachedChunkEntry entry)
+        {
+            lock (CachedChunkLock())
+            {
+                if (runId != _cachedChunkRunToken || _cachedChunkNextCoreStart != entry.CoreStartSample) return;
+                CachedChunksList().Add(entry);
+                _cachedChunkNextCoreStart = entry.CoreEndSample;
+            }
+        }
+
         private void RunBackgroundChunkDecode(int takeId, int totalSamplesAtTrigger, int nextCoreStart,
-            double chunkSeconds, string[] vocabulary, AsrStyle style, LocalTranscriber local)
+            double chunkSeconds, string[] vocabulary, AsrStyle style, LocalTranscriber local, int runId)
         {
             if (_stopping || _disposed || takeId != _livePreviewTakeId || Volatile.Read(ref _takeId) != takeId) return;
             if (_takeAudio == null || totalSamplesAtTrigger <= 0 || nextCoreStart < 0 || nextCoreStart > totalSamplesAtTrigger) return;
@@ -2154,6 +2397,7 @@ namespace Murmur.App
             int pad = ChunkPadSamples();
             int maxCore = Math.Max(1, (int)(chunkSeconds * sampleRate) - 2 * pad);
             int end;
+            int seamSilenceMs = -1;
             if (total - nextCoreStart <= maxCore) end = total;
             else
             {
@@ -2167,7 +2411,7 @@ namespace Murmur.App
                     if (searchPcm == null || searchPcm.Length == 0) return;
                     int hi = Math.Min(searchPcm.Length - window, searchEnd - searchStart);
                     if (hi < 0) hi = 0;
-                    end = searchStart + AudioChunker.FindQuietSplit(searchPcm, 0, hi, sampleRate);
+                    end = searchStart + AudioChunker.FindQuietSplitWithSilence(searchPcm, 0, hi, sampleRate, out seamSilenceMs);
                 }
                 else end = Math.Min(total, nextCoreStart + maxCore);
                 if (end <= nextCoreStart) end = Math.Min(total, nextCoreStart + maxCore);
@@ -2192,19 +2436,11 @@ namespace Murmur.App
             if (_stopping || _disposed || takeId != _livePreviewTakeId || Volatile.Read(ref _takeId) != takeId) return;
             if (outcome == null || !outcome.Ok)
             {
-                lock (CachedChunkLock()) _cachedChunkFailed = true;
+                FailCachedChunkRun(runId);
                 return;
             }
-            CachedChunkEntry entry = new CachedChunkEntry(takeId, planned.CoreStart, planned.CoreEnd,
-                outcome.Text ?? "", outcome.ModelId, outcome.Backend, style, outcome.Suspect, outcome.Truncated);
-            lock (CachedChunkLock())
-            {
-                if (_cachedChunkNextCoreStart == planned.CoreStart)
-                {
-                    CachedChunksList().Add(entry);
-                    _cachedChunkNextCoreStart = planned.CoreEnd;
-                }
-            }
+            SealCachedChunk(runId, new CachedChunkEntry(takeId, planned.CoreStart, planned.CoreEnd,
+                outcome.Text ?? "", outcome.ModelId, outcome.Backend, style, outcome.Suspect, outcome.Truncated, seamSilenceMs));
         }
 
         // Cached final: decode only [lastCoreEnd - pad .. end] and join with the identical
@@ -2243,7 +2479,7 @@ namespace Murmur.App
                 tailOutcome = TranscribeSafe(local, tail, vocabulary);
             }
             if (tailOutcome == null || !tailOutcome.Ok || tailOutcome.Suspect || tailOutcome.Truncated) return null;
-            string text = TextJoin.Join(JoinCachedChunkTexts(entries), tailOutcome.Text ?? "");
+            string text = TextJoin.Join(JoinCachedChunkTexts(entries), tailOutcome.Text ?? "", SeamSilenceAfter(entries[entries.Count - 1]));
             LocalOutcome outcome = new LocalOutcome();
             outcome.Ok = true;
             outcome.Error = AsrError.Ok;

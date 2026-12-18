@@ -52,6 +52,7 @@ namespace Murmur.App.Core
         public bool FixSelfCorrections = true;
         public bool FuzzyVocabulary = true;
         public bool FormatTechnicalText = true;
+        public PunctuationMode PunctuationMode = PunctuationMode.Balanced;
         public List<ReplacementRule> Replacements = new List<ReplacementRule>();
         public List<VocabularyRule> Vocabulary = new List<VocabularyRule>();
         public List<SnippetRule> Snippets = new List<SnippetRule>();
@@ -125,6 +126,9 @@ namespace Murmur.App.Core
             json.Append("  \"FixSelfCorrections\": ").Append(rules.FixSelfCorrections ? "true" : "false").AppendLine(",");
             json.Append("  \"FuzzyVocabulary\": ").Append(rules.FuzzyVocabulary ? "true" : "false").AppendLine(",");
             json.Append("  \"FormatTechnicalText\": ").Append(rules.FormatTechnicalText ? "true" : "false").AppendLine(",");
+            json.Append("  \"PunctuationMode\": ");
+            AppendJsonString(json, rules.PunctuationMode.ToString());
+            json.AppendLine(",");
 
             AppendReplacements(json, rules.Replacements).AppendLine(",");
             AppendVocabulary(json, rules.Vocabulary).AppendLine(",");
@@ -286,8 +290,10 @@ namespace Murmur.App.Core
             TextRules rules = new TextRules {
                 Verbatim = Verbatim, RemoveFillers = RemoveFillers,
                 FixSelfCorrections = FixSelfCorrections, FuzzyVocabulary = FuzzyVocabulary,
-                FormatTechnicalText = FormatTechnicalText
+                FormatTechnicalText = FormatTechnicalText, PunctuationMode = PunctuationMode
             };
+            if (!Enum.IsDefined(typeof(PunctuationMode), rules.PunctuationMode))
+                rules.PunctuationMode = PunctuationMode.Balanced;
             if (Replacements != null)
             {
                 int limit = Math.Min(Replacements.Count, MaxEntries);
@@ -351,6 +357,11 @@ namespace Murmur.App.Core
                 rules.VoiceCommands.Add(new VoiceCommandRule { Command = command, Phrases = phrases, Enabled = found == null || found.Enabled });
             }
             return rules;
+        }
+
+        public static bool IsCommonEnglishWord(string word)
+        {
+            return TextPipeline.IsCommonEnglishWord(word);
         }
 
         private static string[] BoundedPhrases(string[] phrases)
@@ -419,6 +430,18 @@ namespace Murmur.App.Core
                         rules.FuzzyVocabulary = ReadBool();
                     else if (string.Equals(key, "FormatTechnicalText", StringComparison.OrdinalIgnoreCase))
                         rules.FormatTechnicalText = ReadBool();
+                    else if (string.Equals(key, "PunctuationMode", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string modeText = ReadNullableString();
+                        try
+                        {
+                            PunctuationMode parsedMode = (PunctuationMode)Enum.Parse(typeof(PunctuationMode), modeText, true);
+                            if (Enum.IsDefined(typeof(PunctuationMode), parsedMode))
+                                rules.PunctuationMode = parsedMode;
+                        }
+                        catch (ArgumentException) { }
+                        catch (OverflowException) { }
+                    }
                     else if (string.Equals(key, "Replacements", StringComparison.OrdinalIgnoreCase))
                         rules.Replacements = ReadReplacementList();
                     else if (string.Equals(key, "Vocabulary", StringComparison.OrdinalIgnoreCase))
@@ -1104,7 +1127,7 @@ namespace Murmur.App.Core
             "whole wholesale whose why wi wide wife wild will william williams win wind window windows wine winning winter " +
             "wireless wisconsin wish with within without woman women wood word words work worked workers working works workshop " +
             "world worldwide worth would write writing written wrong wrote www x xbox xml xp xxx y yahoo year years yellow yes " +
-            "yesterday yet york you young your yourself youth z zealand zip zone";
+            "yesterday yet york you young your yourself youth z zealand zip zone mama";
 
         private static readonly object CommonWordsLock = new object();
         private static volatile HashSet<string> commonWords;
@@ -1132,6 +1155,21 @@ namespace Murmur.App.Core
                 }
                 return commonWords;
             }
+        }
+
+        public static bool IsCommonEnglishWord(string word)
+        {
+            if (string.IsNullOrEmpty(word)) return false;
+            StringBuilder letters = null;
+            for (int i = 0; i < word.Length; i++)
+            {
+                char c = word[i];
+                if (!char.IsLetter(c)) continue;
+                if (letters == null) letters = new StringBuilder(word.Length);
+                letters.Append(char.ToLowerInvariant(c));
+            }
+            if (letters == null || letters.Length == 0) return false;
+            return GetCommonWords().Contains(letters.ToString());
         }
 
         private sealed class Phrase
@@ -1291,14 +1329,39 @@ namespace Murmur.App.Core
 
         private sealed class FuzzyTerm
         {
-            public readonly string Term, Letters;
+            public readonly string Term, Letters, Skeleton;
             public readonly string[] Words;
             public FuzzyTerm(string term, string[] words)
             {
                 Term = term;
                 Words = words;
                 Letters = string.Concat(words).ToLowerInvariant();
+                Skeleton = ConsonantSkeleton(Letters);
             }
+        }
+
+        // Vowels after the first letter are dropped and adjacent duplicate consonants
+        // collapse ("murmur" -> "mrmr", "murma" -> "mrm"). Used only as a conservative
+        // secondary key when widening the fuzzy distance allowance.
+        private static string ConsonantSkeleton(string letters)
+        {
+            if (string.IsNullOrEmpty(letters)) return "";
+            StringBuilder skeleton = new StringBuilder(letters.Length);
+            skeleton.Append(letters[0]);
+            for (int i = 1; i < letters.Length; i++)
+            {
+                char c = letters[i];
+                if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') continue;
+                if (skeleton.Length > 0 && skeleton[skeleton.Length - 1] == c) continue;
+                skeleton.Append(c);
+            }
+            return skeleton.ToString();
+        }
+
+        private static bool SkeletonPrefixRelated(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            return a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);
         }
 
         private struct Span
@@ -1321,9 +1384,12 @@ namespace Murmur.App.Core
         }
 
         private readonly bool verbatim, removeFillers, fixSelfCorrections, formatTechnicalText;
+        private readonly HashSet<string> vocabularyWords;
+        private PunctuationMode punctuationMode;
         private readonly Dictionary<string, string> snippets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly PhraseIndex replacements, aliases, casing;
         private readonly Dictionary<int, Dictionary<int, List<FuzzyTerm>>> fuzzy;
+        private Dictionary<string, List<FuzzyTerm>> fuzzyBySkeleton;
         private readonly int maxFuzzyWords;
         private readonly VoiceCommandSet commands;
 
@@ -1335,6 +1401,9 @@ namespace Murmur.App.Core
             removeFillers = rules.RemoveFillers;
             fixSelfCorrections = rules.FixSelfCorrections;
             formatTechnicalText = rules.FormatTechnicalText;
+            punctuationMode = Enum.IsDefined(typeof(PunctuationMode), rules.PunctuationMode)
+                ? rules.PunctuationMode : PunctuationMode.Balanced;
+            vocabularyWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < rules.Snippets.Count; i++)
             {
                 SnippetRule rule = rules.Snippets[i];
@@ -1352,6 +1421,14 @@ namespace Murmur.App.Core
                 VocabularyRule rule = rules.Vocabulary[i];
                 if (!rule.Enabled) continue;
                 casingPhrases.Add(new Phrase(rule.Term, rule.Term));
+                int termPos = 0;
+                while (termPos < rule.Term.Length)
+                {
+                    while (termPos < rule.Term.Length && !char.IsLetter(rule.Term[termPos])) termPos++;
+                    int termWordStart = termPos;
+                    while (termPos < rule.Term.Length && char.IsLetter(rule.Term[termPos])) termPos++;
+                    if (termPos > termWordStart) vocabularyWords.Add(rule.Term.Substring(termWordStart, termPos - termWordStart));
+                }
                 if (IsWordCharAt(rule.Term, rule.Term.Length - 1))
                 {
                     inflections.Add(new Phrase(rule.Term + "'s", rule.Term + "'s"));
@@ -1370,6 +1447,7 @@ namespace Murmur.App.Core
                 if (common == null) common = GetCommonWords();
                 if (common.Contains(term.Letters)) continue;
                 if (fuzzy == null) fuzzy = new Dictionary<int, Dictionary<int, List<FuzzyTerm>>>();
+                if (fuzzyBySkeleton == null) fuzzyBySkeleton = new Dictionary<string, List<FuzzyTerm>>(StringComparer.Ordinal);
                 AddFuzzyTerm(term);
                 if (words.Length > maxFuzzyWords) maxFuzzyWords = words.Length;
             }
@@ -1390,6 +1468,11 @@ namespace Murmur.App.Core
                 }
             }
             replacements = PhraseIndex.Build(repList);
+        }
+
+        public void SetPunctuationMode(PunctuationMode mode)
+        {
+            punctuationMode = Enum.IsDefined(typeof(PunctuationMode), mode) ? mode : PunctuationMode.Balanced;
         }
 
         public string Apply(string transcript)
@@ -1487,9 +1570,12 @@ namespace Murmur.App.Core
             string tail = PrepareSpeechLiveSafe(text, start, text.Length, transcript);
             AppendLiveSafeProcessed(tail, result, literalSpans);
             text = Tidy(result.ToString(), literalSpans);
-            if (!formatTechnicalText) return text;
-            try { return FormatTechnical(text, literalSpans); }
-            catch (RegexMatchTimeoutException) { return text; }
+            if (formatTechnicalText)
+            {
+                try { text = FormatTechnical(text, literalSpans); }
+                catch (RegexMatchTimeoutException) { }
+            }
+            return ApplyPunctuationInternal(text, PunctuationMode.Balanced, false, literalSpans);
         }
 
         public string ApplyWithContext(string transcript, string[] contextTerms, out bool pressEnter, out bool hasLineBreakCommand)
@@ -1826,9 +1912,12 @@ namespace Murmur.App.Core
             }
             AppendProcessed(tail, result, literalSpans, ref fuzzyRemaining, ref fuzzyWork);
             text = Tidy(result.ToString(), literalSpans);
-            if (!formatTechnicalText) return text;
-            try { return FormatTechnical(text, literalSpans); }
-            catch (RegexMatchTimeoutException) { return text; }
+            if (formatTechnicalText)
+            {
+                try { text = FormatTechnical(text, literalSpans); }
+                catch (RegexMatchTimeoutException) { }
+            }
+            return ApplyPunctuationInternal(text, punctuationMode, true, literalSpans);
         }
 
         private sealed class FuzzyWorkspace
@@ -2201,6 +2290,8 @@ namespace Murmur.App.Core
             Regex anchored = null;
             int copied = 0;
             int spanIndex = 0;
+            int adjustedSpan = 0;
+            int delta = 0;
             int len = text.Length;
             int search = 0;
 
@@ -2234,14 +2325,342 @@ namespace Murmur.App.Core
                 search = match.Index + match.Length;
                 if (blocked) continue;
 
+                while (adjustedSpan < literalSpans.Count && literalSpans[adjustedSpan].Start < match.Index)
+                {
+                    Span s = literalSpans[adjustedSpan];
+                    literalSpans[adjustedSpan] = new Span(s.Start + delta, s.End + delta, s.Protected);
+                    adjustedSpan++;
+                }
+
                 if (result == null) result = new StringBuilder(text.Length);
                 result.Append(text, copied, match.Index - copied);
+                int beforeReplacement = result.Length;
                 if (port.Success) result.Append(match.Groups["host"].Value).Append(':').Append(port.Value);
                 else if (domain.Success) result.Append(name.Value).Append('@').Append(domain.Value);
                 else result.Append(match.Groups["label"].Value).Append('.').Append(match.Groups["tld"].Value.ToLowerInvariant());
+                int replacementLen = result.Length - beforeReplacement;
+                delta += replacementLen - match.Length;
                 copied = search;
             }
-            return result == null ? text : result.Append(text, copied, text.Length - copied).ToString();
+            if (result == null) return text;
+            while (adjustedSpan < literalSpans.Count)
+            {
+                Span s = literalSpans[adjustedSpan];
+                literalSpans[adjustedSpan] = new Span(s.Start + delta, s.End + delta, s.Protected);
+                adjustedSpan++;
+            }
+            return result.Append(text, copied, text.Length - copied).ToString();
+        }
+
+        public static string ApplyPunctuation(string text, PunctuationMode mode)
+        {
+            return ApplyPunctuationCore(text, mode, true, null, null);
+        }
+
+        private string ApplyPunctuationInternal(string text, PunctuationMode mode, bool finalPass, List<Span> literalSpans)
+        {
+            return ApplyPunctuationCore(text, mode, finalPass, vocabularyWords, literalSpans);
+        }
+
+        // Only words that cannot naturally finish an English sentence (excluding prepositions like
+        // "for", "with", "to", "from", "at", "in", "on", "by", "of", "that" which commonly end
+        // valid sentences such as "That is what the money is for. James will pay it.").
+        private static readonly HashSet<string> PunctuationIncompleteWords = new HashSet<string>(new string[] {
+            "the", "a", "an", "and", "but", "or", "so", "because", "which", "when", "while", "if", "as", "than" },
+            StringComparer.OrdinalIgnoreCase);
+
+        // Closed set of common lowercase clause starters that are safe to lowercase when joining
+        // a fragmented sentence (excludes personal/place names like James, Sarah, London and
+        // standalone imperative verbs like Stop).
+        private static readonly HashSet<string> PunctuationSafeLowercaseStarters = new HashSet<string>(new string[] {
+            "the", "a", "an", "this", "that", "these", "those", "it", "its", "he", "him", "his", "she", "her",
+            "they", "them", "their", "we", "us", "our", "you", "your", "there", "here", "then", "now", "also",
+            "just", "still", "even", "only", "very", "really", "actually", "basically", "probably", "usually",
+            "sometimes", "always", "never", "often", "maybe", "perhaps", "instead", "however", "otherwise",
+            "therefore", "because", "since", "while", "when", "where", "if", "unless", "until", "before", "after",
+            "although", "though", "whether", "what", "which", "who", "whom", "whose", "how", "why", "and", "but",
+            "or", "so", "yet", "for", "with", "from", "into", "onto", "about", "around", "over", "under",
+            "through", "during", "between", "without", "within", "against", "across", "toward", "towards",
+            "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did",
+            "can", "could", "will", "would", "shall", "should", "must", "might", "not", "all", "some", "any",
+            "every", "each", "many", "much", "more", "most", "other", "another", "such", "both", "either", "neither"
+        }, StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> PunctuationAbbreviations = new HashSet<string>(new string[] {
+            "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc", "eg", "ie", "approx", "dept",
+            "inc", "ltd", "corp", "fig", "no", "al" }, StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> PunctuationContinuationConjunctions = new HashSet<string>(new string[] {
+            "and", "but", "so", "or", "because", "which", "though", "although", "whereas", "while" },
+            StringComparer.OrdinalIgnoreCase);
+
+        // Protected-span-aware punctuation stage over the finished text. Protected matches are
+        // recomputed on the final string and merged with literalSpans (e.g. replacement targets),
+        // so dots inside or directly after code, paths, domains, versions and replacement text
+        // are never touched. Balanced only repairs seam periods before a lowercase word (safe and
+        // idempotent for live typing); FewerBreaks and Minimal run only on the final pass.
+        private static string ApplyPunctuationCore(string text, PunctuationMode mode, bool finalPass,
+            HashSet<string> vocabularyWords, List<Span> literalSpans)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            if (!Enum.IsDefined(typeof(PunctuationMode), mode)) mode = PunctuationMode.Balanced;
+            List<ProtectedMatch> protectedMatches;
+            try { protectedMatches = FindProtectedMatches(text); }
+            catch (RegexMatchTimeoutException) { return text; }
+            if (protectedMatches == null) protectedMatches = new List<ProtectedMatch>();
+
+            HashSet<int> removeDots = null;
+            HashSet<int> commaDots = null;
+            HashSet<int> lowerPositions = null;
+            int sentenceWords = 0;
+            int lastStart = -1;
+            int lastEnd = -1;
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
+            {
+                char c = text[i];
+                if (c == '\n' || c == '\r')
+                {
+                    sentenceWords = 0;
+                    lastStart = -1;
+                    lastEnd = -1;
+                    i++;
+                    continue;
+                }
+                if (char.IsLetter(c))
+                {
+                    int wordStart = i;
+                    i = SkipPunctuationWord(text, i);
+                    sentenceWords++;
+                    lastStart = wordStart;
+                    lastEnd = i;
+                    continue;
+                }
+                if (c == '!' || c == '?')
+                {
+                    if (!IsProtectedPosition(protectedMatches, i))
+                    {
+                        sentenceWords = 0;
+                        lastStart = -1;
+                        lastEnd = -1;
+                    }
+                    i++;
+                    continue;
+                }
+                if (c != '.')
+                {
+                    i++;
+                    continue;
+                }
+
+                int dot = i;
+                i++;
+                bool clusterDot = (dot + 1 < len && text[dot + 1] == '.') || (dot > 0 && text[dot - 1] == '.');
+                if (clusterDot || IsProtectedPosition(protectedMatches, dot) || IsProtectedEndPosition(protectedMatches, dot)
+                    || IsInsideLiteralSpan(literalSpans, dot))
+                    continue;
+                if (lastEnd != dot || lastStart < 0)
+                {
+                    sentenceWords = 0;
+                    lastStart = -1;
+                    lastEnd = -1;
+                    continue;
+                }
+
+                string prevWord = text.Substring(lastStart, dot - lastStart);
+                string prevLower = prevWord.ToLowerInvariant();
+                bool prevIncomplete = PunctuationIncompleteWords.Contains(prevLower);
+                bool blockedPrev = (lastStart > 0 && text[lastStart - 1] == '.')
+                    || PunctuationAbbreviations.Contains(prevLower)
+                    || (prevWord.Length == 1 && !prevIncomplete);
+
+                int nextStart = -1;
+                int nextEnd = -1;
+                int j = dot + 1;
+                if (j < len && (text[j] == ' ' || text[j] == '\t'))
+                {
+                    while (j < len && (text[j] == ' ' || text[j] == '\t')) j++;
+                    if (j < len && char.IsLetter(text[j]) && !IsProtectedPosition(protectedMatches, j))
+                    {
+                        nextStart = j;
+                        nextEnd = SkipPunctuationWord(text, j);
+                    }
+                }
+
+                bool softened = false;
+                bool comma = false;
+                bool lowerNext = false;
+                if (!blockedPrev && nextStart >= 0)
+                {
+                    string nextWord = text.Substring(nextStart, nextEnd - nextStart);
+                    if (nextWord.Length > 0 && nextWord[0] >= 'a' && nextWord[0] <= 'z')
+                    {
+                        softened = true;
+                        comma = mode == PunctuationMode.Minimal;
+                    }
+                    else if (finalPass && mode == PunctuationMode.FewerBreaks)
+                    {
+                        if (prevIncomplete)
+                        {
+                            if (CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
+                            {
+                                softened = true;
+                                lowerNext = true;
+                            }
+                        }
+                        else if (sentenceWords >= 3 && sentenceWords < 28
+                            && IsNormalCapitalizedWord(nextWord)
+                            && PunctuationContinuationConjunctions.Contains(nextWord))
+                        {
+                            softened = true;
+                            comma = true;
+                            lowerNext = true;
+                        }
+                    }
+                    else if (finalPass && mode == PunctuationMode.Minimal)
+                    {
+                        if (prevIncomplete)
+                        {
+                            if (CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
+                            {
+                                softened = true;
+                                lowerNext = true;
+                            }
+                        }
+                        else if (sentenceWords >= 3 && sentenceWords < 28
+                            && CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
+                        {
+                            softened = true;
+                            comma = true;
+                            lowerNext = true;
+                        }
+                    }
+                }
+
+                if (softened)
+                {
+                    if (removeDots == null)
+                    {
+                        removeDots = new HashSet<int>();
+                        commaDots = new HashSet<int>();
+                        lowerPositions = new HashSet<int>();
+                    }
+                    if (comma) commaDots.Add(dot);
+                    else removeDots.Add(dot);
+                    if (lowerNext) lowerPositions.Add(nextStart);
+                }
+                else
+                {
+                    sentenceWords = 0;
+                    lastStart = -1;
+                    lastEnd = -1;
+                }
+            }
+            if (removeDots == null) return text;
+            StringBuilder result = new StringBuilder(len);
+            for (int pos = 0; pos < len; pos++)
+            {
+                if (removeDots.Contains(pos)) continue;
+                if (commaDots.Contains(pos))
+                {
+                    result.Append(',');
+                    continue;
+                }
+                char ch = text[pos];
+                if (lowerPositions.Contains(pos)) ch = char.ToLowerInvariant(ch);
+                result.Append(ch);
+            }
+            return result.ToString();
+        }
+
+        private static int SkipPunctuationWord(string text, int start)
+        {
+            int i = start + 1;
+            int len = text.Length;
+            while (i < len && char.IsLetter(text[i])) i++;
+            while (i < len && (text[i] == '\'' || text[i] == '’'))
+            {
+                if (i + 1 >= len || !char.IsLetter(text[i + 1])) break;
+                i++;
+                while (i < len && char.IsLetter(text[i])) i++;
+            }
+            return i;
+        }
+
+        private static bool IsProtectedPosition(List<ProtectedMatch> protectedMatches, int pos)
+        {
+            for (int i = 0; i < protectedMatches.Count; i++)
+            {
+                ProtectedMatch match = protectedMatches[i];
+                if (pos < match.Index) return false;
+                if (pos < match.Index + match.Length) return true;
+            }
+            return false;
+        }
+
+        private static bool IsInsideLiteralSpan(List<Span> literalSpans, int pos)
+        {
+            if (literalSpans == null) return false;
+            for (int i = 0; i < literalSpans.Count; i++)
+            {
+                Span span = literalSpans[i];
+                if (pos < span.Start) return false;
+                if (pos < span.End) return true;
+            }
+            return false;
+        }
+
+        private static bool IsProtectedEndPosition(List<ProtectedMatch> protectedMatches, int pos)
+        {
+            for (int i = 0; i < protectedMatches.Count; i++)
+            {
+                ProtectedMatch match = protectedMatches[i];
+                if (match.Index + match.Length == pos) return true;
+                if (match.Index > pos) return false;
+            }
+            return false;
+        }
+
+        private static bool IsNormalCapitalizedWord(string word)
+        {
+            if (word.Length < 2 || !char.IsLetter(word[0]) || !char.IsUpper(word[0])) return false;
+            for (int i = 1; i < word.Length; i++)
+                if (!char.IsLetter(word[i]) || !char.IsLower(word[i])) return false;
+            return true;
+        }
+
+        private static bool CanLowercasePunctuationNextWord(string text, int start, int end, HashSet<string> vocabularyWords)
+        {
+            int wordLen = end - start;
+            if (wordLen < 2) return false;
+            char first = text[start];
+            if (!char.IsLetter(first)) return false;
+            if (first == 'I' && (text[start + 1] == '\'' || text[start + 1] == '’')) return false;
+            int upperCount = 0;
+            for (int i = start; i < end; i++)
+            {
+                char c = text[i];
+                if (c == '\'' || c == '’') return false;
+                if (!char.IsLetter(c)) return false;
+                if (char.IsUpper(c)) upperCount++;
+            }
+            if (upperCount >= 2) return false;
+            if (end < text.Length)
+            {
+                char after = text[end];
+                if (char.IsLetterOrDigit(after) || after == '_') return false;
+                if (after == '.' && end + 1 < text.Length && char.IsLetterOrDigit(text[end + 1])) return false;
+            }
+            if (IsWeekdaySlice(text, start, wordLen) || IsMonthSlice(text, start, wordLen)) return false;
+            StringBuilder lowered = new StringBuilder(wordLen);
+            for (int i = start; i < end; i++)
+                if (char.IsLetter(text[i])) lowered.Append(char.ToLowerInvariant(text[i]));
+            string lowerWord = lowered.ToString();
+            if (lowerWord.Length == 0) return false;
+            if (!PunctuationSafeLowercaseStarters.Contains(lowerWord)) return false;
+            if (vocabularyWords != null && vocabularyWords.Count > 0 && vocabularyWords.Contains(lowerWord)) return false;
+            return true;
         }
 
         // Finds the start index of the next possible TechnicalText match (localhost <port>, <name> at <domain>, <label> dot <tld>).
@@ -3135,6 +3554,52 @@ namespace Murmur.App.Core
             List<FuzzyTerm> terms;
             if (!codes.TryGetValue(code, out terms)) codes.Add(code, terms = new List<FuzzyTerm>());
             terms.Add(term);
+            if (fuzzyBySkeleton != null && term.Skeleton.Length > 0)
+            {
+                int minPrefix = term.Skeleton.Length >= 3 ? 3 : term.Skeleton.Length;
+                for (int p = minPrefix; p <= term.Skeleton.Length; p++)
+                {
+                    string key = term.Words.Length + "|" + term.Skeleton.Substring(0, p);
+                    List<FuzzyTerm> skeletonTerms;
+                    if (!fuzzyBySkeleton.TryGetValue(key, out skeletonTerms))
+                        fuzzyBySkeleton.Add(key, skeletonTerms = new List<FuzzyTerm>());
+                    if (!skeletonTerms.Contains(term)) skeletonTerms.Add(term);
+                }
+            }
+        }
+
+        private static string ConsonantSkeleton(char[] letters, int length)
+        {
+            if (length == 0) return "";
+            StringBuilder skeleton = new StringBuilder(length);
+            skeleton.Append(letters[0]);
+            for (int i = 1; i < length; i++)
+            {
+                char c = letters[i];
+                if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') continue;
+                if (skeleton.Length > 0 && skeleton[skeleton.Length - 1] == c) continue;
+                skeleton.Append(c);
+            }
+            return skeleton.ToString();
+        }
+
+        private List<FuzzyTerm> FindSkeletonTerms(int wordCount, char[] letters, int length)
+        {
+            if (fuzzyBySkeleton == null || length == 0) return null;
+            string skeleton = ConsonantSkeleton(letters, length);
+            if (skeleton.Length == 0) return null;
+            List<FuzzyTerm> merged = null;
+            int minPrefix = skeleton.Length >= 3 ? 3 : skeleton.Length;
+            for (int p = minPrefix; p <= skeleton.Length; p++)
+            {
+                List<FuzzyTerm> terms;
+                string key = wordCount + "|" + skeleton.Substring(0, p);
+                if (!fuzzyBySkeleton.TryGetValue(key, out terms)) continue;
+                if (merged == null) merged = new List<FuzzyTerm>();
+                for (int t = 0; t < terms.Count; t++)
+                    if (!merged.Contains(terms[t])) merged.Add(terms[t]);
+            }
+            return merged;
         }
 
         private string RewriteFuzzy(string text, List<Span> exactTerms, ref int remaining, ref FuzzyWorkspace work)
@@ -3191,10 +3656,13 @@ namespace Murmur.App.Core
                     exactWords.Add(spanIndex < exactTerms.Count && exactTerms[spanIndex].Start < end);
 
                     Dictionary<int, List<FuzzyTerm>> codes;
-                    List<FuzzyTerm> terms;
-                    if (letterLen >= 4 &&
-                        fuzzy.TryGetValue(wordStarts.Count, out codes) &&
-                        codes.TryGetValue(SoundexKey(letterBuf, letterLen), out terms))
+                    List<FuzzyTerm> terms = null;
+                    bool soundexHit = letterLen >= 4
+                        && fuzzy.TryGetValue(wordStarts.Count, out codes)
+                        && codes.TryGetValue(SoundexKey(letterBuf, letterLen), out terms);
+                    if (!soundexHit && letterLen >= 4)
+                        terms = FindSkeletonTerms(wordStarts.Count, letterBuf, letterLen);
+                    if (terms != null)
                     {
                         string joined = new string(letterBuf, 0, letterLen);
                         if (common == null) common = GetCommonWords();
@@ -3241,11 +3709,20 @@ namespace Murmur.App.Core
         {
             FuzzyTerm best = null, second = null;
             int bestDistance = 0, bestLength = 1, secondDistance = 0, secondLength = 1;
+            string joinedSkeleton = ConsonantSkeleton(joined);
             for (int t = 0; t < terms.Count; t++)
             {
                 FuzzyTerm term = terms[t];
                 int length = Math.Max(term.Letters.Length, joined.Length);
                 int limit = length / 5;
+                // Conservative widening: only long terms sharing the first three letters and a
+                // related consonant skeleton, with neither side a common word, may reach
+                // distance 2 ("murma" -> "Murmur"). The ambiguity check below still applies.
+                if (limit < 2 && term.Letters.Length >= 6 && joined.Length >= 5
+                    && term.Letters[0] == joined[0] && term.Letters[1] == joined[1] && term.Letters[2] == joined[2]
+                    && !common.Contains(term.Letters) && !common.Contains(joined)
+                    && SkeletonPrefixRelated(term.Skeleton, joinedSkeleton))
+                    limit = 2;
                 if (Math.Abs(term.Letters.Length - joined.Length) > limit) continue;
                 if (joined.Length == term.Letters.Length + 1 && joined[joined.Length - 1] == 's' &&
                     joined.StartsWith(term.Letters, StringComparison.Ordinal)) continue;

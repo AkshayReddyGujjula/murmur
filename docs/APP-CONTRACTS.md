@@ -163,6 +163,9 @@ public sealed class AppSettings {
     public bool CaretAwareInsertion = true;     // caret-aware spacing/capitalization from the take-start UIA tail
     public bool ContextVocabulary = true;       // ephemeral title/caret terms merged into the take vocabulary
     public bool AutoLearnCorrections = true;    // offer saving repeated post-dictation word corrections
+    public PunctuationMode PunctuationMode = FewerBreaks; // Balanced | FewerBreaks | Minimal
+    public TakeBackupPolicy TakeBackupPolicy = ArchiveAll; // Off | FailuresOnly | ArchiveAll
+    public int TakeBackupRetentionDays = 3;     // clamp 1..30; rolling archive of local dictation backups
     public LivePreviewMode LivePreview = CaptionPill; // Off | CaptionPill | TypeLive | Both (offline mode only)
     public bool AllowLivePreviewOnBattery = false; // legacy INI-only key; parsed/saved, no runtime throttling
     public bool LiveSpeculativeTyping = true;   // type tentative words live and refine in place (TypeLive/Both)
@@ -183,6 +186,8 @@ public sealed class TextRules {
     public bool FixSelfCorrections = true;
     public bool FuzzyVocabulary = true;
     public bool FormatTechnicalText = true;
+    public PunctuationMode PunctuationMode = Balanced; // missing in JSON defaults to Balanced
+    public static bool IsCommonEnglishWord(string word);
     public List<VoiceCommandRule> VoiceCommands;  // always the four built-ins (missing ones = defaults)
     public static TextRules Load(string path, AppLog log = null); // missing or corrupt file uses defaults
     public void Save(string path);                // bounded JSON, atomic replacement
@@ -199,6 +204,7 @@ public static class VocabularyTeaching {           // Teach a word, Add word, Hi
     public static bool SameAsTerm(string term, string heard); // equal apart from case and punctuation
     public static List<string> Variants(string term, IEnumerable<string> heard); // normalised, de-duplicated, minus the term
     public static string AddSoundsLike(TextRules rules, string term, IEnumerable<string> heard); // error or null; merges by term
+    public static VocabularyMergeResult MergeVocabularyAliases(TextRules rules, string term, IEnumerable<string> aliases); // case-insensitive dedupe, AtCap flag, spelling-only create
     public static string AddToFile(string path, string term, IEnumerable<string> heard);         // never overwrites an unreadable file
 }
 public enum TextRulesReadStatus { Loaded, Missing, Invalid, Busy }
@@ -210,6 +216,9 @@ public static class TextRulesReader {              // the tray's reload path
 }
 public sealed class TextPipeline {
     public TextPipeline(TextRules rules);         // snapshots replacements, vocabulary, snippets and voice commands
+    public void SetPunctuationMode(PunctuationMode mode);
+    public static string ApplyPunctuation(string text, PunctuationMode mode); // protected-span-aware
+    public static bool IsCommonEnglishWord(string word);
     public string Apply(string transcript);       // pure, thread-safe
     public string Apply(string transcript, out bool pressEnter); // pressEnter: the take ended with a press-Enter command
     public string Apply(string transcript, out bool pressEnter, out bool hasLineBreakCommand);
@@ -408,7 +417,9 @@ time is not cached, so the next take retries. The installed default is `%LOCALAP
 Portable copies and installs with a configured data location use their resolved data root.
 
 Fuzzy vocabulary matches require at least five ASCII letters in the term, equal Soundex codes
-and Levenshtein distance at most 20% of the longer letter count. The embedded list of 2,500
+and Levenshtein distance at most 20% of the longer letter count; a conservative consonant-skeleton
+secondary key allows distance 2 only for longer non-common terms sharing the first three letters and
+a related skeleton prefix (still subject to the ambiguity margin). The embedded list of 2,500
 frequent English words protects whole candidates after joining their words. In longer phrases,
 a listed component must also keep its spelling. If two terms qualify for the same span, the
 best normalized distance must lead by at least 0.05. Each transcript gets up to three fuzzy
@@ -479,6 +490,10 @@ line, or follow `to`, `email`, `mail`, or `at`. The domain must end in `com`, `o
 `dev`, `ai`, `co`, `uk`, `edu`, or `gov`. This keeps `the team at example.com` as prose. Spoken
 `dot` forms a domain with the same suffixes when it follows a single lowercase domain label.
 `slash` and `underscore` stay as spoken. `Verbatim` bypasses all text rules.
+A protected-span-aware punctuation stage (`PunctuationMode`: `Balanced`, `FewerBreaks`, `Minimal`)
+runs over the finished text without touching dots inside or directly after code, paths, domains,
+versions or other literal spans. `Balanced` only repairs seam periods before lowercase words and is
+live-safe/idempotent; `FewerBreaks` and `Minimal` run only on the final pass.
 
 Murmur emits no feedback audio. Legacy `Sounds` settings are ignored. Tray balloons
 request NIIF_NOSOUND; startup/error dialogs do not use native alert sounds.
@@ -620,7 +635,12 @@ public sealed class TakeAudioSnapshot {
     public short[] ToInt16(); public float[] ToFloat32(); public void Clear();
 }
 public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB segments, 15 min (28.8 MB) cap
+    public const int WarningDurationSeconds = 14 * 60;
     public event Action<string> Diagnostic;
+    public event Action ApproachingCap;   // raised once at 14 min
+    public event Action ReachedCap;       // raised once at 15 min (auto-finalize cap)
+    public bool IsApproachingCap { get; }
+    public bool IsAtCap { get; }
     public void Begin(int takeId); public void Append(short[] samples, int offset, int count);
     public void End(); public void MarkUnavailable(string reason);
     public void KeepForRescue(int takeId); public bool ExpireRescue(); public void Discard();
@@ -654,22 +674,44 @@ public sealed class MultiChannelDownmixer { // SNR-weighted float32 stereo/quad 
     public void Reset(); public float GetSmoothedWeight(int channel); public float GetNoiseFloor(int channel);
     public int ReferenceChannel { get; } public int LastRejectedClippedSamples { get; }
 }
+public sealed class CrashSafeWavWriter : IDisposable { // promoted to Audio: 16 kHz mono s16, periodic header rewrite
+    public const int DefaultHeaderRewriteMs = 30000, DefaultDurableFlushMs = 30000;
+    public const int BackupHeaderRewriteMs = 5000, BackupDurableFlushMs = 15000;
+    // Also provides static RepairHeader for crash recovery.
+}
+public sealed class TakeBackupRecorder {  // async bounded queue (DefaultMaxQueuedBlocks = 64), private-DACL folder
+    public event Action<string> BackupWarning;
+    public TakeBackupRecord BeginTake(int takeId, string backupRoot);
+    public void EnqueueSamples(int takeId, short[] pcm16, int offset, int sampleCount); // copies synchronously; no disk I/O on caller thread
+    public TakeBackupRecord EndTakeAndSeal(int takeId, int timeoutMs);
+    public bool CancelAndDelete(int takeId); // permanent File.Delete (bypasses Recycle Bin)
+    public bool MarkOutcome(string backupId, TakeBackupState finalState, bool deleteFileNow);
+    public bool MarkOutcome(string backupId, string backupRoot, TakeBackupState finalState, bool deleteFileNow);
+    public List<TakeBackupRecord> RecoverInterrupted(string backupRoot); // validated header repair
+    public TakeBackupPruneResult PruneExpired(string backupRoot, int retentionDays, DateTime utcNow, string activeBackupId);
+    public List<TakeBackupRecord> ListBackups(string backupRoot);
+}
 public sealed class MicLevelMeter : IDisposable {
     public MicLevelMeter(); public MicLevelMeter(TakeAudioBuffer takeBuffer);
     public event Action<float> Level;     // 0..1 meter value ~25-30/s, raised on a background thread
     public event Action<string> Error;    // device open failure / invalidation; never throws from Start
     public event Action<string> Diagnostic;
     public event Action ClippingDetected;
+    public event Action CaptureStarted;
     public bool IsRunning { get; }
     public bool EnableDsp { get; set; }   // default true: smart downmix + MicAudioProcessor before resampling
+    public Action<short[], int> BackupSink { get; set; } // synchronous packet copy sink (incl. flush tail); never does disk I/O
+    public void SetBackupSink(Action<short[], int> sink);
     public void Start();                  // WASAPI shared-mode event-driven capture (eCapture/eConsole, ~20 ms)
     public void Stop();                   // on dedicated MTA thread; falls back to waveIn (winmm) if WASAPI init fails
     public void Dispose();                // idempotent; non-blocking Start/Stop; suppresses callbacks & appends after Stop
 }
 ```
-The capture stream feeds both the on-screen waveform meter and an in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, hard-capped at 15 min / 28.8 MB). Capture runs only during active takes; audio is never written to disk and buffers are overwritten with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel, retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`), and marks the buffer unavailable if WASAPI falls back to `waveIn`.
+The capture stream feeds the on-screen waveform meter, the in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, warning at 14 min, hard-capped at 15 min / 28.8 MB), and an optional `BackupSink`. Capture runs only during active takes. The in-memory `TakeAudioBuffer` itself still never writes to disk and overwrites segments with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel, retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`), and marks the buffer unavailable if WASAPI falls back to `waveIn`.
 
-**Adaptive mic DSP (`AdaptiveMicDsp`, default on).** Each WASAPI packet (unless driver-marked silent) runs `MultiChannelDownmixer` then `MicAudioProcessor` before `PcmResampler` converts to 16 kHz s16; non-float/stereo/quad formats fall back to `PcmConverter.DecodeAndDownmixToMono`. `MultiChannelDownmixer` (float32 stereo/quad only) tracks a per-channel noise floor (50 ms fall / 5 s rise), rejects DC-stuck or clipped channels (forwards rejected clipped sample counts to `NotifyPreGainClipping`), weights channels by RMS excess above their floor (excess > 1e-4 and RMS > 1.25× floor; 80 ms weight smoothing; fallback to energy weights ignoring < 1% channels), keeps a sticky reference channel (1.5× hysteresis) and polarity-aligns channels (0.35 smoothing, ±0.30 flip). `MicAudioProcessor` runs a 75 Hz 2nd-order Butterworth high-pass in 10 ms blocks, then a speech-gated AGC that lifts only whisper-quiet speech (gate: RMS ≥ -44 dBFS, > 2.5× tracked floor, and ≥ 2 zero crossings per block; target -30 dBFS RMS clamped to 1.0–2.5× / +8 dB; 150 ms attack, 600 ms release; normal speech stays at unity gain), and finally a soft-knee limiter above 0.88 toward the 0.975 ceiling. Raw pre-AGC clipping (|sample| ≥ 0.99) latches and raises `ClippingWarning` once per take. A silent WASAPI packet clears filter/AGC signal state (keeping the clipping latch); disabling `AdaptiveMicDsp` bypasses the downmixer/DSP for generic decode.
+**Dictation audio backups (`TakeBackupRecorder`, controlled by `TakeBackupPolicy`).** Local dictation backups are governed by `TakeBackupPolicy`: `ArchiveAll` (default, 3-day rolling archive), `FailuresOnly`, or `Off` (in-memory only). When enabled, `TakeBackupRecorder` streams 16 kHz mono s16 WAVs asynchronously (via a bounded queue with no disk I/O on the capture thread, `FileMode.CreateNew`, 5 s header rewrite / 15 s durable flush) into a private-DACL folder (`<AppData>\backups`, restricted to the current user, SYSTEM, and Administrators; reparse points are refused). Sidecar `.meta` files store metadata only (zero transcript text). Pressing Esc/Cancel and retention expiry permanently delete backups via `File.Delete` (bypassing the Recycle Bin). Crash recovery (`RecoverInterrupted`) repairs headers from validated file lengths, and recovery works only via manual review and copy in `BackupRecoveryDialog` (never auto-paste or voice commands).
+
+**Adaptive mic DSP (`AdaptiveMicDsp`, default on).** Each WASAPI packet (unless driver-marked silent) runs `MultiChannelDownmixer` then `MicAudioProcessor` before `PcmResampler` converts to 16 kHz s16; non-float/stereo/quad formats fall back to `PcmConverter.DecodeAndDownmixToMono`. `MultiChannelDownmixer` (float32 stereo/quad only) tracks a per-channel noise floor (50 ms fall / 5 s rise, with a cold-start floor cap and faster 40 ms cold rise so opening speech is not muted), rejects DC-stuck or clipped channels (forwards rejected clipped sample counts to `NotifyPreGainClipping`), weights channels by RMS excess above their floor (excess > 1e-4 and RMS > 1.25× floor; 80 ms weight smoothing; fallback to energy weights ignoring < 1% channels), keeps a sticky reference channel (1.5× hysteresis) and polarity-aligns channels (0.35 smoothing, ±0.30 flip, confidence-gated at 0.45 with 120 ms fallback). `MicAudioProcessor` runs a 75 Hz 2nd-order Butterworth high-pass in 10 ms blocks, then a speech-gated AGC that lifts only whisper-quiet speech (gate: RMS ≥ -44 dBFS, > 2.5× tracked floor, and ≥ 2 zero crossings per block; target -30 dBFS RMS clamped to 1.0–2.5× / +8 dB; 150 ms attack, 600 ms release; normal speech stays at unity gain), and finally a soft-knee limiter above 0.88 toward the 0.975 ceiling. Raw pre-AGC clipping (|sample| ≥ 0.99) latches and raises `ClippingWarning` once per take. A silent WASAPI packet clears filter/AGC signal state (keeping the clipping latch); disabling `AdaptiveMicDsp` bypasses the downmixer/DSP for generic decode.
 
 **Graceful stop.** `MicLevelMeter.Stop()` signals the worker, waits at most 50 ms (`CaptureDrainTimeoutMs = 50`) for it to stop the capture client for the drain, drain already-queued packets (at most 8), and flush the resampler tail into the take buffer, then seals the session so late driver packets cannot reach a newer take, and suppresses callbacks/appends before returning. Device stop/close continues asynchronously on the worker.
 
@@ -917,6 +959,9 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
+| `Murmur.OpenTeachWord` | PostMessage | opens the tray-hosted Teach a word dialog, reusing the single warm local worker |
+| `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
+| `Murmur.OpenBackupRecovery` | PostMessage | opens the tray-hosted `BackupRecoveryDialog` for manual backup recovery/copy |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -925,8 +970,9 @@ old menu did; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete
 paste; `Models` and `Local` (transcriber, local model mode/id, backend, style, local idle minutes, runtime
 folder, live preview mode, speculative typing) → reconfigure the local engine; a transcriber change also unloads
 Claude (Local only) or warms it as at startup (Auto/Claude only), and Claude only stops the local worker.
-Idle minutes, private clipboard, Enter-after-paste, adaptive mic DSP, caret/context/learn toggles and live-preview
-settings are read live.
+`Backups` (512) flags changes to `TakeBackupPolicy` or `TakeBackupRetentionDays`.
+Idle minutes, private clipboard, Enter-after-paste, adaptive mic DSP, caret/context/learn toggles,
+punctuation mode and live-preview settings are read live.
 
 **History ownership.** The tray keeps history in memory and rewrites history.dat on every take,
 so a write from the settings process would be lost on the next take (TranscriptHistory's lock is
@@ -944,8 +990,9 @@ live into the app / Both, speculative typing toggle, keep loaded 1–240 minutes
 default, and "Test local engine", which probes the GPU in a child, then loads the model in a worker child of the
 settings process and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone
 audio) ·
-Text (five clean-up toggles plus caret-aware spacing/capitalization, context vocabulary and auto-learn correction
-suggestions; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
+Text (five clean-up toggles, `PunctuationMode` selector `FewerBreaks` / `Balanced` / `Minimal`, plus caret-aware
+spacing/capitalization, context vocabulary and auto-learn correction suggestions with "Review suggested words…"
+opening `CorrectionReviewDialog` via tray IPC; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
 column (`Anywhere`); vocabulary CSV import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting,
 merged by term; Add word… and Teach a word…; a live Test tab that also notes "then presses Enter"; open the
 rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to defaults and a link to
@@ -971,9 +1018,21 @@ cue colour cannot be set).
 save cannot drop the addition; a row with an error blocks it with a message), else
 `VocabularyTeaching.AddToFile` writes text-rules.json and the tray is notified.
 
-**Teach a word** (`TeachWord.cs`). The user types the word and records it up to three times. Capture uses
+**Engine pane backup controls.** `Settings > Engine` (`SettingsPanes.cs`) adds a **Backup recordings** section
+with the `TakeBackupPolicy` picker (`ArchiveAll` default / `FailuresOnly` / `Off`), retention days (1–30,
+disabled when `Off`), and **Recover backups…**, which posts `Murmur.OpenBackupRecovery` to the tray (or
+opens `<data>\backups` if no tray answers). `CorrectionReviewDialog` (`CorrectionReviewDialog.cs`) shows
+target-grouped Auto-Learn suggestions (common words never pre-checked) and saves only on explicit **Save
+selected**; `BackupRecoveryDialog` (`BackupRecoveryDialog.cs`) lists metadata only (no transcript text),
+transcribes through the active local engine, and shows recovered text for manual review/copy only (never
+auto-pastes or runs voice commands).
+
+**Teach a word** (`TeachWord.cs`). The user types the word or phrase and records it up to five times
+(`MaxAttempts = 5`; phrase mode uses `TestMaxMs = 5000` / `TestQuietMs = 900` and `RunRaw`). Text > **Teach a word…**
+prefers `Murmur.OpenTeachWord` so the tray hosts the dialog and reuses the already-warm local worker; a local
+fallback runs only when no tray answers. Capture uses
 `MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker); `RecordingStopPolicy` stops at
-3 s, or after 0.7 s below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` (Card
+3 s (5 s in test/phrase mode), or after 0.7 s (0.9 s in test/phrase mode) below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` (Card
 track, centred in its button row; all dialog buttons share one 30 px height) shows the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
 `LocalTranscriber` owned by the dialog (a worker child of the settings process, configured from settings.ini
 exactly like Test local engine, with the user's local style and no vocabulary boost), then zeroed
@@ -1225,11 +1284,14 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   `maxSystemRamPercent` (default 90), else `InsufficientMemory`. One model per worker.
 - **Chunking & recovery:** every native call is ≤ 35 s (hard cap; the engine refuses more).
   Cohere models (`arch` starts with `cohere`) and models reporting `maxAudioMs ≥ 34 s` chunk at
-  34 s; everything else keeps 30 s. Cuts are at the lowest-energy 100 ms window in the last 5 s
-  before the limit (the same rule as Cohere's internal chunker); each chunk is fed with 0.25 s
-  of padding on both sides. Text is joined dropping up to 3 leading words of the next chunk that
-  repeat the previous tail; word timestamps are kept by midpoint inside each chunk's own core
-  range. A truncated or suspect chunk triggers one bounded recovery: split it at the quietest
+  34 s; everything else keeps 30 s. Cuts are at a quiet split (`AudioChunker.FindQuietSplitWithSilence`,
+  preferring the middle of a ≥ 200 ms quiet run, else the lowest-energy 100 ms window in the last 5 s)
+  before the limit (the same rule as Cohere's internal chunker); each chunk records `SeamSilenceMs` and is
+  fed with 0.25 s of padding on both sides. Text is joined dropping up to 3 leading words of the next chunk
+  that repeat the previous tail (`TextJoin.Join(prev, next, seamSilenceMs)` repairs premature seam periods
+  when measured silence < 350 ms, while preserving abbreviations, internal dots, digits and calendar words);
+  word timestamps are kept by midpoint inside each chunk's own core range. `LocalTranscriber.PlanRequestChunk`
+  applies the same quiet-split + evidence-based seam join for >10 min direct Int16 requests. A truncated or suspect chunk triggers one bounded recovery: split it at the quietest
   point in its middle 40% and decode both halves; accept only when both halves are clean,
   neither empty side contains speech-level sound, the joined word count is at least the chopped
   count and ≤ 6 words/s + 12, and no more than the halves' combined words. A `BackendUnavailable`
@@ -1482,27 +1544,32 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   are accepted but unused; `WindowsPowerStateProvider` returns unknown), so preview runs identically on
   AC/battery/Battery Saver/any charge; only meeting recordings disable it for the take. `SelectProfile`:
   Cohere 2B on CPU is disabled; Cohere 2B on fast Vulkan (free VRAM unknown or ≥ 1536 MiB) = 3500 ms window
-  (4500 max), 360 ms stride, first at 600 ms, 1000 ms overlap, 30 ms poll, 160 ms tail margin, nominal RTF
+  (4500 max), 360 ms stride, first at 600 ms, 1000 ms overlap, 30 ms poll, 320 ms tail margin, nominal RTF
   0.045; Nano/Parakeet/Other on fast Vulkan = 4500 ms (5000 max), 350 ms stride, first at 650 ms, 1100 ms
   overlap, 30 ms poll, 150 ms margin, nominal RTF 0.015; low-VRAM integrated Vulkan (0 ≤ VRAM < 1536 MiB) =
   4500 ms (6000 max), 650 ms stride, first at 950 ms, 1100 ms overlap, 40 ms poll, 180 ms margin, nominal
   RTF 0.035; CPU (Nano/Parakeet/Other) = 4500 ms (5000 max), 450 ms stride, first at 750 ms, 1100 ms overlap,
   35 ms poll, 150 ms margin, nominal RTF 0.077. Window start is committed end − overlap (or total − window);
-  a decode that starts > 2 strides late doubles the window so no uncommitted speech is skipped. `MaxDuty =
+  when uncommitted audio exceeds `currentWindowMs` the window expands up to `MaxWindowMs` (keeping the
+  frontier at the force-commit threshold), and a decode that starts > 2 strides late doubles the window so
+  no uncommitted speech is skipped. `MaxDuty =
   0.45`: cooldown = ceil(runMs / 0.45), next trigger needs `max(stride, cooldown)`; pause detection triggers
   at `max(120 ms, cooldown)`; the second decode gets a first-commit accelerator at `max(200 ms, cooldown)`.
   Calibration uses the first two healthy updates (baseline = min, compared to
   `max(calibratedRtf, NominalRtf)`; audio denominator floored at 5000 ms); RTF drift > 1.5× (runMs > 180 ms)
   for 3 updates raises minimum stride ×1.5 (window shrinks ×0.75 down to 3500 ms when already at the 5000 ms
-  stride cap before disabling), and drift > 2.5× (runMs > 300 ms) for 2 consecutive updates or duty-budget
+  stride cap before disabling), 6 consecutive healthy fast updates decay `minimumStrideMs` back down
+  (`÷ 1.35`, floored at `profile.StrideMs`), and drift > 2.5× (runMs > 300 ms) for 2 consecutive updates or duty-budget
   exhaustion disables preview for the rest of the take. A worker error disables preview for the take.
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with seam
-  deduplication. The live-edge stability margin comes from the profile: 160 ms (Cohere 2B fast Vulkan),
+  deduplication. The live-edge stability margin comes from the profile: 320 ms (Cohere 2B fast Vulkan),
   150 ms (Nano/Parakeet fast Vulkan and CPU), 180 ms (low-VRAM iGPU). Words ending within the margin of the
   live edge remain tentative. Seam tolerance 50 ms drops exact duplicates of the last committed word within
   150 ms while preserving dot-extensions (`Next.` → `Next.js`). Standalone left-attaching punctuation tokens
   attach to the preceding word in `PrepareWords`; remaining punctuation-only tokens compare raw text so
-  standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text is
+  standalone punctuation never stalls agreement. Terminal punctuation at a committed boundary is held as
+  pending until confirmed by a real pause (with real word timestamps) or an agreeing next word
+  (`Update(..., pauseDetected, hasRealWordTimestamps)`). Committed text is strictly append-only; tentative text is
   everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable prefix is
   force-committed so the window slides. Models without word timestamps distribute words across the window.
   Native streaming commits from the worker and bypasses this committer.
@@ -1569,22 +1636,29 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   queue was idle; later runs use a 10 ms timer and per-word spacing `clamp(10..15 ms, min(360 ms, stride/2) /
   (wordCount - 1))` for the batch. Long words go in runs of up to 32 UTF-16 code units (never splitting a
   surrogate pair; complete surrogate pairs atomic; unpaired surrogates/control characters stripped). Held
-  modifiers retry at most 1 s then pause typing; `SendInput` failure or partial insert stops live typing and
-  marks the take diverged (when text was already typed) so partial words are never duplicated. Any focus
-  change, password field, or UIA timeout stops live typing and hands the remainder to `Deliver(..., origin,
+  modifiers retry at most 1 s then pause typing; `SendInput` failure or partial insert (`partialInsert = sentInputs > 0`,
+  never retried) stops live typing and marks the take diverged (when text was already typed) so partial words are never
+  duplicated. Any focus change, password field, or UIA timeout stops live typing and hands the remainder to `Deliver(..., origin,
   ..., hasLineBreakCommand)` where `TargetRestore.Choose` checks both window and focused control.
 - **Three-tier speculative typing (`LiveTargetClassifier`, `LiveSpeculativePatcher`).** With
   `LiveSpeculativeTyping` on and the hook present, targets are classified: `TierA_Verified` (Edit/RichEdit*/
   Notepad edit classes or a UIA TextPattern is available, not IME composing, not a heuristic-denied app),
   `TierB_Guarded` (injectable non-terminal target without verified edit/UIA behavior), `TierC_CommittedOnly`
   (terminals, non-Inject routes, IME composing, denied apps `code`/`code - insiders`/`cursor`/`windsurf`/
-  `slack`/`discord`/`discordptb`/`discordcanary`, or RegisterHotKey fallback with no hook). The patcher keeps
-  a monotonic committed boundary plus typed text and plans minimal backspace/insert patches: Tier A may
+  `slack`/`discord`/`discordptb`/`discordcanary`, or RegisterHotKey fallback with no hook). `LiveTypingTarget`
+  carries `EditorRuntimeId`, checked by `UiaPasswordCheck.EditorIdentityMatches` so element replacement
+  triggers divergence instead of editing the wrong control. The patcher keeps
+  a monotonic committed boundary, typed text and a deterministic locked prefix (`TryMapLockedPrefix` rebases
+  through `AlignWordTokens` across punctuation/compound edits), and plans minimal backspace/insert patches
+  with reason-coded stops (`LivePatchStopReason`: `None`, `NoOp`, `ForbiddenChars`, `UnsafeUnicode`,
+  `ExceedsBudget`, `MissingVerification`, `DocumentDiverged`). Tentative overhang is bounded at a word boundary
+  (`VerifiedMaxTentativeChars = 36`, `GuardedMaxTentativeChars = 14`). Tier A may
   backspace up to 48 chars within (provisional tail + last 24 committed chars), capped further to the exact
   `verifiedTailChars` UIA verified; Tier B may backspace only into the provisional tail up to 16 chars and
   holds back tentative tokens starting with anti-trigger chars `([{"'@#:`. Tier A verifies the UIA tail
   before planning via a separate MTA tail reader (`UiaPasswordCheck.TryReadTailBeforeCaret`, 40 ms live
-  bound; strict `VerifyUiaTail`: `IdentityVerified`, no selection, non-empty tail ending with the typed
+  bound; priority tail reads; single-selection range expands start endpoint only; strict `VerifyUiaTail`:
+  `IdentityVerified`, matching `ElementRuntimeId`, no selection, non-empty tail ending with the typed
   suffix; top-level window fallback is never identity-verified; password controls surface no text) and skips
   the patch without backspacing when verification fails or times out. A mid-take IME composition downgrades
   to Tier C and stops live typing. Every live send re-checks foreground window/focus immediately before
@@ -1592,11 +1666,12 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `ForeignInputGeneration` are checked before every burst and inside the send abort callback: foreign input
   before any text is typed just disables live typing (normal delivery runs); after text is typed it marks the
   take diverged so final reconciliation preserves it. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
-  detection live through a pending final tail patch after take-end clears `takeActive`.
+  detection live continuously through a pending final tail patch after take-end clears `takeActive`.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
   `Anywhere` snippets and self-corrections run only in the final `TextPipeline` pass. Live typing pauses for
   the rest of the take when a hard voice-command/`Anywhere` snippet phrase appears anywhere in cleaned
-  committed or tentative text, or an active self-correction cue appears in cleaned committed text (cue must
+  committed or tentative text (including across the seam via `ContainsHardCommandAcross`), or an active
+  self-correction cue appears in cleaned committed text (cue must
   be followed by another word; `"actually"` only after comma/sentence punctuation). It holds back trailing
   tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before `"that"`, `"my sign"`
   before `"my sign off"`) and trailing standalone fillers (`um/uh/erm/uhm/er/ah/hmm` when fillers are
@@ -1614,10 +1689,13 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   applicable), and with restore off copy via `_clipboardRestore.TryWrite`. Pure append > 64 chars or
   containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the
   remainder to `Deliver(..., origin, ..., hasLineBreakCommand)`. Divergence > tail limit is compared word by
-  word ignoring case and outer punctuation (`AlignWords`): when typed words agree with final ones, typed
-  punctuation stays and only the tail is finished. Otherwise remainder > 64 chars with backspaces, unsafe
+  word ignoring case and outer punctuation (`AlignWords` / `AlignWordTokens`, with conservative compound
+  equivalence for `alright`/`anymore`/`everyday`/`sometime` and hyphenated non-negated letter compounds):
+  when typed words agree with final ones, typed punctuation stays, `PreservedEarlierWording` is set if the
+  prefixes differ, and only the tail is finished. Otherwise remainder > 64 chars with backspaces, unsafe
   surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss falls back to
-  `DivergedClipboardOnly` (through `_clipboardRestore.TryWrite`). When text rules reduce a live-typed take
+  `DivergedClipboardOnly` (`DivergedClipboardOnlyMessage`: `"Final text copied — replace typed text manually"`,
+  through `_clipboardRestore.TryWrite`). When text rules reduce a live-typed take
   to empty text, reconciliation runs against `""`: ≤ tail limit safe chars with unchanged focus erases with
   backspaces; otherwise `EmptyLeftInPlace` shows `"Typed text left in place - press Ctrl+Z to undo"` without
   touching the clipboard (`Plan` never produces `DivergedClipboardOnly` with `""`). Pure live-typed takes
@@ -1632,13 +1710,16 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `ContextVocabulary`, default on) pulls up to 48 high-signal technical terms (versions, filenames, camel/
   snake/kebab/tag tokens, acronyms; rejects URLs/emails/secrets/hashes) from the window title and the
   non-password UIA tail (read once at take start with a 60 ms timeout; discarded on password fields; never
-  logged/persisted) and merges them ahead of global vocabulary (1024 cap). `CorrectionLearner` (setting `AutoLearnCorrections`,
-  default on) schedules one 7 s post-delivery check in the same window/focus, aligns the identity-verified
-  UIA tail's last N words with the delivered text, and after ≥ 2 matching isolated 1–2 word substitutions
-  (bounded 64 candidates, ≤ 40-char replacements, sensitive/secret/domain/hex rejected, accepted/dismissed
-  silent for the session) offers `Learn: "heard" → "replacement"` / `Dismiss suggestion` in the tray menu;
-  accepting explicitly appends the replacement rule to `text-rules.json` and reloads rules (no automatic
-  writes; transcript text is never logged or persisted except that clicked user rule).
+  logged/persisted) and merges them ahead of global vocabulary (1024 cap). `CorrectionLearner` v2 (setting
+  `AutoLearnCorrections`, default on) maintains a bounded delivery-keyed `PendingCorrectionCheck` queue (max 8
+  checks, 512-char suffix, `EditorRuntimeId`; polled at +7 s and +25 s plus next-take start; repeated polls of
+  one delivery never count as independent observations), aligns the identity-verified UIA tail via
+  `ObserveDelivery`, and groups ready suggestions by target term (`GroupedSuggestions`,
+  `CorrectionAliasCandidate` with `IsCommonWord` and `SelectedByDefault`). After ≥ 2 matching isolated 1–2 word
+  substitutions (bounded 64 candidates, ≤ 40-char replacements, sensitive/secret/domain/hex rejected,
+  accepted/dismissed silent for the session), suggestions wait in `CorrectionReviewDialog` (common words never
+  pre-checked) and reach `text-rules.json` only when the user explicitly selects **Save selected**;
+  transcript text is never logged or persisted except that saved user rule.
 - **Both.** Types committed words live while the caption card shows the full committed + tentative preview,
   exactly as in `Caption pill` mode.
 

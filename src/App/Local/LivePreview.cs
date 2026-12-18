@@ -76,6 +76,7 @@ namespace Murmur.App.Local
         private int calibrationCount;
         private int mildDriftStreak;
         private int severeDriftStreak;
+        private int healthyFastStreak;
         private bool disabledForTake;
         private string disabledReason = "";
         private int backoffSteps;
@@ -133,7 +134,7 @@ namespace Murmur.App.Local
                     p.FirstPreviewMs = 600;
                     p.OverlapMs = 1000;
                     p.PollIntervalMs = 30;
-                    p.TailStabilityMarginMs = 160;
+                    p.TailStabilityMarginMs = 320;
                     p.NominalRtf = 0.045;
                 }
                 else if (fastVulkan)
@@ -264,8 +265,16 @@ namespace Murmur.App.Local
             // speech that was never committed and leave a hole in the typed text.
             bool late = lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs > 2 * profile.StrideMs;
             int windowMs = late ? 2 * currentWindowMs : currentWindowMs;
+            long uncommittedMs = totalAudioMs - committedEndMs;
+            if (uncommittedMs > currentWindowMs)
+                windowMs = Math.Max(windowMs, (int)Math.Min(MaxWindowMs, totalAudioMs - startMs));
             if (totalAudioMs - startMs > windowMs)
                 startMs = Math.Max(0, totalAudioMs - windowMs);
+            // The first scheduled decode at the force-commit threshold can overshoot it by a
+            // stride. Keep the frontier in that decode even if it costs some extra lookback.
+            if (lastTriggeredAudioMs > 0 && !late && uncommittedMs >= MaxWindowMs
+                && lastTriggeredAudioMs - committedEndMs < MaxWindowMs)
+                startMs = Math.Min(startMs, Math.Max(0, committedEndMs));
             if (startMs >= totalAudioMs)
             {
                 plan.SkipReason = "Empty window.";
@@ -357,6 +366,19 @@ namespace Murmur.App.Local
                 {
                     mildDriftStreak = 0;
                 }
+
+                if (rtf <= baselineRtf * 1.15 && dutyCooldownMs <= minimumStrideMs && minimumStrideMs > profile.StrideMs)
+                {
+                    if (++healthyFastStreak >= 6)
+                    {
+                        minimumStrideMs = Math.Max(profile.StrideMs, (int)Math.Floor(minimumStrideMs / 1.35));
+                        healthyFastStreak = 0;
+                    }
+                }
+                else
+                {
+                    healthyFastStreak = 0;
+                }
             }
 
             // Reserve enough audio time to pay for the latest decode. One slow decode pays its own
@@ -398,6 +420,7 @@ namespace Murmur.App.Local
             calibrationCount = 0;
             mildDriftStreak = 0;
             severeDriftStreak = 0;
+            healthyFastStreak = 0;
             disabledForTake = false;
             disabledReason = "";
             backoffSteps = 0;
@@ -437,6 +460,11 @@ namespace Murmur.App.Local
         private long committedEndMs;
         private string lastCommittedNormalized = "";
         private string lastTentativeText = "";
+        private long pendingPunctWordStartMs;
+        private long pendingPunctWordEndMs;
+        private bool pendingPunctWordHasRealTimestamps;
+        private string pendingPunctWordNorm = "";
+        private string pendingTerminalPunct = "";
 
         public LocalAgreementCommitter(int tailStabilityMarginMs = TailStabilityMarginMs)
         {
@@ -469,11 +497,22 @@ namespace Murmur.App.Local
             committedEndMs = 0;
             lastCommittedNormalized = "";
             lastTentativeText = "";
+            ClearPendingPunctuation();
         }
 
         public LiveAgreementUpdate Update(AsrWord[] rawWords, string fallbackText, long windowStartMs, long windowEndMs, int maxWindowMs)
         {
-            List<AsrWord> hypothesis = PrepareWords(rawWords, fallbackText, windowStartMs, windowEndMs);
+            return Update(rawWords, fallbackText, windowStartMs, windowEndMs, maxWindowMs, false,
+                rawWords != null && rawWords.Length > 0);
+        }
+
+        public LiveAgreementUpdate Update(AsrWord[] rawWords, string fallbackText, long windowStartMs,
+            long windowEndMs, int maxWindowMs, bool pauseDetected, bool hasRealWordTimestamps)
+        {
+            bool usedRawWords;
+            List<AsrWord> hypothesis = PrepareWords(rawWords, fallbackText, windowStartMs, windowEndMs, out usedRawWords);
+            hasRealWordTimestamps &= usedRawWords;
+            bool realPause = pauseDetected && hasRealWordTimestamps;
             List<AsrWord> uncommitted = FilterAfterCommitted(hypothesis);
 
             // Exclude trailing words that end within the stability margin of the live audio edge
@@ -502,18 +541,42 @@ namespace Murmur.App.Local
             }
 
             StringBuilder newlyCommitted = new StringBuilder();
-            if (common > 0)
+            ConfirmPendingPunctuation(hypothesis, uncommitted, realPause, hasRealWordTimestamps, newlyCommitted);
+            for (int i = 0; i < common; i++)
             {
-                for (int i = 0; i < common; i++)
+                AsrWord w = uncommitted[i];
+                string baseWord, terminal;
+                ExtractTrailingTerminalPunct(w.Text, out baseWord, out terminal);
+                if (baseWord.Length == 0 && terminal.Length > 0) continue;
+
+                ClearPendingPunctuation();
+                string previousTerminal = "";
+                if (i < previousUncommitted.Count && TokensAgree(previousUncommitted[i].Text, w.Text))
                 {
-                    AsrWord w = uncommitted[i];
-                    committed.Add(w);
-                    AppendWord(committedBuilder, w.Text);
-                    AppendWord(newlyCommitted, w.Text);
-                    if (w.EndMs > committedEndMs) committedEndMs = w.EndMs;
-                    string norm = NormalizeWord(w.Text);
-                    if (norm.Length > 0) lastCommittedNormalized = norm;
+                    string previousBase;
+                    ExtractTrailingTerminalPunct(previousUncommitted[i].Text, out previousBase, out previousTerminal);
                 }
+                AsrWord next = i + 1 < uncommitted.Count ? uncommitted[i + 1] : null;
+                bool firstSingleWord = committed.Count == 0 && common == 1;
+                bool lockPunctuation = terminal.Length > 0 && terminal == previousTerminal
+                    && (!firstSingleWord || realPause)
+                    && CanAttachTerminalPunctuation(terminal, w.EndMs, next, realPause);
+                if (!lockPunctuation && (terminal.Length > 0 || previousTerminal.Length > 0))
+                {
+                    w = new AsrWord { Text = baseWord, StartMs = w.StartMs, EndMs = w.EndMs };
+                    pendingPunctWordStartMs = w.StartMs;
+                    pendingPunctWordEndMs = w.EndMs;
+                    pendingPunctWordHasRealTimestamps = hasRealWordTimestamps;
+                    pendingPunctWordNorm = NormalizeWord(baseWord);
+                    // Use the current observation for agreement with the next decode.
+                    pendingTerminalPunct = terminal;
+                }
+                committed.Add(w);
+                AppendWord(committedBuilder, w.Text);
+                AppendWord(newlyCommitted, w.Text);
+                if (w.EndMs > committedEndMs) committedEndMs = w.EndMs;
+                string norm = NormalizeWord(w.Text);
+                if (norm.Length > 0) lastCommittedNormalized = norm;
             }
 
             List<AsrWord> remaining = new List<AsrWord>(Math.Max(0, uncommitted.Count - common));
@@ -531,10 +594,86 @@ namespace Murmur.App.Local
             update.LatestHypothesisText = LatestHypothesisText;
             update.NewlyCommittedText = newlyCommitted.ToString();
             update.CommittedEndMs = committedEndMs;
-            update.CommittedChanged = common > 0;
+            update.CommittedChanged = newlyCommitted.Length > 0;
             update.TentativeChanged = tentativeChanged;
             update.ForcedCommit = forced;
             return update;
+        }
+
+        private void ConfirmPendingPunctuation(List<AsrWord> hypothesis, List<AsrWord> uncommitted,
+            bool realPause, bool hasRealWordTimestamps, StringBuilder newlyCommitted)
+        {
+            if (pendingPunctWordNorm.Length == 0) return;
+
+            AsrWord next = uncommitted.Count > 0 ? uncommitted[0] : null;
+            AsrWord boundary = null;
+            // Search before filtering overlap. Require temporal overlap as well as the same
+            // lexical token so a repeated word in new speech cannot punctuate the old one.
+            for (int i = hypothesis.Count - 1; i >= 0; i--)
+            {
+                AsrWord word = hypothesis[i];
+                if (word == next || word.StartMs >= pendingPunctWordEndMs || word.EndMs <= pendingPunctWordStartMs)
+                    continue;
+                if (NormalizeWord(word.Text) == pendingPunctWordNorm)
+                {
+                    boundary = word;
+                    break;
+                }
+            }
+
+            string observed = "";
+            if (boundary != null)
+            {
+                string baseWord;
+                ExtractTrailingTerminalPunct(boundary.Text, out baseWord, out observed);
+            }
+            long boundaryEnd = boundary == null ? pendingPunctWordEndMs : boundary.EndMs;
+            bool capitalizedAfterPause = hasRealWordTimestamps && (boundary != null || pendingPunctWordHasRealTimestamps)
+                && next != null
+                && Char.IsUpper(next.Text[0]) && next.StartMs - boundaryEnd >= SpeechPauseDetector.PauseMsForPreview;
+            string terminal = boundary == null ? pendingTerminalPunct : observed;
+            if (terminal.Length > 0
+                && ((boundary != null && terminal == pendingTerminalPunct
+                        && CanAttachTerminalPunctuation(terminal, boundaryEnd, next, realPause))
+                    || capitalizedAfterPause))
+            {
+                AppendWord(committedBuilder, terminal);
+                AppendWord(newlyCommitted, terminal);
+                ClearPendingPunctuation();
+            }
+            else if (boundary != null)
+            {
+                pendingTerminalPunct = observed;
+            }
+        }
+
+        private void ClearPendingPunctuation()
+        {
+            pendingPunctWordStartMs = 0;
+            pendingPunctWordEndMs = 0;
+            pendingPunctWordHasRealTimestamps = false;
+            pendingPunctWordNorm = "";
+            pendingTerminalPunct = "";
+        }
+
+        private static bool CanAttachTerminalPunctuation(string terminal, long endMs, AsrWord next, bool realPause)
+        {
+            if (next == null) return realPause;
+            if (terminal[0] == '.' && Char.IsLower(next.Text[0])) return false;
+            return realPause || (next.StartMs >= endMs && NormalizeWord(next.Text).Length > 0);
+        }
+
+        private static void ExtractTrailingTerminalPunct(string text, out string baseWord, out string terminal)
+        {
+            baseWord = text;
+            terminal = "";
+            int end = text.Length;
+            while (end > 0 && "!?;".IndexOf(text[end - 1]) >= 0) end--;
+            if (end > 0 && text[end - 1] == '.' && (end < 2 || text[end - 2] != '.')
+                && !TextJoin.IsAbbreviation(text.Substring(0, end))) end--;
+            if (end == text.Length) return;
+            baseWord = text.Substring(0, end);
+            terminal = text.Substring(end);
         }
 
         private List<AsrWord> FilterAfterCommitted(List<AsrWord> words)
@@ -566,8 +705,10 @@ namespace Murmur.App.Local
             return result;
         }
 
-        private static List<AsrWord> PrepareWords(AsrWord[] rawWords, string fallbackText, long windowStartMs, long windowEndMs)
+        private static List<AsrWord> PrepareWords(AsrWord[] rawWords, string fallbackText, long windowStartMs,
+            long windowEndMs, out bool usedRawWords)
         {
+            usedRawWords = false;
             List<AsrWord> list = new List<AsrWord>();
             if (rawWords != null && rawWords.Length > 0)
             {
@@ -592,7 +733,11 @@ namespace Murmur.App.Local
                         list.Add(copy);
                     }
                 }
-                if (list.Count > 0) return list;
+                if (list.Count > 0)
+                {
+                    usedRawWords = true;
+                    return list;
+                }
             }
             // Fallback when a model omits word timestamps: distribute words across the window.
             if (!String.IsNullOrWhiteSpace(fallbackText))

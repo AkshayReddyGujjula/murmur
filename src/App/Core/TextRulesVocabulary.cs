@@ -101,6 +101,157 @@ namespace Murmur.App.Core
             return null;
         }
 
+        // Teach a Word v2: warn before globally mapping a common single word ("mama", "more").
+        // Multi-word phrase aliases are safe (they never hijack standalone uses), so they
+        // never need the warning.
+        public static bool IsCommonWordWarningNeeded(string alias)
+        {
+            if (string.IsNullOrEmpty(alias)) return false;
+            string normalized = NormalizeHeard(alias);
+            if (normalized.Length == 0 || normalized.IndexOf(' ') >= 0) return false;
+            return TextPipeline.IsCommonEnglishWord(normalized);
+        }
+
+        // Aligns a prompted phrase ("open Murmur") with what was heard ("open mama") and
+        // extracts the misheard span ("mama"). Returns null unless the fixed anchor words
+        // around the target match unambiguously and in the same positions; the caller must
+        // never blindly save the whole heard phrase as an alias.
+        public static string ExtractMisheardVariantFromPhrase(string promptPhrase, string targetTerm, string rawHeard)
+        {
+            if (string.IsNullOrEmpty(promptPhrase) || string.IsNullOrEmpty(targetTerm) || string.IsNullOrEmpty(rawHeard)) return null;
+            List<string> promptTokens = TeachTokens(promptPhrase);
+            List<string> targetTokens = TeachTokens(targetTerm);
+            List<string> heardTokens = TeachTokens(rawHeard);
+            if (promptTokens.Count == 0 || targetTokens.Count == 0 || heardTokens.Count == 0) return null;
+            if (promptTokens.Count != heardTokens.Count) return null;
+
+            int targetStart = -1;
+            int targetOccurrences = 0;
+            for (int start = 0; start + targetTokens.Count <= promptTokens.Count; start++)
+            {
+                bool matches = true;
+                for (int k = 0; k < targetTokens.Count; k++)
+                {
+                    if (!String.Equals(promptTokens[start + k], targetTokens[k], StringComparison.Ordinal))
+                    {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches)
+                {
+                    targetOccurrences++;
+                    targetStart = start;
+                }
+            }
+            if (targetOccurrences != 1) return null;
+
+            for (int i = 0; i < promptTokens.Count; i++)
+            {
+                if (i >= targetStart && i < targetStart + targetTokens.Count) continue;
+                if (!String.Equals(promptTokens[i], heardTokens[i], StringComparison.Ordinal)) return null;
+            }
+
+            StringBuilder extracted = new StringBuilder();
+            for (int i = targetStart; i < targetStart + targetTokens.Count; i++)
+            {
+                if (extracted.Length > 0) extracted.Append(' ');
+                extracted.Append(heardTokens[i]);
+            }
+            string variant = extracted.ToString();
+            if (variant.Length == 0 || SameAsTerm(targetTerm, variant)) return null;
+            return variant;
+        }
+
+        private static List<string> TeachTokens(string text)
+        {
+            List<string> tokens = new List<string>();
+            if (text == null) return tokens;
+            int i = 0;
+            while (i < text.Length)
+            {
+                while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+                if (i >= text.Length) break;
+                int start = i;
+                while (i < text.Length && !char.IsWhiteSpace(text[i])) i++;
+                int tokenStart = start;
+                int tokenEnd = i;
+                while (tokenStart < tokenEnd && !char.IsLetterOrDigit(text[tokenStart])) tokenStart++;
+                while (tokenEnd > tokenStart && !char.IsLetterOrDigit(text[tokenEnd - 1])) tokenEnd--;
+                if (tokenEnd <= tokenStart) continue;
+                StringBuilder token = new StringBuilder(tokenEnd - tokenStart);
+                for (int k = tokenStart; k < tokenEnd; k++) token.Append(char.ToLowerInvariant(text[k]));
+                tokens.Add(token.ToString());
+            }
+            return tokens;
+        }
+
+        // Teach a Word v2 merge: dedupes case-insensitively, strips aliases identical to the
+        // term, caps at TextRules.MaxAliases (reporting AtCap instead of failing), and can
+        // create a spelling-only term when no aliases are confirmed. The caller saves.
+        public static VocabularyMergeResult MergeVocabularyAliases(TextRules rules, string term, IEnumerable<string> aliases)
+        {
+            VocabularyMergeResult result = new VocabularyMergeResult();
+            if (rules == null)
+            {
+                result.Error = "Word rules are unavailable.";
+                return result;
+            }
+            term = term == null ? "" : term.Trim();
+            if (term.Length == 0)
+            {
+                result.Error = "Type the word or phrase first.";
+                return result;
+            }
+            if (term.Length > TextRules.MaxPhraseLength)
+            {
+                result.Error = "The word is longer than " + TextRules.MaxPhraseLength + " characters.";
+                return result;
+            }
+
+            List<string> variants = Variants(term, aliases);
+            VocabularyRule existing = null;
+            foreach (VocabularyRule rule in rules.Vocabulary)
+                if (rule != null && rule.Term != null && String.Equals(rule.Term.Trim(), term, StringComparison.OrdinalIgnoreCase)) { existing = rule; break; }
+
+            List<string> merged = new List<string>();
+            if (existing != null && existing.SoundsLike != null) merged.AddRange(existing.SoundsLike);
+
+            foreach (string variant in variants)
+            {
+                if (merged.Exists(delegate(string v) { return String.Equals(v.Trim(), variant, StringComparison.OrdinalIgnoreCase); }))
+                {
+                    result.SkippedAlreadyKnown.Add(variant);
+                    continue;
+                }
+                if (merged.Count >= TextRules.MaxAliases)
+                {
+                    result.AtCap = true;
+                    continue;
+                }
+                merged.Add(variant);
+                result.AddedAliases.Add(variant);
+            }
+
+            if (existing == null)
+            {
+                if (rules.Vocabulary.Count >= TextRules.MaxEntries)
+                {
+                    result.Error = "The vocabulary is full (" + TextRules.MaxEntries + " terms).";
+                    result.AddedAliases.Clear();
+                    return result;
+                }
+                rules.Vocabulary.Add(new VocabularyRule { Term = term, SoundsLike = merged.ToArray(), Enabled = true });
+                result.CreatedTerm = true;
+            }
+            else
+            {
+                existing.SoundsLike = merged.ToArray();
+                existing.Enabled = true;
+            }
+            return result;
+        }
+
         // Loads the rules file, adds the variants and saves. An unreadable file is never
         // overwritten.
         public static string AddToFile(string path, string term, IEnumerable<string> heard)
@@ -113,5 +264,14 @@ namespace Murmur.App.Core
             catch (Exception exception) { return "Couldn't save word rules: " + exception.Message; }
             return null;
         }
+    }
+
+    public sealed class VocabularyMergeResult
+    {
+        public List<string> AddedAliases = new List<string>();
+        public List<string> SkippedAlreadyKnown = new List<string>();
+        public bool CreatedTerm;
+        public bool AtCap;
+        public string Error;
     }
 }

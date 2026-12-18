@@ -39,7 +39,7 @@ namespace Murmur.App.Settings
         private TextBox _search, _preview;
         private SearchHintPainter _searchHint;
         private ListView _list;
-        private Button _copy, _delete, _clear, _addWord;
+        private Button _copy, _delete, _clear, _addWord, _teachWord;
         private Label _empty;
         private IList<HistoryEntry> _entries = new List<HistoryEntry>();
         private DateTime _stamp = DateTime.MaxValue;
@@ -73,7 +73,7 @@ namespace Murmur.App.Settings
             _preview = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.None, Height = Host.Px(90), BackColor = Theme.Card, AccessibleName = "Selected transcript" };
             _preview.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             Add(_preview);
-            Note("Spot a misheard word? Select it in the transcript above, then choose Add to vocabulary (or right-click).");
+            Note("Spot a misheard word? Select it in the transcript above, then choose Add to vocabulary or Teach a word (or right-click).");
             _copy = MakeButton("Copy", delegate { CopySelected(); });
             _delete = MakeButton("Delete", delegate { DeleteSelected(); });
             _clear = MakeButton("Clear all…", delegate
@@ -82,6 +82,7 @@ namespace Murmur.App.Settings
                 Done(HistoryOps.Clear(Host));
             });
             _addWord = MakeButton("Add to vocabulary…", delegate { AddToVocabulary(); });
+            _teachWord = MakeButton("Teach a word…", delegate { TeachFromHistory(); });
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Renderer = Theme.MenuRenderer;
             menu.Font = Host.Font;
@@ -89,15 +90,19 @@ namespace Murmur.App.Settings
             menu.ForeColor = Theme.Text;
             ToolStripMenuItem addToVocabulary = new ToolStripMenuItem("Add to vocabulary…");
             addToVocabulary.Click += delegate { AddToVocabulary(); };
+            ToolStripMenuItem teachWord = new ToolStripMenuItem("Teach a word…");
+            teachWord.Click += delegate { TeachFromHistory(); };
             ToolStripMenuItem copyTranscript = new ToolStripMenuItem("Copy transcript");
             copyTranscript.Click += delegate { CopySelected(); };
             menu.Items.Add(addToVocabulary);
+            menu.Items.Add(teachWord);
             menu.Items.Add(copyTranscript);
-            menu.Opening += delegate { addToVocabulary.Enabled = copyTranscript.Enabled = Selected() != null; };
+            menu.Opening += delegate { addToVocabulary.Enabled = teachWord.Enabled = copyTranscript.Enabled = Selected() != null; };
             _list.ContextMenuStrip = menu;
             _preview.ContextMenuStrip = menu;
             FlowLayoutPanel actions = Flow();
             actions.Controls.Add(_addWord);
+            actions.Controls.Add(_teachWord);
             actions.Controls.Add(_copy);
             actions.Controls.Add(_delete);
             actions.Controls.Add(_clear);
@@ -150,6 +155,7 @@ namespace Murmur.App.Settings
             _copy.Enabled = entry != null;
             _delete.Enabled = entry != null;
             _addWord.Enabled = entry != null;
+            _teachWord.Enabled = entry != null;
         }
 
         private void CopySelected()
@@ -172,6 +178,23 @@ namespace Murmur.App.Settings
             string error = Host.AddVocabulary(term, new[] { sounds });
             if (error != null) Host.ShowError(error);
             else Host.ShowSaved("Added to vocabulary");
+        }
+
+        // Teach a word from this transcript: a short selection is carried into the dialog
+        // as the starting word (edit it to the correct spelling, then record or type the
+        // mishearings). The tray dialog reuses the warm worker; the fallback dialog in
+        // this process is only used when no tray is answering.
+        private void TeachFromHistory()
+        {
+            if (Selected() == null) return;
+            string selected = _preview.SelectionLength > 0 ? _preview.SelectedText.Replace("\r\n", " ").Trim() : "";
+            string initialTerm = selected.Length > 0 && selected.Length <= TextRules.MaxPhraseLength ? selected : "";
+            if (SettingsIpc.Post(SettingsIpc.OpenTeachWord, IntPtr.Zero)) return;
+            using (TeachWordDialog dialog = new TeachWordDialog(Host))
+            {
+                if (initialTerm.Length > 0) dialog.SetInitialTerm(initialTerm);
+                dialog.ShowDialog(FindForm());
+            }
         }
 
         private void DeleteSelected()

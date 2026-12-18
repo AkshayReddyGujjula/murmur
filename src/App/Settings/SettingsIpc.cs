@@ -15,6 +15,9 @@ namespace Murmur.App.Settings
         internal const string HistoryDelete = "Murmur.HistoryDelete";         // lParam = entry time in UTC ticks
         internal const string HistoryClear = "Murmur.HistoryClear";
         internal const string StatsReset = "Murmur.StatsReset";
+        internal const string OpenTeachWord = "Murmur.OpenTeachWord";
+        internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
+        internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this
         private const int SendTimeoutMs = 3000;
@@ -65,6 +68,7 @@ namespace Murmur.App.Settings
     internal sealed class TrayMessageWindow : NativeWindow, IDisposable
     {
         private readonly uint _changed, _suspend, _resume, _delete, _clear, _setup, _statsReset;
+        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
@@ -72,6 +76,9 @@ namespace Murmur.App.Settings
         public Func<bool> ClearHistory;
         public Action<int, IntPtr> SetupRequest;   // Murmur.SetupRequest: action code, wizard window
         public Func<bool> ResetStats;
+        public Action OpenTeachWord;
+        public Action OpenCorrectionReview;
+        public Action OpenBackupRecovery;
 
         public TrayMessageWindow()
         {
@@ -82,6 +89,9 @@ namespace Murmur.App.Settings
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
             _setup = SettingsIpc.Id(Murmur.App.Setup.SetupIpc.SetupRequest);
             _statsReset = SettingsIpc.Id(SettingsIpc.StatsReset);
+            _openTeachWord = SettingsIpc.Id(SettingsIpc.OpenTeachWord);
+            _openCorrectionReview = SettingsIpc.Id(SettingsIpc.OpenCorrectionReview);
+            _openBackupRecovery = SettingsIpc.Id(SettingsIpc.OpenBackupRecovery);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -100,6 +110,9 @@ namespace Murmur.App.Settings
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
                 if (msg == _setup) { if (SetupRequest != null) SetupRequest(unchecked((int)m.WParam.ToInt64()), m.LParam); return; }
                 if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
+                if (msg == _openTeachWord) { if (OpenTeachWord != null) OpenTeachWord(); return; }
+                if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
+                if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
             }
             base.WndProc(ref m);
         }

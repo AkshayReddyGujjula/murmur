@@ -10,6 +10,37 @@ namespace Murmur.App.Core
         public int Count;
     }
 
+    public sealed class CorrectionAliasCandidate
+    {
+        public string Heard;
+        public int ObservationCount;
+        public bool IsCommonWord;
+        public bool SelectedByDefault;
+    }
+
+    public sealed class GroupedCorrectionSuggestion
+    {
+        public string TargetTerm;
+        public List<CorrectionAliasCandidate> Aliases = new List<CorrectionAliasCandidate>();
+    }
+
+    // One in-flight post-delivery edit check. Only a bounded suffix of the delivered text is
+    // kept (never a whole transcript), and only in memory. Polls run at +7 s and +25 s, plus
+    // opportunistically when the next take starts; repeated polls of the same delivery never
+    // count as independent observations.
+    public sealed class PendingCorrectionCheck
+    {
+        public long DeliveryId;
+        public IntPtr WindowHandle;
+        public IntPtr FocusHandle;
+        public string EditorRuntimeId;
+        public string DeliveredSuffix;
+        public DateTime DeliveredUtc;
+        public int PollCount;
+        public DateTime NextPollUtc;
+        public bool Expired;
+    }
+
     // Learns repeated post-dictation word corrections from the user's own edits. Strictly
     // in-memory: candidates are bounded and nothing is logged or written to disk. A pair is
     // only suggested after an isolated 1-2 word substitution anchored by matching words on
@@ -20,6 +51,8 @@ namespace Murmur.App.Core
         private const int MaxCandidates = 64;
         private const int MaxDecisions = 256;
         private const int MaxReplacementLength = 40;
+        private const int MaxPendingChecks = 8;
+        private const int MaxDeliveredSuffixLength = 512;
 
         private sealed class Candidate
         {
@@ -43,39 +76,26 @@ namespace Murmur.App.Core
         private readonly Queue<string> acceptedOrder = new Queue<string>();
         private readonly HashSet<string> dismissedKeys = new HashSet<string>(StringComparer.Ordinal);
         private readonly Queue<string> dismissedOrder = new Queue<string>();
+        private readonly List<PendingCorrectionCheck> pendingQueue = new List<PendingCorrectionCheck>();
+        private readonly Dictionary<long, PendingCorrectionCheck> pendingByDelivery = new Dictionary<long, PendingCorrectionCheck>();
+        private readonly Dictionary<long, HashSet<string>> observedByDelivery = new Dictionary<long, HashSet<string>>();
 
         public List<CorrectionSuggestion> ObserveEdit(string deliveredText, string observedTextAfterEdit)
         {
             List<CorrectionSuggestion> ready = new List<CorrectionSuggestion>();
             if (String.IsNullOrEmpty(deliveredText) || String.IsNullOrEmpty(observedTextAfterEdit)) return ready;
 
-            List<WordToken> before = TokenizeWords(deliveredText);
-            List<WordToken> after = TokenizeWords(observedTextAfterEdit);
-            if (before.Count == 0 || after.Count == 0) return ready;
-            if (SameTokens(before, after) || SameAlphanumeric(before, after)) return ready;
+            string heard;
+            string replacement;
+            string rawReplacement;
+            if (!TryExtractSubstitution(deliveredText, observedTextAfterEdit, false, false, out heard, out replacement, out rawReplacement))
+                return ready;
+            return RecordObservation(heard, replacement);
+        }
 
-            int prefix = 0;
-            int minCount = before.Count < after.Count ? before.Count : after.Count;
-            while (prefix < minCount && String.Equals(before[prefix].Text, after[prefix].Text, StringComparison.Ordinal)) prefix++;
-            int suffix = 0;
-            while (suffix < before.Count - prefix && suffix < after.Count - prefix &&
-                String.Equals(before[before.Count - 1 - suffix].Text, after[after.Count - 1 - suffix].Text, StringComparison.Ordinal))
-                suffix++;
-            if (prefix == 0 || suffix == 0) return ready;
-
-            int oldMiddle = before.Count - prefix - suffix;
-            int newMiddle = after.Count - prefix - suffix;
-            if (oldMiddle < 1 || oldMiddle > 2 || newMiddle < 1 || newMiddle > 2) return ready;
-
-            string heardRaw = JoinTokens(before, prefix, oldMiddle);
-            string replacement = JoinTokens(after, prefix, newMiddle);
-            string rawReplacement = observedTextAfterEdit.Substring(after[prefix].Start, after[prefix + newMiddle - 1].End - after[prefix].Start);
-            string heard = heardRaw.ToLowerInvariant();
-            if (heard.Length < 3 || replacement.Length < 3) return ready;
-            if (!HasLetter(heard) || !HasLetter(replacement)) return ready;
-            if (String.Equals(heardRaw, replacement, StringComparison.Ordinal)) return ready;
-            if (LooksSensitiveOrTooLong(replacement) || LooksSensitiveOrTooLong(rawReplacement)) return ready;
-
+        private List<CorrectionSuggestion> RecordObservation(string heard, string replacement)
+        {
+            List<CorrectionSuggestion> ready = new List<CorrectionSuggestion>();
             string key = MakeKey(heard, replacement);
             if (acceptedKeys.Contains(key) || dismissedKeys.Contains(key)) return ready;
 
@@ -109,6 +129,126 @@ namespace Murmur.App.Core
             return ready;
         }
 
+        // Finds an isolated 1-2 word substitution. The classic path needs matching words on
+        // both sides. With a verified boundary, a single side may anchor: sentence-start needs
+        // at least two right-anchor words, sentence-end at least two left-anchor words, the
+        // changed span stays 1-2 words with a reasonable length ratio, and typing appended
+        // after the delivered span is ignored rather than swallowed into the replacement.
+        private static bool TryExtractSubstitution(string deliveredText, string observedTextAfterEdit,
+            bool allowStart, bool allowEnd, out string heard, out string replacement, out string rawReplacement)
+        {
+            heard = null;
+            replacement = null;
+            rawReplacement = null;
+
+            List<WordToken> before = TokenizeWords(deliveredText);
+            List<WordToken> after = TokenizeWords(observedTextAfterEdit);
+            if (before.Count == 0 || after.Count == 0) return false;
+            if (SameTokens(before, after) || SameAlphanumeric(before, after)) return false;
+
+            int prefix = 0;
+            int minCount = before.Count < after.Count ? before.Count : after.Count;
+            while (prefix < minCount && String.Equals(before[prefix].Text, after[prefix].Text, StringComparison.Ordinal)) prefix++;
+            int suffix = 0;
+            while (suffix < before.Count - prefix && suffix < after.Count - prefix &&
+                String.Equals(before[before.Count - 1 - suffix].Text, after[after.Count - 1 - suffix].Text, StringComparison.Ordinal))
+                suffix++;
+
+            int oldMiddle = before.Count - prefix - suffix;
+            int newMiddle = after.Count - prefix - suffix;
+            if (prefix >= 1 && suffix >= 1 && oldMiddle >= 1 && oldMiddle <= 2 && newMiddle >= 1 && newMiddle <= 2)
+            {
+                return ValidateSubstitution(before, after, observedTextAfterEdit, prefix, oldMiddle, prefix, newMiddle, false,
+                    out heard, out replacement, out rawReplacement);
+            }
+
+            if (allowStart)
+            {
+                for (int oldMid = 1; oldMid <= 2; oldMid++)
+                {
+                    int anchorLen = before.Count - oldMid;
+                    if (anchorLen < 2) continue;
+                    for (int newMid = 1; newMid <= 2; newMid++)
+                    {
+                        if (newMid + anchorLen > after.Count) continue;
+                        bool anchorMatches = true;
+                        for (int k = 0; k < anchorLen; k++)
+                        {
+                            if (!String.Equals(before[oldMid + k].Text, after[newMid + k].Text, StringComparison.Ordinal))
+                            {
+                                anchorMatches = false;
+                                break;
+                            }
+                        }
+                        if (!anchorMatches) continue;
+                        if (String.Equals(JoinTokens(before, 0, oldMid), JoinTokens(after, 0, newMid), StringComparison.Ordinal))
+                            return false;
+                        if (ValidateSubstitution(before, after, observedTextAfterEdit, 0, oldMid, 0, newMid, true,
+                            out heard, out replacement, out rawReplacement))
+                            return true;
+                    }
+                }
+            }
+
+            if (allowEnd)
+            {
+                for (int oldMid = 1; oldMid <= 2; oldMid++)
+                {
+                    int anchorLen = before.Count - oldMid;
+                    if (anchorLen < 2) continue;
+                    for (int newMid = 1; newMid <= 2; newMid++)
+                    {
+                        if (anchorLen + newMid > after.Count) continue;
+                        bool anchorMatches = true;
+                        for (int k = 0; k < anchorLen; k++)
+                        {
+                            if (!String.Equals(before[k].Text, after[k].Text, StringComparison.Ordinal))
+                            {
+                                anchorMatches = false;
+                                break;
+                            }
+                        }
+                        if (!anchorMatches) continue;
+                        if (String.Equals(JoinTokens(before, anchorLen, oldMid), JoinTokens(after, anchorLen, newMid), StringComparison.Ordinal))
+                            return false;
+                        if (ValidateSubstitution(before, after, observedTextAfterEdit, anchorLen, oldMid, anchorLen, newMid, true,
+                            out heard, out replacement, out rawReplacement))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool ValidateSubstitution(List<WordToken> before, List<WordToken> after, string observedTextAfterEdit,
+            int beforeStart, int oldCount, int afterStart, int newCount, bool boundary,
+            out string heard, out string replacement, out string rawReplacement)
+        {
+            heard = null;
+            replacement = null;
+            rawReplacement = null;
+
+            string heardRaw = JoinTokens(before, beforeStart, oldCount);
+            string replacementText = JoinTokens(after, afterStart, newCount);
+            string rawReplacementText = observedTextAfterEdit.Substring(after[afterStart].Start,
+                after[afterStart + newCount - 1].End - after[afterStart].Start);
+            string heardLower = heardRaw.ToLowerInvariant();
+            if (heardLower.Length < 3 || replacementText.Length < 3) return false;
+            if (!HasLetter(heardLower) || !HasLetter(replacementText)) return false;
+            if (String.Equals(heardRaw, replacementText, StringComparison.Ordinal)) return false;
+            if (LooksSensitiveOrTooLong(replacementText) || LooksSensitiveOrTooLong(rawReplacementText)) return false;
+            if (boundary)
+            {
+                int heardLen = heardLower.Length;
+                int replacementLen = replacementText.Length;
+                if (replacementLen * 3 < heardLen || heardLen * 3 < replacementLen) return false;
+            }
+            heard = heardLower;
+            replacement = replacementText;
+            rawReplacement = rawReplacementText;
+            return true;
+        }
+
         public void MarkAccepted(string heard, string replacement)
         {
             AcceptOrDismiss(heard, replacement, acceptedKeys, acceptedOrder, dismissedKeys);
@@ -137,6 +277,202 @@ namespace Murmur.App.Core
                 }
                 return snapshot;
             }
+        }
+
+        public PendingCorrectionCheck TrackDelivery(long deliveryId, string deliveredText, IntPtr windowHandle, IntPtr focusHandle, string editorRuntimeId)
+        {
+            return EnsureTracked(deliveryId, deliveredText, windowHandle, focusHandle, editorRuntimeId);
+        }
+
+        public List<PendingCorrectionCheck> PendingChecks
+        {
+            get
+            {
+                List<PendingCorrectionCheck> snapshot = new List<PendingCorrectionCheck>(pendingQueue.Count);
+                for (int i = 0; i < pendingQueue.Count; i++)
+                {
+                    PendingCorrectionCheck check = pendingQueue[i];
+                    PendingCorrectionCheck copy = new PendingCorrectionCheck();
+                    copy.DeliveryId = check.DeliveryId;
+                    copy.WindowHandle = check.WindowHandle;
+                    copy.FocusHandle = check.FocusHandle;
+                    copy.EditorRuntimeId = check.EditorRuntimeId;
+                    copy.DeliveredSuffix = check.DeliveredSuffix;
+                    copy.DeliveredUtc = check.DeliveredUtc;
+                    copy.PollCount = check.PollCount;
+                    copy.NextPollUtc = check.NextPollUtc;
+                    copy.Expired = check.Expired;
+                    snapshot.Add(copy);
+                }
+                return snapshot;
+            }
+        }
+
+        // Delivery-aware observation. Polling the same edit again for the same delivery is the
+        // same observation, never a second independent one. startAnchored/endAnchored assert
+        // that the delivered suffix cleanly covers the sentence start/end, enabling the
+        // single-side boundary anchors in TryExtractSubstitution.
+        public List<CorrectionSuggestion> ObserveDelivery(long deliveryId, string delivered, string edited, bool startAnchored, bool endAnchored)
+        {
+            List<CorrectionSuggestion> ready = new List<CorrectionSuggestion>();
+            PendingCorrectionCheck check = EnsureTracked(deliveryId, delivered, IntPtr.Zero, IntPtr.Zero, null);
+            if (check.PollCount < 2) check.PollCount++;
+            if (check.PollCount == 1) check.NextPollUtc = check.DeliveredUtc.AddSeconds(25);
+            if (check.PollCount >= 2)
+            {
+                check.Expired = true;
+                check.NextPollUtc = check.DeliveredUtc.AddSeconds(25);
+            }
+            if (String.IsNullOrEmpty(delivered) || String.IsNullOrEmpty(edited)) return ready;
+
+            string heard;
+            string replacement;
+            string rawReplacement;
+            if (!TryExtractSubstitution(delivered, edited, startAnchored, endAnchored, out heard, out replacement, out rawReplacement))
+                return ready;
+
+            HashSet<string> observed;
+            if (!observedByDelivery.TryGetValue(deliveryId, out observed))
+            {
+                observed = new HashSet<string>(StringComparer.Ordinal);
+                observedByDelivery.Add(deliveryId, observed);
+            }
+            if (!observed.Add(heard + "->" + replacement)) return ready;
+            return RecordObservation(heard, replacement);
+        }
+
+        // Ready suggestions grouped by target replacement. A group is ready when one alias was
+        // independently observed at least twice, or at least two distinct mishearings were
+        // corrected to the same target. Common-word aliases are flagged and never preselected
+        // on a single observation, so each variant is confirmed individually.
+        public List<GroupedCorrectionSuggestion> GroupedSuggestions
+        {
+            get { return BuildReadyGroups(); }
+        }
+
+        public int ReadySuggestionCount
+        {
+            get { return BuildReadyGroups().Count; }
+        }
+
+        // Call only after the accepted aliases have been persisted (TextRules.Save succeeded).
+        public void MarkAccepted(string targetTerm, IEnumerable<string> acceptedAliases)
+        {
+            if (String.IsNullOrEmpty(targetTerm) || acceptedAliases == null) return;
+            foreach (string alias in acceptedAliases)
+            {
+                if (String.IsNullOrEmpty(alias)) continue;
+                MarkAccepted(alias, targetTerm);
+            }
+        }
+
+        public void DismissAlias(string heard, string targetTerm)
+        {
+            MarkDismissed(heard, targetTerm);
+        }
+
+        public void DismissTarget(string targetTerm)
+        {
+            if (String.IsNullOrEmpty(targetTerm)) return;
+            List<string[]> pairs = new List<string[]>();
+            for (int i = 0; i < recent.Count; i++)
+            {
+                Candidate candidate = recent[i];
+                if (String.Equals(candidate.Replacement, targetTerm.Trim(), StringComparison.OrdinalIgnoreCase))
+                    pairs.Add(new string[] { candidate.Heard, candidate.Replacement });
+            }
+            for (int i = 0; i < pairs.Count; i++) MarkDismissed(pairs[i][0], pairs[i][1]);
+        }
+
+        // Drops every in-flight check and unconfirmed candidate (used when auto-learn is
+        // turned off). Accepted and dismissed decisions are kept, so settled pairs stay silent.
+        public void ClearPending()
+        {
+            pendingQueue.Clear();
+            pendingByDelivery.Clear();
+            observedByDelivery.Clear();
+            byKey.Clear();
+            recent.Clear();
+        }
+
+        private PendingCorrectionCheck EnsureTracked(long deliveryId, string deliveredText, IntPtr windowHandle, IntPtr focusHandle, string editorRuntimeId)
+        {
+            PendingCorrectionCheck existing;
+            if (pendingByDelivery.TryGetValue(deliveryId, out existing)) return existing;
+
+            string suffix = "";
+            if (!String.IsNullOrEmpty(deliveredText))
+            {
+                suffix = deliveredText.Length <= MaxDeliveredSuffixLength
+                    ? deliveredText
+                    : deliveredText.Substring(deliveredText.Length - MaxDeliveredSuffixLength);
+            }
+            PendingCorrectionCheck check = new PendingCorrectionCheck();
+            check.DeliveryId = deliveryId;
+            check.WindowHandle = windowHandle;
+            check.FocusHandle = focusHandle;
+            check.EditorRuntimeId = editorRuntimeId;
+            check.DeliveredSuffix = suffix;
+            check.DeliveredUtc = DateTime.UtcNow;
+            check.PollCount = 0;
+            check.NextPollUtc = check.DeliveredUtc.AddSeconds(7);
+            check.Expired = false;
+            pendingQueue.Add(check);
+            pendingByDelivery.Add(deliveryId, check);
+            if (!observedByDelivery.ContainsKey(deliveryId))
+                observedByDelivery.Add(deliveryId, new HashSet<string>(StringComparer.Ordinal));
+            while (pendingQueue.Count > MaxPendingChecks) EvictOldestCheck();
+            return check;
+        }
+
+        private void EvictOldestCheck()
+        {
+            if (pendingQueue.Count == 0) return;
+            PendingCorrectionCheck oldest = pendingQueue[0];
+            pendingQueue.RemoveAt(0);
+            pendingByDelivery.Remove(oldest.DeliveryId);
+            observedByDelivery.Remove(oldest.DeliveryId);
+        }
+
+        private List<GroupedCorrectionSuggestion> BuildReadyGroups()
+        {
+            List<GroupedCorrectionSuggestion> groups = new List<GroupedCorrectionSuggestion>();
+            Dictionary<string, GroupedCorrectionSuggestion> byTarget =
+                new Dictionary<string, GroupedCorrectionSuggestion>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < recent.Count; i++)
+            {
+                Candidate candidate = recent[i];
+                GroupedCorrectionSuggestion group;
+                if (!byTarget.TryGetValue(candidate.Replacement, out group))
+                {
+                    group = new GroupedCorrectionSuggestion();
+                    group.TargetTerm = candidate.Replacement;
+                    byTarget.Add(candidate.Replacement, group);
+                    groups.Add(group);
+                }
+                CorrectionAliasCandidate alias = new CorrectionAliasCandidate();
+                alias.Heard = candidate.Heard;
+                alias.ObservationCount = candidate.Count;
+                alias.IsCommonWord = TextPipeline.IsCommonEnglishWord(candidate.Heard);
+                alias.SelectedByDefault = candidate.Count >= 2;
+                group.Aliases.Add(alias);
+            }
+
+            List<GroupedCorrectionSuggestion> readyGroups = new List<GroupedCorrectionSuggestion>();
+            for (int i = 0; i < groups.Count; i++)
+            {
+                GroupedCorrectionSuggestion group = groups[i];
+                bool ready = group.Aliases.Count >= 2;
+                if (!ready)
+                {
+                    for (int j = 0; j < group.Aliases.Count; j++)
+                    {
+                        if (group.Aliases[j].ObservationCount >= 2) { ready = true; break; }
+                    }
+                }
+                if (ready) readyGroups.Add(group);
+            }
+            return readyGroups;
         }
 
         private void AcceptOrDismiss(string heard, string replacement,

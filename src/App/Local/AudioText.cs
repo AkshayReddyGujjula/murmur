@@ -12,6 +12,7 @@ namespace Murmur.App.Local
         public int Length;      // samples fed to the model
         public int CoreStart;   // the part this chunk "owns"; cores tile the input without gaps
         public int CoreEnd;
+        public int SeamSilenceMs = -1; // measured quiet span around CoreEnd, or -1 when unknown
     }
 
     // Splits long audio at low-energy points. Every chunk (with its overlap padding) is at most
@@ -40,34 +41,83 @@ namespace Murmur.App.Local
             return chunks;
         }
 
-        // The centre sample of the lowest-energy 100 ms window whose start lies in
-        // [searchStart, searchEnd] (20 ms hop). Out-of-range bounds are clamped to the audio;
-        // an empty search range returns the clamped midpoint. This is the exact split search
-        // Plan uses, exposed so callers can pre-plan completed chunks with the same algorithm.
         public static int FindQuietSplit(float[] pcm, int searchStart, int searchEnd, int sampleRate)
+        {
+            int silenceDurationMs;
+            return FindQuietSplitWithSilence(pcm, searchStart, searchEnd, sampleRate, out silenceDurationMs);
+        }
+
+        // Prefer the middle of a sustained quiet run within the search audio. Otherwise use
+        // the lowest-energy 100 ms window starting in [searchStart, searchEnd].
+        public static int FindQuietSplitWithSilence(float[] pcm, int searchStart, int searchEnd, int sampleRate, out int silenceDurationMs)
         {
             if (pcm == null) throw new ArgumentNullException("pcm");
             if (sampleRate <= 0) throw new ArgumentOutOfRangeException("sampleRate");
             int window = Math.Max(1, sampleRate / 10);     // 100 ms energy window
             int hop = Math.Max(1, sampleRate / 50);        // 20 ms hop
             int lo = Math.Max(0, Math.Min(searchStart, pcm.Length));
+            silenceDurationMs = 0;
+            if (lo > pcm.Length - window) return lo + Math.Min(pcm.Length - lo, window / 2);
             int hi = Math.Max(lo, Math.Min(searchEnd, pcm.Length - window));
-            if (pcm.Length == 0) return 0;
-            if (hi < lo) hi = lo;
-            if (lo + window > pcm.Length) return Math.Max(0, Math.Min(pcm.Length, lo + window / 2));
+            int scanEnd = hi + window;
+            int frameCount = (scanEnd - lo - 1) / hop + 1;
+            double[] rms = new double[frameCount];
+            for (int i = 0; i < rms.Length; i++)
+            {
+                int start = lo + i * hop;
+                int count = Math.Min(hop, scanEnd - start);
+                rms[i] = Math.Sqrt(SumSquares(pcm, start, count) / count);
+            }
+            double[] sorted = (double[])rms.Clone();
+            Array.Sort(sorted);
+            double threshold = Math.Max(0.008, Math.Min(0.035, sorted[(sorted.Length - 1) * 3 / 4] * 0.22));
+            int longestStart = lo;
+            int longestLength = 0;
+            for (int i = 0; i < rms.Length;)
+            {
+                if (!(rms[i] <= threshold)) { i++; continue; }
+                int runStart = lo + i * hop;
+                while (i < rms.Length && rms[i] <= threshold) i++;
+                int length = (int)Math.Min((long)scanEnd, lo + (long)i * hop) - runStart;
+                if (length > longestLength) { longestStart = runStart; longestLength = length; }
+            }
+            int longestMs = (int)(longestLength * 1000L / sampleRate);
+            if (longestMs >= 200)
+            {
+                silenceDurationMs = longestMs;
+                return longestStart + longestLength / 2;
+            }
+
             double best = Double.MaxValue;
             int bestStart = lo;
             for (int w = lo; w <= hi; w += hop)
             {
-                double energy = 0;
-                for (int k = 0; k < window; k++) energy += (double)pcm[w + k] * pcm[w + k];
+                double energy = SumSquares(pcm, w, window);
                 if (energy < best) { best = energy; bestStart = w; }
             }
-            return Math.Max(0, Math.Min(pcm.Length, bestStart + window / 2));
+            int split = bestStart + window / 2;
+            int frame = (split - lo) / hop;
+            int first = frame;
+            int after = frame;
+            while (after < rms.Length && rms[after] <= threshold) after++;
+            if (after > frame)
+            {
+                while (first > 0 && rms[first - 1] <= threshold) first--;
+                int quietEnd = (int)Math.Min((long)scanEnd, lo + (long)after * hop);
+                silenceDurationMs = (int)((quietEnd - (lo + first * hop)) * 1000L / sampleRate);
+            }
+            return split;
+        }
+
+        private static double SumSquares(float[] pcm, int start, int count)
+        {
+            double energy = 0;
+            for (int i = start; i < start + count; i++) energy += (double)pcm[i] * pcm[i];
+            return energy;
         }
 
         // Plans the single chunk whose core starts at startSample: the remainder fits in one
-        // chunk (<= maxChunkSeconds including padding), or the core ends at the lowest-energy
+        // chunk (<= maxChunkSeconds including padding), or the core ends at a quiet
         // split in the search window before the maximum core length. Plan() chains these, so
         // background long-take caching gets byte-identical boundaries to a final transcription.
         public static AudioChunk PlanCompletedChunk(float[] pcm, int startSample, int sampleRate, double maxChunkSeconds, double paddingSeconds)
@@ -82,6 +132,7 @@ namespace Murmur.App.Local
             int pad = (int)(paddingSeconds * sampleRate);
             int maxCore = Math.Max(1, (int)(maxChunkSeconds * sampleRate) - 2 * pad);
             int end;
+            int silenceMs = -1;
             if (total - startSample <= maxCore) end = total;
             else
             {
@@ -90,13 +141,14 @@ namespace Murmur.App.Local
                 int searchStart = startSample + maxCore - searchBack;
                 int searchEnd = startSample + maxCore - window;
                 end = searchEnd >= searchStart
-                    ? FindQuietSplit(pcm, searchStart, searchEnd, sampleRate)
+                    ? FindQuietSplitWithSilence(pcm, searchStart, searchEnd, sampleRate, out silenceMs)
                     : Math.Min(total, startSample + maxCore);
                 if (end <= startSample) end = Math.Min(total, startSample + maxCore);
             }
             AudioChunk chunk = new AudioChunk();
             chunk.CoreStart = startSample;
             chunk.CoreEnd = end;
+            chunk.SeamSilenceMs = silenceMs;
             chunk.Start = Math.Max(0, startSample - pad);
             chunk.Length = Math.Min(total, end + pad) - chunk.Start;
             return chunk;
@@ -107,11 +159,33 @@ namespace Murmur.App.Local
     {
         public const int MaxOverlapWords = 3;
 
+        private static readonly HashSet<string> Abbreviations = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Dr.", "Mr.", "Mrs.", "Ms.", "Mx.", "Prof.", "Sr.", "Jr.", "St.", "Mt.", "etc.", "vs.", "e.g.", "i.e."
+        };
+
+        private static readonly HashSet<string> IncompleteClauseWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "of", "to", "in", "on", "for", "with", "from", "at", "by", "the", "a", "an", "and", "but", "or",
+            "so", "because", "that", "which", "when", "while", "if", "as", "than"
+        };
+
+        private static readonly HashSet<string> CalendarWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+            "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"
+        };
+
         // Appends next to text, dropping up to MaxOverlapWords leading words of next that repeat
         // the trailing words of text (the overlap padding can make both chunks hear one word).
         public static string Join(string text, string next)
         {
-            text = (text ?? "").Trim();
+            return Join(text, next, -1);
+        }
+
+        public static string Join(string previous, string next, int seamSilenceMs)
+        {
+            string text = (previous ?? "").Trim();
             next = (next ?? "").Trim();
             if (text.Length == 0) return next;
             if (next.Length == 0) return text;
@@ -129,9 +203,54 @@ namespace Murmur.App.Local
                 if (same) { drop = k; break; }
             }
             if (drop == right.Length) return text;
+            if (seamSilenceMs >= 0 && seamSilenceMs < 350)
+            {
+                string last = left[left.Length - 1];
+                if (last.Length > 1 && last[last.Length - 1] == '.' && !IsAbbreviation(last))
+                {
+                    string stem = last.Substring(0, last.Length - 1);
+                    // An internal dot can be part of a domain, version, abbreviation or ellipsis.
+                    if (stem.IndexOf('.') < 0 && !Array.Exists(stem.ToCharArray(), Char.IsDigit))
+                    {
+                        string first = right[drop];
+                        if (IsAsciiLower(first[0])) text = text.Substring(0, text.Length - 1);
+                        else if (IncompleteClauseWords.Contains(stem) && IsOrdinaryCapitalizedWord(first))
+                        {
+                            text = text.Substring(0, text.Length - 1);
+                            right[drop] = Char.ToLowerInvariant(first[0]) + first.Substring(1);
+                        }
+                    }
+                }
+            }
             StringBuilder builder = new StringBuilder(text);
             for (int i = drop; i < right.Length; i++) builder.Append(' ').Append(right[i]);
             return builder.ToString();
+        }
+
+        internal static bool IsAbbreviation(string word)
+        {
+            if (Abbreviations.Contains(word)) return true;
+            if (word.Length < 4 || word.Length % 2 != 0) return false;
+            for (int i = 0; i < word.Length; i += 2)
+                if (!Char.IsLetter(word[i]) || word[i + 1] != '.') return false;
+            return true;
+        }
+
+        private static bool IsOrdinaryCapitalizedWord(string word)
+        {
+            string letters = word.TrimEnd(',', '!', '?', ';', ':', '.');
+            if (letters.Length < 2 || letters[0] < 'A' || letters[0] > 'Z' || CalendarWords.Contains(letters))
+                return false;
+            // A dot followed by other text (or more dots) may be code or an ellipsis.
+            if (word.IndexOf('.') >= 0 && word.IndexOf('.') != word.Length - 1) return false;
+            for (int i = 1; i < letters.Length; i++)
+                if (!IsAsciiLower(letters[i])) return false;
+            return true;
+        }
+
+        private static bool IsAsciiLower(char value)
+        {
+            return value >= 'a' && value <= 'z';
         }
 
         internal static string[] Words(string text)

@@ -15,7 +15,18 @@ namespace Murmur.App.Settings
     internal sealed class TextPane : SettingsPane
     {
         private CheckBox _verbatim, _fillers, _corrections, _fuzzy, _technical;
+        private ComboBox _punctuationMode;
         private CheckBox _caretAware, _contextVocab, _autoLearn;
+
+        internal static readonly PunctuationMode[] PunctuationOrder = { PunctuationMode.FewerBreaks, PunctuationMode.Balanced, PunctuationMode.Minimal };
+        internal static readonly string[] PunctuationLabels = {
+            "Fewer full stops (flowing sentences)", "Balanced (standard full stops)", "Minimal (mostly commas & questions)" };
+
+        internal static int PunctuationIndex(PunctuationMode mode)
+        {
+            int index = Array.IndexOf(PunctuationOrder, mode);
+            return index < 0 ? Array.IndexOf(PunctuationOrder, PunctuationMode.Balanced) : index;
+        }
         private TextRules _loaded = new TextRules();   // keeps settings this pane doesn't show
         private DataGridView _replacements, _vocabulary, _snippets, _commands;
         private TabControl _tabs;
@@ -36,11 +47,29 @@ namespace Murmur.App.Settings
             _corrections = Check("Fix self-corrections (\"on Tuesday, no, Wednesday\" becomes \"on Wednesday\")", delegate { Save(); });
             _fuzzy = Check("Match vocabulary terms that sound alike", delegate { Save(); });
             _technical = Check("Format technical text (\"localhost 3000\" becomes \"localhost:3000\", spoken email addresses)", delegate { Save(); });
+            _punctuationMode = Combo("Punctuation", PunctuationLabels, delegate(int index)
+            {
+                PunctuationMode mode = PunctuationOrder[index];
+                Host.UpdateSettings(delegate(AppSettings s) { s.PunctuationMode = mode; });
+                _pipeline = null;
+                RunTest();
+            });
+            _punctuationMode.Width = Host.Px(340);
+            Row("Punctuation", _punctuationMode);
+            Note("Fewer full stops joins continuations into flowing sentences; Minimal mostly uses commas (questions and exclamations stay). Try it in the Test tab below.");
 
             Section("Smart dictation");
             _caretAware = Check("Smart spacing & capitalization at the cursor", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.CaretAwareInsertion = on; }); });
             _contextVocab = Check("Use active window & surrounding text for technical terms (stays on this PC)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.ContextVocabulary = on; }); });
             _autoLearn = Check("Suggest saving words I manually correct after dictating", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoLearnCorrections = on; }); });
+            Note("How it works: Murmur checks a little while after each dictation for a word you fixed. When the same fix happens more than once, " +
+                 "the tray offers it and it waits here for review — nothing is saved unless you tick it and choose Save selected.");
+            Add(MakeButton("Review suggested words…", delegate
+            {
+                if (!SettingsIpc.Post(SettingsIpc.OpenCorrectionReview, IntPtr.Zero))
+                    Theme.ShowAlert(FindForm(), "Murmur's tray app isn't running, so suggested words can't be opened right now. Start Murmur and try again.");
+            }));
+            Add(MakeButton("Teach a word…", delegate { TeachWord(); }));
 
             Section("Word rules");
             TabControl tabs = _tabs = new TabControl { Height = Host.Px(334), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
@@ -210,6 +239,7 @@ namespace Murmur.App.Settings
                 _caretAware.Checked = current != null && current.CaretAwareInsertion;
                 _contextVocab.Checked = current != null && current.ContextVocabulary;
                 _autoLearn.Checked = current != null && current.AutoLearnCorrections;
+                Select(_punctuationMode, PunctuationIndex(current == null ? PunctuationMode.Balanced : current.PunctuationMode));
                 _replacements.Rows.Clear();
                 foreach (ReplacementRule rule in rules.Replacements) _replacements.Rows.Add(rule.From, rule.To, rule.Enabled);
                 _vocabulary.Rows.Clear();
@@ -360,6 +390,7 @@ namespace Murmur.App.Settings
                     string ignored;
                     _pipeline = new TextPipeline(Collect(out ignored));
                 }
+                if (Host.Current != null) _pipeline.SetPunctuationMode(Host.Current.PunctuationMode);
                 bool enter = false;
                 string output = _testIn.Text.Length == 0 ? "" : _pipeline.Apply(_testIn.Text, out enter);
                 _testOut.Text = enter ? output + "\r\n[then presses Enter]" : output;
@@ -420,6 +451,9 @@ namespace Murmur.App.Settings
 
         private void TeachWord()
         {
+            // Prefer the tray: it reuses the already-warm local worker (zero extra 2 GB
+            // worker). The local fallback only runs when no tray is answering.
+            if (SettingsIpc.Post(SettingsIpc.OpenTeachWord, IntPtr.Zero)) return;
             using (TeachWordDialog dialog = new TeachWordDialog(Host))
                 dialog.ShowDialog(FindForm());
         }

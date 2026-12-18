@@ -7,6 +7,7 @@ using System.Threading;
 using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Meetings;
+using CrashSafeWavWriter = Murmur.App.Audio.CrashSafeWavWriter;
 
 namespace Murmur.Tests.App
 {
@@ -28,6 +29,7 @@ namespace Murmur.Tests.App
                 CheckTimelineAlignmentAndBluetooth();
                 CheckStreamInvalidationAndIndependentTracks();
                 CheckWavHeaderRewriteAndRepair();
+                CheckPromotedWavWriterAndBackup();
                 CheckManifestRoundTrip();
                 CheckChunkerBoundaries();
                 CheckJsonlAndExportRendering();
@@ -381,6 +383,77 @@ namespace Murmur.Tests.App
                 byte[] repaired = File.ReadAllBytes(wavPath);
                 Check(repaired.Length == 44 + 32000, "odd trailing byte trimmed");
                 Check(BitConverter.ToUInt32(repaired, 40) == 32000u && BitConverter.ToUInt32(repaired, 4) == 32036u, "repaired header sizes exact");
+            }
+            finally { DeleteDirSafe(dir); }
+        }
+
+        private static void CheckPromotedWavWriterAndBackup()
+        {
+            string dir = NewTempDir("promoted");
+            try
+            {
+                string wavPath = Path.Combine(dir, "shim.wav");
+                short[] tone = MakeTone(16000, 440.0, 0.4);
+                using (Murmur.App.Meetings.CrashSafeWavWriter shim = new Murmur.App.Meetings.CrashSafeWavWriter(wavPath))
+                {
+                    shim.Write(tone, 0, tone.Length);
+                    Check(shim.SamplesWritten == tone.Length, "Meetings CrashSafeWavWriter shim forwards writes");
+                    Check(Murmur.App.Meetings.CrashSafeWavWriter.SampleRate == Murmur.App.Audio.CrashSafeWavWriter.SampleRate, "shim constants match Audio");
+                }
+                float[] readBack = Murmur.App.Audio.CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, 1000, 200);
+                Check(readBack.Length == 200 && Math.Abs(readBack[0] - tone[1000] / 32768f) < 1e-4f, "Audio writer reads shim output");
+
+                string exclusive = Path.Combine(dir, "exclusive.wav");
+                long sealedSamples;
+                string sealError;
+                using (CrashSafeWavWriter aw = new CrashSafeWavWriter(exclusive, 5000, 15000, true))
+                {
+                    aw.Write(tone, 0, 500);
+                    Check(aw.TrySeal(out sealedSamples, out sealError) && sealedSamples == 500 && sealError == null, "promoted writer TrySeal reports exact samples");
+                }
+                bool refused = false;
+                try
+                {
+                    using (CrashSafeWavWriter again = new CrashSafeWavWriter(exclusive, 5000, 15000, true)) { }
+                }
+                catch (IOException) { refused = true; }
+                Check(refused, "promoted writer refuses exclusive overwrite");
+
+                string meetingRoot = Path.Combine(dir, "meetings");
+                string folder = Path.Combine(meetingRoot, "2026-12-18 1200");
+                Directory.CreateDirectory(folder);
+                string micWav = Path.Combine(folder, MeetingPaths.MicWavName);
+                using (CrashSafeWavWriter mw = new CrashSafeWavWriter(micWav))
+                {
+                    mw.Write(tone, 0, 8000);
+                }
+                using (FileStream fs = new FileStream(micWav, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    byte[] stale = CrashSafeWavWriter.BuildHeader(0);
+                    fs.Position = 0;
+                    fs.Write(stale, 0, 44);
+                    fs.Position = fs.Length;
+                    fs.WriteByte(0xEE);
+                }
+                long repaired;
+                string error;
+                Check(Murmur.App.Audio.CrashSafeWavWriter.RepairHeaderValidated(micWav, meetingRoot, out repaired, out error), "validated repair accepts owned meeting WAV, error=" + error);
+                Check(repaired == 8000, "validated repair counts meeting samples exact");
+                string outsideWav = Path.Combine(dir, "outside.wav");
+                File.Copy(micWav, outsideWav, true);
+                Check(!Murmur.App.Audio.CrashSafeWavWriter.RepairHeaderValidated(outsideWav, meetingRoot, out repaired, out error), "validated repair rejects WAV outside root");
+
+                string backupRoot = Path.Combine(dir, "backups");
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                recorder.BeginTake(7, backupRoot);
+                recorder.EnqueueSamples(7, tone, 0, 400);
+                TakeBackupRecord rec = recorder.EndTakeAndSeal(7, 5000);
+                Check(rec != null && rec.Complete && rec.State == TakeBackupState.Sealed && rec.SampleCount == 400, "TakeBackupRecorder seals complete backup");
+                Check(recorder.MarkOutcome(rec.Id, TakeBackupState.Completed, false), "TakeBackupRecorder MarkOutcome Completed");
+                List<TakeBackupRecord> listed = recorder.ListBackups(backupRoot);
+                Check(listed.Count == 1 && listed[0].State == TakeBackupState.Completed && listed[0].SampleCount == 400, "TakeBackupRecorder lists completed backup");
+                Check(recorder.MarkOutcome(rec.Id, TakeBackupState.Completed, true), "TakeBackupRecorder permanent delete");
+                Check(!File.Exists(rec.WavPath) && !File.Exists(rec.MetaPath), "backup permanently deleted");
             }
             finally { DeleteDirSafe(dir); }
         }

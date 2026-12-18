@@ -850,6 +850,7 @@ namespace Murmur.App.Local
             List<AudioChunk> chunks = AudioChunker.Plan(decodePcm, TranscribeRequest.SampleRate, chunkSeconds, AudioChunker.DefaultPaddingSeconds);
             List<AsrWord> words = new List<AsrWord>();
             string text = "";
+            int prevSeamSilenceMs = -1;
             Stopwatch clock = new Stopwatch();
             bool retried = false;
             for (int c = 0; c < chunks.Count; c++)
@@ -911,7 +912,8 @@ namespace Murmur.App.Local
                 }
                 if (chunkSuspect) result.Suspect = true;
                 if (chunkTruncated) result.Truncated = true;
-                text = TextJoin.Join(text, chunkText);
+                text = TextJoin.Join(text, chunkText, prevSeamSilenceMs);
+                prevSeamSilenceMs = String.IsNullOrWhiteSpace(chunkText) ? -1 : chunk.SeamSilenceMs;
                 if (recoveredWords != null)
                 {
                     words.AddRange(recoveredWords);
@@ -964,7 +966,9 @@ namespace Murmur.App.Local
             int chunkEnd = chunk.Start + chunk.Length;
             int searchStart = chunk.Start + (int)(chunk.Length * 0.30);
             int searchEnd = chunk.Start + (int)(chunk.Length * 0.70);
-            int split = AudioChunker.FindQuietSplit(decodePcm, searchStart, searchEnd, TranscribeRequest.SampleRate);
+            int seamSilenceMs;
+            int split = AudioChunker.FindQuietSplitWithSilence(decodePcm, searchStart, searchEnd,
+                TranscribeRequest.SampleRate, out seamSilenceMs);
             if (split <= chunk.Start || split >= chunkEnd) return false;
             int pad = TranscribeRequest.SampleRate / 4;   // 0.25 s
             int subAStart = chunk.Start;
@@ -996,7 +1000,7 @@ namespace Murmur.App.Local
             if (aEmpty && bEmpty) return false;
             if (aEmpty && SegmentHasSpeechLevelSound(decodePcm, chunk.Start, split)) return false;
             if (bEmpty && SegmentHasSpeechLevelSound(decodePcm, split, chunkEnd)) return false;
-            string joined = TextJoin.Join(guardA.Text, guardB.Text);
+            string joined = TextJoin.Join(guardA.Text, guardB.Text, seamSilenceMs);
             if (CountWords(joined) < CountWords(originalGuardText)) return false;
 
             List<AsrWord> recovered = new List<AsrWord>();
@@ -1034,6 +1038,44 @@ namespace Murmur.App.Local
             recoveredText = joined;
             recoveredWords = recovered;
             return true;
+        }
+
+        internal static float[] ApplyLeadingSilencePadding(float[] pcm, int sampleRate, int padMs, bool applyFade,
+            out int prependedSamples)
+        {
+            if (pcm == null) throw new ArgumentNullException("pcm");
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException("sampleRate");
+            if (padMs < 0) throw new ArgumentOutOfRangeException("padMs");
+            prependedSamples = checked((int)(padMs * (long)sampleRate / 1000));
+            if (prependedSamples == 0) return pcm;
+
+            float[] padded = new float[checked(prependedSamples + pcm.Length)];
+            Array.Copy(pcm, 0, padded, prependedSamples, pcm.Length);
+            if (applyFade)
+            {
+                int fadeSamples = Math.Min(pcm.Length, sampleRate / 200); // 5 ms
+                for (int i = 0; i < fadeSamples; i++)
+                    padded[prependedSamples + i] *= i / (float)fadeSamples;
+            }
+            return padded;
+        }
+
+        internal static AsrWord[] ShiftWordTimestamps(AsrWord[] words, long offsetMs)
+        {
+            if (words == null) return new AsrWord[0];
+            AsrWord[] shifted = new AsrWord[words.Length];
+            for (int i = 0; i < words.Length; i++)
+            {
+                AsrWord word = words[i];
+                if (word == null) continue;
+                shifted[i] = new AsrWord
+                {
+                    Text = word.Text,
+                    StartMs = Math.Max(0, word.StartMs + offsetMs),
+                    EndMs = Math.Max(0, word.EndMs + offsetMs)
+                };
+            }
+            return shifted;
         }
 
         private static AsrTranscription Failed(AsrTranscription result, AsrError error, string message)

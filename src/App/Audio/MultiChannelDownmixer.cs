@@ -26,9 +26,22 @@ namespace Murmur.App.Audio
         private const double ReferenceHysteresis = 1.5;
         private const double PolarityFlipThreshold = 0.30;
         private const double PolaritySmoothing = 0.35;
+        private const double PolarityConfidenceThreshold = 0.45;
+        private const double PolarityFallbackMs = 120.0;
+        private const double ColdStartSpeechRms = 0.015;
+        private const double ColdStartFloorCap = 0.005;
+        private const double ColdNoiseFloorRiseSeconds = 0.04;
+        private const int ColdRecoveryMaxBlocks = 30;
 
         private readonly double[] noiseFloor = new double[MaxChannels];
         private readonly bool[] floorInitialized = new bool[MaxChannels];
+        private readonly bool[] floorColdStartCapped = new bool[MaxChannels];
+        private readonly int[] coldRecoveryBlocks = new int[MaxChannels];
+        private readonly long[] coldCapElapsedSamples = new long[MaxChannels];
+        private readonly double[] polarityConfidence = new double[MaxChannels];
+        private readonly double[] polarityEvidenceCorr = new double[MaxChannels];
+        private readonly double[] polarityEvidenceEnergy = new double[MaxChannels];
+        private readonly double[] polarityEvidenceRefEnergy = new double[MaxChannels];
         private readonly double[] weight = new double[MaxChannels];
         private readonly double[] polarity = new double[MaxChannels];
         private readonly double[] polarityCorr = new double[MaxChannels];
@@ -50,6 +63,7 @@ namespace Murmur.App.Audio
         private bool weightsInitialized;
         private int referenceChannel = -1;
         private int lastRejectedClippedSamples;
+        private long elapsedSamples;
 
         public MultiChannelDownmixer()
         {
@@ -98,10 +112,17 @@ namespace Murmur.App.Audio
             {
                 noiseFloor[c] = 0.0;
                 floorInitialized[c] = false;
+                floorColdStartCapped[c] = false;
+                coldRecoveryBlocks[c] = 0;
+                coldCapElapsedSamples[c] = 0;
                 weight[c] = 0.0;
                 polarity[c] = 1.0;
                 polarityCorr[c] = 0.0;
                 polarityKnown[c] = false;
+                polarityConfidence[c] = 0.0;
+                polarityEvidenceCorr[c] = 0.0;
+                polarityEvidenceEnergy[c] = 0.0;
+                polarityEvidenceRefEnergy[c] = 0.0;
                 sumSq[c] = 0.0;
                 sum[c] = 0.0;
                 clipped[c] = 0.0;
@@ -117,6 +138,7 @@ namespace Murmur.App.Audio
             weightsInitialized = false;
             referenceChannel = -1;
             lastRejectedClippedSamples = 0;
+            elapsedSamples = 0;
         }
 
         public int Process(AudioFormat format, byte[] raw, int byteCount, float[] monoOut, int maxFrames)
@@ -177,6 +199,7 @@ namespace Murmur.App.Audio
             EnsureScratch(total);
             float[] sc = scratch;
             lastRejectedClippedSamples = 0;
+            elapsedSamples += (long)frames;
 
             for (int c = 0; c < MaxChannels; c++)
             {
@@ -200,6 +223,7 @@ namespace Murmur.App.Audio
             double blockDt = (double)blockFrames / sampleRate;
             double fallCoeff = 1.0 - Math.Exp(-blockDt / NoiseFloorFallSeconds);
             double riseCoeff = 1.0 - Math.Exp(-blockDt / NoiseFloorRiseSeconds);
+            double coldRiseCoeff = 1.0 - Math.Exp(-blockDt / ColdNoiseFloorRiseSeconds);
             int blockPos = 0;
 
             // Pass 1: decode once into interleaved float scratch and compute
@@ -234,7 +258,7 @@ namespace Murmur.App.Audio
                     for (int c = 0; c < channels; c++)
                     {
                         double blockRms = Math.Sqrt(blockSumSq[c] * invCount);
-                        UpdateNoiseFloor(c, blockRms, fallCoeff, riseCoeff);
+                        UpdateNoiseFloor(c, blockRms, fallCoeff, riseCoeff, coldRiseCoeff, elapsedSamples);
                         blockSumSq[c] = 0.0;
                     }
                     blockPos = 0;
@@ -409,13 +433,19 @@ namespace Murmur.App.Audio
                             {
                                 polarity[c] = -polarity[c];
                                 polarityCorr[c] = -polarityCorr[c];
+                                polarityConfidence[c] = -polarityConfidence[c];
+                                polarityEvidenceCorr[c] = -polarityEvidenceCorr[c];
                             }
                         }
                     }
                     referenceChannel = best;
                     polarity[referenceChannel] = 1.0;
                     polarityCorr[referenceChannel] = 1.0;
+                    polarityConfidence[referenceChannel] = 1.0;
                     polarityKnown[referenceChannel] = true;
+                    polarityEvidenceCorr[referenceChannel] = 0.0;
+                    polarityEvidenceEnergy[referenceChannel] = 0.0;
+                    polarityEvidenceRefEnergy[referenceChannel] = 0.0;
                 }
             }
 
@@ -460,9 +490,44 @@ namespace Murmur.App.Audio
 
                         if (!polarityKnown[c])
                         {
-                            polarityCorr[c] = norm;
-                            polarity[c] = norm < -PolarityFlipThreshold ? -1.0 : 1.0;
-                            polarityKnown[c] = true;
+                            polarityEvidenceCorr[c] += corr[c];
+                            polarityEvidenceEnergy[c] += sumSq[c];
+                            polarityEvidenceRefEnergy[c] += refEnergy;
+                            double evidenceDenom = Math.Sqrt(polarityEvidenceEnergy[c] * polarityEvidenceRefEnergy[c]);
+                            double combined = evidenceDenom > 1e-6 ? polarityEvidenceCorr[c] / evidenceDenom : 0.0;
+                            if (combined > 1.0) combined = 1.0;
+                            else if (combined < -1.0) combined = -1.0;
+                            double confidence = Math.Abs(combined) >= Math.Abs(norm) ? combined : norm;
+                            if (confidence > 1.0) confidence = 1.0;
+                            else if (confidence < -1.0) confidence = -1.0;
+                            polarityConfidence[c] = confidence;
+
+                            if (Math.Abs(norm) >= PolarityConfidenceThreshold && denom > 1e-6)
+                            {
+                                polarityCorr[c] = norm;
+                                polarity[c] = norm < 0.0 ? -1.0 : 1.0;
+                                polarityKnown[c] = true;
+                                ClearPolarityEvidence(c);
+                            }
+                            else if (Math.Abs(combined) >= PolarityConfidenceThreshold && evidenceDenom > 1e-6)
+                            {
+                                polarityCorr[c] = combined;
+                                polarity[c] = combined < 0.0 ? -1.0 : 1.0;
+                                polarityKnown[c] = true;
+                                ClearPolarityEvidence(c);
+                            }
+                            else if (elapsedSamples >= (long)(PolarityFallbackMs * sampleRate / 1000.0))
+                            {
+                                double value = evidenceDenom > 1e-6 ? combined : norm;
+                                polarityCorr[c] = value;
+                                polarity[c] = value < -PolarityFlipThreshold ? -1.0 : 1.0;
+                                polarityKnown[c] = true;
+                                ClearPolarityEvidence(c);
+                            }
+                            else
+                            {
+                                polarityCorr[c] = combined;
+                            }
                         }
                         else
                         {
@@ -480,7 +545,27 @@ namespace Murmur.App.Audio
                 }
             }
 
-            // Pass 3: aligned weighted mix and combined output energy.
+            // Pass 3: aligned weighted mix and combined output energy. While a secondary
+            // channel's polarity is still uncertain during cold start, rely on the known
+            // reference channel(s) alone instead of risking cancellation with a guessed sign.
+            bool excludedAny = false;
+            double includedWeight = 0.0;
+            for (int c = 0; c < channels; c++)
+            {
+                if (weight[c] == 0.0 || hardRejected[c]) continue;
+                if (!polarityKnown[c] && c != refC)
+                {
+                    excludedAny = true;
+                    continue;
+                }
+                includedWeight += weight[c];
+            }
+            double mixScale = 1.0;
+            if (excludedAny)
+            {
+                mixScale = includedWeight > 1e-9 ? 1.0 / includedWeight : 0.0;
+            }
+
             double sumSqOut = 0.0;
             for (int f = 0, sb = 0; f < frames; f++, sb += channels)
             {
@@ -492,6 +577,11 @@ namespace Murmur.App.Audio
                     {
                         continue;
                     }
+                    if (!polarityKnown[c] && c != refC)
+                    {
+                        continue;
+                    }
+                    if (excludedAny) w *= mixScale;
                     double sample = (double)sc[sb + c];
                     if (sample == 0.0)
                     {
@@ -507,12 +597,52 @@ namespace Murmur.App.Audio
             return frames;
         }
 
-        private void UpdateNoiseFloor(int channel, double blockRms, double fallCoeff, double riseCoeff)
+        private void ClearPolarityEvidence(int channel)
+        {
+            polarityEvidenceCorr[channel] = 0.0;
+            polarityEvidenceEnergy[channel] = 0.0;
+            polarityEvidenceRefEnergy[channel] = 0.0;
+        }
+
+        private void UpdateNoiseFloor(int channel, double blockRms, double fallCoeff, double riseCoeff, double coldRiseCoeff, long elapsedSamplesNow)
         {
             if (!floorInitialized[channel])
             {
-                noiseFloor[channel] = blockRms;
                 floorInitialized[channel] = true;
+                if (blockRms > ColdStartSpeechRms)
+                {
+                    // Speech started immediately on cold open: keep the initial floor low so
+                    // onset SNR excess is visible instead of treating speech as the noise floor.
+                    noiseFloor[channel] = Math.Min(blockRms, ColdStartFloorCap);
+                    floorColdStartCapped[channel] = true;
+                    coldRecoveryBlocks[channel] = 0;
+                    coldCapElapsedSamples[channel] = elapsedSamplesNow;
+                }
+                else
+                {
+                    noiseFloor[channel] = blockRms;
+                }
+                return;
+            }
+            if (floorColdStartCapped[channel])
+            {
+                if (elapsedSamplesNow > coldCapElapsedSamples[channel])
+                {
+                    coldRecoveryBlocks[channel]++;
+                    if (blockRms > noiseFloor[channel])
+                    {
+                        noiseFloor[channel] += (blockRms - noiseFloor[channel]) * coldRiseCoeff;
+                    }
+                    else if (blockRms < noiseFloor[channel])
+                    {
+                        noiseFloor[channel] += (blockRms - noiseFloor[channel]) * fallCoeff;
+                    }
+                    if (coldRecoveryBlocks[channel] >= ColdRecoveryMaxBlocks
+                        || (blockRms > 0.0 && noiseFloor[channel] >= blockRms * 0.9))
+                    {
+                        floorColdStartCapped[channel] = false;
+                    }
+                }
                 return;
             }
             if (blockRms < noiseFloor[channel])

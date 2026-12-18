@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 using Murmur.App;
@@ -45,6 +46,8 @@ namespace Murmur.Tests.App
                 CheckClaudeOptIn();
                 CheckHardwareMapping();
                 CheckTeachWord();
+                CheckWave2Settings();
+                CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
                 CheckPaneHelpers();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
@@ -168,6 +171,109 @@ namespace Murmur.Tests.App
             Check(teacher.Run(audio, out error) == null && error.StartsWith("Nothing heard"), "empty transcript");
             Check(WordTeacher.Describe("Kubernetes", "kubernetes").Contains("already right") && WordTeacher.Describe("Kubernetes", "cooper net ease") == "cooper net ease",
                 "attempts equal to the word are marked");
+        }
+
+        private static void CheckWave2Settings()
+        {
+            // Punctuation is read live when a take finishes; backup policy/retention must
+            // reach the tray so it can start/stop recording backups and prune by days.
+            Diff(delegate(AppSettings s) { s.PunctuationMode = PunctuationMode.Minimal; }, SettingsChange.None, "punctuation minimal is read live");
+            Diff(delegate(AppSettings s) { s.PunctuationMode = PunctuationMode.Balanced; }, SettingsChange.None, "punctuation balanced is read live");
+            Diff(delegate(AppSettings s) { s.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly; }, SettingsChange.Backups, "backup failures-only policy");
+            Diff(delegate(AppSettings s) { s.TakeBackupPolicy = TakeBackupPolicy.Off; }, SettingsChange.Backups, "backup off policy");
+            Diff(delegate(AppSettings s) { s.TakeBackupRetentionDays = 7; }, SettingsChange.Backups, "backup retention days");
+            Diff(delegate(AppSettings s) { s.TakeBackupRetentionDays = 30; }, SettingsChange.Backups, "backup retention thirty days");
+
+            // Tray-hosted dialog message names are registered and distinct.
+            Check(SettingsIpc.OpenTeachWord == "Murmur.OpenTeachWord" && SettingsIpc.OpenCorrectionReview == "Murmur.OpenCorrectionReview"
+                && SettingsIpc.OpenBackupRecovery == "Murmur.OpenBackupRecovery", "wave 2 tray dialog message names");
+            HashSet<uint> ids = new HashSet<uint>();
+            foreach (string name in new string[] { SettingsIpc.SettingsChanged, SettingsIpc.SuspendShortcuts, SettingsIpc.ResumeShortcuts,
+                SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear, SettingsIpc.OpenTeachWord, SettingsIpc.OpenCorrectionReview, SettingsIpc.OpenBackupRecovery })
+            {
+                uint id = SettingsIpc.Id(name);
+                Check(id >= 0xC000 && id == SettingsIpc.Id(name), "registered message id for " + name);
+                ids.Add(id);
+            }
+            Check(ids.Count == 8, "wave 2 message ids are distinct");
+
+            // Teach a Word v2 helpers: five attempts, a 5 s / 0.9 s test-sentence stop,
+            // phrase extraction that never blindly saves the heard phrase, and common
+            // words that start unticked.
+            Check(TeachWordDialog.MaxAttempts == 5, "teach a word allows five attempts");
+            Check(RecordingStopPolicy.TestMaxMs == 5000 && RecordingStopPolicy.TestQuietMs == 900, "test sentence stop limits");
+            RecordingStopPolicy testPolicy = new RecordingStopPolicy(RecordingStopPolicy.TestMaxMs, RecordingStopPolicy.TestQuietMs);
+            Check(!testPolicy.ShouldStop(1000, 0.6f) && testPolicy.HeardSpeech && !testPolicy.ShouldStop(1899, 0.1f), "test sentence keeps listening through a short pause");
+            Check(testPolicy.ShouldStop(1900, 0.1f), "0.9 s of quiet stops a test sentence");
+            testPolicy = new RecordingStopPolicy(RecordingStopPolicy.TestMaxMs, RecordingStopPolicy.TestQuietMs);
+            Check(!testPolicy.ShouldStop(4999, 0.1f) && testPolicy.ShouldStop(5000, 0.1f), "5 s maximum for a test sentence");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open mama") == "mama", "phrase extraction takes the misheard span");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "close mama") == null, "anchor mismatch extracts nothing");
+            Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open Murmur") == null, "correct phrase extracts nothing");
+            Check(TeachWordDialog.VariantForHeard(false, null, "Murmur", "murmur") == null, "alone hearing of the term adds no variant");
+            Check(TeachWordDialog.VariantForHeard(false, null, "Murmur", "mama") == "mama", "alone mishearing is the variant");
+            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "open mama") == "mama", "phrase variant is the extracted span, not the whole phrase");
+            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "open Murmur") == null, "correct phrase hearing adds no variant");
+            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "close mama") == "close mama", "ambiguous phrase hearing is shown whole for editing");
+            Check(VocabularyTeaching.IsCommonWordWarningNeeded("mama") && !VocabularyTeaching.IsCommonWordWarningNeeded("momo")
+                && !VocabularyTeaching.IsCommonWordWarningNeeded("open mama"), "common-word warning scope");
+            Check(!TeachWordDialog.CheckedByDefault("mama") && TeachWordDialog.CheckedByDefault("momo")
+                && TeachWordDialog.CheckedByDefault("open mama"), "common words start unticked, phrases start ticked");
+
+            // Correction review default ticking mirrors the same rule.
+            CorrectionAliasCandidate commonTwice = new CorrectionAliasCandidate { Heard = "mama", ObservationCount = 2, IsCommonWord = true, SelectedByDefault = true };
+            CorrectionAliasCandidate plainTwice = new CorrectionAliasCandidate { Heard = "momo", ObservationCount = 2, IsCommonWord = false, SelectedByDefault = true };
+            CorrectionAliasCandidate plainOnce = new CorrectionAliasCandidate { Heard = "murma", ObservationCount = 1, IsCommonWord = false, SelectedByDefault = false };
+            Check(!CorrectionReviewDialog.ShouldPrecheck(commonTwice) && CorrectionReviewDialog.ShouldPrecheck(plainTwice)
+                && !CorrectionReviewDialog.ShouldPrecheck(plainOnce) && !CorrectionReviewDialog.ShouldPrecheck(null), "correction precheck rules");
+
+            // Settings pane pickers map list positions to the right enum values.
+            Check(TextPane.PunctuationOrder.Length == 3 && TextPane.PunctuationOrder[0] == PunctuationMode.FewerBreaks
+                && TextPane.PunctuationOrder[1] == PunctuationMode.Balanced && TextPane.PunctuationOrder[2] == PunctuationMode.Minimal
+                && TextPane.PunctuationIndex(PunctuationMode.FewerBreaks) == 0 && TextPane.PunctuationIndex(PunctuationMode.Minimal) == 2
+                && TextPane.PunctuationLabels.Length == 3, "punctuation picker order");
+            Check(EnginePane.BackupPolicyOrder.Length == 3 && EnginePane.BackupPolicyOrder[0] == TakeBackupPolicy.ArchiveAll
+                && EnginePane.BackupPolicyOrder[1] == TakeBackupPolicy.FailuresOnly && EnginePane.BackupPolicyOrder[2] == TakeBackupPolicy.Off
+                && EnginePane.BackupPolicyIndex(TakeBackupPolicy.Off) == 2 && EnginePane.BackupPolicyLabels.Length == 3, "backup policy picker order");
+            Check(BackupRecoveryDialog.FormatDuration(65000) == "1:05" && BackupRecoveryDialog.FormatDuration(0) == "0:00"
+                && BackupRecoveryDialog.FormatSize(512) == "512 B" && BackupRecoveryDialog.FormatSize(2048).Contains("KB"), "backup list formatting");
+        }
+
+        private static void CheckCorrectionReviewAliasCap()
+        {
+            const string target = "Kubernetes", known = "kubernets", fits = "kubernates", overflow = "kubernette";
+            string path = Path.Combine(Path.GetTempPath(), "murmur-review-cap-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                TextRules rules = new TextRules();
+                List<string> aliases = new List<string> { known };
+                while (aliases.Count < TextRules.MaxAliases - 1) aliases.Add("old alias " + aliases.Count);
+                rules.Vocabulary.Add(new VocabularyRule { Term = target, SoundsLike = aliases.ToArray(), Enabled = true });
+                rules.Save(path);
+
+                CorrectionLearner learner = new CorrectionLearner();
+                foreach (string alias in new[] { known, fits, overflow })
+                {
+                    learner.ObserveEdit("please use " + alias + " today", "please use " + target + " today");
+                    learner.ObserveEdit("please open " + alias + " now", "please open " + target + " now");
+                }
+                Check(learner.PendingSuggestions.Count == 3, "review has three aliases competing for one vacancy");
+                using (CorrectionReviewDialog dialog = new CorrectionReviewDialog(learner, path, null))
+                {
+                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    typeof(CorrectionReviewDialog).GetMethod("SaveChecked", flags).Invoke(dialog, null);
+                    Label status = (Label)typeof(CorrectionReviewDialog).GetField("status", flags).GetValue(dialog);
+                    Check(status.Text.Contains("Saved 1 spelling.") && status.Text.Contains(TextRules.MaxAliases + "-alias limit"),
+                        "review reports the actual save and the alias limit");
+                }
+                string[] saved = TextRules.Load(path).Vocabulary[0].SoundsLike;
+                Check(saved.Length == TextRules.MaxAliases && saved.Contains(known) && saved.Contains(fits) && !saved.Contains(overflow),
+                    "only the alias that fits is added to the saved vocabulary");
+                List<CorrectionSuggestion> pending = learner.PendingSuggestions;
+                Check(pending.Count == 1 && pending[0].Heard == overflow,
+                    "review accepts the new and already known aliases and keeps the overflow alias pending");
+            }
+            finally { File.Delete(path); }
         }
 
         private static void CheckModelDownloads()

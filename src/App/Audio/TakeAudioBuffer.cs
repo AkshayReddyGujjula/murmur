@@ -96,6 +96,7 @@ namespace Murmur.App.Audio
         // 32,768 shorts = 65,536 bytes (64 KB), safely below the 85 KB LOH threshold.
         public const int SegmentSamples = 32768;
         public const int MaxDurationSeconds = 15 * 60;
+        public const int WarningDurationSeconds = 14 * 60;
         public const int MaxSamples = SampleRate * MaxDurationSeconds; // 14,400,000 samples = 28.8 MB
         public static readonly TimeSpan DefaultRescueRetention = TimeSpan.FromMinutes(10);
         private static readonly short[] EmptyInt16 = new short[0];
@@ -127,6 +128,8 @@ namespace Murmur.App.Audio
         }
 
         public event Action<string> Diagnostic;
+        public event Action ApproachingCap;
+        public event Action ReachedCap;
 
         private readonly object gate = new object();
         private readonly List<short[]> segments = new List<short[]>();
@@ -140,6 +143,8 @@ namespace Murmur.App.Audio
         private int currentTakeId;
         private int totalSamples;
         private bool truncated;
+        private bool approachingCapRaised;
+        private bool reachedCapRaised;
         private bool unavailable;
         private string unavailableReason;
         private DateTime retainedAtUtc;
@@ -194,6 +199,16 @@ namespace Murmur.App.Audio
             get { lock (gate) { return truncated; } }
         }
 
+        public bool IsApproachingCap
+        {
+            get { lock (gate) { return totalSamples >= WarningDurationSeconds * SampleRate; } }
+        }
+
+        public bool IsAtCap
+        {
+            get { lock (gate) { return totalSamples >= maxSamples; } }
+        }
+
         public bool IsAvailable
         {
             get { lock (gate) { return !unavailable; } }
@@ -238,6 +253,8 @@ namespace Murmur.App.Audio
             }
 
             string diag = null;
+            bool raiseApproaching = false;
+            bool raiseReached = false;
             lock (gate)
             {
                 if (state != BufferState.Recording || unavailable)
@@ -256,11 +273,9 @@ namespace Murmur.App.Audio
                 }
 
                 int toWrite = count;
-                bool hitCap = false;
                 if (toWrite > remaining)
                 {
                     toWrite = remaining;
-                    hitCap = true;
                 }
 
                 int src = offset;
@@ -283,13 +298,31 @@ namespace Murmur.App.Audio
 
                 AccumulateActivityLocked(samples, offset, toWrite);
 
-                if (hitCap && !truncated)
+                if (!approachingCapRaised && totalSamples >= WarningDurationSeconds * SampleRate)
+                {
+                    approachingCapRaised = true;
+                    raiseApproaching = true;
+                }
+                if (totalSamples >= maxSamples && !truncated)
                 {
                     truncated = true;
                     diag = "Take audio buffer reached its 15-minute cap; remaining audio will not be buffered.";
                 }
+                if (!reachedCapRaised && totalSamples >= maxSamples)
+                {
+                    reachedCapRaised = true;
+                    raiseReached = true;
+                }
             }
 
+            if (raiseApproaching)
+            {
+                RaiseApproachingCap();
+            }
+            if (raiseReached)
+            {
+                RaiseReachedCap();
+            }
             if (diag != null)
             {
                 RaiseDiagnostic(diag);
@@ -320,6 +353,8 @@ namespace Murmur.App.Audio
                     ZeroSegmentsLocked();
                     totalSamples = 0;
                     truncated = false;
+                    approachingCapRaised = false;
+                    reachedCapRaised = false;
                     unavailable = true;
                     unavailableReason = reason;
                     ResetActivityLocked();
@@ -796,6 +831,8 @@ namespace Murmur.App.Audio
             currentTakeId = 0;
             totalSamples = 0;
             truncated = false;
+            approachingCapRaised = false;
+            reachedCapRaised = false;
             unavailable = false;
             unavailableReason = null;
             retainedAtUtc = DateTime.MinValue;
@@ -951,6 +988,22 @@ namespace Murmur.App.Audio
             Action<string> handler = Diagnostic;
             if (handler == null) return;
             try { handler(message); }
+            catch (Exception) { }
+        }
+
+        private void RaiseApproachingCap()
+        {
+            Action handler = ApproachingCap;
+            if (handler == null) return;
+            try { handler(); }
+            catch (Exception) { }
+        }
+
+        private void RaiseReachedCap()
+        {
+            Action handler = ReachedCap;
+            if (handler == null) return;
+            try { handler(); }
             catch (Exception) { }
         }
     }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using CrashSafeWavWriter = Murmur.App.Audio.CrashSafeWavWriter;
 
 namespace Murmur.App.Meetings
 {

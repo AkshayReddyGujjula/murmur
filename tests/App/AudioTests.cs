@@ -1,7 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Threading;
 using Murmur.App.Audio;
 
@@ -2734,6 +2736,827 @@ namespace Murmur.Tests.App
             }
         }
 
+        private static string NewAudioTempDir(string tag)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "murmur-audio-" + tag + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static void DeleteAudioTempDir(string dir)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private static byte[] ReadAllBytesShared(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                fs.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+
+        private static void TestCrashSafeWavWriterSafety()
+        {
+            string dir = NewAudioTempDir("crashwav");
+            try
+            {
+                short[] tone = new short[1000];
+                for (int i = 0; i < tone.Length; i++) tone[i] = (short)(((i * 37) % 30000) - 15000);
+
+                // Exclusive creation refuses overwrite via FileMode.CreateNew.
+                string exclusivePath = Path.Combine(dir, "exclusive.wav");
+                using (CrashSafeWavWriter w = new CrashSafeWavWriter(exclusivePath, 5000, 15000, true))
+                {
+                    w.Write(tone, 0, tone.Length);
+                }
+                long beforeLen = new FileInfo(exclusivePath).Length;
+                bool threw = false;
+                try
+                {
+                    using (CrashSafeWavWriter w2 = new CrashSafeWavWriter(exclusivePath, 5000, 15000, true))
+                    {
+                        w2.Write(tone, 0, 10);
+                    }
+                }
+                catch (IOException) { threw = true; }
+                Check(threw, "exclusive CrashSafeWavWriter refuses overwrite");
+                Check(new FileInfo(exclusivePath).Length == beforeLen, "exclusive refusal leaves original WAV untouched");
+                bool threwConvenience = false;
+                try
+                {
+                    using (CrashSafeWavWriter w3 = new CrashSafeWavWriter(exclusivePath, true)) { }
+                }
+                catch (IOException) { threwConvenience = true; }
+                Check(threwConvenience, "exclusive convenience overload refuses overwrite");
+
+                // TrySeal and independent header refresh/durable flush intervals.
+                string sealPath = Path.Combine(dir, "seal.wav");
+                CrashSafeWavWriter sw = new CrashSafeWavWriter(sealPath, 20, 60000);
+                sw.Write(tone, 0, 500);
+                Thread.Sleep(35);
+                sw.Write(tone, 500, 500);
+                Check(sw.HeaderRewriteCount >= 1, "fast header refresh triggers independently of durable flush");
+                long sealedSamples;
+                string sealError;
+                Check(sw.TrySeal(out sealedSamples, out sealError), "TrySeal succeeds, error=" + sealError);
+                Check(sealedSamples == 1000 && sealError == null, "TrySeal reports exact sample count");
+                byte[] sealedBytes = ReadAllBytesShared(sealPath);
+                Check(sealedBytes.Length == 44 + 2000 && BitConverter.ToUInt32(sealedBytes, 40) == 2000u, "TrySeal rewrites final WAV header");
+                sw.Dispose();
+                long closedSamples;
+                string closedError;
+                Check(!sw.TrySeal(out closedSamples, out closedError) && closedSamples == 1000 && !string.IsNullOrEmpty(closedError), "TrySeal after Dispose reports explicit failure");
+
+                // RepairHeaderValidated accepts owned canonical WAVs and repairs sizes/odd tail.
+                string root = Path.Combine(dir, "root");
+                Directory.CreateDirectory(root);
+                string raw = Path.Combine(root, "good.wav");
+                using (CrashSafeWavWriter w = new CrashSafeWavWriter(raw, 5000, 15000, true))
+                {
+                    w.Write(tone, 0, tone.Length);
+                }
+                using (FileStream fs = new FileStream(raw, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    byte[] zero = CrashSafeWavWriter.BuildHeader(0);
+                    fs.Position = 0;
+                    fs.Write(zero, 0, 44);
+                    fs.Position = fs.Length;
+                    fs.WriteByte(0xAB);
+                }
+                long repaired;
+                string error;
+                Check(CrashSafeWavWriter.RepairHeaderValidated(raw, root, out repaired, out error), "RepairHeaderValidated accepts owned canonical WAV, error=" + error);
+                Check(repaired == 1000, "RepairHeaderValidated counts exact repaired samples");
+                Check(new FileInfo(raw).Length == 44 + 2000, "RepairHeaderValidated trims odd trailing byte");
+                byte[] fixedBytes = File.ReadAllBytes(raw);
+                Check(BitConverter.ToUInt32(fixedBytes, 40) == 2000u && BitConverter.ToUInt32(fixedBytes, 4) == 2036u, "RepairHeaderValidated fixes RIFF/data sizes");
+
+                // Chunked bounded Int16 reads.
+                short[] range = new short[300];
+                for (int i = 0; i < range.Length; i++) range[i] = -12345;
+                int got = CrashSafeWavWriter.ReadInt16Range(raw, 300, range, 25, 120);
+                Check(got == 120, "ReadInt16Range reads bounded chunk, got " + got);
+                for (int i = 0; i < 25; i++) Check(range[i] == -12345, "ReadInt16Range leaves prefix untouched");
+                for (int i = 0; i < 120; i++) Check(range[25 + i] == tone[300 + i], "ReadInt16Range matches sample at " + i);
+                Check(CrashSafeWavWriter.ReadInt16Range(raw, 950, range, 0, 100) == 50, "ReadInt16Range clamps to available samples");
+                Check(CrashSafeWavWriter.ReadInt16Range(raw, 5000, range, 0, 10) == 0, "ReadInt16Range past end returns 0");
+                Check(CrashSafeWavWriter.ReadInt16Range(raw, -10, range, 0, 10) == 10 && range[0] == tone[0], "ReadInt16Range clamps negative start");
+                Check(CrashSafeWavWriter.ReadInt16Range(raw, 0, null, 0, 10) == 0, "ReadInt16Range null destination returns 0");
+                Check(CrashSafeWavWriter.ReadInt16Range(Path.Combine(root, "missing.wav"), 0, range, 0, 10) == 0, "ReadInt16Range missing file returns 0");
+
+                // Path traversal and outside-root refusal.
+                string outside = Path.Combine(dir, "outside.wav");
+                using (CrashSafeWavWriter w = new CrashSafeWavWriter(outside))
+                {
+                    w.Write(tone, 0, 200);
+                }
+                string traversal = Path.Combine(root, "..", "outside.wav");
+                Check(!CrashSafeWavWriter.RepairHeaderValidated(traversal, root, out repaired, out error), "RepairHeaderValidated rejects .. traversal");
+                Check(repaired == 0 && !string.IsNullOrEmpty(error), "RepairHeaderValidated rejection reports error");
+                Check(!CrashSafeWavWriter.RepairHeaderValidated(outside, root, out repaired, out error), "RepairHeaderValidated rejects WAV outside root");
+
+                // Unrelated non-WAV, wrong format, and short files are refused untouched.
+                string junk = Path.Combine(root, "junk.wav");
+                byte[] junkBytes = new byte[128];
+                for (int i = 0; i < junkBytes.Length; i++) junkBytes[i] = (byte)(i * 13 + 7);
+                File.WriteAllBytes(junk, junkBytes);
+                Check(!CrashSafeWavWriter.RepairHeaderValidated(junk, root, out repaired, out error), "RepairHeaderValidated rejects non-WAV file");
+                byte[] junkAfter = File.ReadAllBytes(junk);
+                Check(junkAfter.Length == junkBytes.Length && junkAfter[0] == junkBytes[0] && junkAfter[127] == junkBytes[127], "RepairHeaderValidated leaves rejected file untouched");
+
+                string wrongFormat = Path.Combine(root, "stereo.wav");
+                byte[] badHeader = CrashSafeWavWriter.BuildHeader(200);
+                badHeader[22] = 2;
+                WriteUInt32(badHeader, 28, 64000u);
+                badHeader[32] = 4;
+                byte[] wrongBytes = new byte[44 + 200];
+                Buffer.BlockCopy(badHeader, 0, wrongBytes, 0, 44);
+                File.WriteAllBytes(wrongFormat, wrongBytes);
+                Check(!CrashSafeWavWriter.RepairHeaderValidated(wrongFormat, root, out repaired, out error), "RepairHeaderValidated rejects wrong channel format");
+
+                string shortFile = Path.Combine(root, "short.wav");
+                File.WriteAllBytes(shortFile, new byte[20]);
+                Check(!CrashSafeWavWriter.RepairHeaderValidated(shortFile, root, out repaired, out error), "RepairHeaderValidated rejects file shorter than header");
+            }
+            finally
+            {
+                DeleteAudioTempDir(dir);
+            }
+        }
+
+        private static void TestTakeBackupRecorderLifecycle()
+        {
+            string root = NewAudioTempDir("backup-life");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                short[] slice = new short[80];
+                for (int i = 0; i < slice.Length; i++) slice[i] = (short)(1000 + i * 7);
+                short[] originalSlice = new short[40];
+                Array.Copy(slice, 8, originalSlice, 0, 40);
+                short[] block = new short[64];
+                for (int i = 0; i < block.Length; i++) block[i] = (short)(-3000 + i * 11);
+
+                TakeBackupRecord started = recorder.BeginTake(11, root);
+                Check(started != null && started.Id.StartsWith("take-", StringComparison.Ordinal), "BeginTake returns unique take id");
+                Check(Path.GetFileName(started.WavPath).StartsWith("take-", StringComparison.Ordinal)
+                    && started.WavPath.EndsWith(".wav", StringComparison.Ordinal)
+                    && started.MetaPath.EndsWith(".meta", StringComparison.Ordinal), "backup filenames use take-yyyyMMdd-HHmmss-fff-guid scheme");
+
+                recorder.EnqueueSamples(11, slice, 8, 40);
+                for (int i = 0; i < slice.Length; i++) slice[i] = -2222; // mutate caller buffer immediately
+                recorder.EnqueueSamples(11, block, 0, block.Length);
+                TakeBackupRecord sealedRec = recorder.EndTakeAndSeal(11, 5000);
+                Check(sealedRec != null && sealedRec.State == TakeBackupState.Sealed && sealedRec.Complete, "EndTakeAndSeal seals complete backup");
+                Check(sealedRec.SampleCount == 104, "backup sample count spans enqueued blocks, got " + sealedRec.SampleCount);
+                Check(File.Exists(sealedRec.WavPath) && File.Exists(sealedRec.MetaPath), "sealed backup has wav and meta files");
+
+                short[] written = CrashSafeWavWriter.ReadSamplesAsInt16(sealedRec.WavPath, 0, 200);
+                Check(written.Length == 104, "sealed backup WAV contains enqueued samples");
+                for (int i = 0; i < 40; i++) Check(written[i] == originalSlice[i], "capture-thread copy isolated from caller mutation at " + i);
+                for (int i = 0; i < block.Length; i++) Check(written[40 + i] == block[i], "second block sample matches at " + i);
+
+                string metaText = File.ReadAllText(sealedRec.MetaPath);
+                Check(metaText.Contains("\"id\"") && metaText.Contains("\"state\"") && metaText.Contains("\"startedUtc\"")
+                    && metaText.Contains("\"endedUtc\"") && metaText.Contains("\"sampleCount\"") && metaText.Contains("\"durationMs\"")
+                    && metaText.Contains("\"complete\"") && metaText.Contains("\"error\""), "meta sidecar stores only required fields");
+                Check(!metaText.ToLowerInvariant().Contains("transcript") && !metaText.Contains("\"text\""), "meta sidecar contains no transcript text");
+                Check(Directory.GetAccessControl(root).AreAccessRulesProtected, "backup root gets a protected private ACL");
+
+                Check(recorder.MarkOutcome(sealedRec.Id, TakeBackupState.Completed, false), "MarkOutcome updates sidecar state");
+                string completedMeta = File.ReadAllText(sealedRec.MetaPath);
+                Check(completedMeta.Contains("\"Completed\""), "meta state updated to Completed");
+                List<TakeBackupRecord> listed = recorder.ListBackups(root);
+                Check(listed.Count == 1 && listed[0].Id == sealedRec.Id && listed[0].State == TakeBackupState.Completed, "ListBackups returns completed backup");
+                Check(listed[0].Complete && listed[0].SampleCount == 104 && listed[0].SizeBytes == new FileInfo(sealedRec.WavPath).Length, "ListBackups supplies metadata only");
+                Check(listed[0].DurationMs == 104 * 1000L / CrashSafeWavWriter.SampleRate, "ListBackups duration matches samples");
+
+                // Permanent delete bypasses Recycle Bin.
+                Check(recorder.MarkOutcome(sealedRec.Id, TakeBackupState.Completed, true), "MarkOutcome permanent delete succeeds");
+                Check(!File.Exists(sealedRec.WavPath) && !File.Exists(sealedRec.MetaPath), "permanent delete removes wav and meta");
+                Check(recorder.ListBackups(root).Count == 0, "deleted backup is no longer listed");
+
+                // CancelAndDelete permanently removes an active/finished take.
+                TakeBackupRecord cancelRec = recorder.BeginTake(12, root);
+                WaitUntil(delegate { return File.Exists(cancelRec.MetaPath) && File.Exists(cancelRec.WavPath); }, "cancel take backup files created");
+                recorder.EnqueueSamples(12, block, 0, 20);
+                Check(recorder.CancelAndDelete(12), "CancelAndDelete returns success");
+                Check(!File.Exists(cancelRec.WavPath) && !File.Exists(cancelRec.MetaPath), "CancelAndDelete permanently removes wav and meta");
+            }
+            finally
+            {
+                DeleteAudioTempDir(root);
+            }
+        }
+
+        private static void TestTakeBackupOverflowRecoveryAndPrune()
+        {
+            string overflowRoot = NewAudioTempDir("backup-overflow");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder(2);
+                ManualResetEvent entered = new ManualResetEvent(false);
+                ManualResetEvent release = new ManualResetEvent(false);
+                int writeCalls = 0;
+                recorder.BeforeWriteHook = delegate
+                {
+                    if (Interlocked.Increment(ref writeCalls) == 1)
+                    {
+                        entered.Set();
+                        release.WaitOne(3000);
+                    }
+                };
+                int warningCount = 0;
+                recorder.BackupWarning += delegate(string message)
+                {
+                    Interlocked.Increment(ref warningCount);
+                };
+                TakeBackupRecord rec = recorder.BeginTake(1, overflowRoot);
+                short[] blockA = new short[32];
+                short[] blockB = new short[32];
+                short[] blockC = new short[24];
+                for (int i = 0; i < 32; i++) { blockA[i] = (short)i; blockB[i] = (short)(100 + i); }
+                for (int i = 0; i < blockC.Length; i++) blockC[i] = (short)(500 + i);
+                try
+                {
+                    recorder.EnqueueSamples(1, blockA, 0, 32);
+                    WaitUntil(delegate { return entered.WaitOne(0); }, "overflow writer paused on first block");
+                    for (int i = 0; i < 4; i++) recorder.EnqueueSamples(1, blockB, 0, 32);
+                    WaitUntil(delegate { return warningCount >= 1; }, "queue overflow raises BackupWarning");
+                    Thread.Sleep(50);
+                    Check(warningCount == 1, "BackupWarning fires at most once per take, got " + warningCount);
+                    release.Set();
+                    WaitUntil(delegate { return Thread.VolatileRead(ref writeCalls) >= 3; }, "writer drains queued blocks");
+                    recorder.EnqueueSamples(1, blockC, 0, blockC.Length);
+                    WaitUntil(delegate { return Thread.VolatileRead(ref writeCalls) >= 4; }, "writer resumes after overflow");
+                    TakeBackupRecord done = recorder.EndTakeAndSeal(1, 5000);
+                    Check(done != null && !done.Complete, "queue overflow marks backup incomplete");
+                    Check(done.State == TakeBackupState.Sealed && done.SampleCount == 96 + blockC.Length, "overflow seals partial backup and resumes writing, samples=" + done.SampleCount);
+                    Check(File.Exists(done.WavPath) && File.Exists(done.MetaPath), "overflow partial backup remains for rescue");
+                    short[] written = CrashSafeWavWriter.ReadSamplesAsInt16(done.WavPath, 0, 200);
+                    Check(written.Length == 96 + blockC.Length, "resumed backup contains post-overflow samples, got " + written.Length);
+                    for (int i = 0; i < blockC.Length; i++)
+                    {
+                        Check(written[96 + i] == blockC[i], "post-overflow sample matches at " + i);
+                    }
+                    string metaText = File.ReadAllText(done.MetaPath);
+                    Check(metaText.Contains("\"complete\": false"), "overflow meta records complete=false");
+                    Thread.Sleep(50);
+                    Check(warningCount == 1, "no duplicate warning after seal");
+                }
+                finally
+                {
+                    release.Set();
+                    recorder.BeforeWriteHook = null;
+                }
+            }
+            finally
+            {
+                DeleteAudioTempDir(overflowRoot);
+            }
+
+            string recoveryRoot = NewAudioTempDir("backup-recover");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                short[] pcm = new short[500];
+                for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i * 5 - 700);
+                recorder.BeginTake(21, recoveryRoot);
+                recorder.EnqueueSamples(21, pcm, 0, pcm.Length);
+                TakeBackupRecord good = recorder.EndTakeAndSeal(21, 5000);
+                Check(good != null && good.Complete && good.SampleCount == 500, "recovery fixture backup sealed");
+
+                // Simulate a crash: Recording meta + stale header + odd trailing byte.
+                string goodMeta = File.ReadAllText(good.MetaPath);
+                string crashMeta = goodMeta.Replace("\"Sealed\"", "\"Recording\"");
+                Check(crashMeta != goodMeta, "crash simulation changes meta state to Recording");
+                File.WriteAllText(good.MetaPath, crashMeta);
+                using (FileStream fs = new FileStream(good.WavPath, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    byte[] zero = CrashSafeWavWriter.BuildHeader(0);
+                    fs.Position = 0;
+                    fs.Write(zero, 0, 44);
+                    fs.Position = fs.Length;
+                    fs.WriteByte(0xCD);
+                }
+
+                // Zero-sample crash stub should be deleted.
+                recorder.BeginTake(22, recoveryRoot);
+                TakeBackupRecord stubSealed = recorder.EndTakeAndSeal(22, 5000);
+                Check(stubSealed != null && stubSealed.SampleCount == 0 && File.Exists(stubSealed.WavPath), "zero-sample stub fixture written");
+                string stubMeta = File.ReadAllText(stubSealed.MetaPath).Replace("\"Sealed\"", "\"Recording\"");
+                File.WriteAllText(stubSealed.MetaPath, stubMeta);
+
+                // Leftover Sealed backup (crash between sealing and delivery) must also be recovered.
+                TakeBackupRecord leftover = recorder.BeginTake(24, recoveryRoot);
+                Check(leftover != null, "leftover sealed fixture starts");
+                recorder.EnqueueSamples(24, pcm, 0, 120);
+                TakeBackupRecord leftoverSealed = recorder.EndTakeAndSeal(24, 5000);
+                Check(leftoverSealed != null && leftoverSealed.State == TakeBackupState.Sealed && File.Exists(leftoverSealed.WavPath), "leftover sealed fixture written");
+
+                // Active Recording session must be ignored by recovery.
+                TakeBackupRecord active = recorder.BeginTake(23, recoveryRoot);
+                WaitUntil(delegate { return File.Exists(active.MetaPath) && File.Exists(active.WavPath); }, "active recording backup created");
+                List<TakeBackupRecord> recovered = recorder.RecoverInterrupted(recoveryRoot);
+                Check(recovered.Count == 2, "RecoverInterrupted returns crashed recording and leftover sealed backup, got " + recovered.Count);
+                TakeBackupRecord recoveredGood = null;
+                TakeBackupRecord recoveredLeftover = null;
+                for (int i = 0; i < recovered.Count; i++)
+                {
+                    if (recovered[i].Id == good.Id) recoveredGood = recovered[i];
+                    if (recovered[i].Id == leftoverSealed.Id) recoveredLeftover = recovered[i];
+                }
+                Check(recoveredGood != null && recoveredGood.State == TakeBackupState.Interrupted && recoveredGood.SampleCount == 500 && recoveredGood.Complete, "RecoverInterrupted repairs header and marks Interrupted");
+                Check(recoveredLeftover != null && recoveredLeftover.State == TakeBackupState.Interrupted && recoveredLeftover.SampleCount == 120 && recoveredLeftover.Complete, "RecoverInterrupted recovers leftover Sealed backup as Interrupted");
+                Check(File.ReadAllText(leftoverSealed.MetaPath).Contains("\"Interrupted\""), "leftover sealed meta marked Interrupted");
+                Check(new FileInfo(good.WavPath).Length == 44 + 1000, "recovered WAV trims odd trailing byte");
+                byte[] repairedHeader = new byte[44];
+                using (FileStream fs = new FileStream(good.WavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    fs.Read(repairedHeader, 0, 44);
+                }
+                Check(BitConverter.ToUInt32(repairedHeader, 40) == 1000u, "recovered WAV data size repaired");
+                Check(File.ReadAllText(good.MetaPath).Contains("\"Interrupted\""), "recovered meta marked Interrupted");
+                Check(!File.Exists(stubSealed.WavPath) && !File.Exists(stubSealed.MetaPath), "zero-sample crash stub deleted");
+                Check(File.Exists(active.WavPath) && File.Exists(active.MetaPath), "active recording session skipped by recovery");
+                List<TakeBackupRecord> listed = recorder.ListBackups(recoveryRoot);
+                Check(listed.Count == 2, "ListBackups includes recovered backups, got " + listed.Count);
+                bool listedGood = false;
+                bool listedLeftover = false;
+                for (int i = 0; i < listed.Count; i++)
+                {
+                    if (listed[i].Id == good.Id && listed[i].State == TakeBackupState.Interrupted) listedGood = true;
+                    if (listed[i].Id == leftoverSealed.Id && listed[i].State == TakeBackupState.Interrupted) listedLeftover = true;
+                }
+                Check(listedGood && listedLeftover, "ListBackups reports recovered backups as Interrupted");
+                recorder.CancelAndDelete(23);
+            }
+            finally
+            {
+                DeleteAudioTempDir(recoveryRoot);
+            }
+
+            string pruneRoot = NewAudioTempDir("backup-prune");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                short[] pcm = new short[100];
+                for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i * 3);
+                recorder.BeginTake(31, pruneRoot);
+                recorder.EnqueueSamples(31, pcm, 0, pcm.Length);
+                TakeBackupRecord expired = recorder.EndTakeAndSeal(31, 5000);
+                Check(expired != null && expired.Complete, "prune fixture sealed");
+                Check(recorder.MarkOutcome(expired.Id, TakeBackupState.Completed, false), "prune fixture marked Completed");
+
+                DateTime future = DateTime.UtcNow.AddDays(4);
+                TakeBackupPruneResult notYet = recorder.PruneExpired(pruneRoot, 3, DateTime.UtcNow, null);
+                Check(notYet.Deleted == 0 && notYet.Failed == 0 && File.Exists(expired.WavPath), "unexpired backup kept by pruning");
+
+                TakeBackupPruneResult protectedByActiveId = recorder.PruneExpired(pruneRoot, 3, future, expired.Id);
+                Check(protectedByActiveId.Deleted == 0 && File.Exists(expired.WavPath) && File.Exists(expired.MetaPath), "activeBackupId skipped by pruning");
+
+                TakeBackupRecord live = recorder.BeginTake(32, pruneRoot);
+                WaitUntil(delegate { return File.Exists(live.MetaPath) && File.Exists(live.WavPath); }, "live recording backup created");
+                TakeBackupPruneResult pruned = recorder.PruneExpired(pruneRoot, 3, future, null);
+                Check(pruned.Deleted == 1 && pruned.Failed == 0, "PruneExpired deletes expired backup, deleted=" + pruned.Deleted + " failed=" + pruned.Failed);
+                Check(!File.Exists(expired.WavPath) && !File.Exists(expired.MetaPath), "expired backup permanently deleted");
+                Check(File.Exists(live.WavPath) && File.Exists(live.MetaPath), "active recording backup skipped by pruning");
+                recorder.CancelAndDelete(32);
+
+                recorder.BeginTake(33, pruneRoot);
+                recorder.EnqueueSamples(33, pcm, 0, 50);
+                TakeBackupRecord kept = recorder.EndTakeAndSeal(33, 5000);
+                TakeBackupPruneResult keepForever = recorder.PruneExpired(pruneRoot, 0, future, null);
+                Check(keepForever.Deleted == 0 && File.Exists(kept.WavPath), "retentionDays 0 keeps all backups");
+            }
+            finally
+            {
+                DeleteAudioTempDir(pruneRoot);
+            }
+        }
+
+        private static void TestTakeBackupCancelRaceAndCancelledCleanup()
+        {
+            string raceRoot = NewAudioTempDir("backup-cancel-race");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                ManualResetEvent entered = new ManualResetEvent(false);
+                ManualResetEvent release = new ManualResetEvent(false);
+                recorder.BeforeWriteHook = delegate
+                {
+                    entered.Set();
+                    release.WaitOne(5000);
+                };
+                try
+                {
+                    TakeBackupRecord rec = recorder.BeginTake(41, raceRoot);
+                    short[] pcm = new short[64];
+                    for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i + 1);
+                    recorder.EnqueueSamples(41, pcm, 0, pcm.Length);
+                    WaitUntil(delegate { return entered.WaitOne(0); }, "cancel race writer paused in write");
+                    TakeBackupRecord stalledSeal = recorder.EndTakeAndSeal(41, 50);
+                    Check(stalledSeal != null && stalledSeal.State == TakeBackupState.Failed && !stalledSeal.Complete, "stalled seal times out");
+                    Check(File.Exists(rec.WavPath) && File.Exists(rec.MetaPath), "stalled recording still on disk");
+                    bool cancelOk = false;
+                    Thread canceller = new Thread(delegate() { cancelOk = recorder.CancelAndDelete(41); });
+                    canceller.IsBackground = true;
+                    canceller.Start();
+                    Thread.Sleep(100);
+                    release.Set();
+                    Check(canceller.Join(4000), "cancel thread finishes after stalled seal");
+                    Check(cancelOk, "CancelAndDelete succeeds after a stalled EndTakeAndSeal");
+                    Check(!File.Exists(rec.WavPath) && !File.Exists(rec.MetaPath), "CancelAndDelete removes wav and meta after stalled seal");
+                    Check(recorder.ListBackups(raceRoot).Count == 0, "cancelled stalled take is not listed");
+                    Check(recorder.RecoverInterrupted(raceRoot).Count == 0, "cancelled stalled take is not recoverable");
+                }
+                finally
+                {
+                    release.Set();
+                    recorder.BeforeWriteHook = null;
+                }
+            }
+            finally
+            {
+                DeleteAudioTempDir(raceRoot);
+            }
+
+            string lockedRoot = NewAudioTempDir("backup-cancel-locked");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                ManualResetEvent entered = new ManualResetEvent(false);
+                ManualResetEvent release = new ManualResetEvent(false);
+                recorder.BeforeWriteHook = delegate
+                {
+                    entered.Set();
+                    release.WaitOne(5000);
+                };
+                try
+                {
+                    TakeBackupRecord rec = recorder.BeginTake(42, lockedRoot);
+                    short[] pcm = new short[48];
+                    for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(200 + i);
+                    recorder.EnqueueSamples(42, pcm, 0, pcm.Length);
+                    WaitUntil(delegate { return entered.WaitOne(0); }, "locked cancel writer paused in write");
+                    bool cancelOk = false;
+                    using (FileStream hold = new FileStream(rec.WavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        Thread canceller = new Thread(delegate() { cancelOk = recorder.CancelAndDelete(42); });
+                        canceller.IsBackground = true;
+                        canceller.Start();
+                        Thread.Sleep(100);
+                        release.Set();
+                        Check(canceller.Join(4000), "locked cancel thread finishes");
+                        Check(!cancelOk, "CancelAndDelete reports failure while wav is locked");
+                        Check(File.Exists(rec.WavPath), "locked wav remains on disk");
+                        Check(File.Exists(rec.MetaPath) && File.ReadAllText(rec.MetaPath).Contains("\"Cancelled\""), "failed delete leaves Cancelled meta");
+                        Check(recorder.ListBackups(lockedRoot).Count == 0, "Cancelled backup is hidden from ListBackups");
+                    }
+                    List<TakeBackupRecord> recovered = recorder.RecoverInterrupted(lockedRoot);
+                    Check(recovered.Count == 0, "Cancelled backup is not recovered as interrupted");
+                    Check(!File.Exists(rec.WavPath) && !File.Exists(rec.MetaPath), "RecoverInterrupted deletes Cancelled pair regardless of age");
+                }
+                finally
+                {
+                    release.Set();
+                    recorder.BeforeWriteHook = null;
+                }
+            }
+            finally
+            {
+                DeleteAudioTempDir(lockedRoot);
+            }
+
+            string pruneRoot = NewAudioTempDir("backup-cancel-prune");
+            try
+            {
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                short[] pcm = new short[80];
+                for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i * 3);
+                recorder.BeginTake(43, pruneRoot);
+                recorder.EnqueueSamples(43, pcm, 0, pcm.Length);
+                TakeBackupRecord sealedRec = recorder.EndTakeAndSeal(43, 5000);
+                Check(sealedRec != null && sealedRec.Complete, "cancelled prune fixture sealed");
+                Check(recorder.MarkOutcome(sealedRec.Id, TakeBackupState.Cancelled, false), "prune fixture marked Cancelled");
+                Check(File.Exists(sealedRec.WavPath) && File.Exists(sealedRec.MetaPath), "cancelled fixture files remain");
+                Check(recorder.ListBackups(pruneRoot).Count == 0, "ListBackups hides Cancelled entries");
+                TakeBackupPruneResult pruned = recorder.PruneExpired(pruneRoot, 30, DateTime.UtcNow, null);
+                Check(pruned.Deleted == 1 && pruned.Failed == 0, "PruneExpired deletes Cancelled pair regardless of age, deleted=" + pruned.Deleted + " failed=" + pruned.Failed);
+                Check(!File.Exists(sealedRec.WavPath) && !File.Exists(sealedRec.MetaPath), "PruneExpired removed Cancelled wav and meta");
+            }
+            finally
+            {
+                DeleteAudioTempDir(pruneRoot);
+            }
+        }
+
+        private static void TestTakeAudioBufferCapEvents()
+        {
+            Check(TakeAudioBuffer.WarningDurationSeconds == 14 * 60, "warning duration is 14 minutes");
+
+            TakeAudioBuffer small = new TakeAudioBuffer(100, 32, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            int smallDiag = 0;
+            int smallApproach = 0;
+            int smallReached = 0;
+            small.Diagnostic += delegate(string line) { smallDiag++; };
+            small.ApproachingCap += delegate { smallApproach++; };
+            small.ReachedCap += delegate { smallReached++; };
+            small.Begin(1);
+            short[] c40 = new short[40];
+            short[] c20 = new short[20];
+            small.Append(c40, 0, 40);
+            small.Append(c40, 0, 40);
+            Check(!small.IsAtCap && !small.IsTruncated, "buffer below cap is not truncated");
+            small.Append(c20, 0, 20);
+            Check(small.SampleCount == 100 && small.IsAtCap && small.IsTruncated, "exact cap hits truncated latch and IsAtCap");
+            Check(smallDiag == 1 && smallReached == 1 && smallApproach == 0, "exact cap emits diagnostic and ReachedCap once");
+            small.Append(c20, 0, 20);
+            Check(smallDiag == 1 && smallReached == 1, "further append after cap does not duplicate events");
+            small.Discard();
+
+            int warningSamples = TakeAudioBuffer.WarningDurationSeconds * TakeAudioBuffer.SampleRate;
+            TakeAudioBuffer big = new TakeAudioBuffer(warningSamples + 640, 32768, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            int bigDiag = 0;
+            int bigApproach = 0;
+            int bigReached = 0;
+            big.Diagnostic += delegate(string line) { bigDiag++; };
+            big.ApproachingCap += delegate { bigApproach++; };
+            big.ReachedCap += delegate { bigReached++; };
+            big.Begin(2);
+            short[] meg = new short[1000000];
+            for (int i = 0; i < 13; i++) big.Append(meg, 0, meg.Length);
+            Check(big.SampleCount == 13000000 && !big.IsApproachingCap && bigApproach == 0, "buffer below 14-minute warning is not approaching cap");
+            short[] toWarning = new short[warningSamples - 13000000];
+            big.Append(toWarning, 0, toWarning.Length);
+            Check(big.SampleCount == warningSamples && big.IsApproachingCap && bigApproach == 1 && bigReached == 0 && !big.IsTruncated, "ApproachingCap fires once at 14-minute boundary");
+            big.Append(toWarning, 0, 640);
+            Check(big.SampleCount == warningSamples + 640 && big.IsAtCap && big.IsTruncated && bigApproach == 1 && bigReached == 1 && bigDiag == 1, "ReachedCap fires once at cap");
+            big.Append(toWarning, 0, 10);
+            Check(bigApproach == 1 && bigReached == 1 && bigDiag == 1, "cap events stay latched per take");
+            big.Discard();
+        }
+
+        private static void TestMicLevelMeterCaptureStartedAndBackupSink()
+        {
+            AudioFormat mono48 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false);
+            int frames = 4800;
+            byte[] packet = new byte[frames * 4];
+            for (int i = 0; i < frames; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                WriteFloat(packet, i * 4, s);
+            }
+
+            FakeWasapiCapture fake = new FakeWasapiCapture("capstart1", null);
+            fake.Format = mono48;
+            fake.EnqueuePacket(packet, frames, false);
+            FakeWasapiCapture fake2 = new FakeWasapiCapture("capstart2", null);
+            fake2.Format = mono48;
+            Queue<IWasapiCapture> queue = new Queue<IWasapiCapture>();
+            queue.Enqueue(fake);
+            queue.Enqueue(fake2);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            int captureStarted = 0;
+            List<string> diags = new List<string>();
+            List<short> sinkSamples = new List<short>();
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return queue.Dequeue(); },
+                null,
+                takeBuf,
+                delegate { return 1000; });
+            meter.EnableDsp = false;
+            meter.CaptureStarted += delegate { Interlocked.Increment(ref captureStarted); };
+            meter.Diagnostic += delegate(string d) { lock (diags) { diags.Add(d); } };
+            meter.BackupSink = delegate(short[] pcm, int count)
+            {
+                lock (sinkSamples)
+                {
+                    for (int i = 0; i < count; i++) sinkSamples.Add(pcm[i]);
+                }
+            };
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return captureStarted == 1 && takeBuf.SampleCount >= 1500; }, "WASAPI CaptureStarted fires and audio flows");
+                meter.Stop();
+                WaitUntil(delegate { return fake.CloseCalls == 1; }, "first WASAPI device closed");
+                Check(captureStarted == 1, "CaptureStarted fires once per WASAPI session, got " + captureStarted);
+
+                short[] captured = takeBuf.SnapshotInt16();
+                short[] sink;
+                lock (sinkSamples) { sink = sinkSamples.ToArray(); }
+                Check(sink.Length == captured.Length, "BackupSink receives packets plus resampler flush tail (" + sink.Length + " vs " + captured.Length + ")");
+                for (int i = 0; i < captured.Length; i++)
+                {
+                    if (sink[i] != captured[i]) throw new Exception("BackupSink sample differs from take buffer at " + i);
+                }
+                lock (diags)
+                {
+                    int readinessCount = 0;
+                    bool hasOpen = false;
+                    bool hasStart = false;
+                    bool hasFirst = false;
+                    for (int i = 0; i < diags.Count; i++)
+                    {
+                        string d = diags[i];
+                        if (!d.StartsWith("WASAPI readiness:", StringComparison.Ordinal)) continue;
+                        readinessCount++;
+                        if (d.Contains("openMs=")) hasOpen = true;
+                        if (d.Contains("startMs=")) hasStart = true;
+                        if (d.Contains("firstPacketMs=")) hasFirst = true;
+                    }
+                    Check(readinessCount == 1 && hasOpen && hasStart && hasFirst, "readiness diagnostic logged once with openMs/startMs/firstPacketMs");
+                }
+
+                meter.Start();
+                WaitUntil(delegate { return captureStarted == 2 && fake2.StartCalls == 1; }, "second WASAPI session starts");
+                Check(captureStarted == 2, "CaptureStarted fires once for the next session as well");
+                meter.Stop();
+                WaitUntil(delegate { return fake2.CloseCalls == 1; }, "second WASAPI device closed");
+                Check(captureStarted == 2, "CaptureStarted does not repeat for the same session");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+
+            // WaveIn fallback must never raise CaptureStarted.
+            FakeWasapiCapture bad = new FakeWasapiCapture("capstart-bad", null);
+            bad.OpenResult = unchecked((int)0x88890004);
+            bad.OpenError = "simulated WASAPI init failure";
+            FakeMic mic = new FakeMic("capstart-wavein", null);
+            mic.EmitOnAdd = true;
+            TakeAudioBuffer fallbackBuf = new TakeAudioBuffer();
+            fallbackBuf.Begin(2);
+            int fallbackStarted = 0;
+            int fallbackLevels = 0;
+            MicLevelMeter fallbackMeter = new MicLevelMeter(
+                delegate { return bad; },
+                delegate { return mic; },
+                fallbackBuf,
+                delegate { return Environment.TickCount; });
+            fallbackMeter.CaptureStarted += delegate { Interlocked.Increment(ref fallbackStarted); };
+            fallbackMeter.Level += delegate { Interlocked.Increment(ref fallbackLevels); };
+            try
+            {
+                fallbackMeter.Start();
+                WaitUntil(delegate { return mic.StartCalls == 1 && fallbackLevels > 0; }, "waveIn fallback becomes active");
+                Thread.Sleep(40);
+                Check(fallbackStarted == 0, "CaptureStarted does not fire for waveIn fallback");
+                fallbackMeter.Stop();
+                WaitUntil(delegate { return mic.CloseCalls == 1; }, "fallback waveIn closed");
+            }
+            finally
+            {
+                fallbackMeter.Dispose();
+                fallbackBuf.Discard();
+            }
+
+            // Cancelled session during WASAPI open must never raise CaptureStarted.
+            FakeWasapiCapture blocked = new FakeWasapiCapture("capstart-cancel", null);
+            blocked.OpenRelease.Reset();
+            blocked.OpenEntered.Reset();
+            TakeAudioBuffer cancelBuf = new TakeAudioBuffer();
+            cancelBuf.Begin(3);
+            int cancelledStarted = 0;
+            MicLevelMeter cancelMeter = new MicLevelMeter(
+                delegate { return blocked; },
+                null,
+                cancelBuf,
+                delegate { return Environment.TickCount; });
+            cancelMeter.CaptureStarted += delegate { Interlocked.Increment(ref cancelledStarted); };
+            try
+            {
+                cancelMeter.Start();
+                Check(blocked.OpenEntered.Wait(2000), "cancelled session reached WASAPI Open");
+                cancelMeter.Stop();
+                blocked.OpenRelease.Set();
+                WaitUntil(delegate { return blocked.CloseCalls == 1; }, "cancelled WASAPI instance closed");
+                Thread.Sleep(40);
+                Check(cancelledStarted == 0, "CaptureStarted does not fire for cancelled session");
+            }
+            finally
+            {
+                blocked.OpenRelease.Set();
+                cancelMeter.Dispose();
+                cancelBuf.Discard();
+            }
+        }
+
+        private static void TestDownmixerColdStartStability()
+        {
+            AudioFormat stereo = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, false);
+
+            // Immediate loud speech onset on packet 0: initial floor must be capped low, not speech-level.
+            int frames = 4800;
+            byte[] onset = new byte[frames * 8];
+            for (int i = 0; i < frames; i++)
+            {
+                float s = (float)(0.4 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                WriteFloat(onset, i * 8, s);
+                WriteFloat(onset, i * 8 + 4, 0f);
+            }
+            MultiChannelDownmixer onsetMixer = new MultiChannelDownmixer();
+            float[] onsetOut = new float[frames];
+            double onsetSq;
+            Check(onsetMixer.Process(stereo, onset, onset.Length, onsetOut, frames, out onsetSq) == frames, "cold-start onset frame count");
+            Check(onsetMixer.GetNoiseFloor(0) <= 0.0051f && onsetMixer.GetNoiseFloor(0) > 0.004f, "cold-start speech noise floor capped at 0.005, got " + onsetMixer.GetNoiseFloor(0));
+            Check(onsetMixer.GetSmoothedWeight(0) > 0.99f, "cold-start speech channel gets full weight, got " + onsetMixer.GetSmoothedWeight(0));
+            double onsetRms = Math.Sqrt(onsetSq / (double)frames);
+            double expectedRms = 0.4 / Math.Sqrt(2.0);
+            Check(Math.Abs(onsetRms - expectedRms) / expectedRms < 0.02, "cold-start speech level preserved, got " + onsetRms);
+
+            // Weak initial correlation on a secondary channel: exclude it and rely on the reference.
+            int packetFrames = 480;
+            byte[] weak = new byte[packetFrames * 8];
+            MultiChannelDownmixer weakMixer = new MultiChannelDownmixer();
+            for (int pi = 0; pi < 5; pi++)
+            {
+                for (int f = 0; f < packetFrames; f++)
+                {
+                    double t = (double)f / 48000.0;
+                    float refV = (float)(0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * t));
+                    float other = (float)(0.20 * Math.Sin(2.0 * Math.PI * 1700.0 * t) - 0.08 * Math.Sin(2.0 * Math.PI * 1000.0 * t));
+                    WriteFloat(weak, f * 8, refV);
+                    WriteFloat(weak, f * 8 + 4, other);
+                }
+                float[] weakOut = new float[packetFrames];
+                double weakSq;
+                Check(weakMixer.Process(stereo, weak, weak.Length, weakOut, packetFrames, out weakSq) == packetFrames, "weak-polarity frame count");
+                double dot = 0.0, outSq = 0.0, refSq = 0.0;
+                for (int f = 0; f < packetFrames; f++)
+                {
+                    double rv = 0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0);
+                    double ov = weakOut[f];
+                    dot += ov * rv;
+                    outSq += ov * ov;
+                    refSq += rv * rv;
+                }
+                double corr = dot / Math.Sqrt(Math.Max(outSq * refSq, 1e-18));
+                Check(corr > 0.99, "weak-polarity cold start output matches reference channel (packet " + pi + ", corr " + corr + ")");
+                double rms = Math.Sqrt(outSq / (double)packetFrames);
+                double refRms = 0.3 / Math.Sqrt(2.0);
+                Check(Math.Abs(rms - refRms) / refRms < 0.05, "weak-polarity exclusion keeps reference level (packet " + pi + ", rms " + rms + ")");
+            }
+            Check(weakMixer.GetSmoothedWeight(1) > 0.05f, "weak secondary channel had non-zero weight, got " + weakMixer.GetSmoothedWeight(1));
+
+            // High-confidence inverted channel is detected immediately.
+            byte[] inverted = new byte[packetFrames * 8];
+            for (int f = 0; f < packetFrames; f++)
+            {
+                float v = (float)(0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0));
+                WriteFloat(inverted, f * 8, v);
+                WriteFloat(inverted, f * 8 + 4, -v);
+            }
+            MultiChannelDownmixer invMixer = new MultiChannelDownmixer();
+            float[] invOut = new float[packetFrames];
+            double invSq;
+            Check(invMixer.Process(stereo, inverted, inverted.Length, invOut, packetFrames, out invSq) == packetFrames, "inverted polarity frame count");
+            double invDot = 0.0, invOutSq = 0.0, invRefSq = 0.0;
+            for (int f = 0; f < packetFrames; f++)
+            {
+                double rv = 0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0);
+                double ov = invOut[f];
+                invDot += ov * rv;
+                invOutSq += ov * ov;
+                invRefSq += rv * rv;
+            }
+            double invCorr = invDot / Math.Sqrt(Math.Max(invOutSq * invRefSq, 1e-18));
+            Check(invCorr > 0.98, "high-confidence inverted channel aligned immediately, corr " + invCorr);
+            double invRms = Math.Sqrt(invOutSq / (double)packetFrames);
+            Check(Math.Abs(invRms - 0.3 / Math.Sqrt(2.0)) < 0.02, "inverted channel mix preserves level, rms " + invRms);
+
+            // Whisper-quiet 0.007 RMS speech still passes through the downmixer.
+            double whisperRms = 0.007;
+            double whisperAmp = whisperRms * Math.Sqrt(2.0);
+            byte[] whisper = new byte[packetFrames * 8];
+            for (int f = 0; f < packetFrames; f++)
+            {
+                float v = (float)(whisperAmp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0));
+                WriteFloat(whisper, f * 8, v);
+                WriteFloat(whisper, f * 8 + 4, 0f);
+            }
+            MultiChannelDownmixer whisperMixer = new MultiChannelDownmixer();
+            float[] whisperOut = new float[packetFrames];
+            double whisperSq;
+            Check(whisperMixer.Process(stereo, whisper, whisper.Length, whisperOut, packetFrames, out whisperSq) == packetFrames, "whisper downmix frame count");
+            double whisperOutRms = Math.Sqrt(whisperSq / (double)packetFrames);
+            Check(Math.Abs(whisperOutRms - whisperRms) / whisperRms < 0.05, "whisper 0.007 RMS passes downmixer unchanged, got " + whisperOutRms);
+            Check(whisperMixer.GetSmoothedWeight(0) > 0.99f, "whisper channel gains full weight, got " + whisperMixer.GetSmoothedWeight(0));
+        }
+
         public static int Main()
         {
             try
@@ -2882,8 +3705,15 @@ namespace Murmur.Tests.App
                 TestBoundedGracefulStopDrain();
                 TestSmartDownmixPrefersSpeechOverFan();
                 TestSmartDownmixFixtureWithDspOnOff();
+                TestCrashSafeWavWriterSafety();
+                TestTakeBackupRecorderLifecycle();
+                TestTakeBackupOverflowRecoveryAndPrune();
+                TestTakeBackupCancelRaceAndCancelledCleanup();
+                TestTakeAudioBufferCapEvents();
+                TestMicLevelMeterCaptureStartedAndBackupSink();
+                TestDownmixerColdStartStability();
 
-                Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle (graceful stop drain + resampler tail flush), MicAudioProcessor DSP (75 Hz HPF/noise-floor-gated AGC/limiter/clipping) and smart multi-channel downmix (SNR-weighted, smoothed, clipped/dead/inverted-safe).");
+                Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle (graceful stop drain + resampler tail flush), MicAudioProcessor DSP (75 Hz HPF/noise-floor-gated AGC/limiter/clipping), smart multi-channel downmix (SNR-weighted, smoothed, clipped/dead/inverted-safe), crash-safe WAV writer, and async backup recorder (exclusive create, validated repair, recovery, retention, overflow fail-open).");
                 return 0;
             }
             catch (Exception error)
