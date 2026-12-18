@@ -880,7 +880,7 @@ namespace Murmur.App.Settings
             brand.Controls.Add(name);
             Add(brand);
             Note("Version " + Version());
-            Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed by Claude Code, using your own Claude account.");
+            Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed on this PC by an offline model, or by Claude Code if you turn that on in Engine.");
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
             Section("Updates");
