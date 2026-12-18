@@ -48,13 +48,13 @@ jobs:
 
           1. Download **Murmur-Setup.exe** below.
           2. Double-click it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. Your browser may also ask you to **Keep** the file.
-          3. Follow Murmur's prompts: it can install Claude Code for you, then opens your browser to sign in to your Claude.ai account. Murmur says "You're all set!" when it's ready.
+          3. Follow the setup window: keep **Local only** selected, check your microphone and download the offline speech model.
 
           Then click into any text box, press **Ctrl+Space**, speak, press **Ctrl+Space** again, and paste with **Ctrl+V**.
 
-          To update, quit Murmur from its tray icon and run the new Murmur-Setup.exe. Your settings and sign-in are kept.
+          To update, quit Murmur from its tray icon and run the new Murmur-Setup.exe. Your settings are kept.
 
-          You need a microphone, internet access and a Claude.ai account. Audio is sent to Anthropic for transcription. Murmur is not affiliated with Anthropic.
+          Murmur transcribes on your PC with an offline speech model by default: your voice stays on your computer and no account is needed. Transcribing with Claude Code is opt-in only (Settings > Engine), because Anthropic's terms may not allow that automated use of Claude Code. Updating from 0.2.x moves installs that used Claude to the offline model, with a one-time notice. Murmur is not affiliated with Anthropic.
 
           The ZIP contains the same app with a PowerShell installer, for people who prefer it. SHA-256 checksums are attached.
           "@

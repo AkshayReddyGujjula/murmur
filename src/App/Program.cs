@@ -481,6 +481,11 @@ namespace Murmur.App
             StartSettingsMessages();
             StartUpdates();
             bool setup = OfferSetupOnStart(); // the wizard then guides the Claude install and sign-in
+            if (_settings.LocalSwitchNotice)
+            {
+                if (setup) { _settings.LocalSwitchNotice = false; Save(); } // the wizard explains Local itself
+                else Post(ShowLocalSwitchNotice);
+            }
             if (!ClaudeAllowed) _log.Info("Transcriber: local only; Claude is not started.");
             else if (!File.Exists(_claudePath))
             {
@@ -497,6 +502,31 @@ namespace Murmur.App
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
             if (!background && !setup) AnnounceLaunch();
+        }
+
+        // 0.3 made Claude opt-in. An install that was on Claude or Auto was moved to Local when
+        // settings.ini loaded (AppSettings.Load); explain that once, and offer the offline model
+        // when none is installed yet, because dictation needs it now.
+        private void ShowLocalSwitchNotice()
+        {
+            if (_disposed || !_settings.LocalSwitchNotice) return;
+            _settings.LocalSwitchNotice = false;
+            Save();
+            _log.Info("Showing the one-time notice: Claude is now opt-in and this install uses the local engine.");
+            string why;
+            bool modelReady = LocalAllowed && EnsureLocal().IsReady(out why);
+            string text = "Murmur now transcribes on this PC by default.\r\n\r\n" +
+                "Dictating through Claude runs Claude Code with your Claude.ai account in a way Anthropic's terms may not allow, " +
+                "which could put your account at risk. So Murmur no longer uses Claude unless you turn it on yourself in Settings > Engine.\r\n\r\n";
+            if (modelReady)
+            {
+                StartupFailure.ShowMessage(text + "Your offline speech model is installed, so dictation keeps working, and your voice stays on this PC.");
+                return;
+            }
+            if (StartupFailure.Ask(text + "Dictation needs the offline speech model first. It's a one-time download, and afterwards your voice stays on this PC.\r\n\r\nGet it now?",
+                "Get the offline model", "Later"))
+                OpenSetup();
+            else if (_tray != null) _tray.Notify("Offline model needed", "Choose Run setup… in the Murmur menu to get it.");
         }
 
         private void AnnounceLaunch()
@@ -734,7 +764,7 @@ namespace Murmur.App
                 ScheduleIdleCheck();
                 return;
             }
-            bool transcriberChanged = _settings.Transcriber != fresh.Transcriber;
+            bool transcriberChanged = _settings.Transcriber != fresh.Transcriber || _settings.ClaudeOptIn != fresh.ClaudeOptIn;
             _settings = fresh;
             _log.Info("Settings changed in the settings window (" + change + ").");
             if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) { SyncClaudeSkillFile(); ApplyMeetingDetection(); }
@@ -1612,8 +1642,10 @@ namespace Murmur.App
 
         // ---- Local engine: Local takes, Auto fallback and failed-take rescue ----
 
-        private bool ClaudeAllowed { get { return _settings.Transcriber != TranscriberMode.Local; } }
-        private bool LocalAllowed { get { return _settings.Transcriber != TranscriberMode.Claude; } }
+        // Claude is opt-in only: Claude or Auto counts only with the user's explicit ClaudeOptIn
+        // (AppSettings.Load already moves anything else to Local). Without it, Claude never starts.
+        private bool ClaudeAllowed { get { return _settings.Transcriber != TranscriberMode.Local && _settings.ClaudeOptIn; } }
+        private bool LocalAllowed { get { return _settings.Transcriber != TranscriberMode.Claude || !_settings.ClaudeOptIn; } }
 
         private bool CanDictate()
         {
@@ -2257,12 +2289,15 @@ namespace Murmur.App
             menu.Add(Item("Run setup…", OpenSetup));
             if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
-            TrayItem account = Item("Account", null);
-            account.Children.Add(Item("Sign in to Claude...", delegate { RequestAccount(true); }));
-            account.Children.Add(Item("Run Claude first-time setup...", delegate { RequestAccount(false); }));
-            account.Children.Add(Separator());
-            account.Children.Add(Item("Restart Claude engine", delegate { RestartEngine(); }));
-            menu.Add(account);
+            if (ClaudeAllowed) // Claude is opt-in: its account items appear only once it is turned on
+            {
+                TrayItem account = Item("Account", null);
+                account.Children.Add(Item("Sign in to Claude...", delegate { RequestAccount(true); }));
+                account.Children.Add(Item("Run Claude first-time setup...", delegate { RequestAccount(false); }));
+                account.Children.Add(Separator());
+                account.Children.Add(Item("Restart Claude engine", delegate { RestartEngine(); }));
+                menu.Add(account);
+            }
             menu.Add(Separator());
             menu.Add(Item("Quit Murmur", delegate { Application.ExitThread(); }));
             return menu;
@@ -2296,7 +2331,7 @@ namespace Murmur.App
 
         private void RestartEngine()
         {
-            if (AccountBusy()) return;
+            if (AccountBusy() || !ClaudeAllowed) return;
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
@@ -2312,7 +2347,7 @@ namespace Murmur.App
         // explicit launch, after explaining what will happen. Later failures only notify.
         private bool GuideAccountStep(string message)
         {
-            if (_background || AccountBusy()) return false;
+            if (_background || AccountBusy() || !ClaudeAllowed) return false;
             if (message == DictationEngine.SignInMessage && !_autoSignInTried)
             {
                 _autoSignInTried = true;
@@ -2342,6 +2377,7 @@ namespace Murmur.App
         // reveal a missing sign-in. `claude auth status` exits 1 with "loggedIn": false then.
         private void CheckSignIn()
         {
+            if (!ClaudeAllowed) return;
             QueryClaudeAuth(delegate(Murmur.App.Setup.ClaudeStatus status)
             {
                 if (status != Murmur.App.Setup.ClaudeStatus.SignedOut) return;
@@ -2354,8 +2390,8 @@ namespace Murmur.App
 
         private void OfferClaudeInstall()
         {
-            if (_disposed || _installProcess != null || File.Exists(_claudePath)) return;
-            if (!StartupFailure.Ask("Murmur uses Claude Code to turn your speech into text, and it isn't installed on this PC yet.\r\n\r\n" +
+            if (_disposed || _installProcess != null || File.Exists(_claudePath) || !ClaudeAllowed) return;
+            if (!StartupFailure.Ask("You turned on Claude transcription, which uses Claude Code, and it isn't installed on this PC yet.\r\n\r\n" +
                 "Install it now? A window opens and runs Anthropic's official installer. It takes about a minute and doesn't need administrator access.",
                 "Install Claude Code", "Not now"))
             {
@@ -2406,7 +2442,7 @@ namespace Murmur.App
 
         private void RequestAccount(bool login)
         {
-            if (AccountBusy()) return;
+            if (AccountBusy() || !ClaudeAllowed) return; // Claude is opt-in: no account window without it
             if (!File.Exists(_claudePath)) { _tray.Notify("Claude Code not found", _claudePath); return; }
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);

@@ -322,6 +322,7 @@ namespace Murmur.App.Setup
     internal sealed class SetupChoices
     {
         public TranscriberMode Transcriber;
+        public bool ClaudeOptIn;   // set only by the user's yes to the Claude warning in this wizard (or earlier)
         public string ModelsDirectory, LocalModelId, RuntimeDirectory, MeetingsDirectory;
         public ShortcutBinding Dictation, PasteLast, Meeting;
         public ShortcutMode Mode;
@@ -340,6 +341,7 @@ namespace Murmur.App.Setup
         {
             SetupChoices c = new SetupChoices();
             c.Transcriber = s.Transcriber;
+            c.ClaudeOptIn = s.ClaudeOptIn;
             c.ModelsDirectory = s.ModelsDirectory;
             c.LocalModelId = s.LocalModelId;
             c.RuntimeDirectory = s.RuntimeDirectory;
@@ -357,6 +359,7 @@ namespace Murmur.App.Setup
         public void ApplyTo(AppSettings s)
         {
             SetupChoices b = _baseline ?? new SetupChoices();
+            if (ClaudeOptIn && !b.ClaudeOptIn) s.ClaudeOptIn = true;   // an opt-in is never withdrawn by the wizard
             if (Transcriber != b.Transcriber) s.Transcriber = Transcriber;
             if (!SamePath(ModelsDirectory, b.ModelsDirectory)) s.ModelsDirectory = ModelsDirectory;
             if (!SamePath(LocalModelId, b.LocalModelId)) s.LocalModelId = LocalModelId;

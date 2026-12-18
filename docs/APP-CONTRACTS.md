@@ -151,7 +151,9 @@ public sealed class AppSettings {
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
     public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
     public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Models)
-    public TranscriberMode Transcriber = Auto;  // Auto | Claude | Local; Auto for new installs and existing files
+    public TranscriberMode Transcriber = Local; // Local | Claude | Auto; Claude and Auto take effect only with ClaudeOptIn (Load moves them to Local otherwise)
+    public bool ClaudeOptIn = false;            // the user accepted the Claude terms warning (Settings > Engine or setup); never set by default
+    public bool LocalSwitchNotice = false;      // a pre-0.3 file on Claude/Auto (incl. the old Auto default) was moved to Local; the tray shows a one-time notice and clears it
     public string LocalModelId = null;          // .gguf file name without extension; null = recommended
     public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
     public int LocalIdleMinutes = 5;            // clamp 1..240; the local worker exits after this long idle

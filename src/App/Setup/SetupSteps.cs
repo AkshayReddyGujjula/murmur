@@ -239,9 +239,9 @@ namespace Murmur.App.Setup
             logo.Margin = new Padding(0, Host.Px(4), 0, Host.Px(10));
             Add(logo);
             Body("Press a shortcut, speak, and Murmur types what you said into the app you're using.");
-            Body("It transcribes with Claude, using your own Claude account, or with an offline speech model on this PC.");
+            Body("It transcribes with an offline speech model on this PC. Claude transcription is optional and stays off unless you turn it on.");
             Section("Privacy");
-            Body("Your voice goes to Claude only when Claude transcribes. Local mode and meetings never leave this PC.");
+            Body("With the offline model, your voice never leaves this PC. Meetings and file transcription always stay on this PC.");
             Section("What happens next");
             Note("Choose how to transcribe, check your microphone, get the offline model, set your shortcut, and try it out. "
                 + "Every step can be skipped and changed later in Settings.");
@@ -258,16 +258,16 @@ namespace Murmur.App.Setup
 
         public TranscriberStep(SetupForm host) : base(host) { }
         public override string Title { get { return "How should Murmur transcribe?"; } }
-        public override string Subtitle { get { return "Auto is a good default: Claude when it's ready, this PC otherwise."; } }
+        public override string Subtitle { get { return "Local is the default: your voice stays on this PC. Claude is opt-in."; } }
 
         public override void Build()
         {
-            _auto = Radio("Auto: Claude first, this PC as a fallback (recommended)", delegate { Choose(TranscriberMode.Auto); });
-            Note(EnginePane.TranscriberNotes[0]);
-            _claude = Radio("Claude only", delegate { Choose(TranscriberMode.Claude); });
-            Note(EnginePane.TranscriberNotes[1]);
-            _local = Radio("Local only: everything stays on this PC", delegate { Choose(TranscriberMode.Local); });
-            Note(EnginePane.TranscriberNotes[2]);
+            _local = Radio("Local only: everything stays on this PC (recommended)", delegate { Choose(TranscriberMode.Local); });
+            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Local]);
+            _claude = Radio("Claude only (opt-in)", delegate { Choose(TranscriberMode.Claude); });
+            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Claude]);
+            _auto = Radio("Auto: Claude first, this PC as a fallback (opt-in)", delegate { Choose(TranscriberMode.Auto); });
+            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Auto]);
 
             _claudeSection = Section("Claude Code");
             _installed = Status();
@@ -294,15 +294,24 @@ namespace Murmur.App.Setup
             };
         }
 
+        // Claude and Auto are opt-in: the first pick of either asks for an explicit yes, and a no
+        // keeps the current choice (RefreshCurrent puts the radios back).
         private void Choose(TranscriberMode mode)
         {
+            if (mode != TranscriberMode.Local)
+            {
+                if (!EnginePane.ConfirmClaude(FindForm(), Host.Choices.ClaudeOptIn)) { Host.RefreshCurrent(); return; }
+                Host.Choices.ClaudeOptIn = true;
+            }
             Host.Choices.Transcriber = mode;
+            if (mode != TranscriberMode.Local && !Host.ClaudeAsked) Host.RequestClaudeStatus();
             Host.RefreshCurrent();
         }
 
         public override void OnEnter()
         {
-            if (!Host.ClaudeAsked) Host.RequestClaudeStatus();
+            // Local only never asks about Claude (that would start Claude Code to check the sign-in).
+            if (!Host.ClaudeAsked && Host.Choices.Transcriber != TranscriberMode.Local) Host.RequestClaudeStatus();
         }
 
         public override void OnLeave() { _installPoll.Stop(); }

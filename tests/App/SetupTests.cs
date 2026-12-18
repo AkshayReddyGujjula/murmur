@@ -235,6 +235,23 @@ namespace Murmur.Tests.App
             Check(target.ModelsDirectory == @"D:\Murmur\models" && target.LocalModelId == "cohere-transcribe-nano-Q8_0", "model choices are written");
             Check(target.MeetingConsentAcknowledged && target.MeetingsDirectory == @"D:\Meetings" && !target.KeepHistory, "meetings choices are written, others kept");
 
+            SetupChoices claudeChoices = SetupChoices.From(new AppSettings());
+            Check(claudeChoices.Transcriber == TranscriberMode.Local && !claudeChoices.ClaudeOptIn, "the wizard starts on Local, not opted in");
+            claudeChoices.Transcriber = TranscriberMode.Auto;
+            claudeChoices.ClaudeOptIn = true;   // the user said yes to the warning
+            AppSettings claudeTarget = new AppSettings();
+            claudeChoices.ApplyTo(claudeTarget);
+            Check(claudeTarget.Transcriber == TranscriberMode.Auto && claudeTarget.ClaudeOptIn, "an opted-in Claude choice is written with its opt-in");
+            AppSettings optedIn = new AppSettings();
+            optedIn.ClaudeOptIn = true;
+            SetupChoices keepOptIn = SetupChoices.From(optedIn);
+            Check(keepOptIn.ClaudeOptIn, "an earlier opt-in is known to the wizard");
+            keepOptIn.Transcriber = TranscriberMode.Local;
+            AppSettings stillOptedIn = new AppSettings();
+            stillOptedIn.ClaudeOptIn = true;
+            keepOptIn.ApplyTo(stillOptedIn);
+            Check(stillOptedIn.Transcriber == TranscriberMode.Local && stillOptedIn.ClaudeOptIn, "choosing Local keeps an earlier opt-in on record");
+
             choices.MarkSaved();
             AppSettings later = new AppSettings();
             later.Transcriber = TranscriberMode.Claude;   // changed in Settings after the wizard saved

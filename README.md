@@ -29,10 +29,11 @@ Murmur lets you talk instead of type, in any app. Press a shortcut, speak, and y
 
 - A Windows 10 or Windows 11 computer (64-bit).
 - A microphone.
-- An internet connection.
-- A [Claude.ai](https://claude.ai) account. Voice dictation needs you to sign in with a Claude.ai account. An API key on its own does not work. See [Claude's voice dictation page](https://code.claude.com/docs/en/voice-dictation) for details.
+- An internet connection once, to download the offline speech model during setup.
 
-Your voice is sent to Anthropic, the company behind Claude, to be turned into text. Murmur does not work offline.
+Murmur turns your speech into text **on your own PC** with an offline speech model. Your voice never leaves your computer. No account is needed.
+
+> **Claude transcription is opt-in.** Older versions of Murmur used Claude Code's voice dictation with your Claude.ai account by default. Murmur drives Claude Code in a hidden window for this and never sends a prompt, and Anthropic's terms may not allow that kind of automated use: your Claude account could be limited or suspended. So since version 0.3.0 Murmur uses the offline model unless you turn Claude on yourself in **Settings → Engine** and accept the warning. If you updated from an older version, Murmur switched you to the offline model and told you once.
 
 ## Install
 
@@ -46,14 +47,13 @@ Your voice is sent to Anthropic, the company behind Claude, to be turned into te
 
    Murmur installs itself just for you. You don't need an administrator password. It adds **Murmur** to your Start menu.
 
-3. **Follow Murmur's prompts.**
+3. **Follow the setup window.**
 
-   - If you don't have Claude Code yet, Murmur asks if you want to install it. Click **Install Claude Code**. A window opens and installs it. Wait for it to finish. (If you click **Not now**, you can do it later from **Install Claude Code...** in Murmur's menu.)
-   - Murmur shows a short welcome message, then opens a small sign-in window. Your browser opens so you can sign in to your Claude.ai account.
-   - If the browser shows a code instead of finishing by itself, copy the code. Click the small Murmur sign-in window, right-click to paste, and press **Enter**.
-   - The sign-in window closes by itself, and Murmur says **"You're all set!"**
+   - Keep **Local only** selected on "How should Murmur transcribe?". It's the default.
+   - Check your microphone, then download the offline speech model when setup offers it. Setup picks a model that suits your PC.
+   - Choose your shortcut and try a short test take.
 
-That's it. Murmur uses its own separate Claude sign-in. It doesn't change any other Claude app you use.
+That's it. Everything after setup works offline.
 
 ## How to use
 
@@ -73,13 +73,13 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
 | **Red X** | The take or delivery failed. The tray menu keeps the explanation. |
 | **Recent** in the tray menu | Copy a previous transcript again. |
-| **Quit Murmur** | Close Murmur and its owned Claude child. |
+| **Quit Murmur** | Close Murmur (and its owned Claude child, if you turned Claude on). |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.
 
 ## macOS
 
-A native Swift build for macOS 13+ lives in [`macos/`](macos/README.md). It works the same way, using a separate Murmur-owned Claude sign-in, a silent pill and the clipboard, plus optional auto paste. It runs from the menu bar. The default shortcut is **hold Fn (🌐)**: hold to speak, release to finish. Toggle shortcuts such as ⌥ Space are in the menu.
+A native Swift build for macOS 13+ lives in [`macos/`](macos/README.md). Unlike the Windows app, it transcribes only with Claude Code, through a separate Murmur-owned Claude sign-in. It shows a silent pill, uses the clipboard and offers optional auto paste. It runs from the menu bar. The default shortcut is **hold Fn (🌐)**: hold to speak, release to finish. Toggle shortcuts such as ⌥ Space are in the menu.
 
 It's built from source on your Mac: free, and no Apple warning. Install Apple's Command Line Tools once with `xcode-select --install`, then:
 
@@ -88,6 +88,8 @@ git clone https://github.com/AkshayReddyGujjula/murmur
 cd murmur
 macos/scripts/install.sh
 ```
+
+The macOS build has no offline engine yet: it still transcribes with Claude Code's voice dictation, so the Claude caveat in [What you need](#what-you-need) applies to it.
 
 To update later, run `git pull && macos/scripts/install.sh` in the same folder. Murmur needs **Microphone** and **Accessibility** permission (for Fn hold and auto paste). See [macos/README.md](macos/README.md) for first-run steps and limits.
 
@@ -103,9 +105,16 @@ You can also open **Murmur** from the Start menu. If it is already running, this
 </details>
 
 <details>
-<summary><strong>"Claude did not start" or "Claude needs one-time setup"</strong></summary>
+<summary><strong>"No local model" or dictation stopped working after an update</strong></summary>
 
-Most new installs never see this. It can happen if you used an older Murmur before.
+Since 0.3.0 Murmur transcribes on your PC by default, and it needs the offline speech model for that. Click the Murmur icon, choose **Run setup…**, and download the model on the **Offline model** step. You can also add one in **Settings → Models**.
+
+</details>
+
+<details>
+<summary><strong>"Claude did not start" or "Claude needs one-time setup" (only if you turned Claude on)</strong></summary>
+
+You only see this if you opted in to Claude transcription in **Settings → Engine**.
 
 1. Click the Murmur icon (look under the **^** arrow next to the clock).
 2. Choose **Account → Run Claude first-time setup...** (Murmur may open this window for you.)
@@ -150,7 +159,7 @@ Your settings and sign-in are kept. If you forget to quit first, Murmur will rem
 3. Press **Windows key + R**, type `%LOCALAPPDATA%`, and press Enter. In the folder that opens, delete the **Murmur** folder. This also removes Murmur's settings, history and sign-in.
 4. Remove the Start menu shortcut: press **Windows key + R**, type `shell:programs`, press Enter, and delete **Murmur**.
 
-Claude Code itself is a separate program and stays installed.
+If you turned Claude on, Claude Code is a separate program and stays installed.
 
 </details>
 
@@ -162,13 +171,15 @@ Everything below is technical detail. You don't need it to use Murmur.
 
 Murmur lives in the system tray and turns a global shortcut into dictation for the text field you're already using. A small black pill shows when it's listening. Finish your take and it collapses into a green tick; enable **Auto paste** to have the words pasted for you.
 
-Transcription comes from the voice feature included in **Claude Code**, running in a separate Murmur-owned session. Murmur adds the desktop shortcut, visual feedback, clipboard handoff and optional automatic paste. It never submits the transcript as an agent prompt.
+By default, transcription runs on your PC with an offline speech model ([transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) and a model setup downloads for you). Murmur adds the desktop shortcut, visual feedback, clipboard handoff and optional automatic paste.
+
+**Opt-in Claude mode** (Settings → Engine → Claude only, or Auto: Claude first with local fallback) uses the voice feature included in **Claude Code**, running in a separate Murmur-owned session. It never submits the transcript as a prompt. Anthropic's terms may not allow this automated use of Claude Code, so Murmur turns it on only after you accept a warning, and never starts Claude Code otherwise.
 
 <details>
 <summary><strong>Technical requirements and install details</strong></summary>
 
 - Windows 10 1809 or later on x64, with .NET Framework 4.8 (included with Windows 10 version 1903 and later, and Windows 11).
-- A native [Claude Code installation](https://code.claude.com/docs/en/setup) at `%USERPROFILE%\.local\bin\claude.exe`. If it is missing, Murmur offers to run Anthropic's official installer (`irm https://claude.ai/install.ps1 | iex`) in a visible window. Run `claude --version` to check your installation. Compatibility has been exercised with Claude Code **2.1.327**; CLI changes may require a Murmur update.
+- Opt-in Claude mode only: a native [Claude Code installation](https://code.claude.com/docs/en/setup) at `%USERPROFILE%\.local\bin\claude.exe`. If it is missing after you turn Claude on, Murmur offers to run Anthropic's official installer (`irm https://claude.ai/install.ps1 | iex`) in a visible window. Run `claude --version` to check your installation. Compatibility has been exercised with Claude Code **2.1.327**; CLI changes may require a Murmur update.
 - `Murmur-Setup.exe` is the app itself. When started from anywhere other than `%LOCALAPPDATA%\Murmur`, it copies itself to `%LOCALAPPDATA%\Murmur\Murmur.exe`, creates a Start menu shortcut and starts the installed copy. No administrator access, PowerShell or Node.js is needed. Existing Murmur data is preserved during updates.
 - Each release also has a ZIP containing the same `Murmur.exe`, an `Install.ps1` alternative installer (`.\Install.ps1 -Launch`), a readme and checksums. SHA-256 files are published beside each download.
 - Murmur is unsigned beta software, which is why SmartScreen warns about it. Some development environments label build files as Low integrity, which blocks tray registration and automatic input; installing writes a fresh copy into your normal user app directory and does not change system security settings.
@@ -196,13 +207,14 @@ A focus or clipboard change before delivery cancels automatic paste. If the clip
 | Setting | Choices |
 | --- | --- |
 | Shortcut | Ctrl+Space, Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space |
-| Claude engine | Always ready, sleep after 15 minutes idle, or start on demand |
+| Transcriber | Local only (default), or opt-in Claude only / Auto (Claude first, local fallback) |
+| Claude engine (opt-in Claude mode) | Always ready, sleep after 15 minutes idle, or start on demand |
 | Overlay | Bottom or top of the screen |
 | Feedback | Silent visual indicators, Esc cancellation, Windows animation preference |
 | History | Keep recent transcripts or disable history |
 | Startup | Start with Windows |
 
-**Always ready** is the default: it keeps the Claude child resident for quicker starts. Sleeping or starting on demand reduces idle memory, with a startup delay on the next take. Preferences survive restarts.
+In opt-in Claude mode, **Always ready** keeps the Claude child resident for quicker starts. Sleeping or starting on demand reduces idle memory, with a startup delay on the next take. Preferences survive restarts.
 
 Feedback is visual only. Murmur plays no start, stop or error chimes; its tray notifications request silent delivery, and diagnostic dialogs have no alert sound.
 
@@ -214,7 +226,9 @@ The overlay is click-through and never takes keyboard focus. Its 27 separated ba
 
 ```mermaid
 flowchart LR
-    A[Global shortcut] --> B[Owned Claude Code session]
+    A[Global shortcut] --> L[Offline model on this PC]
+    L --> D
+    A -. opt-in only .-> B[Owned Claude Code session]
     B --> C[Finalized unsent transcript]
     C --> D[Validated file handoff]
     D --> E[Windows clipboard]
@@ -222,15 +236,15 @@ flowchart LR
     D --> G[Encrypted recent history]
 ```
 
-Murmur uses a Windows pseudoconsole to host its own Claude process. It holds the dictation key, waits for final text, and exports the unsent composer through Claude's external-editor handoff. Each take has an ID so late results from a cancelled take cannot be delivered.
+By default, Murmur records the take and transcribes it with the local engine in a separate worker process. In opt-in Claude mode, Murmur uses a Windows pseudoconsole to host its own Claude process. It holds the dictation key, waits for final text, and exports the unsent composer through Claude's external-editor handoff. Each take has an ID so late results from a cancelled take cannot be delivered.
 
 The microphone meter is a visual aid. The overlay timer stops while hidden, rendering surfaces are reused, and only the owned child is managed. The completed transcript reaches the clipboard before history is encrypted and saved; completion polling is more frequent while the transcript settles and exports.
 
 <details>
 <summary><strong>Privacy and data</strong></summary>
 
-- **Audio:** Claude Code sends dictation audio to Anthropic for transcription. This is not offline speech recognition. [Provider documentation](https://code.claude.com/docs/en/voice-dictation) explains its requirements and data handling.
-- **Claude sessions:** Murmur uses a separate profile. It does not read or copy your existing Claude credentials or operate your other Claude sessions.
+- **Audio:** by default, audio is transcribed on your PC and never uploaded. Only in opt-in Claude mode does Claude Code send dictation audio to Anthropic for transcription; [Claude's documentation](https://code.claude.com/docs/en/voice-dictation) explains its requirements and data handling.
+- **Claude sessions (opt-in Claude mode only):** Murmur uses a separate profile. It does not read or copy your existing Claude credentials or operate your other Claude sessions.
 - **Clipboard:** completed text is copied to the Windows clipboard. Optional auto-paste sends Ctrl+V to the selected foreground window.
 - **Recent history:** encrypted with Windows DPAPI for your Windows user. You can disable or clear it from the tray menu.
 - **Logs:** lifecycle events and errors, without transcript text.
@@ -277,6 +291,6 @@ For details, see [module contracts](docs/APP-CONTRACTS.md), [manual acceptance c
 
 The current implementation has **492 engine assertions**, **389 UI checks**, and startup, audio, clipboard-guard and handoff coverage. One existing link/reparse fixture is skipped when link creation is unavailable. These are offline checks, not an accuracy benchmark.
 
-Short and 2+ minute live dictation and the desktop flow have been exercised. Recognition accuracy depends on Claude and the recording environment. Continuous 5–7 minute capture, actual frame pacing and end-to-end latency improvements are not guaranteed. The integration depends on Claude's terminal behavior and may need updates when its CLI changes.
+Short and 2+ minute live dictation and the desktop flow have been exercised. Recognition accuracy depends on the chosen engine and model and the recording environment. Continuous 5–7 minute capture, actual frame pacing and end-to-end latency improvements are not guaranteed. The integration depends on Claude's terminal behavior and may need updates when its CLI changes.
 
 Murmur is an independent project and is not affiliated with Anthropic. To report an issue, include Windows and Claude Code versions, the affected step, and a sanitized error message. Keep transcripts and account data out of public issue reports.

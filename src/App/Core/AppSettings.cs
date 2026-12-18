@@ -33,7 +33,10 @@ namespace Murmur.App.Core
         CopyOnly          // the user moved on: copy only
     }
 
-    // Auto: Claude first, local engine when Claude is unavailable or a take fails.
+    // Local is the default. Claude and Auto (Claude first, local engine when Claude is unavailable
+    // or a take fails) drive Claude Code's voice dictation with the user's Claude.ai account, which
+    // Anthropic's terms may not allow, so they are opt-in only: AppSettings.ClaudeOptIn must be set
+    // by an explicit confirmation before either takes effect.
     public enum TranscriberMode
     {
         Auto,
@@ -85,7 +88,9 @@ namespace Murmur.App.Core
         public bool RestoreClipboardAfterPaste = true;
         public bool SendEnterAfterPaste = false;
         public string ModelsDirectory = null;   // null = the default model store under the data folder
-        public TranscriberMode Transcriber = TranscriberMode.Auto;   // new installs and existing files alike
+        public TranscriberMode Transcriber = TranscriberMode.Local;  // Claude/Auto need ClaudeOptIn (see Load)
+        public bool ClaudeOptIn = false;        // the user accepted the Claude terms warning (0.3+); never set by default
+        public bool LocalSwitchNotice = false;  // 0.3 moved this install off Claude: the tray owes a one-time notice
         public string LocalModelId = null;      // null = the recommended installed model
         public LocalBackendMode LocalBackend = LocalBackendMode.Auto;
         public int LocalIdleMinutes = 5;        // the local worker exits after this long idle (1..240)
@@ -135,6 +140,8 @@ namespace Murmur.App.Core
                 result.IdleUnloadMinutes = 15;
                 result.ShortcutMode = ShortcutMode.Toggle;
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
+                result.Transcriber = TranscriberMode.Auto;   // the pre-0.3 default; moved to Local below
+                bool claudeOptInSeen = false;   // files written by 0.3+ always carry ClaudeOptIn
                 ShortcutBinding dictation = null;
                 bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
                 bool returnToPreviousSet = false;
@@ -395,10 +402,29 @@ namespace Murmur.App.Core
                             int parsedWpm;
                             if (int.TryParse(value, out parsedWpm)) result.StatsTypingWpm = parsedWpm;
                         }
+                        else if (string.Equals(key, "ClaudeOptIn", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedOptIn;
+                            claudeOptInSeen = true;
+                            if (TryParseBool(value, out parsedOptIn)) result.ClaudeOptIn = parsedOptIn;
+                        }
+                        else if (string.Equals(key, "LocalSwitchNotice", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedNotice;
+                            if (TryParseBool(value, out parsedNotice)) result.LocalSwitchNotice = parsedNotice;
+                        }
                     }
                     catch
                     {
                     }
+                }
+                // Claude is opt-in only. Claude or Auto without an explicit opt-in becomes Local. A file
+                // from before 0.3 (no ClaudeOptIn key) that was on Claude or Auto, including by default,
+                // also asks the tray for a one-time notice explaining the switch.
+                if (result.Transcriber != TranscriberMode.Local && !result.ClaudeOptIn)
+                {
+                    if (!claudeOptInSeen) result.LocalSwitchNotice = true;
+                    result.Transcriber = TranscriberMode.Local;
                 }
                 // One-time move to the 0.2 default: older Murmur always saved PasteInto=CurrentWindow, so a
                 // file without the 0.2 marker moves to "paste where I started". Once saved with the marker,
@@ -464,6 +490,8 @@ namespace Murmur.App.Core
             ModelsDirectory = CleanDirectory(ModelsDirectory);
             lines.Add("ModelsDirectory=" + (ModelsDirectory ?? ""));
             lines.Add("Transcriber=" + Transcriber.ToString());
+            lines.Add("ClaudeOptIn=" + ClaudeOptIn.ToString());
+            lines.Add("LocalSwitchNotice=" + LocalSwitchNotice.ToString());
             LocalModelId = CleanModelId(LocalModelId);
             lines.Add("LocalModelId=" + (LocalModelId ?? ""));
             lines.Add("LocalBackend=" + LocalBackend.ToString());

@@ -39,7 +39,7 @@ namespace Murmur.App.Settings
             if (before.HistoryLimit != after.HistoryLimit) change |= SettingsChange.HistoryLimit;
             if (before.AutoPaste != after.AutoPaste || before.PasteInto != after.PasteInto) change |= SettingsChange.Paste;
             if (!String.Equals(before.ModelsDirectory, after.ModelsDirectory, StringComparison.OrdinalIgnoreCase)) change |= SettingsChange.Models;
-            if (before.Transcriber != after.Transcriber || before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
+            if (before.Transcriber != after.Transcriber || before.ClaudeOptIn != after.ClaudeOptIn || before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
                 || before.LocalIdleMinutes != after.LocalIdleMinutes
                 || before.LivePreview != after.LivePreview
                 || !String.Equals(before.LocalModelId, after.LocalModelId, StringComparison.OrdinalIgnoreCase)

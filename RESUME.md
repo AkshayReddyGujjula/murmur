@@ -2,8 +2,13 @@
 
 Current version: see `VERSION`. Murmur has visual-only feedback; old sound settings are ignored. Publication target: `AkshayReddyGujjula/murmur`, `main`.
 
-The app is a Windows x64 tray companion around an isolated Claude Code dictation
-session. The current UI has 27 bars, a 132 × 41.58 logical-pixel pill, optional
+The app is a Windows x64 tray dictation companion. Since 0.3.0 it transcribes with the
+local engine by default. Claude Code dictation (Claude only / Auto) is opt-in: it needs
+`ClaudeOptIn`, which only the user's yes to the terms warning in Settings > Engine or setup
+sets. `AppSettings.Load` moves Claude/Auto without it to Local, and pre-0.3 files on Claude or
+Auto (including the old Auto default) get a one-time `LocalSwitchNotice` from the tray. Keep
+Claude opt-in: Anthropic's terms may not allow driving Claude Code this way. The macOS port
+is still Claude-only and was deliberately left unchanged in 0.3.0. The current UI has 27 bars, a 132 × 41.58 logical-pixel pill, optional
 paste, and compact success/failure results. Completion polling uses 50 ms while
 finalizing/exporting a transcript; the 700 ms settling guard remains intact.
 

@@ -581,11 +581,40 @@ namespace Murmur.App.Settings
 
     internal sealed class EnginePane : SettingsPane
     {
+        // Indexed by TranscriberMode (Auto, Claude, Local).
         internal static readonly string[] TranscriberNotes = {
-            "Uses Claude. If Claude is unavailable (not installed, signed out, offline) or a take fails, this PC transcribes it instead.",
-            "Only Claude transcribes. A failed take is kept for 10 minutes but never transcribed on this PC.",
-            "Everything stays on this PC. Claude is never started.",
+            "Opt-in. Uses Claude, and this PC transcribes when Claude is unavailable (not installed, signed out, offline) or a take fails. Anthropic's terms may not allow this use of Claude Code.",
+            "Opt-in. Only Claude transcribes; a failed take is kept for 10 minutes but never transcribed on this PC. Anthropic's terms may not allow this use of Claude Code.",
+            "The default. Everything stays on this PC and Claude is never started. Needs an offline model (see Models).",
         };
+
+        // The transcriber list shows Local first; each entry maps to its TranscriberMode.
+        internal static readonly TranscriberMode[] TranscriberOrder = { TranscriberMode.Local, TranscriberMode.Claude, TranscriberMode.Auto };
+        internal static readonly string[] TranscriberLabels = { "Local only (recommended)", "Claude only (opt-in)", "Auto: Claude first, local fallback (opt-in)" };
+
+        // Shown before Claude or Auto is first turned on, in Settings and in setup. Claude dictation
+        // runs Claude Code's voice mode with the user's own Claude.ai account and never submits a
+        // prompt; Anthropic's terms may not allow that, so it is never on without this yes.
+        internal const string ClaudeOptInWarning =
+            "Turn on Claude transcription?\r\n\r\n" +
+            "Murmur would run Claude Code's voice dictation in a hidden window with your Claude.ai account and copy out the text, " +
+            "without ever sending it to Claude as a prompt. Anthropic's terms may not allow this kind of automated use: " +
+            "your Claude account could be limited or suspended, and Claude Code updates may break it at any time.\r\n\r\n" +
+            "Your voice is sent to Anthropic whenever Claude transcribes. Local keeps everything on this PC.";
+        internal const string ClaudeOptInYes = "Turn on Claude";
+        internal const string ClaudeOptInNo = "Keep Local";
+
+        // True when Claude may be used: already opted in, or the user accepts the warning now.
+        internal static bool ConfirmClaude(IWin32Window owner, bool alreadyOptedIn)
+        {
+            return alreadyOptedIn || Theme.ShowConfirm(owner, ClaudeOptInWarning, ClaudeOptInYes, ClaudeOptInNo);
+        }
+
+        internal static int TranscriberIndex(TranscriberMode mode)
+        {
+            int index = Array.IndexOf(TranscriberOrder, mode);
+            return index < 0 ? 0 : index;
+        }
         private RadioButton _always, _sleep, _demand;
         private NumericUpDown _minutes, _localIdle;
         private ComboBox _transcriber, _model, _backend, _style, _livePreview;
@@ -599,10 +628,9 @@ namespace Murmur.App.Settings
         public override void Build()
         {
             Section("Transcriber");
-            _transcriber = Combo("Transcriber", new string[] { "Auto (Claude, local fallback)", "Claude only", "Local only" },
-                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Transcriber = (TranscriberMode)index; }); _transcriberNote.Text = TranscriberNotes[index]; });
+            _transcriber = Combo("Transcriber", TranscriberLabels, delegate(int index) { ChooseTranscriber(TranscriberOrder[index]); });
             Row("Transcribe with", _transcriber);
-            _transcriberNote = Note(TranscriberNotes[0]);
+            _transcriberNote = Note(TranscriberNotes[(int)TranscriberMode.Local]);
 
             Section("Claude lifetime");
             _always = Radio("Always ready", EngineMode.AlwaysReady);
@@ -666,6 +694,29 @@ namespace Murmur.App.Settings
             Note("Loads the model and transcribes one second of a test tone. No microphone audio is used.");
         }
 
+        // Claude and Auto are opt-in: the first switch to either asks for an explicit yes. A no keeps
+        // the saved choice and puts the list back.
+        private void ChooseTranscriber(TranscriberMode mode)
+        {
+            AppSettings current = Host.Current;
+            bool optedIn = current != null && current.ClaudeOptIn;
+            if (mode != TranscriberMode.Local && !ConfirmClaude(FindForm(), optedIn))
+            {
+                Reload();
+                return;
+            }
+            if (!Host.UpdateSettings(delegate(AppSettings s)
+            {
+                s.Transcriber = mode;
+                if (mode != TranscriberMode.Local) s.ClaudeOptIn = true;
+            }))
+            {
+                Reload();
+                return;
+            }
+            _transcriberNote.Text = TranscriberNotes[(int)mode];
+        }
+
         private RadioButton Radio(string text, EngineMode mode)
         {
             RadioButton radio = new RadioButton { Text = text, AutoSize = true };
@@ -692,7 +743,7 @@ namespace Murmur.App.Settings
                 SetNumber(_minutes, s.IdleUnloadMinutes);
                 _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
                 DimHint(_minutesInline, _minutes.Enabled);
-                Select(_transcriber, (int)s.Transcriber);
+                Select(_transcriber, TranscriberIndex(s.Transcriber));
                 _transcriberNote.Text = TranscriberNotes[(int)s.Transcriber];
                 Select(_backend, (int)s.LocalBackend);
                 Select(_style, (int)s.LocalStyle);

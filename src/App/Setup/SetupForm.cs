@@ -496,9 +496,11 @@ namespace Murmur.App.Setup
             if (Choices.Transcriber == TranscriberMode.Local) return;
             try
             {
+                if (!Choices.ClaudeOptIn) return;   // Claude is opt-in: never saved without the user's yes
                 AppSettings fresh = AppSettings.Load(SettingsPath);
                 if (fresh.Transcriber != TranscriberMode.Local) return;
                 fresh.Transcriber = Choices.Transcriber;
+                fresh.ClaudeOptIn = true;   // without it, the next load would move this back to Local
                 fresh.Save(SettingsPath);
             }
             catch (Exception error) { ShowError("Couldn't save settings: " + error.Message); return; }
