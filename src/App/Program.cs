@@ -1030,7 +1030,7 @@ namespace Murmur.App
             if (hook.Start(ShortcutConfig.From(_settings), 2000))
             {
                 _input = hook;
-                _input.ForeignInput += OnForeignInputDuringTake;
+                _input.ForeignInputDetail += OnForeignInputDetailDuringTake;
                 _hotkeyReady = true;
                 _log.Info("Keyboard hook installed (" + _settings.ShortcutMode + ", " + _settings.DictationShortcut + ").");
                 RegisterHotKeysBesideHook();
@@ -1824,8 +1824,11 @@ namespace Murmur.App
         // origin: where the take started (TargetRestore), or null for the current window.
         // takeId: the take this text belongs to (0 = none); its backup is settled when the
         // delivery has really ended, which for a paste is later than this call.
+        // expectedTypedTail: text typed live that this text continues. A paste into the original
+        // window is sent only while the caret there still follows it; otherwise fallbackFullText
+        // (the whole transcript) is left to the user.
         private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false, string finalCaption = null,
-            int takeId = 0, string editorRuntimeId = null)
+            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null, string fallbackFullText = null)
         {
             CancelPendingPaste();
             string error;
@@ -1890,9 +1893,13 @@ namespace Murmur.App
                 if (decision != null)
                 {
                     // The editor id describes the window the take started in, no other one.
-                    if (origin == null || window != origin.Window) editorRuntimeId = null;
+                    if (origin == null || window != origin.Window)
+                    {
+                        editorRuntimeId = null;
+                        expectedTypedTail = null;
+                    }
                     BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption,
-                        takeId != 0 ? clipboardText : null, takeId, editorRuntimeId);
+                        takeId != 0 ? clipboardText : null, takeId, editorRuntimeId, expectedTypedTail, fallbackFullText);
                 }
                 else
                 {
@@ -1980,8 +1987,11 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
+        // An editor that was just brought back may need a moment before UI Automation can read it.
+        private const int MaxUnreadableCarets = 4;
+
         private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption, string deliveredText = null,
-            int takeId = 0, string editorRuntimeId = null)
+            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null, string fallbackFullText = null)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -2022,9 +2032,23 @@ namespace Murmur.App
             Stopwatch elapsed = Stopwatch.StartNew();
             AutoPasteDelivery delivery = new AutoPasteDelivery();
             bool voiceEnter = _voiceEnter;
+            int unreadableCarets = 0;
             EventHandler attempt = delegate {
                 if (_disposed || _pasteTimer != paste) return;
                 if (_takeId != 0 || !DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste)) { CancelPendingPaste(); return; }
+                if (!String.IsNullOrEmpty(expectedTypedTail))
+                {
+                    // The check belongs to the attempt that sends, so the stop shortcut's keys come first.
+                    if (UnicodeTextInjector.IsModifierHeld() && elapsed.ElapsedMilliseconds < AutoPasteDelivery.ReleaseAfterMilliseconds) return;
+                    LiveRemainderCheck caret = VerifyLiveRemainderTarget(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle),
+                        expectedTypedTail, editorRuntimeId);
+                    if (caret != LiveRemainderCheck.Verified)
+                    {
+                        if (caret == LiveRemainderCheck.Unknown && ++unreadableCarets < MaxUnreadableCarets) return;
+                        RefuseUnverifiedRemainder(takeId, fallbackFullText, previous, target.WindowHandle);
+                        return;
+                    }
+                }
                 string error;
                 PasteProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
                     delegate(out string message) { return AutoPaste.TrySendPaste(target, decision.Chord, false, out message); },
@@ -2567,7 +2591,8 @@ namespace Murmur.App
                         if (takeId == _takeId) _takeEditorRuntimeId = editorRuntimeId;
                         if (takeId == _takeId && !_stopping && !_liveCaretContextLocked)
                         {
-                            _takeTextBeforeCaret = textBeforeCaret;
+                            // Returning to the target may have read the caret already.
+                            if (_takeTextBeforeCaret == null) _takeTextBeforeCaret = textBeforeCaret;
                             _takeContextTerms = contextTerms;
                             _takeVocabulary = mergedVocabulary;
                         }

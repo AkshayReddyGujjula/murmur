@@ -1,13 +1,49 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Murmur.App.Core
 {
-    // WH_KEYBOARD_LL (and WH_MOUSE_LL only when a mouse trigger is set) on a
+    public enum ForeignInputKind { Keyboard = 0, MouseButton = 1 }
+    public enum ForeignInputDisposition { IgnoreAway = 0, PauseAway = 1, VerifyOnTargetClick = 2, DivergeTargetEdit = 3 }
+
+    public struct ForeignInputInfo
+    {
+        public readonly ForeignInputKind Kind;
+        public readonly int Vk;
+        public readonly bool Ctrl, Alt, Shift, Win;
+        public readonly int MouseX, MouseY;
+        public readonly long Generation;
+        public readonly IntPtr ForegroundWindow;
+
+        public ForeignInputInfo(ForeignInputKind kind, int vk, bool ctrl, bool alt, bool shift, bool win,
+            int mouseX, int mouseY, long generation)
+            : this(kind, vk, ctrl, alt, shift, win, mouseX, mouseY, generation, IntPtr.Zero)
+        {
+        }
+
+        public ForeignInputInfo(ForeignInputKind kind, int vk, bool ctrl, bool alt, bool shift, bool win,
+            int mouseX, int mouseY, long generation, IntPtr foregroundWindow)
+        {
+            Kind = kind;
+            Vk = vk;
+            Ctrl = ctrl;
+            Alt = alt;
+            Shift = shift;
+            Win = win;
+            MouseX = mouseX;
+            MouseY = mouseY;
+            Generation = generation;
+            ForegroundWindow = foregroundWindow;
+        }
+    }
+
+    // WH_KEYBOARD_LL (and WH_MOUSE_LL for mouse triggers or input monitoring) on a
     // dedicated thread with its own message loop. The callback only feeds the
     // pure ShortcutMachine and hands actions to the sink, which must return
-    // immediately (Program posts them to the UI thread). No I/O or locks in it.
+    // immediately (Program posts them to the UI thread). Foreign input is queued
+    // on the same hook thread. Window inspection happens after the callback.
     //
     // Watchdog: Windows silently removes a low-level hook whose callback exceeds
     // LowLevelHooksTimeout. Once a second the thread checks whether a modifier is
@@ -24,17 +60,24 @@ namespace Murmur.App.Core
     {
         private const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
         private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
+        private const int VkEscape = 0x1B;
         private const int WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207;
         private const int WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C;
         private const uint WM_TIMER = 0x113, WM_QUIT = 0x12, WM_APP = 0x8000;
         private const uint MsgConfig = WM_APP + 1, MsgTake = WM_APP + 2, MsgMask = WM_APP + 3, MsgForeign = WM_APP + 4, MsgDeliveryWatch = WM_APP + 5;
         private const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
         private const int SilenceMs = 1500, ReinstallMs = 5 * 60 * 1000;
+        private const int MaxForeignInputDetails = 64;
+        private const uint GA_ROOT = 2;
 
         private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
 
         [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint threadId);
         [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
@@ -45,8 +88,15 @@ namespace Murmur.App.Core
         [DllImport("user32.dll")] private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint ms, IntPtr proc);
         [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+        [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+        [DllImport("user32.dll", SetLastError = true)] private static extern int MapWindowPoints(IntPtr from, IntPtr to, ref RECT points, uint count);
+        [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandle(string name);
         [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll")] private static extern void SetLastError(uint error);
 
         private static readonly KeyStroke[] MaskStrokes = new KeyStroke[] {
             new KeyStroke(ShortcutMachine.MaskKey, false),
@@ -66,11 +116,15 @@ namespace Murmur.App.Core
         private volatile bool _takeActiveRequested;
         private volatile bool _deliveryWatchActive;
         private int _lastKeyboardTick;
+        private bool _switchEscapeHeld;
         private volatile int _foreignInputFlag;
         private long _foreignInputGeneration;
+        // Low-level hook callbacks and the message loop both run on the installing thread.
+        private readonly Queue<ForeignInputInfo> _foreignInputDetails = new Queue<ForeignInputInfo>(MaxForeignInputDetails);
 
         public event Action<string> Diagnostic; // raised on the hook thread, never from the callback
         public event Action ForeignInput;       // posted to the hook thread queue, never raised in the callback
+        public event Action<ForeignInputInfo> ForeignInputDetail; // raised on the hook thread
 
         public bool HasForeignInput { get { return _foreignInputFlag != 0; } }
         public long ForeignInputGeneration { get { return Interlocked.Read(ref _foreignInputGeneration); } }
@@ -81,11 +135,16 @@ namespace Murmur.App.Core
         }
 
         public ShortcutHook(Action<ShortcutAction> sink)
+            : this(sink, delegate(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; })
+        {
+        }
+
+        internal ShortcutHook(Action<ShortcutAction> sink, Func<int, bool> isDown)
         {
             _sink = sink;
             _keyboardProc = KeyboardCallback;
             _mouseProc = MouseCallback;
-            _isDown = delegate(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+            _isDown = isDown;
         }
 
         public bool Installed { get { return _installed; } }
@@ -181,6 +240,7 @@ namespace Murmur.App.Core
                 }
                 else if (msg.message == MsgForeign)
                 {
+                    DrainForeignInputDetails();
                     Action handler = ForeignInput;
                     if (handler != null)
                     {
@@ -303,17 +363,38 @@ namespace Murmur.App.Core
                 e.Injected = (flags & LLKHF_INJECTED) != 0;
                 e.ExtraInfo = extra.ToInt64();
                 if (e.Down) _machine.Reconcile(_isDown, (int)vkCode);
-                InputResult result = _machine.Feed(e);
+                InputResult result = FeedKeyboard(e);
                 bool monitoring = _machine.TakeActive || _takeActiveRequested || _deliveryWatchActive;
                 if (IsForeignKeyboardInput(e, result, monitoring))
                 {
-                    Interlocked.Increment(ref _foreignInputGeneration);
-                    _foreignInputFlag = 1;
-                    Post(MsgForeign, IntPtr.Zero);
+                    IntPtr foreground = GetForegroundWindow();
+                    long generation = Interlocked.Increment(ref _foreignInputGeneration);
+                    QueueForeignInput(new ForeignInputInfo(ForeignInputKind.Keyboard, e.Vk,
+                        _isDown(0x11), _isDown(0x12), _isDown(0x10), _isDown(0x5B) || _isDown(0x5C),
+                        0, 0, generation, foreground));
                 }
                 if (Handle(result)) return new IntPtr(1);
             }
             return CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        }
+
+        private InputResult FeedKeyboard(InputEvent input)
+        {
+            if (input.Vk != VkEscape || input.Injected || input.ExtraInfo == AutoPaste.InjectedTag)
+                return _machine.Feed(input);
+
+            if (!input.Down)
+            {
+                _switchEscapeHeld = false;
+                return _machine.Feed(input);
+            }
+
+            // Escape is reserved for cancelling a take. Let Windows see its
+            // window-switch chords, including repeats after a modifier is released.
+            if (_switchEscapeHeld && _isDown(VkEscape)) return new InputResult();
+            _switchEscapeHeld = _machine.TakeActive && _machine.Config.EscapeCancels
+                && IsWindowSwitchKeystroke(VkEscape, _isDown(0x11), _isDown(0x12), false, _isDown(0x5B) || _isDown(0x5C));
+            return _switchEscapeHeld ? new InputResult() : _machine.Feed(input);
         }
 
         private IntPtr MouseCallback(int code, IntPtr wParam, IntPtr lParam)
@@ -328,9 +409,12 @@ namespace Murmur.App.Core
                     bool monitoring = _machine.TakeActive || _takeActiveRequested || _deliveryWatchActive;
                     if (IsForeignMouseButton(message, (flags & LLMHF_INJECTED) != 0, extra.ToInt64(), monitoring))
                     {
-                        Interlocked.Increment(ref _foreignInputGeneration);
-                        _foreignInputFlag = 1;
-                        Post(MsgForeign, IntPtr.Zero);
+                        IntPtr foreground = GetForegroundWindow();
+                        int mouseX = Marshal.ReadInt32(lParam, 0);
+                        int mouseY = Marshal.ReadInt32(lParam, 4);
+                        long generation = Interlocked.Increment(ref _foreignInputGeneration);
+                        QueueForeignInput(new ForeignInputInfo(ForeignInputKind.MouseButton, 0,
+                            false, false, false, false, mouseX, mouseY, generation, foreground));
                     }
                     return CallNextHookEx(_mouseHook, code, wParam, lParam);
                 }
@@ -349,6 +433,84 @@ namespace Murmur.App.Core
                 }
             }
             return CallNextHookEx(_mouseHook, code, wParam, lParam);
+        }
+
+        private void QueueForeignInput(ForeignInputInfo info)
+        {
+            _foreignInputFlag = 1;
+            if (_foreignInputDetails.Count == MaxForeignInputDetails) _foreignInputDetails.Dequeue();
+            _foreignInputDetails.Enqueue(info);
+            Post(MsgForeign, IntPtr.Zero);
+        }
+
+        private void DrainForeignInputDetails()
+        {
+            int pending = _foreignInputDetails.Count;
+            while (pending-- > 0 && _foreignInputDetails.Count > 0)
+            {
+                ForeignInputInfo info = _foreignInputDetails.Dequeue();
+                Action<ForeignInputInfo> handler = ForeignInputDetail;
+                if (handler != null)
+                {
+                    try { handler(info); }
+                    catch (Exception) { }
+                }
+            }
+        }
+
+        public static bool IsWindowSwitchKeystroke(int vk, bool ctrl, bool alt, bool shift, bool win)
+        {
+            return win || (alt && (vk == 0x09 || vk == VkEscape)) || (ctrl && vk == VkEscape);
+        }
+
+        public static ForeignInputDisposition ClassifyForeignInput(ForeignInputInfo info, IntPtr targetWindow,
+            IntPtr foregroundWindow, IntPtr clickRootWindow, bool clickInTargetClientRect, bool isTierA)
+        {
+            if (targetWindow == IntPtr.Zero) return ForeignInputDisposition.IgnoreAway;
+            bool targetForeground = foregroundWindow == targetWindow;
+            if (info.Kind == ForeignInputKind.Keyboard)
+            {
+                if (!targetForeground) return ForeignInputDisposition.IgnoreAway;
+                return IsWindowSwitchKeystroke(info.Vk, info.Ctrl, info.Alt, info.Shift, info.Win)
+                    ? ForeignInputDisposition.PauseAway : ForeignInputDisposition.DivergeTargetEdit;
+            }
+
+            if (info.Kind != ForeignInputKind.MouseButton) return ForeignInputDisposition.IgnoreAway;
+            if (!targetForeground && clickRootWindow != targetWindow) return ForeignInputDisposition.IgnoreAway;
+            if (targetForeground && clickRootWindow != IntPtr.Zero && clickRootWindow != targetWindow)
+                return ForeignInputDisposition.PauseAway;
+            if (isTierA) return ForeignInputDisposition.VerifyOnTargetClick;
+            return clickInTargetClientRect ? ForeignInputDisposition.DivergeTargetEdit : ForeignInputDisposition.PauseAway;
+        }
+
+        // Call on the UI thread. The hook reports per-monitor screen coordinates.
+        public static void InspectClickPoint(int screenX, int screenY, IntPtr targetWindow,
+            out IntPtr rootWindow, out bool inTargetClientRect)
+        {
+            IntPtr previousDpi = IntPtr.Zero;
+            try { previousDpi = SetThreadDpiAwarenessContext(new IntPtr(-3)); } // per-monitor aware
+            catch (EntryPointNotFoundException) { }
+            try
+            {
+                IntPtr hwnd = WindowFromPoint(new POINT { X = screenX, Y = screenY });
+                rootWindow = hwnd == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hwnd, GA_ROOT);
+                if (rootWindow == IntPtr.Zero) rootWindow = hwnd;
+
+                // A failed geometry query cannot prove that a target click was non-client.
+                inTargetClientRect = targetWindow != IntPtr.Zero
+                    && (rootWindow == targetWindow || rootWindow == IntPtr.Zero);
+                RECT rect;
+                if (targetWindow == IntPtr.Zero || !GetClientRect(targetWindow, out rect)) return;
+                SetLastError(0);
+                if (MapWindowPoints(targetWindow, IntPtr.Zero, ref rect, 2) == 0 && Marshal.GetLastWin32Error() != 0)
+                    return;
+                inTargetClientRect = screenX >= rect.Left && screenX < rect.Right
+                    && screenY >= rect.Top && screenY < rect.Bottom;
+            }
+            finally
+            {
+                if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi);
+            }
         }
 
         internal static bool IsForeignKeyboardInput(InputEvent e, InputResult result, bool takeActive, bool deliveryWatchActive)

@@ -20,6 +20,7 @@ namespace Murmur.Tests.App
         {
             try
             {
+                ResetLiveSeams();
                 RejectLateTranscript(0, 7, "cancelled take");
                 RejectLateTranscript(8, 7, "superseded take");
                 RejectLateTranscript(0, 0, "invalid take");
@@ -57,7 +58,28 @@ namespace Murmur.Tests.App
                 CorrectionQueueSurvivesNewTakes();
                 PunctuationSettingReachesThePipeline();
                 TrayDialogsOpenOnceAndPauseShortcuts();
+                AwayPausesAndReturnCatchesUp();
+                RepeatedLeavingKeepsExactProgress();
+                ElevatedWindowPausesWithoutInputEvents();
+                OtherEditorOrCaretWaitsThenResumes();
+                TargetEditDivergesForGood();
+                CommandWhileAwayStopsCatchUp();
+                LeavingEarlyAndStoppingAway();
+                LateCaretProbeKeepsRecoveredContext();
+                CommittedOnlyResumesInsideAWord();
+                PasswordOnReturnRefuses();
+                ResumePreflightEdges();
+                UnverifiableTargetNeverResumesBlind();
+                CommittedEditorWithIdCatchesUp();
+                UnconfirmedCaretGetsNoRemainder();
+                RemainderPasteChecksTheCaret();
+                ForeignInputOrderAndGaps();
+                InterruptedFirstSendKeepsTheSeparator();
+                RejectedResumeChangesNothing();
+                SlowUiaRecoversWithoutLeaving();
+                FinalPatchIgnoresSettledForeignInput();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
+                Console.WriteLine("PASS: live typing pauses while the target is away, resumes after a verified return, catches up exactly once and still refuses edits, passwords and moved carets.");
                 return 0;
             }
             catch (Exception error)
@@ -267,7 +289,7 @@ namespace Murmur.Tests.App
                     foreach (LiveSendResult result in new[] { LiveSendResult.InputFailed, LiveSendResult.TargetChanged })
                     {
                         Set(app, "_lastResultNotice", null);
-                        Call(app, "HandleTailPatchFailure", 5, AppendPlan(" tail"), "typed tail", null, "", false, false, result, "test", true, null);
+                        Call(app, "HandleTailPatchFailure", 5, AppendPlan(" tail"), "typed", "typed tail", null, "", false, false, result, "test", true, null);
                         string notice = Get<string>(app, "_lastResultNotice");
                         Check(notice != null && notice.EndsWith("copy final text from Recent", StringComparison.Ordinal), result + ": a partial insert only shows the notice");
                     }
@@ -277,6 +299,1186 @@ namespace Murmur.Tests.App
                     Check(!hook.DeliveryWatchActive, "any other take end turns the watch off");
                 }
                 finally { hook.Dispose(); }
+            }
+        }
+
+        // ---- Pause while the target is away, verified resume, catch-up ----
+
+        private static readonly IntPtr FakeTarget = new IntPtr(111), FakeFocus = new IntPtr(222);
+
+        // The fake handles other tests type into count as focused, as they would be during a take.
+        private static void ResetLiveSeams()
+        {
+            UnicodeTextInjector.ForegroundWindowOverride = delegate { return FakeTarget; };
+            UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return window == FakeTarget ? FakeFocus : IntPtr.Zero; };
+            UnicodeTextInjector.ModifierHeldOverride = null;
+            UnicodeTextInjector.MouseButtonHeldOverride = null;
+            UnicodeTextInjector.SendInputOverride = null;
+            UiaPasswordCheck.TailProbeOverride = null;
+            ImeState.ProbeOverride = null;
+        }
+
+        // A take typing into a fake document, with real hook events and a hand-driven clock.
+        private sealed class AwayHarness : IDisposable
+        {
+            public const int Alt = 0x12, Ctrl = 0x11;
+            public static readonly IntPtr Other = new IntPtr(999);
+            public readonly TrayApp App;
+            public readonly StringBuilder Document = new StringBuilder();
+            public readonly List<string> Sent = new List<string>();
+            public readonly ShortcutHook Hook;
+            public IntPtr Foreground = FakeTarget, Focus = FakeFocus;
+            public bool Modifier, MouseHeld, Selection, PasswordTail, TailTimesOut;
+            public string EditorId = "42.1";
+            public long Now = 1000;
+            public int TailReads;
+            public LiveSendResult? FailNextSend;
+            public Action AfterSend;
+            private IntPtr clickRoot;
+            private bool clickInClient;
+            private readonly string logPath = Path.Combine(Path.GetTempPath(), "murmur-away-" + Guid.NewGuid().ToString("N") + ".log");
+            private readonly HashSet<int> down = new HashSet<int>();
+            private readonly Timer typeTimer = new Timer();
+            private readonly Control ui = new Control();
+
+            public AwayHarness(LiveTargetTier tier, bool speculative, bool editorIdKnown = false)
+            {
+                App = NewSpeculativeApp(new List<string>());
+                Set(App, "_log", new AppLog(logPath));
+                Set(App, "_liveTargetTier", tier);
+                Set(App, "_liveUseSpeculative", speculative);
+                Set(App, "_textRules", new TextRules());
+                Set(App, "_liveTypeTimer", typeTimer);
+                Set(App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "chrome.exe", "Chrome_WidgetWin_1",
+                    tier == LiveTargetTier.TierA_Verified || editorIdKnown ? EditorId : null));
+                ui.CreateControl();
+                Set(App, "_ui", ui);
+                Hook = new ShortcutHook(delegate(ShortcutAction action) { }, delegate(int vk) { return down.Contains(vk); });
+                Hook.SetTakeActive(true);
+                Set(App, "_input", Hook);
+                // The real callback reads the foreground window of this desktop: put the fake one in its place.
+                Hook.ForeignInputDetail += delegate(ForeignInputInfo info)
+                {
+                    Detail(new ForeignInputInfo(info.Kind, info.Vk, info.Ctrl, info.Alt, info.Shift, info.Win,
+                        info.MouseX, info.MouseY, info.Generation, Foreground));
+                };
+                Set(App, "_livePauseClockOverride", new Func<long>(delegate { return Now; }));
+                Set(App, "_liveClickInspectorOverride", new TrayApp.LiveClickInspector(
+                    delegate(int x, int y, IntPtr target, out IntPtr root, out bool inClient) { root = clickRoot; inClient = clickInClient; }));
+                Set(App, "_liveSenderOverride", new TrayApp.LiveInputSender(Send));
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return Foreground; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return window == FakeTarget ? Focus : IntPtr.Zero; };
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return Modifier; };
+                UnicodeTextInjector.MouseButtonHeldOverride = delegate { return MouseHeld; };
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+                {
+                    TailReads++;
+                    if (TailTimesOut) return new UiaTextTailResult(false, false, "", true);
+                    string text = Document.ToString();
+                    if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
+                    return new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
+                };
+            }
+
+            public LiveSendResult Send(LiveTypingTarget target, int backspaces, string text, bool allowPasswordCache,
+                out bool partialInsert, out string error)
+            {
+                partialInsert = false;
+                error = "test";
+                if (FailNextSend.HasValue)
+                {
+                    LiveSendResult failure = FailNextSend.Value;
+                    FailNextSend = null;
+                    return failure;
+                }
+                if (Foreground != FakeTarget) return LiveSendResult.FocusLost;
+                Document.Length -= backspaces;
+                Document.Append(text);
+                Sent.Add(backspaces + "|" + text);
+                Action after = AfterSend;
+                AfterSend = null;
+                if (after != null) after();
+                return LiveSendResult.Sent;
+            }
+
+            public string Text { get { return Document.ToString(); } }
+            public string Recorded { get { return Get<StringBuilder>(App, "_liveTypedBuilder").ToString(); } }
+            public LivePauseResumeGate Gate { get { return (LivePauseResumeGate)typeof(TrayApp).GetProperty("PauseGate", Private).GetValue(App, null); } }
+            public bool Paused { get { return Gate.IsPaused; } }
+            public string Log { get { return File.Exists(logPath) ? File.ReadAllText(logPath) : ""; } }
+
+            public bool Flag(string name) { return Get<bool>(App, name); }
+
+            public void Say(string committed, string tentative)
+            {
+                Call(App, "ApplyLivePreviewUpdate", LiveUpdate(committed, tentative, committed, committed.Length > 0));
+            }
+
+            public void Poll(int advanceMs)
+            {
+                Now += advanceMs;
+                Call(App, "PollLiveTypingPauseResume");
+            }
+
+            public void Leave()
+            {
+                Foreground = Other;
+                Poll(30);
+                Check(Paused, "leaving the target pauses");
+            }
+
+            // Back in front; the first tick starts the settle time and the second is past it.
+            public void Return()
+            {
+                Foreground = FakeTarget;
+                Poll(30);
+                Poll(400);
+            }
+
+            public void Drain()
+            {
+                for (int i = 0; i < 200 && Flag("_liveCatchUpFlushing"); i++)
+                {
+                    if (Flag("_liveUseSpeculative")) Call(App, "RunLiveCatchUpStep");
+                    else App.SendNextLiveTypeRun(Send);
+                }
+                Check(!Flag("_liveCatchUpFlushing"), "a catch-up always ends");
+                Check(Recorded.Length == 0 || Text.EndsWith(Recorded, StringComparison.Ordinal), "the typed record matches the document");
+            }
+
+            public void Key(int vk, params int[] held)
+            {
+                foreach (int modifier in held) down.Add(modifier);
+                InvokeHookKeyboardForWiring(Hook, vk);
+                foreach (int modifier in held) down.Remove(modifier);
+                DeliverInput();
+            }
+
+            public void Click(IntPtr root, bool inClient)
+            {
+                clickRoot = root;
+                clickInClient = inClient;
+                IntPtr memory = Marshal.AllocHGlobal(32);
+                try
+                {
+                    for (int i = 0; i < 32; i++) Marshal.WriteByte(memory, i, 0);
+                    typeof(ShortcutHook).GetMethod("MouseCallback", Private).Invoke(Hook, new object[] { 0, new IntPtr(0x201), memory });
+                }
+                finally { Marshal.FreeHGlobal(memory); }
+                DeliverInput();
+            }
+
+            // The hook's message loop does not run here: drain its queue, then pump the UI thread.
+            public void DeliverInput()
+            {
+                typeof(ShortcutHook).GetMethod("DrainForeignInputDetails", Private).Invoke(Hook, null);
+                Application.DoEvents();
+            }
+
+            public void Detail(ForeignInputInfo info)
+            {
+                Call(App, "OnForeignInputDetailDuringTake", info);
+            }
+
+            // Normal committed-only typing: one run per timer tick.
+            public void TypeQueued()
+            {
+                for (int i = 0; i < 200 && Get<Queue<string>>(App, "_liveTypeQueue").Count > 0; i++) App.SendNextLiveTypeRun(Send);
+            }
+
+            // Key-up, then the decision where the final text goes (without delivering it).
+            public ReconcilePlan Finish(string final)
+            {
+                Set(App, "_stopping", true);
+                typeof(TrayApp).GetMethod("StopLocalLivePreviewForFinal", Private, null, Type.EmptyTypes, null).Invoke(App, null);
+                return (ReconcilePlan)Call(App, "PlanLiveReconciliation", Recorded, final);
+            }
+
+            public void Dispose()
+            {
+                Call(App, "StopLiveCatchUpTimer");
+                typeTimer.Dispose();
+                Hook.Dispose();
+                ui.Dispose();
+                ResetLiveSeams();
+                try { File.Delete(logPath); } catch (IOException) { }
+            }
+        }
+
+        private const string LongRest = "and then we walked along the river until the sun went down behind the hills, "
+            + "which took much longer than any of us had planned for that day, so we had to find our way back in the dark "
+            + "with only one small lamp between the four of us";
+
+        private static AwayHarness VerifiedTake() { return new AwayHarness(LiveTargetTier.TierA_Verified, true); }
+
+        // 1: Alt+Tab, clicks and typing elsewhere, return, catch-up in large runs.
+        private static void AwayPausesAndReturnCatchesUp()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Key(0x09, AwayHarness.Alt);
+                Check(take.Paused && !take.Flag("_liveTypingDiverged"), "Alt+Tab pauses instead of ending live typing");
+                take.Leave();
+                take.Key(0x41);
+                take.Key(0x53, AwayHarness.Ctrl);
+                take.Click(AwayHarness.Other, false);
+                take.Say("hello world " + LongRest, "");
+                take.Say("hello world " + LongRest, "and home");
+                Check(take.Text == "hello world" && take.Paused && !take.Flag("_liveTypingDiverged"),
+                    "nothing is typed while away and input elsewhere is no divergence");
+
+                take.Modifier = true;
+                take.Return();
+                Check(take.Paused, "a held modifier keeps the pause");
+                take.Modifier = false;
+                take.Poll(30);
+                Check(take.Paused && take.Text == "hello world", "the return settles before anything is sent");
+                take.Poll(120);
+                Check(!take.Paused && take.Sent.Count == 2 && take.Sent[1].Length <= LiveTypingPace.CatchUpRunChars + 2,
+                    "the first run goes out at once and is capped");
+                // Newer words during the catch-up are picked up by its next run.
+                take.Say("hello world " + LongRest + " and home", "at last");
+                Check(take.Sent.Count == 2, "an update during a catch-up does not send by itself");
+                take.Drain();
+                Check(take.Text == "hello world " + LongRest + " and home at last", "the return types everything exactly once");
+                Check(take.Gate.SafeForeignGeneration == take.Hook.ForeignInputGeneration, "away input is settled by the resume");
+                take.Say("hello world " + LongRest + " and home at last", "yes");
+                Check(take.Text.EndsWith("at last yes", StringComparison.Ordinal), "normal live typing goes on afterwards");
+                string log = take.Log;
+                Check(log.IndexOf("Live typing resumed", StringComparison.Ordinal) > 0 && log.IndexOf("river", StringComparison.Ordinal) < 0
+                    && log.IndexOf("hello", StringComparison.Ordinal) < 0 && log.IndexOf("42.1", StringComparison.Ordinal) < 0,
+                    "no transcript text or editor id is logged");
+            }
+        }
+
+        // 3: several cycles, each interrupting a catch-up.
+        private static void RepeatedLeavingKeepsExactProgress()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                string said = "one";
+                take.Say(said, "");
+                for (int cycle = 0; cycle < 3; cycle++)
+                {
+                    take.Leave();
+                    take.Key(0x41 + cycle);
+                    said += " " + LongRest;
+                    take.Say(said, "");
+                    // The first run of every return is followed by leaving again.
+                    take.AfterSend = delegate { take.Foreground = AwayHarness.Other; };
+                    take.Return();
+                    Call(take.App, "RunLiveCatchUpStep");
+                    Check(take.Paused && !take.Flag("_liveCatchUpFlushing") && take.Text.Length < said.Length
+                        && said.StartsWith(take.Text, StringComparison.Ordinal) && take.Recorded == take.Text,
+                        "leaving in the middle of a catch-up pauses at an exact character");
+                    take.Return();
+                    take.Drain();
+                    Check(take.Text == said, "cycle " + cycle + ": nothing is lost or typed twice");
+                }
+                // Alt+Tab while a run is being sent, then Esc: the target never left the front.
+                take.Leave();
+                said += " " + LongRest;
+                take.Say(said, "");
+                take.AfterSend = delegate { take.Key(0x09, AwayHarness.Alt); };
+                take.Return();
+                Check(take.Paused && !take.Flag("_liveTypingDiverged"), "Alt+Tab during a catch-up pauses it");
+                take.Return();
+                take.Drain();
+                Check(take.Text == said, "a cancelled Alt+Tab resumes the catch-up");
+            }
+        }
+
+        // 2: an elevated window hides every key and click, so only the poll can notice it.
+        private static void ElevatedWindowPausesWithoutInputEvents()
+        {
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded })
+            {
+                using (AwayHarness take = new AwayHarness(tier, true, true))
+                {
+                    take.Say("hello world", "");
+                    take.Leave();
+                    take.Say("hello world again", "");
+                    take.Return();
+                    take.Drain();
+                    Check(take.Text == "hello world again" && take.Hook.ForeignInputGeneration == 0, tier + ": typing goes on after the return");
+                }
+                using (AwayHarness take = new AwayHarness(tier, true, true))
+                {
+                    take.Say("hello world", "");
+                    take.FailNextSend = LiveSendResult.TargetChanged; // a send runs before the next poll
+                    take.Say("hello world again", "");
+                    Check(take.Paused && !take.Flag("_liveTypingFocusLost"), tier + ": a send that lost the window pauses as well");
+                    take.Return();
+                    take.Drain();
+                    Check(take.Text == "hello world again", tier + ": the refused text is sent after the return");
+                }
+            }
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierB_Guarded, false))
+            {
+                // Neither input detection nor a readable caret: nothing could prove a return safe.
+                Set(take.App, "_input", null);
+                take.Say("hello", "");
+                take.TypeQueued();
+                take.Leave();
+                take.Say("hello again", "");
+                take.Return();
+                Check(take.Paused && take.Text == "hello", "no input detection: leaving pauses for the rest of the take");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello", "");
+                int checks = 0;
+                Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
+                    delegate { checks++; return LiveSendResult.UiaTimeout; }));
+                take.Leave();
+                take.Foreground = FakeTarget;
+                for (int i = 0; i < 60; i++) take.Poll(120);
+                Check(checks >= LivePauseResumeGate.DefaultMaxVerifyAttempts && checks <= 13 && take.Paused && !take.Flag("_liveTypingUiaTimedOut"),
+                    "slow password checks are retried, then only now and then (got " + checks + ")");
+                Set(take.App, "_liveCheckTargetOverride", null);
+                take.Poll((int)LivePauseResumeGate.SlowVerifyRetryMs);
+                Check(!take.Paused, "a check that answers again resumes without leaving once more");
+            }
+            // The tick polls even while a decode is running.
+            using (AwayHarness take = VerifiedTake())
+            using (Murmur.App.Local.LocalTranscriber local = new Murmur.App.Local.LocalTranscriber(null))
+            {
+                Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                audio.Begin(5);
+                audio.Append(new short[1600], 0, 1600);
+                Set(take.App, "_takeAudio", audio);
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeVocabulary", new string[0]);
+                Set(take.App, "_liveInFlight", true);
+                take.Foreground = AwayHarness.Other;
+                Call(take.App, "OnLivePreviewTick", null, EventArgs.Empty);
+                Check(take.Paused, "a running decode does not delay the pause");
+            }
+            // The window started without a focused control: the first return binds the real one.
+            using (AwayHarness take = VerifiedTake())
+            {
+                Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, IntPtr.Zero, null, "chrome.exe", "Chrome_WidgetWin_1"));
+                take.Leave();
+                take.Say("hello", "");
+                take.Return();
+                LiveTypingTarget bound = Get<LiveTypingTarget>(take.App, "_liveTarget");
+                Check(take.Text == "hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "42.1", "the return binds the focused editor");
+            }
+        }
+
+        // 4: another editor in the same window, a selection or a moved caret only waits.
+        private static void OtherEditorOrCaretWaitsThenResumes()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.MouseHeld = true;
+                take.Click(FakeTarget, true);
+                Check(take.Gate.State == LivePauseState.PendingTargetClickVerify, "a click in the target waits for a caret check");
+                take.EditorId = "42.9";
+                take.Say("hello world again", "");
+                take.Poll(500);
+                take.MouseHeld = false;
+                take.Return();
+                Check(take.Paused && take.Text == "hello world", "another editor in the same window gets nothing");
+                take.EditorId = "42.1";
+                take.Selection = true;
+                take.Poll(400);
+                Check(take.Paused && take.Text == "hello world", "a selection is never typed over");
+                take.Selection = false;
+                take.Document.Append(" moved");
+                take.Poll(400);
+                Check(take.Paused && !take.Flag("_liveTypingDiverged"), "a caret elsewhere waits");
+                take.Document.Length = "hello world".Length;
+                take.TailTimesOut = true;
+                for (int i = 0; i < 3; i++) take.Poll(400);
+                Check(take.Paused && !take.Flag("_liveTypingUiaTimedOut"), "slow tail reads only wait");
+                take.TailTimesOut = false;
+                take.Poll(400);
+                take.Drain();
+                Check(!take.Paused && take.Text == "hello world again", "the caret back after the text resumes");
+            }
+
+            // A click moved the caret and the user left before it could be confirmed: the rest must
+            // not be pasted there.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Click(FakeTarget, true);
+                take.Leave();
+                Check(take.Finish("hello world again").Action == ReconcileAction.DivergedClipboardOnly, "an unconfirmed caret gets no remainder");
+            }
+            // The same click outside the text area (a title bar button) says nothing about the caret.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Click(FakeTarget, false);
+                take.Leave();
+                Check(take.Finish("hello world again").Action == ReconcileAction.FocusLostDeliverRemainder, "leaving by the title bar keeps the remainder");
+            }
+        }
+
+        // 5: editing the target ends live typing for the take, whenever the event is handled.
+        private static void TargetEditDivergesForGood()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Foreground = FakeTarget;
+                take.Key(0x41);
+                Check(take.Flag("_liveTypingDiverged"), "a key in the target after the return diverges");
+                take.Say("hello world again", "");
+                take.Return();
+                Check(take.Text == "hello world", "nothing is typed after an edit");
+                Check(take.Finish("hello world again").Action == ReconcileAction.DivergedClipboardOnly, "the final text goes to the clipboard");
+            }
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("hello world", "");
+                take.Click(FakeTarget, true);
+                Check(take.Flag("_liveTypingDiverged"), "a click into a target without a readable caret diverges");
+            }
+            // The window is read with the input, not when the UI thread gets to it.
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("hello world", "");
+                ForeignInputInfo save = new ForeignInputInfo(ForeignInputKind.Keyboard, 0x53, true, false, false, false, 0, 0, 1);
+                take.Foreground = AwayHarness.Other; // Ctrl+S opened a dialog meanwhile
+                Call(take.App, "HandleForeignInputDetailOnUi", save, FakeTarget);
+                Check(take.Flag("_liveTypingDiverged"), "a key that went to the target is an edit even when a dialog is in front now");
+            }
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("hello world", "");
+                ForeignInputInfo enter = new ForeignInputInfo(ForeignInputKind.Keyboard, 0x0D, false, false, false, false, 0, 0, 1);
+                Call(take.App, "HandleForeignInputDetailOnUi", enter, AwayHarness.Other); // Enter closed that dialog
+                Check(!take.Flag("_liveTypingDiverged") && take.Paused, "a key typed elsewhere is no edit even when the target is in front now");
+            }
+            // Live typing is over, but an edit before leaving must still keep the remainder out.
+            foreach (string ended in new[] { "_stopping", "_liveTypingPausedForCommand", "_liveTypingUiaTimedOut" })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    take.Say("hello world", "");
+                    Set(take.App, ended, true);
+                    take.Key(0x41);
+                    take.Foreground = AwayHarness.Other;
+                    Check(take.Finish("hello world again").Action == ReconcileAction.DivergedClipboardOnly, ended + ": an edit is still noticed");
+                }
+            }
+            // Unclassified input holds a send back without ending the take.
+            foreach (bool speculative in new[] { true, false })
+            {
+                using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
+                {
+                    take.Say("hello world", "");
+                    string typed = take.Text;
+                    InvokeHookKeyboardForWiring(take.Hook, 0x41); // seen by the hook, not yet by the UI thread
+                    take.Say("hello world again", "");
+                    Check(take.Text == typed && !take.Flag("_liveTypingDiverged") && !take.Paused, "a send waits for the classifier");
+                    Set(take.App, "_stopping", true);
+                    Check(take.Finish("hello world again").Action == ReconcileAction.DivergedClipboardOnly, "unclassified input at key-up counts as an edit");
+                }
+            }
+            // The guarded sender stopped for the same reason: no text went out, so nothing has failed.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.FailNextSend = LiveSendResult.Aborted;
+                take.Say("hello world again", "");
+                Check(!take.Flag("_liveTypingDiverged"), "an aborted send is no input failure");
+            }
+        }
+
+        // 6: a command spoken while away is left to the final pass.
+        private static void CommandWhileAwayStopsCatchUp()
+        {
+            TextRules rules = new TextRules();
+            VoiceCommandRule scratch = new VoiceCommandRule();
+            scratch.Enabled = true;
+            scratch.Phrases = new[] { "scratch that" };
+            rules.VoiceCommands = new List<VoiceCommandRule>(new[] { scratch });
+            foreach (bool speculative in new[] { true, false })
+            {
+                using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
+                {
+                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(null));
+                    take.Say("hello", "");
+                    take.Leave();
+                    take.Say("hello one two scratch that", "");
+                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules)); // only the preflight sees it
+                    take.Return();
+                    Check(take.Flag("_liveTypingPausedForCommand") && take.Text == "hello", "the preflight finds the command before typing");
+                }
+                using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
+                {
+                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
+                    take.Say("hello", "");
+                    take.Leave();
+                    take.Say("hello one two", "scratch that");
+                    Check(take.Flag("_liveTypingPausedForCommand"), "an update while away finds the command too");
+                    take.Return();
+                    Check(take.Text == "hello", "and nothing is typed on return");
+                }
+            }
+        }
+
+        // 7: leaving before the first word. 8: finishing the take while away.
+        private static void LeavingEarlyAndStoppingAway()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Document.Append("Dear team");
+                take.Key(0x09, AwayHarness.Alt);
+                take.Leave();
+                take.Say("Hello world", "");
+                take.Return();
+                take.Drain();
+                Check(take.Text == "Dear team hello world", "the return recovers the caret context (got " + take.Text + ")");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Document.Append("Dear team");
+                Set(take.App, "_takeTextBeforeCaret", "Dear team");
+                take.Leave();
+                take.Say("Hello world", "");
+                take.Document.Append(" and others");
+                take.Return();
+                Check(take.Paused && take.Sent.Count == 0, "a caret that is not where the take began gets nothing");
+                Set(take.App, "_stopping", true);
+                Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Hello world", null, false, false, false),
+                    "nothing typed live: the normal delivery runs");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Key(0x41);
+                Check(!take.Flag("_liveTypingEligible") && !take.Flag("_liveTypingDiverged"), "an edit before the first word only disables live typing");
+            }
+
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded })
+            {
+                using (AwayHarness take = new AwayHarness(tier, true))
+                {
+                    take.Say("hello world", "");
+                    take.Key(0x09, AwayHarness.Alt);
+                    take.Leave();
+                    take.Key(0x41);
+                    take.Click(AwayHarness.Other, false);
+                    ReconcilePlan plan = take.Finish("Hello world, again");
+                    Check(plan.Action == ReconcileAction.FocusLostDeliverRemainder && plan.Backspaces == 0
+                        && plan.PasteText.Trim(',', ' ') == "again", tier + ": finishing away delivers only the rest (got " + plan.Action + ")");
+                }
+            }
+            // Leaving after key-up, while the final text is still being decoded.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                Set(take.App, "_stopping", true);
+                take.Key(0x09, AwayHarness.Alt);
+                take.Foreground = AwayHarness.Other;
+                Check(take.Finish("hello world again").Action == ReconcileAction.FocusLostDeliverRemainder, "switching away after key-up is no edit");
+            }
+            // Back in front a moment before key-up: only a readable caret allows an in-place finish.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Foreground = FakeTarget;
+                Check(take.Finish("hello word").Action == ReconcileAction.TailPatch, "a verified caret is patched in place");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Foreground = FakeTarget;
+                take.TailTimesOut = true;
+                Check(take.Finish("hello world again").Action == ReconcileAction.DivergedClipboardOnly, "an unread caret gets nothing, neither typed nor pasted");
+            }
+            // Key-up in the middle of a catch-up keeps an exact record.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("one", "");
+                take.Leave();
+                take.Say("one " + LongRest, "");
+                take.Return();
+                Check(take.Flag("_liveCatchUpFlushing"), "more than one run is waiting");
+                ReconcilePlan plan = take.Finish("one " + LongRest);
+                Check(!take.Flag("_liveCatchUpFlushing") && plan.Backspaces == 0 && take.Text + plan.TypeText + plan.PasteText == "one " + LongRest,
+                    "key-up ends the catch-up and the final pass adds exactly the rest");
+            }
+        }
+
+        // The take-start caret probe lands late: it must not undo what the return read already.
+        private static void LateCaretProbeKeepsRecoveredContext()
+        {
+            UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+            {
+                return new UiaTextTailResult(false, false, "", false);
+            };
+            UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { return "Program.cs - Editor"; };
+            try
+            {
+                TrayApp app = NewContextProbeApp(typeof(TrayApp), Private);
+                Call(app, "BeginTakeContextSnapshot", 9);
+                Set(app, "_takeTextBeforeCaret", "Dear team");
+                for (int i = 0; i < 100 && Get<string[]>(app, "_takeContextTerms") == null; i++)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(20);
+                }
+                Check(Get<string[]>(app, "_takeContextTerms") != null, "the late probe has landed");
+                Check(Get<string>(app, "_takeTextBeforeCaret") == "Dear team", "a late probe without a caret keeps the recovered one");
+            }
+            finally
+            {
+                UiaPasswordCheck.WindowTitleOverride = null;
+                ResetLiveSeams();
+            }
+        }
+
+        // 9: committed-only typing keeps its place inside a word.
+        private static void CommittedOnlyResumesInsideAWord()
+        {
+            string longWord = new string('a', 40);
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierC_CommittedOnly, false, true))
+            {
+                take.Say(longWord + " two", "");
+                Check(take.Text.Length == LiveTypingPace.MaxRunChars, "the first run ends inside the word");
+                take.Leave();
+                take.App.SendNextLiveTypeRun(take.Send); // a tick that was already queued
+                Check(take.Paused && Get<int>(take.App, "_liveTypeOffset") == LiveTypingPace.MaxRunChars, "a late tick keeps the place in the word");
+                take.Say(longWord + " two three, four", "");
+                take.Say(longWord + " two three, four " + LongRest, "");
+                take.Return();
+                take.Drain();
+                Check(take.Text == longWord + " two three, four " + LongRest, "no prefix is typed twice and nothing is lost (got " + take.Text + ")");
+                Check(take.Sent.Count < 10, "the backlog goes out in long runs (got " + take.Sent.Count + ")");
+            }
+            // A send that meets the lost window first keeps the queue as well.
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierC_CommittedOnly, false, true))
+            {
+                take.Say(longWord + " two", "");
+                take.FailNextSend = LiveSendResult.FocusLost;
+                take.App.SendNextLiveTypeRun(take.Send);
+                Check(take.Paused && !take.Flag("_liveTypingFocusLost") && Get<Queue<string>>(take.App, "_liveTypeQueue").Count == 2, "focus loss keeps the queue");
+                take.Return(); // silent return: no new words
+                take.Drain();
+                Check(take.Text == longWord + " two", "a silent return finishes the queue");
+            }
+            // The combined hypothesis may shorten the committed part ("src" + "/app"); that is no rewrite.
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierC_CommittedOnly, false, true))
+            {
+                take.Say("open the src", "");
+                take.Leave();
+                Set(take.App, "_liveLastCleanCommitted", "open the");
+                take.Return();
+                take.Drain();
+                Check(take.Flag("_liveTypingEligible") && take.Text == "open the src", "a split token does not end live typing on return (got " + take.Text + ")");
+            }
+        }
+
+        // 10: a password field on return refuses everything for the rest of the take.
+        private static void PasswordOnReturnRefuses()
+        {
+            foreach (bool readByTail in new[] { true, false })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    take.Say("hello world", "");
+                    take.Leave();
+                    take.Say("hello world again", "");
+                    bool cacheAllowed = false;
+                    if (readByTail) take.PasswordTail = true;
+                    else Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
+                        delegate(LiveTypingTarget target, bool noModifiers, bool cache) { cacheAllowed |= cache; return LiveSendResult.PasswordField; }));
+                    take.Return();
+                    Check(!cacheAllowed, "the return check never trusts a cached password answer");
+                    Check(take.Flag("_liveTypingPasswordDetected") && take.Flag("_liveTypingFocusLost"), "a password field ends live typing");
+                    take.PasswordTail = false;
+                    Set(take.App, "_liveCheckTargetOverride", null);
+                    take.Return();
+                    Check(take.Text == "hello world", "nothing is typed later either");
+                    Check(take.Finish("hello world again").Action == ReconcileAction.RefusePassword, "the final text is refused");
+                }
+            }
+        }
+
+        // Remaining preflight rules: input during the check, IME, a closed window, a late rewording.
+        private static void ResumePreflightEdges()
+        {
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Say("hello world again", "");
+                Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(delegate
+                {
+                    InvokeHookKeyboardForWiring(take.Hook, 0x41); // typed while the check waits
+                    return LiveSendResult.Sent;
+                }));
+                take.Return();
+                Check(take.Paused && take.Text == "hello world", "input during the check cancels the resume");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Say("hello world again", "");
+                ImeState.ProbeOverride = delegate(IntPtr hwnd) { return true; };
+                take.Return();
+                Check(take.Flag("_liveTypingDiverged") && take.Text == "hello world", "an open composition is never typed into");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                TakeTarget closed = new TakeTarget();
+                closed.Window = new IntPtr(0x7FFF0001); // no such window
+                Set(take.App, "_takeTarget", closed);
+                take.Leave();
+                take.Return();
+                Check(take.Flag("_liveTypingFocusLost") && !take.Flag("_liveCatchUpFlushing"), "a closed window ends live typing");
+            }
+            // A reworded tail during the catch-up waits until the editor shows the last run.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("one", "");
+                take.Leave();
+                take.Say("one " + LongRest, "");
+                take.Return();
+                string typed = take.Text;
+                string reworded = typed.Substring(0, typed.LastIndexOf(' ', typed.Length - 10)) + " different ending";
+                take.Say(reworded, "");
+                take.TailTimesOut = true;
+                Call(take.App, "RunLiveCatchUpStep");
+                Check(take.Text == typed && take.Flag("_liveCatchUpFlushing"), "nothing is removed before the caret is read again");
+                take.TailTimesOut = false;
+                take.Drain();
+                Check(take.Text == reworded, "then the rewording is applied (got " + take.Text + ")");
+            }
+            // A rewording beyond the backspace budget must not strand the take on the clipboard.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("", "alpha beta gamma delta epsilon");
+                take.Leave();
+                take.Say(LongRest, "");
+                Set(take.App, "_liveTargetTier", LiveTargetTier.TierB_Guarded); // smaller budget
+                take.Return();
+                take.Drain();
+                Check(!take.Flag("_liveTypingDiverged") && take.Sent.Count == 1, "an impossible patch is left to the final pass");
+            }
+            // A stream that failed while away would restart from the middle of the take.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Leave();
+                take.Say("hello world", "");
+                object state = Activator.CreateInstance(typeof(TrayApp).GetNestedType("LiveStreamTakeState", BindingFlags.NonPublic),
+                    BindingFlags.Instance | BindingFlags.Public, null, new object[] { 5 }, null);
+                Set(take.App, "_liveStreamState", state);
+                Call(take.App, "OnStreamPreviewResult", 5, state, 16000, null);
+                take.Return();
+                Check(!take.Flag("_liveTypingEligible") && take.Sent.Count == 0, "a failed stream leaves the whole take to the final pass");
+            }
+        }
+
+        // The same window and control are no proof: tabs and panes share both. Without a readable
+        // caret the take stays paused, whichever way it was left.
+        private static void UnverifiableTargetNeverResumesBlind()
+        {
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly })
+            {
+                foreach (bool altTab in new[] { true, false })
+                {
+                    using (AwayHarness take = new AwayHarness(tier, tier == LiveTargetTier.TierB_Guarded))
+                    {
+                        take.Say("hello world", "");
+                        take.TypeQueued();
+                        if (altTab) take.Key(0x09, AwayHarness.Alt);
+                        take.Leave();
+                        take.Say("hello world again and again", "");
+                        for (int i = 0; i < 3; i++)
+                        {
+                            take.Return();
+                            for (int tick = 0; tick < 20; tick++) take.Poll(400);
+                            Check(take.Paused && take.Text == "hello world" && !take.Flag("_liveTypingDiverged") && !take.Flag("_liveTypingFocusLost"),
+                                tier + ": a return that cannot be verified stays paused");
+                            take.Leave();
+                        }
+                        Check(take.TailReads == 0, tier + ": nothing is read from an editor that was never identified");
+                        take.Foreground = FakeTarget;
+                        ReconcilePlan plan = take.Finish("hello world again and again");
+                        Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == "hello world again and again",
+                            tier + ": finishing back in the window leaves the whole text to copy (got " + plan.Action + ")");
+                    }
+                }
+            }
+        }
+
+        // VS Code, Slack: committed-only typing, but the editor id allows the caret check on return.
+        private static void CommittedEditorWithIdCatchesUp()
+        {
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierC_CommittedOnly, false, true))
+            {
+                take.Say("hello world", "");
+                take.TypeQueued();
+                take.Leave();
+                take.Say("hello world " + LongRest, "and maybe");
+                take.EditorId = "42.9"; // another tab behind the same window handles
+                take.Return();
+                Check(take.Paused && take.Text == "hello world", "another tab gets nothing");
+                take.EditorId = "42.1";
+                take.Selection = true;
+                take.Poll(400);
+                Check(take.Paused && take.Text == "hello world", "a selection is not overwritten");
+                take.Selection = false;
+                take.Poll(400);
+                take.Drain();
+                Check(!take.Paused && take.Text == "hello world " + LongRest, "the verified return types the committed text (got " + take.Text + ")");
+                foreach (string sent in take.Sent) Check(sent.StartsWith("0|", StringComparison.Ordinal), "committed-only typing never sends a backspace");
+            }
+            // A click into such an editor is checked as well instead of ending live typing.
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierC_CommittedOnly, false, true))
+            {
+                take.Say("hello world", "");
+                take.TypeQueued();
+                take.Click(FakeTarget, true);
+                Check(take.Gate.State == LivePauseState.PendingTargetClickVerify && !take.Flag("_liveTypingDiverged"), "a click waits for the caret check");
+                take.Say("hello world again", "");
+                take.Return();
+                take.Drain();
+                Check(take.Text == "hello world again", "the unmoved caret resumes");
+            }
+        }
+
+        // Back in the original window, the rest must never reach Deliver: it would paste at once.
+        private static void UnconfirmedCaretGetsNoRemainder()
+        {
+            foreach (string fault in new[] { "timeout", "editor", "selection", "caret", "check" })
+            {
+                foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierC_CommittedOnly })
+                {
+                    using (AwayHarness take = new AwayHarness(tier, tier == LiveTargetTier.TierA_Verified, true))
+                    {
+                        take.Say("hello world", "");
+                        take.TypeQueued();
+                        take.Leave();
+                        take.Foreground = FakeTarget;
+                        if (fault == "timeout") take.TailTimesOut = true;
+                        else if (fault == "editor") take.EditorId = "42.9";
+                        else if (fault == "selection") take.Selection = true;
+                        else if (fault == "caret") take.Document.Append(" moved");
+                        else Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
+                            delegate { return LiveSendResult.UiaTimeout; }));
+                        ReconcilePlan plan = take.Finish("hello world again");
+                        Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == "hello world again",
+                            tier + "/" + fault + ": the whole text is left to copy (got " + plan.Action + ")");
+                    }
+                }
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Leave();
+                take.Foreground = FakeTarget;
+                take.TailTimesOut = true;
+                Check(take.Finish("hello").Action == ReconcileAction.DeliverNormally, "with nothing typed live the normal delivery runs");
+            }
+        }
+
+        // The remainder of a take finished elsewhere: after the switch back the caret is checked
+        // before Ctrl+V. The fake window is never in front, so no paste can really be sent here.
+        private static void RemainderPasteChecksTheCaret()
+        {
+            IntPtr window = FakeTarget;
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Document.Append("Dear team hello world");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Verified, "caret after the typed text");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello word", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "caret after other text");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.9") == TrayApp.LiveRemainderCheck.Mismatch, "another editor");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "nothing to compare with");
+                take.Selection = true;
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a selection");
+                take.Selection = false;
+                take.PasswordTail = true;
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a password field");
+                take.PasswordTail = false;
+                take.EditorId = null;
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "an editor without its id");
+                take.TailTimesOut = true;
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "a read that timed out");
+            }
+
+            const string refused = "Focus changed - copy final text from Recent";
+            using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+            {
+                foreach (string state in new[] { "verified", "late", "moved", "selection", "timeout", "unchecked" })
+                {
+                    using (AwayHarness take = VerifiedTake())
+                    {
+                        take.Document.Append(state == "moved" ? "hello world moved" : "hello world");
+                        take.Selection = state == "selection";
+                        take.TailTimesOut = state == "timeout" || state == "late";
+                        take.Modifier = state == "verified"; // the stop shortcut's keys are still down
+                        Set(take.App, "_takeId", 0);
+                        Set(take.App, "_overlay", overlay);
+                        Set(take.App, "_clipboardRestore", new ClipboardRestore());
+                        AppSettings settings = Get<AppSettings>(take.App, "_settings");
+                        settings.AutoPaste = true;
+                        settings.KeepHistory = true;
+                        settings.RestoreClipboardAfterPaste = true; // the fallback then only shows a notice
+                        PasteDecision decision = new PasteDecision();
+                        decision.Route = PasteRoute.Inject;
+                        decision.Chord = PasteChord.CtrlV;
+                        Call(take.App, "BeginAutoPaste", new AutoPasteTarget(window, 0, Guid.NewGuid()), decision, false, null, null, " again", 5, "42.1",
+                            state == "unchecked" ? null : "hello world", "hello world again");
+                        if (state == "verified")
+                        {
+                            Check(take.TailReads == 0 && Get<Timer>(take.App, "_pasteTimer") != null, "the caret is read when the keys are up, not before");
+                            take.Modifier = false;
+                        }
+                        if (state == "late")
+                        {
+                            Check(take.TailReads == 1 && Get<Timer>(take.App, "_pasteTimer") != null, "an editor that does not answer yet is read again");
+                            take.TailTimesOut = false;
+                        }
+                        int started = Environment.TickCount;
+                        while (Get<Timer>(take.App, "_pasteTimer") != null && Environment.TickCount - started < 5000)
+                        {
+                            Application.DoEvents();
+                            Thread.Sleep(5);
+                        }
+                        string notice = Get<string>(take.App, "_lastResultNotice");
+                        bool goesOn = state == "verified" || state == "late" || state == "unchecked";
+                        Check(notice != null && (notice == refused) == !goesOn,
+                            state + ": the paste " + (goesOn ? "reaches its own guards" : "is refused") + " (got " + notice + ")");
+                        Check(Get<int>(take.App, "_pendingDeliveryTakeId") == 0, state + ": the delivery is settled");
+                        Check(take.TailReads == (state == "timeout" ? 4 : state == "late" ? 2 : state == "unchecked" ? 0 : 1),
+                            state + ": reads are bounded (got " + take.TailReads + ")");
+                    }
+                }
+            }
+        }
+
+        private static ForeignInputInfo KeyInfo(long generation, IntPtr foreground)
+        {
+            return new ForeignInputInfo(ForeignInputKind.Keyboard, 0x41, false, false, false, false, 0, 0, generation, foreground);
+        }
+
+        private static void ForeignInputOrderAndGaps()
+        {
+            // The window recorded by the hook decides, not the one in front when the event is handled.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Foreground = AwayHarness.Other;
+                take.Detail(KeyInfo(1, FakeTarget));
+                Application.DoEvents();
+                Check(take.Flag("_liveTypingDiverged"), "a key routed to the target is an edit although another window is in front now");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Detail(KeyInfo(1, AwayHarness.Other));
+                Application.DoEvents();
+                Check(!take.Flag("_liveTypingDiverged") && take.Paused, "a key routed elsewhere is no edit although the target is in front now");
+            }
+            // Events queued during an earlier take.
+            using (AwayHarness take = VerifiedTake())
+            {
+                for (int i = 0; i < 3; i++) InvokeHookKeyboardForWiring(take.Hook, 0x41);
+                Get<AppSettings>(take.App, "_settings").LivePreview = LivePreviewMode.Off; // only the bookkeeping runs
+                LiveTypingTarget target = Get<LiveTypingTarget>(take.App, "_liveTarget");
+                Call(take.App, "StartLocalLivePreview", 6);
+                Check(Get<long>(take.App, "_liveTakeStartForeignGeneration") == 3 && Get<long>(take.App, "_liveLastClassifiedForeignGeneration") == 3,
+                    "a take starts after the input seen so far");
+                Set(take.App, "_liveTarget", target);
+                Set(take.App, "_liveTargetTier", LiveTargetTier.TierA_Verified);
+                Set(take.App, "_liveTypingEligible", true);
+                Get<StringBuilder>(take.App, "_liveTypedBuilder").Append("hello");
+                take.DeliverInput();
+                Check(!take.Flag("_liveTypingDiverged") && !take.Paused && take.Flag("_liveTypingEligible"), "input of the previous take changes nothing");
+                take.Key(0x41);
+                Check(take.Flag("_liveTypingDiverged"), "input of this take still counts");
+                Call(take.App, "ClearLiveTakeState");
+                Check(Get<long>(take.App, "_liveTakeStartForeignGeneration") == 0 && Get<long>(take.App, "_liveLastClassifiedForeignGeneration") == 0, "reset with the take");
+            }
+            // More events than the hook's queue holds: the oldest ones are gone, maybe edits.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                for (int i = 0; i < 70; i++) InvokeHookKeyboardForWiring(take.Hook, 0x41);
+                take.Foreground = AwayHarness.Other;
+                take.DeliverInput();
+                Check(take.Paused && take.Flag("_liveCaretUnverified") && !take.Flag("_liveTypingDiverged"), "lost input pauses until the caret is checked");
+                take.Say("hello world again", "");
+                take.Document.Append("x"); // one of the lost keys went into the target
+                take.Return();
+                Check(take.Paused && take.Text == "hello worldx", "a caret that moved gets nothing");
+                take.Document.Length--;
+                take.Poll(400);
+                take.Drain();
+                Check(take.Text == "hello world again" && Get<long>(take.App, "_liveLastClassifiedForeignGeneration") == take.Hook.ForeignInputGeneration,
+                    "a confirmed caret settles the lost input");
+                take.Key(0x41);
+                Check(take.Flag("_liveTypingDiverged"), "an edit after the resume still ends live typing");
+            }
+            using (AwayHarness take = new AwayHarness(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("hello world", "");
+                for (int i = 0; i < 70; i++) InvokeHookKeyboardForWiring(take.Hook, 0x41);
+                take.Foreground = AwayHarness.Other;
+                take.DeliverInput();
+                Check(take.Flag("_liveTypingDiverged"), "lost input without a readable caret counts as an edit");
+            }
+            // An edit in the target still queued when the caret check passes: the document may not
+            // have shown it yet, so it ends live typing once it is classified.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Foreground = FakeTarget;
+                InvokeHookKeyboardForWiring(take.Hook, 0x41);
+                take.Return();
+                Check(!take.Paused, "the caret check passes");
+                take.DeliverInput();
+                Check(take.Flag("_liveTypingDiverged"), "the queued edit is not skipped");
+            }
+            // Complete input elsewhere is no gap, however much there is.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                for (int i = 0; i < 100; i++) take.Key(0x41);
+                Check(!take.Flag("_liveCaretUnverified") && Get<long>(take.App, "_liveLastClassifiedForeignGeneration") == 100, "input while away is counted");
+            }
+        }
+
+        // The first send loses the window before the caret was read: the caret context stays open, so
+        // the read on return still provides the space after the text before the caret.
+        private static void InterruptedFirstSendKeepsTheSeparator()
+        {
+            foreach (bool speculative in new[] { true, false })
+            {
+                LiveTargetTier tier = speculative ? LiveTargetTier.TierA_Verified : LiveTargetTier.TierC_CommittedOnly;
+                using (AwayHarness take = new AwayHarness(tier, speculative, true))
+                {
+                    take.Document.Append("Dear team");
+                    take.FailNextSend = LiveSendResult.FocusLost;
+                    take.Say("Hello", "");
+                    Check(take.Paused && !take.Flag("_liveCaretContextLocked"), tier + ": a send that typed nothing does not fix the context");
+                    take.Return();
+                    take.Drain();
+                    Check(take.Text == "Dear team hello" && take.Recorded == " hello" && take.Flag("_liveCaretContextLocked"),
+                        tier + ": the catch-up keeps the space (got " + take.Text + ")");
+                    take.Say("Hello world", "");
+                    take.TypeQueued();
+                    Check(take.Text == "Dear team hello world" && take.Flag("_liveTypingEligible"), tier + ": later words continue it (got " + take.Text + ")");
+                }
+                // The take-start read lands between the failed send and the next one.
+                foreach (bool newWords in new[] { true, false })
+                {
+                    if (speculative && !newWords) continue;
+                    using (AwayHarness take = new AwayHarness(tier, speculative, true))
+                    {
+                        take.Document.Append("Dear team");
+                        take.FailNextSend = LiveSendResult.ModifierHeld;
+                        take.Say("Hello", "");
+                        Check(!take.Flag("_liveCaretContextLocked"), tier + ": a held key does not fix the context");
+                        Set(take.App, "_takeTextBeforeCaret", "Dear team");
+                        if (newWords) take.Say("Hello world", "");
+                        take.TypeQueued();
+                        Check(take.Text == "Dear team hello" + (newWords ? " world" : "") && take.Flag("_liveTypingEligible"),
+                            tier + ": the unsent words take the late context (got " + take.Text + ")");
+                    }
+                }
+            }
+        }
+
+        // A resume that is called off at the last look leaves the target and the context as they were.
+        private static void RejectedResumeChangesNothing()
+        {
+            foreach (bool focusMoves in new[] { true, false })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    take.Document.Append("Dear team");
+                    LiveTypingTarget unbound = new LiveTypingTarget(FakeTarget, IntPtr.Zero, null, "chrome.exe", "Chrome_WidgetWin_1");
+                    Set(take.App, "_liveTarget", unbound);
+                    take.Leave();
+                    take.Say("Hello", "");
+                    Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(delegate
+                    {
+                        if (focusMoves) take.Focus = new IntPtr(333);
+                        else InvokeHookKeyboardForWiring(take.Hook, 0x41);
+                        return LiveSendResult.Sent;
+                    }));
+                    take.Return();
+                    Check(take.Paused && take.Sent.Count == 0 && take.TailReads == 1, "the last look calls the resume off");
+                    Check(Object.ReferenceEquals(Get<LiveTypingTarget>(take.App, "_liveTarget"), unbound) && unbound.FocusHandle == IntPtr.Zero,
+                        "the target stays unbound");
+                    Check(Get<string>(take.App, "_takeTextBeforeCaret") == null, "the caret context stays unread");
+                    Set(take.App, "_liveCheckTargetOverride", null);
+                    take.Focus = FakeFocus;
+                    take.Poll(400);
+                    take.Drain();
+                    LiveTypingTarget bound = Get<LiveTypingTarget>(take.App, "_liveTarget");
+                    Check(take.Text == "Dear team hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "42.1", "the next check binds the editor");
+                }
+            }
+        }
+
+        // UI Automation fails for a while: checking slows down but never ends.
+        private static void SlowUiaRecoversWithoutLeaving()
+        {
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierC_CommittedOnly })
+            {
+                using (AwayHarness take = new AwayHarness(tier, tier == LiveTargetTier.TierA_Verified, true))
+                {
+                    take.Say("hello world", "");
+                    take.TypeQueued();
+                    take.Leave();
+                    take.Say("hello world again", "");
+                    take.TailTimesOut = true;
+                    take.TailReads = 0;
+                    take.Return();
+                    for (int i = 0; i < 100 && take.TailReads < 10; i++) take.Poll(250);
+                    Check(take.TailReads == 10 && take.Gate.VerifyAttempts == 10 && take.Paused, tier + ": checks go on after the fast attempts");
+                    take.TailTimesOut = false;
+                    take.Poll(250);
+                    Check(take.Paused && take.TailReads == 10, tier + ": but slowly");
+                    take.Poll((int)LivePauseResumeGate.SlowVerifyRetryMs);
+                    take.Drain();
+                    Check(!take.Paused && take.Text == "hello world again", tier + ": the first answer resumes, without another focus change");
+                }
+            }
+        }
+
+        // The take's gate is gone once the take UI ends, while the hook keeps counting. A final patch
+        // after foreign input earlier in the take must still be sent.
+        private static void FinalPatchIgnoresSettledForeignInput()
+        {
+            using (AwayHarness take = VerifiedTake())
+            using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+            using (Murmur.App.Audio.MicLevelMeter mic = new Murmur.App.Audio.MicLevelMeter(new Murmur.App.Audio.TakeAudioBuffer()))
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Key(0x41);
+                take.Return();
+                Check(!take.Paused && take.Hook.ForeignInputGeneration > 0, "the take resumed after input elsewhere");
+                Set(take.App, "_overlay", overlay);
+                Set(take.App, "_mic", mic);
+                Set(take.App, "_clipboardRestore", new ClipboardRestore());
+                Set(take.App, "_takeAudio", new Murmur.App.Audio.TakeAudioBuffer());
+                Get<AppSettings>(take.App, "_settings").KeepHistory = false;
+                int inputs = 0;
+                UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                Set(take.App, "_stopping", true);
+                Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world again", null, false, false, false), "the final patch is handled");
+                Check(inputs == " again".Length * 2, "the final patch is sent (got " + inputs + " inputs)");
             }
         }
 
@@ -754,10 +1956,11 @@ namespace Murmur.Tests.App
                     try
                     {
                         type.GetField("_ui", fields).SetValue(app, ui);
-                        type.GetMethod("OnForeignInputDuringTake", fields).Invoke(app, null);
+                        ForeignInputInfo key = new ForeignInputInfo(ForeignInputKind.Keyboard, 0x41, false, false, false, false, 0, 0, 1);
+                        type.GetMethod("OnForeignInputDetailDuringTake", fields).Invoke(app, new object[] { key });
                         Application.DoEvents();
                         if (!(bool)type.GetField("_liveTypingDiverged", fields).GetValue(app) || queue.Count != 0)
-                            throw new Exception("ForeignInput event halts live typing on the UI thread");
+                            throw new Exception("ForeignInputDetail event halts live typing on the UI thread");
                     }
                     finally { ui.Dispose(); }
                 }

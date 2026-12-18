@@ -40,6 +40,9 @@ namespace Murmur.Tests.App
                 TestForeignInputFlag();
                 TestForeignInputGenerationAndAbort();
                 Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse, hook/RegisterHotKey de-dup, foreign-input detection.");
+                TestForeignInputClassification();
+                TestForeignInputDetails();
+                Console.WriteLine("PASS: window-switch chords, bounded foreign-input details and target-aware classification.");
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-input-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
@@ -374,6 +377,74 @@ namespace Murmur.Tests.App
             Check(!ShortcutHook.IsForeignMouseButton(0x20B, false, 0, true), "side button is handled by the trigger machine");
         }
 
+        private static void TestForeignInputClassification()
+        {
+            IntPtr target = new IntPtr(10);
+            IntPtr away = new IntPtr(20);
+            ForeignInputInfo[] switches = {
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x09, false, true, false, false, 0, 0, 1),
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x1B, false, true, false, false, 0, 0, 2),
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x1B, true, false, false, false, 0, 0, 3),
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x1B, true, false, true, false, 0, 0, 4),
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x44, false, false, false, true, 0, 0, 5),
+                new ForeignInputInfo(ForeignInputKind.Keyboard, 0x09, false, false, false, true, 0, 0, 6)
+            };
+            foreach (ForeignInputInfo key in switches)
+            {
+                Check(ShortcutHook.IsWindowSwitchKeystroke(key.Vk, key.Ctrl, key.Alt, key.Shift, key.Win),
+                    "window switch chord " + key.Generation);
+                Check(ShortcutHook.ClassifyForeignInput(key, target, target, IntPtr.Zero, false, true)
+                    == ForeignInputDisposition.PauseAway, "window switch from target pauses");
+                Check(ShortcutHook.ClassifyForeignInput(key, target, away, IntPtr.Zero, false, true)
+                    == ForeignInputDisposition.IgnoreAway, "window switch from another app is ignored");
+            }
+            foreach (int vk in new[] { 0x41, 0x08, 0x2E, 0x0D, 0x25, 0x26, 0x27, 0x28, 0x09, 0x1B })
+                CheckTargetEditingKey(vk, false, false, target, away);
+            foreach (int vk in new[] { 0x43, 0x56, 0x58, 0x5A, 0x41, 0x46 })
+                CheckTargetEditingKey(vk, true, false, target, away);
+            CheckTargetEditingKey(0x73, false, true, target, away); // Alt+F4
+            CheckTargetEditingKey(0x41, false, true, target, away);
+
+            ForeignInputInfo click = new ForeignInputInfo(ForeignInputKind.MouseButton, 0,
+                false, false, false, false, -1200, -80, 7);
+            Check(click.MouseX == -1200 && click.MouseY == -80, "click preserves signed screen coordinates");
+            Check(ShortcutHook.ClassifyForeignInput(click, IntPtr.Zero, away, away, true, true)
+                == ForeignInputDisposition.IgnoreAway, "click without a captured target is ignored");
+            Check(ShortcutHook.ClassifyForeignInput(switches[0], IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, false, true)
+                == ForeignInputDisposition.IgnoreAway, "key without a captured target is ignored");
+
+            foreach (bool tierA in new[] { false, true })
+            {
+                foreach (bool client in new[] { false, true })
+                {
+                    ForeignInputDisposition inside = tierA ? ForeignInputDisposition.VerifyOnTargetClick
+                        : client ? ForeignInputDisposition.DivergeTargetEdit : ForeignInputDisposition.PauseAway;
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, away, away, client, tierA)
+                        == ForeignInputDisposition.IgnoreAway, "click in another app while away is ignored");
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, away, IntPtr.Zero, client, tierA)
+                        == ForeignInputDisposition.IgnoreAway, "unresolved click while away is ignored");
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, away, target, client, tierA)
+                        == inside, "click returning to target respects tier and client area");
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, target, away, client, tierA)
+                        == ForeignInputDisposition.PauseAway, "click leaving target pauses before foreground changes");
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, target, target, client, tierA)
+                        == inside, "click within foreground target respects tier and client area");
+                    Check(ShortcutHook.ClassifyForeignInput(click, target, target, IntPtr.Zero, client, tierA)
+                        == inside, "unresolved click while foreground uses target click rules");
+                }
+            }
+        }
+
+        private static void CheckTargetEditingKey(int vk, bool ctrl, bool alt, IntPtr target, IntPtr away)
+        {
+            Check(!ShortcutHook.IsWindowSwitchKeystroke(vk, ctrl, alt, false, false), "editing key " + vk);
+            ForeignInputInfo key = new ForeignInputInfo(ForeignInputKind.Keyboard, vk, ctrl, alt, false, false, 0, 0, 8);
+            Check(ShortcutHook.ClassifyForeignInput(key, target, target, away, false, false)
+                == ForeignInputDisposition.DivergeTargetEdit, "editing key in target diverges");
+            Check(ShortcutHook.ClassifyForeignInput(key, target, away, target, true, true)
+                == ForeignInputDisposition.IgnoreAway, "editing key while away is ignored");
+        }
+
         private static void TestForeignInputFlag()
         {
             ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { });
@@ -402,7 +473,7 @@ namespace Murmur.Tests.App
             }
         }
 
-        private static void InvokeHookKeyboard(ShortcutHook hook, int vk)
+        private static void InvokeHookKeyboard(ShortcutHook hook, int vk, bool down = true)
         {
             IntPtr memory = Marshal.AllocHGlobal(32);
             try
@@ -411,7 +482,7 @@ namespace Murmur.Tests.App
                 Marshal.WriteInt32(memory, 0, vk);
                 MethodInfo callback = typeof(ShortcutHook).GetMethod("KeyboardCallback", BindingFlags.Instance | BindingFlags.NonPublic);
                 Check(callback != null, "keyboard hook callback exists");
-                callback.Invoke(hook, new object[] { 0, new IntPtr(0x100), memory });
+                callback.Invoke(hook, new object[] { 0, new IntPtr(down ? 0x100 : 0x101), memory });
             }
             finally
             {
@@ -419,12 +490,14 @@ namespace Murmur.Tests.App
             }
         }
 
-        private static void InvokeHookMouse(ShortcutHook hook, int message)
+        private static void InvokeHookMouse(ShortcutHook hook, int message, int x = 0, int y = 0)
         {
             IntPtr memory = Marshal.AllocHGlobal(32);
             try
             {
                 for (int i = 0; i < 32; i++) Marshal.WriteByte(memory, i, 0);
+                Marshal.WriteInt32(memory, 0, x);
+                Marshal.WriteInt32(memory, 4, y);
                 MethodInfo callback = typeof(ShortcutHook).GetMethod("MouseCallback", BindingFlags.Instance | BindingFlags.NonPublic);
                 Check(callback != null, "mouse hook callback exists");
                 callback.Invoke(hook, new object[] { 0, new IntPtr(message), memory });
@@ -432,6 +505,58 @@ namespace Murmur.Tests.App
             finally
             {
                 Marshal.FreeHGlobal(memory);
+            }
+        }
+
+        private static void TestForeignInputDetails()
+        {
+            List<ShortcutAction> actions = new List<ShortcutAction>();
+            List<ForeignInputInfo> details = new List<ForeignInputInfo>();
+            bool ctrlHeld = true, shiftHeld = false, escapeHeld = false;
+            using (ShortcutHook hook = new ShortcutHook(actions.Add, delegate(int vk)
+            {
+                if (vk == LCtrl || vk == 0x11) return ctrlHeld;
+                if (vk == LShift || vk == 0x10) return shiftHeld;
+                return vk == Esc && escapeHeld;
+            }))
+            {
+                hook.ForeignInputDetail += details.Add;
+                InvokeHookKeyboard(hook, LCtrl);
+                InvokeHookKeyboard(hook, Space);
+                InvokeHookKeyboard(hook, Space, false);
+                shiftHeld = true;
+                InvokeHookKeyboard(hook, LShift);
+                InvokeHookKeyboard(hook, Esc); // Ctrl+Shift+Esc opens Task Manager.
+                Check(actions.Count == 1 && actions[0] == ShortcutAction.Start, "Task Manager chord passes without cancelling");
+
+                ctrlHeld = shiftHeld = false;
+                InvokeHookKeyboard(hook, LCtrl, false);
+                InvokeHookKeyboard(hook, LShift, false);
+                escapeHeld = true;
+                InvokeHookKeyboard(hook, Esc);
+                Check(actions.Count == 1, "repeat of a switch chord after modifier release does not cancel");
+                escapeHeld = false;
+                InvokeHookKeyboard(hook, Esc, false);
+
+                InvokeHookMouse(hook, 0x201, -1230, -20);
+                Check(details.Count == 0, "foreign details are never raised inside a hook callback");
+                MethodInfo drain = typeof(ShortcutHook).GetMethod("DrainForeignInputDetails", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(drain != null, "hook thread detail drain exists");
+                drain.Invoke(hook, null);
+                Check(details.Count == 3 && details[0].Kind == ForeignInputKind.Keyboard && details[0].Vk == Esc
+                    && details[0].Ctrl && details[0].Shift && !details[0].Alt && !details[0].Win
+                    && details[0].Generation == 1, "keyboard details capture modifiers and generation");
+                Check(details[2].Kind == ForeignInputKind.MouseButton && details[2].MouseX == -1230
+                    && details[2].MouseY == -20 && details[2].Generation == 3, "mouse details follow keyboard with signed coordinates");
+
+                details.Clear();
+                for (int i = 0; i < 70; i++) InvokeHookMouse(hook, 0x201, i, 10);
+                drain.Invoke(hook, null);
+                Check(details.Count == 64 && details[0].Generation == 10 && details[63].Generation == hook.ForeignInputGeneration,
+                    "bounded detail queue drops oldest entries and keeps the latest generation");
+                InvokeHookKeyboard(hook, Esc);
+                Check(actions.Count == 2 && actions[1] == ShortcutAction.Cancel
+                    && hook.ForeignInputGeneration == 73, "plain Escape still cancels and skips the foreign-input stream");
             }
         }
 

@@ -525,6 +525,9 @@ public sealed class ShortcutMachine {            // pure, single-threaded (the h
     public InputResult Feed(InputEvent e);
     public void Reconcile(Func<int, bool> isDown, int exceptVk); // drop held keys whose key-up was missed
 }
+public enum ForeignInputKind { Keyboard = 0, MouseButton = 1 }
+public enum ForeignInputDisposition { IgnoreAway = 0, PauseAway = 1, VerifyOnTargetClick = 2, DivergeTargetEdit = 3 }
+public struct ForeignInputInfo { ForeignInputKind Kind; int Vk; bool Ctrl, Alt, Shift, Win; int MouseX, MouseY; long Generation; IntPtr ForegroundWindow; }
 public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_LL) on its own thread
     public ShortcutHook(Action<ShortcutAction> sink);  // sink runs on the hook thread and must only post
     public bool Start(ShortcutConfig config, int timeoutMs); // false: SetWindowsHookEx failed
@@ -532,9 +535,13 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
     public void SetDeliveryWatch(bool active);       // keep foreign-input + mouse monitoring after take end
     public event Action<string> Diagnostic;     // from the hook thread's loop, never from the callback
     public event Action ForeignInput;           // posted to the hook thread queue, never from the callback
+    public event Action<ForeignInputInfo> ForeignInputDetail; // bounded 64-item queue with hook-time foreground HWND
     public bool HasForeignInput { get; }        // reset when a take starts
     public long ForeignInputGeneration { get; } // incremented on every foreign input event
     public void ResetForeignInput();
+    public static bool IsWindowSwitchKeystroke(int vk, bool ctrl, bool alt, bool shift, bool win);
+    public static ForeignInputDisposition ClassifyForeignInput(ForeignInputInfo info, IntPtr targetWindow, IntPtr foregroundWindow, IntPtr clickRootWindow, bool clickInTargetClientRect, bool isTierA);
+    public static void InspectClickPoint(int screenX, int screenY, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
 }
 ```
 
@@ -559,7 +566,9 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
 - **Ignored input.** Events tagged `AutoPaste.InjectedTag` (Murmur's paste chord and mask key). AltGr's
   synthetic Left Ctrl: scan code with bit 0x200 (0x21D), or a Left Ctrl down with the same timestamp as
   the following Right Alt down. Other apps' injected input is processed normally.
-- **Esc** cancels (and is swallowed) only while a take is active and `EscapeCancels` is on.
+- **Esc** cancels (and is swallowed) only while a take is active and `EscapeCancels` is on, except
+  recognized Escape window-switch chords (`Ctrl+Shift+Esc` Task Manager, `Ctrl+Esc` Start menu,
+  `Alt+Esc`, `Win+Esc`) which pass through to Windows.
 - **Extras.** `PasteLastShortcut` re-delivers the newest Recent entry (or the in-memory last transcript
   when history is off) through the same password, elevation, terminal and clipboard rules as a take, and
   **always pastes**, even with auto paste off (`DeliveryRules.ShouldPaste(autoPaste, explicitPaste)`);
@@ -567,8 +576,9 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   usual message. `MeetingShortcut` logs "Meeting shortcut pressed (Phase 7)." Extras need
   a main key. Load and `NormalizeShortcuts` reject invalid or conflicting bindings: dictation falls back
   to Ctrl+Space; an extra falls back to its default, or turns off if the default also collides.
-- **Mouse.** `WH_MOUSE_LL` is installed only while `MouseTrigger` is set. The chosen side button acts as
-  the dictation trigger with the same mode rules, and its press and release are swallowed.
+- **Mouse.** `WH_MOUSE_LL` is installed while `MouseTrigger` is set, during an active take, or while
+  `DeliveryWatch` is on for a pending final tail patch. The chosen side button acts as the dictation
+  trigger with the same mode rules, and its press and release are swallowed.
 - **Threading and watchdog.** The callback copies the event, feeds the machine and calls the sink (which
   does `Control.BeginInvoke`). Config and take-state changes are posted to the hook thread. Windows
   silently drops a low-level hook whose callback exceeds `LowLevelHooksTimeout`; once a second the thread
@@ -579,10 +589,14 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   after Win+L or a dead hook); swallowed keys are skipped because Windows never recorded them.
 - **Foreign input.** While a take is active (or the delivery watch is on for a pending live tail patch), a
   non-injected keyboard down or mouse button down that is neither swallowed nor a shortcut action sets
-  `HasForeignInput` and increments `ForeignInputGeneration`, then posts `ForeignInput` on the hook thread.
-  Modifier keys, AltGr's synthetic Left Ctrl (scan bit 0x200 or same-timestamp Left Ctrl down), and events
-  tagged `Injected`/`AutoPaste.InjectedTag` are ignored. Live typing checks the flag and generation before
-  sends and below aborts an in-flight tail patch; `SetTakeActive(true)` clears the flag for a new take.
+  `HasForeignInput`, increments `ForeignInputGeneration`, captures `GetForegroundWindow()` and signed
+  click coordinates in a bounded 64-entry queue (`ForeignInputInfo`), and posts `ForeignInput` /
+  `ForeignInputDetail` on the hook thread. Modifier keys, AltGr's synthetic Left Ctrl (scan bit 0x200 or
+  same-timestamp Left Ctrl down), and events tagged `Injected`/`AutoPaste.InjectedTag` are ignored.
+  `ClassifyForeignInput` separates input in other apps (`IgnoreAway`) and window-switch chords/external
+  clicks (`PauseAway`) from in-target edits (`DivergeTargetEdit`) and verifiable clicks in a UIA target
+  (`VerifyOnTargetClick`), using per-monitor-DPI non-blocking `InspectClickPoint` on the UI thread.
+  `SetTakeActive(true)` clears the legacy flag for a new take.
 - **Fallback.** If `SetWindowsHookEx` fails, `GlobalHotkeys` registers the dictation binding (Toggle only;
   modifier-only bindings use Ctrl+Space) and paste-last when representable, Esc as before, and the tray
   Shortcut menu shows "Hold-to-talk unavailable; using toggle".
@@ -1662,10 +1676,26 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   suffix; top-level window fallback is never identity-verified; password controls surface no text) and skips
   the patch without backspacing when verification fails or times out. A mid-take IME composition downgrades
   to Tier C and stops live typing. Every live send re-checks foreground window/focus immediately before
-  `SendInput` (pre-`SendInput` focus recheck) and aborts on change. `ShortcutHook.ForeignInput` +
-  `ForeignInputGeneration` are checked before every burst and inside the send abort callback: foreign input
-  before any text is typed just disables live typing (normal delivery runs); after text is typed it marks the
-  take diverged so final reconciliation preserves it. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
+  `SendInput` (pre-`SendInput` focus recheck) and aborts on change. **Pause while away & instant catch-up
+  on return (`LivePauseResumeGate`):** when the user switches to another window (including elevated apps
+  such as Task Manager, `Alt+Tab`, `Ctrl+Shift+Esc`, `Win+*`, taskbar/external clicks) or another pane/tab
+  inside the same window, live typing pauses without discarding queued/partial word state while audio
+  capture and preview keep running. Keys/clicks in other apps are ignored (`IgnoreAway`), whereas
+  non-switch keystrokes in the target window (`DivergeTargetEdit`) still stop live typing permanently
+  (disabling live typing without diverging when nothing was typed yet). On returning to the target window,
+  `LivePauseResumeGate` waits until modifiers and mouse buttons are released plus a 100 ms focus-settle
+  delay, then runs a non-cached password check, IME check, lightweight window liveness check, and UIA
+  editor/caret verification (`EditorRuntimeId` — captured for heuristic-denied Electron/Chromium apps too
+  while keeping them `TierC_CommittedOnly` — plus `!HasSelection` and `TailText` match; fast 200 ms retries
+  up to 8 attempts then 1500 ms slow backoff for waking accessibility trees; 350 ms re-poll while on another
+  tab/selection). Unverifiable targets without UIA continuity stay safely paused rather than
+  blind-resuming. Once verified (and post-probe generation unchanged), live typing catches up in
+  UTF-16-safe 96-char runs every 10 ms via `SendInput` (zero clipboard touch;
+  `LiveSpeculativePatcher.PlanUpdate` chunked `maxInsertChars` / committed-only coalesced queue). Caret
+  context locks only after the first send actually succeeds. At take stop, paused takes returning to the
+  original window with an unverified caret fall back to clipboard instead of blind-pasting a remainder, and
+  `FocusLostDeliverRemainder` auto-paste into the original window re-verifies the UIA caret tail right
+  after `SwitchBack` before sending `Ctrl+V`. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
   detection live continuously through a pending final tail patch after take-end clears `takeActive`.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
   `Anywhere` snippets and self-corrections run only in the final `TextPipeline` pass. Live typing pauses for
@@ -1687,8 +1717,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   on failure; destructive patch failures with `RestoreClipboardAfterPaste` on leave the clipboard untouched
   with a notice ("copy final text from Recent" / "use Paste last to replace", plus "Focus changed" when
   applicable), and with restore off copy via `_clipboardRestore.TryWrite`. Pure append > 64 chars or
-  containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the
-  remainder to `Deliver(..., origin, ..., hasLineBreakCommand)`. Divergence > tail limit is compared word by
+  containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`, including
+  word-aligned zero-backspace remainders when earlier wording/punctuation matches), hands the remainder to
+  `Deliver(..., origin, ..., hasLineBreakCommand)`, which re-verifies the UIA caret tail before
+  auto-pasting a live remainder back into the original window. Divergence > tail limit is compared word by
   word ignoring case and outer punctuation (`AlignWords` / `AlignWordTokens`, with conservative compound
   equivalence for `alright`/`anymore`/`everyday`/`sometime` and hyphenated non-negated letter compounds):
   when typed words agree with final ones, typed punctuation stays, `PreservedEarlierWording` is set if the

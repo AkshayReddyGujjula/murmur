@@ -225,6 +225,7 @@ namespace Murmur.App.Core
         internal const int RunDelayMs = 10;
         internal const int MaxWordDelayMs = 15;
         internal const int MaxRunChars = 32;
+        public const int CatchUpRunChars = 96;
 
         internal static int WordDelayMs(int wordCount, int previewStrideMs)
         {
@@ -239,11 +240,140 @@ namespace Murmur.App.Core
 
         internal static int RunLength(string text, int offset)
         {
-            int length = Math.Min(MaxRunChars, text.Length - offset);
+            return RunLength(text, offset, MaxRunChars);
+        }
+
+        internal static int CatchUpRunLength(string text, int offset)
+        {
+            return RunLength(text, offset, CatchUpRunChars);
+        }
+
+        private static int RunLength(string text, int offset, int maxChars)
+        {
+            int length = Math.Min(maxChars, text.Length - offset);
             int end = offset + length;
             if (length > 0 && end < text.Length && Char.IsHighSurrogate(text[end - 1]) && Char.IsLowSurrogate(text[end]))
                 length--;
             return length;
+        }
+    }
+
+    public enum LivePauseState { Active = 0, PausedAway = 1, PendingTargetClickVerify = 2 }
+    public enum LiveResumeAction { None = 0, Wait = 1, VerifyNow = 2, ResumeDirectly = 3 }
+
+    public sealed class LivePauseResumeGate
+    {
+        public const long DefaultFocusSettleMs = 100;
+        public const long DefaultVerifyRetryMs = 200;
+        public const long SlowVerifyRetryMs = 1500;
+        public const int DefaultMaxVerifyAttempts = 8;
+        private const long DifferentEditorRetryMs = 350;
+
+        private long focusReturnedAtMs = -1;
+        private long lastVerifyAttemptMs;
+        private long verifyRetryDelayMs;
+        private bool waitForFocusChange;
+
+        public LivePauseState State { get; private set; }
+        public bool IsPaused { get { return State != LivePauseState.Active; } }
+        public long SafeForeignGeneration { get; private set; }
+        public int VerifyAttempts { get; private set; }
+        public bool RequiresPostReturnVerification { get; private set; }
+
+        public void Reset(long initialForeignGeneration)
+        {
+            CompleteResume(initialForeignGeneration);
+        }
+
+        public void EnterPausedAway(bool requiresVerification)
+        {
+            State = LivePauseState.PausedAway;
+            RequiresPostReturnVerification |= requiresVerification;
+            ResetReturnTracking();
+        }
+
+        public void EnterPendingTargetClickVerify()
+        {
+            EnterPausedAway(true);
+            State = LivePauseState.PendingTargetClickVerify;
+        }
+
+        public void NoteFocusLeft()
+        {
+            if (!IsPaused) EnterPausedAway(false);
+            else ResetReturnTracking();
+        }
+
+        // Use a monotonic clock. Only the caller can confirm that it is safe to resume.
+        public LiveResumeAction EvaluateTick(long nowMs, bool targetForegroundAndFocused,
+            bool modifierHeld, bool mouseButtonHeld, bool isTierA)
+        {
+            if (!IsPaused)
+            {
+                if (!targetForegroundAndFocused) EnterPausedAway(isTierA);
+                return LiveResumeAction.None;
+            }
+            RequiresPostReturnVerification |= isTierA;
+            if (!targetForegroundAndFocused)
+            {
+                ResetReturnTracking();
+                return LiveResumeAction.Wait;
+            }
+            if (modifierHeld || mouseButtonHeld)
+            {
+                focusReturnedAtMs = -1;
+                return LiveResumeAction.Wait;
+            }
+            if (focusReturnedAtMs < 0) focusReturnedAtMs = nowMs;
+            if (nowMs - focusReturnedAtMs < DefaultFocusSettleMs) return LiveResumeAction.Wait;
+            if (!RequiresPostReturnVerification) return LiveResumeAction.ResumeDirectly;
+            if (waitForFocusChange || nowMs - lastVerifyAttemptMs < verifyRetryDelayMs)
+                return LiveResumeAction.Wait;
+
+            lastVerifyAttemptMs = nowMs;
+            VerifyAttempts++;
+            verifyRetryDelayMs = VerifyAttempts >= DefaultMaxVerifyAttempts ? SlowVerifyRetryMs : DefaultVerifyRetryMs;
+            return LiveResumeAction.VerifyNow;
+        }
+
+        public void CompleteResume(long verifiedForeignGeneration)
+        {
+            State = LivePauseState.Active;
+            SafeForeignGeneration = verifiedForeignGeneration;
+            RequiresPostReturnVerification = false;
+            ResetReturnTracking();
+        }
+
+        // Call after VerifyNow. A responsive editor mismatch has its own slow
+        // retry interval. A new focus cycle or target click clears either wait.
+        public void KeepPausedOnMismatch(bool waitForFocusChange)
+        {
+            State = LivePauseState.PausedAway;
+            RequiresPostReturnVerification = true;
+            this.waitForFocusChange = waitForFocusChange;
+            VerifyAttempts = 0;
+            verifyRetryDelayMs = DifferentEditorRetryMs;
+        }
+
+        public void OnVerifyDifferentEditorOrSelection(long nowMs)
+        {
+            KeepPausedOnMismatch(false);
+            lastVerifyAttemptMs = nowMs;
+        }
+
+        public void OnVerifyTimedOutOrUnsupported()
+        {
+            // VerifyNow already consumed an attempt. Keep that count and retry delay.
+            State = LivePauseState.PausedAway;
+        }
+
+        private void ResetReturnTracking()
+        {
+            focusReturnedAtMs = -1;
+            lastVerifyAttemptMs = 0;
+            verifyRetryDelayMs = 0;
+            waitForFocusChange = false;
+            VerifyAttempts = 0;
         }
     }
 
@@ -567,22 +697,27 @@ namespace Murmur.App.Core
             }
             bool ime = ImeState.IsComposing(target.FocusHandle != IntPtr.Zero ? target.FocusHandle : target.WindowHandle);
             bool uiaAvailable = false;
-            if (!ime && !IsHeuristicDeniedApp(process)
+            bool heuristicDenied = IsHeuristicDeniedApp(process);
+            if (!ime
                 && (target.Decision == null
                     || (target.Decision.Route == PasteRoute.Inject && !target.Decision.IsTerminal)))
             {
                 Func<IntPtr, IntPtr, bool> probe = TextPatternProbeOverride;
                 if (probe != null)
                 {
-                    try { uiaAvailable = probe(target.WindowHandle, target.FocusHandle); }
-                    catch { uiaAvailable = false; }
+                    if (!heuristicDenied)
+                    {
+                        try { uiaAvailable = probe(target.WindowHandle, target.FocusHandle); }
+                        catch { uiaAvailable = false; }
+                    }
                 }
                 else
                 {
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
                         target.WindowHandle, target.FocusHandle, 1, UiaPasswordCheck.DefaultTailTimeoutMilliseconds);
-                    uiaAvailable = tail.Supported && !tail.TimedOut && !tail.IsPassword && tail.IdentityVerified;
-                    if (uiaAvailable) editorRuntimeId = tail.ElementRuntimeId;
+                    bool tailReady = tail.Supported && !tail.TimedOut && !tail.IsPassword && tail.IdentityVerified;
+                    if (tailReady) editorRuntimeId = tail.ElementRuntimeId;
+                    uiaAvailable = tailReady && !heuristicDenied;
                 }
             }
             return Classify(target.Decision, process, cls, ime, uiaAvailable);
@@ -756,8 +891,17 @@ namespace Murmur.App.Core
 
         public LivePatchPlan PlanUpdate(string desiredCommitted, string desiredTentative, LiveTargetTier tier, bool allowSpeculative, out bool diverged, int verifiedTailChars = -1)
         {
+            bool hasMore;
+            return PlanUpdate(desiredCommitted, desiredTentative, tier, allowSpeculative, out diverged,
+                verifiedTailChars, -1, out hasMore);
+        }
+
+        public LivePatchPlan PlanUpdate(string desiredCommitted, string desiredTentative, LiveTargetTier tier,
+            bool allowSpeculative, out bool diverged, int verifiedTailChars, int maxInsertChars, out bool hasMore)
+        {
             SyncCommittedBoundaryFromField();
             diverged = false;
+            hasMore = false;
             hasPendingCommitted = false;
             pendingCommitted = null;
 
@@ -845,8 +989,6 @@ namespace Murmur.App.Core
                 AdvanceCommittedOnNoOp(stableCommitted);
                 return new LivePatchPlan(0, "");
             }
-            hasPendingCommitted = true;
-            pendingCommitted = stableCommitted;
             // AlignWords can leave missing punctuation in the insertion. Once it is sent,
             // the lock must end at the full token boundary in both strings.
             if (nextLockedTypedLength > lockedTypedLength)
@@ -857,6 +999,21 @@ namespace Murmur.App.Core
                     nextLockedDesiredLength++;
                 }
             }
+            if (maxInsertChars > 0 && insertText.Length > maxInsertChars)
+            {
+                int lockInsertLength = nextLockedDesiredLength - desiredKeep;
+                int length = Math.Min(insertText.Length, Math.Max(maxInsertChars, lockInsertLength));
+                if (length < insertText.Length && Char.IsHighSurrogate(insertText[length - 1])
+                    && Char.IsLowSurrogate(insertText[length]))
+                    length += length <= 1 || length == lockInsertLength ? 1 : -1;
+                hasMore = length < insertText.Length;
+                insertText = insertText.Substring(0, length);
+                int nextTypedLength = typedKeep + length;
+                if (stableCommitted.Length > nextTypedLength)
+                    stableCommitted = stableCommitted.Substring(0, nextTypedLength);
+            }
+            hasPendingCommitted = true;
+            pendingCommitted = stableCommitted;
             pendingLockedTypedLength = nextLockedTypedLength;
             pendingLockedDesiredLength = nextLockedDesiredLength;
             return new LivePatchPlan(backspaces, insertText);
@@ -1247,6 +1404,15 @@ namespace Murmur.App.Core
 
             if (focusLost || !targetStillValid)
             {
+                int alignedTypedEnd, alignedFinalEnd;
+                if (backspaces > 0 && final.Length > 0
+                    && AlignWords(typed, final, out alignedTypedEnd, out alignedFinalEnd)
+                    && alignedTypedEnd == typed.Length && !ContainsLineBreakOrTab(final.Substring(0, alignedFinalEnd)))
+                {
+                    backspaces = 0;
+                    remainder = final.Substring(alignedFinalEnd);
+                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, alignedTypedEnd, alignedFinalEnd);
+                }
                 if (backspaces == 0 && remainder.Length == 0)
                 {
                     plan.Action = ReconcileAction.ExactMatch;
@@ -1499,6 +1665,7 @@ namespace Murmur.App.Core
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
         private const ushort VK_BACK = 0x08;
+        private const int VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_MBUTTON = 0x04;
         private const ushort VK_SHIFT = 0x10;
         private const ushort VK_CONTROL = 0x11;
         private const ushort VK_MENU = 0x12;
@@ -1512,6 +1679,8 @@ namespace Murmur.App.Core
         internal static Func<IntPtr> ForegroundWindowOverride { get; set; }
         internal static Func<IntPtr, IntPtr> FocusOfOverride { get; set; }
         internal static Func<int, uint> SendInputOverride { get; set; }
+        internal static Func<bool> MouseButtonHeldOverride { get; set; }
+        internal static Func<bool> ModifierHeldOverride { get; set; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MOUSEINPUT
@@ -1625,11 +1794,22 @@ namespace Murmur.App.Core
 
         public static bool IsModifierHeld()
         {
+            Func<bool> probe = ModifierHeldOverride;
+            if (probe != null) return probe();
             return (GetAsyncKeyState(VK_CONTROL) & KEY_DOWN_MASK) != 0
                 || (GetAsyncKeyState(VK_MENU) & KEY_DOWN_MASK) != 0
                 || (GetAsyncKeyState(VK_SHIFT) & KEY_DOWN_MASK) != 0
                 || (GetAsyncKeyState(VK_LWIN) & KEY_DOWN_MASK) != 0
                 || (GetAsyncKeyState(VK_RWIN) & KEY_DOWN_MASK) != 0;
+        }
+
+        public static bool IsMouseButtonHeld()
+        {
+            Func<bool> probe = MouseButtonHeldOverride;
+            if (probe != null) return probe();
+            return (GetAsyncKeyState(VK_LBUTTON) & KEY_DOWN_MASK) != 0
+                || (GetAsyncKeyState(VK_RBUTTON) & KEY_DOWN_MASK) != 0
+                || (GetAsyncKeyState(VK_MBUTTON) & KEY_DOWN_MASK) != 0;
         }
 
         public static LiveTypingTarget CaptureAndCheck(out string reason)

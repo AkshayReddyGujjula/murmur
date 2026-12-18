@@ -68,6 +68,10 @@ namespace Murmur.Tests.App
                 TestReconciliationWordAlignment();
                 TestUiaEditorContinuity();
                 Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, narrowing, tiers, patcher, tail-patch retry, UIA password/tail and IME checks.");
+                TestChunkedCatchUp();
+                TestLivePauseResumeGate();
+                TestFocusLostWordAlignment();
+                Console.WriteLine("PASS: chunked live typing catch-up, pause and resume, and focus-lost word alignment.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
                     TestLiveClipboard(baseDir);
@@ -1153,6 +1157,13 @@ namespace Murmur.Tests.App
             string withPair = new string('a', 31) + "\U0001F600b";
             Check(LiveTypingPace.RunLength(withPair, 0) == 31 && LiveTypingPace.RunLength(withPair, 31) == 3,
                 "a UTF-16 surrogate pair stays in one input run");
+            string catchUp = "ab" + new string('x', 95) + "\U0001F600z";
+            Check(LiveTypingPace.CatchUpRunChars == 96 && LiveTypingPace.CatchUpRunLength(catchUp, 0) == 96,
+                "catch-up runs use a 96-code-unit cap");
+            Check(LiveTypingPace.CatchUpRunLength(catchUp, 2) == 95
+                && LiveTypingPace.CatchUpRunLength(catchUp, 97) == 3
+                && LiveTypingPace.CatchUpRunLength(catchUp, catchUp.Length) == 0,
+                "catch-up honors offsets, preserves a surrogate pair and reaches the end");
         }
 
         private static void TestLiveTypingCommandGuardAndUnicode()
@@ -1494,6 +1505,200 @@ namespace Murmur.Tests.App
                 "promotion preserves the caret space and appends with zero verified characters");
             patcher.RecordApplied(plan.Backspaces, plan.InsertText);
             Check(patcher.TypedText == " First word" && patcher.CommittedText == " First", "caret space stays in both typed zones");
+        }
+
+        private static void TestChunkedCatchUp()
+        {
+            const int maxChars = LiveTypingPace.CatchUpRunChars;
+            const string original = "All right we can review the discussion notes together first thing tomorrow";
+            const string revised = "Alright we can review the discussion notes together first thing tomorrow";
+            foreach (bool rebase in new[] { false, true })
+            {
+                foreach (bool replaceTail in new[] { false, true })
+                {
+                    foreach (bool unicode in new[] { false, true })
+                    {
+                        string backlog = unicode
+                            ? " " + new string('x', 94) + "\U0001F600" + new string('y', 303)
+                            : " " + new string('x', 399);
+                        string desired = (rebase ? revised : original) + backlog;
+                        string typed = original + (replaceTail ? " later" : "");
+                        int expectedBackspaces = replaceTail ? (rebase ? 6 : 5) : 0;
+                        CheckChunkedCatchUp(original, typed, desired, "and then", maxChars, expectedBackspaces,
+                            maxChars, unicode && (!replaceTail || rebase) ? 95 : maxChars);
+                    }
+                }
+            }
+
+            // AlignWords leaves the missing punctuation in the insertion. The first
+            // chunk must finish that token before RecordApplied locks its boundary.
+            CheckChunkedCatchUp(original, original, revised + new string('.', 112) + " " + new string('x', 287),
+                "then", maxChars, 0, 112, 112);
+            CheckChunkedCatchUp("", "", "\U0001F600ab", "", 1, 0, 2, 2);
+        }
+
+        private static void CheckChunkedCatchUp(string committed, string typed, string desired, string tentative,
+            int maxChars, int expectedBackspaces, int firstLimit, int firstLength)
+        {
+            const LiveTargetTier tier = LiveTargetTier.TierA_Verified;
+            LiveSpeculativePatcher single = new LiveSpeculativePatcher(committed, typed);
+            bool diverged;
+            LivePatchPlan whole = single.PlanUpdate(desired, tentative, tier, true, out diverged);
+            Check(!diverged && whole.Backspaces == expectedBackspaces, "single-shot catch-up establishes the expected edit");
+            single.RecordApplied(whole.Backspaces, whole.InsertText);
+
+            LiveSpeculativePatcher chunked = new LiveSpeculativePatcher(committed, typed);
+            bool hasMore;
+            int chunks = 0;
+            do
+            {
+                LivePatchPlan patch = chunked.PlanUpdate(desired, tentative, tier, true, out diverged, -1, maxChars, out hasMore);
+                Check(!diverged && patch.Backspaces == (chunks == 0 ? expectedBackspaces : 0),
+                    "only the first catch-up chunk can backspace");
+                Check(patch.InsertText.Length > 0 && patch.InsertText.Length <= (chunks == 0 ? firstLimit : maxChars),
+                    "catch-up chunk makes progress within its cap");
+                if (chunks == 0)
+                    Check(patch.InsertText.Length == firstLength, "first chunk expected " + firstLength
+                        + " code units but planned " + patch.InsertText.Length);
+                Check(!Char.IsHighSurrogate(patch.InsertText[patch.InsertText.Length - 1])
+                    && !Char.IsLowSurrogate(patch.InsertText[0]), "chunk boundary preserves surrogate pairs");
+
+                if (chunks == 1)
+                {
+                    // Lose focus after planning but before sending this chunk. On
+                    // return a fresh plan must start at the last applied boundary.
+                    string before = chunked.TypedText;
+                    bool retryMore;
+                    LivePatchPlan retry = chunked.PlanUpdate(desired, tentative, tier, true,
+                        out diverged, -1, maxChars, out retryMore);
+                    Check(!diverged && chunked.TypedText == before && retry.Backspaces == 0
+                        && retry.InsertText == patch.InsertText && retryMore == hasMore, "interrupted catch-up restarts at the unsent chunk");
+                    patch = retry;
+                }
+                chunked.RecordApplied(patch.Backspaces, patch.InsertText);
+                Check(single.TypedText.StartsWith(chunked.TypedText, StringComparison.Ordinal)
+                    && chunked.TypedText.StartsWith(chunked.CommittedText, StringComparison.Ordinal),
+                    "chunk commits only text already sent to the editor");
+                Check(++chunks < 10, "catch-up converges in bounded chunks");
+            }
+            while (hasMore);
+            Check(chunks > 1 && chunked.TypedText == single.TypedText && chunked.CommittedText == single.CommittedText,
+                "catch-up yields identical typed and committed text to single-shot planning");
+            LivePatchPlan done = chunked.PlanUpdate(desired, tentative, tier, true, out diverged, -1, maxChars, out hasMore);
+            Check(!diverged && !hasMore && done.IsNoOp, "completed catch-up has no duplicate insertion");
+        }
+
+        private static void TestLivePauseResumeGate()
+        {
+            LivePauseResumeGate gate = new LivePauseResumeGate();
+            gate.Reset(10);
+            Check(!gate.IsPaused && gate.SafeForeignGeneration == 10, "take starts with the observed foreign-input generation");
+            Check(gate.EvaluateTick(0, true, false, false, true) == LiveResumeAction.None, "focused active tick needs no resume");
+            Check(gate.EvaluateTick(10, false, false, false, true) == LiveResumeAction.None
+                && gate.State == LivePauseState.PausedAway && gate.RequiresPostReturnVerification,
+                "Tier A focus loss pauses and requires verification");
+            Check(gate.EvaluateTick(500, false, true, true, true) == LiveResumeAction.Wait
+                && gate.SafeForeignGeneration == 10 && gate.VerifyAttempts == 0, "away input cannot acknowledge a new generation");
+
+            gate.EnterPendingTargetClickVerify();
+            Check(gate.State == LivePauseState.PendingTargetClickVerify, "return click requires editor verification");
+            bool modifierHeld = false, mouseHeld = true;
+            UnicodeTextInjector.ModifierHeldOverride = delegate { return modifierHeld; };
+            UnicodeTextInjector.MouseButtonHeldOverride = delegate { return mouseHeld; };
+            try
+            {
+                Check(gate.EvaluateTick(600, true, UnicodeTextInjector.IsModifierHeld(), UnicodeTextInjector.IsMouseButtonHeld(), true)
+                    == LiveResumeAction.Wait, "mouse button keeps the return unsettled");
+                mouseHeld = false;
+                Check(gate.EvaluateTick(700, true, UnicodeTextInjector.IsModifierHeld(), UnicodeTextInjector.IsMouseButtonHeld(), true)
+                    == LiveResumeAction.Wait, "mouse release starts settle delay");
+                modifierHeld = true;
+                Check(gate.EvaluateTick(810, true, UnicodeTextInjector.IsModifierHeld(), UnicodeTextInjector.IsMouseButtonHeld(), true)
+                    == LiveResumeAction.Wait, "held modifier restarts the settle delay");
+                modifierHeld = false;
+                Check(gate.EvaluateTick(820, true, UnicodeTextInjector.IsModifierHeld(), UnicodeTextInjector.IsMouseButtonHeld(), true)
+                    == LiveResumeAction.Wait, "modifier release starts a fresh settle delay");
+            }
+            finally
+            {
+                UnicodeTextInjector.ModifierHeldOverride = null;
+                UnicodeTextInjector.MouseButtonHeldOverride = null;
+            }
+
+            Check(gate.EvaluateTick(919, true, false, false, true) == LiveResumeAction.Wait, "settle delay is 100 ms");
+            long now = 920;
+            for (int attempt = 1; attempt <= LivePauseResumeGate.DefaultMaxVerifyAttempts; attempt++)
+            {
+                Check(gate.EvaluateTick(now, true, false, false, true) == LiveResumeAction.VerifyNow
+                    && gate.VerifyAttempts == attempt, "UIA probes consume one attempt each");
+                gate.OnVerifyTimedOutOrUnsupported();
+                long waitDelta = attempt < LivePauseResumeGate.DefaultMaxVerifyAttempts
+                    ? LivePauseResumeGate.DefaultVerifyRetryMs
+                    : LivePauseResumeGate.SlowVerifyRetryMs;
+                Check(gate.EvaluateTick(now + waitDelta - 1, true, false, false, true) == LiveResumeAction.Wait,
+                    "UIA retry respects fast then slow backoff interval");
+                now += waitDelta;
+            }
+            Check(gate.EvaluateTick(now, true, false, false, true) == LiveResumeAction.VerifyNow
+                && gate.VerifyAttempts == LivePauseResumeGate.DefaultMaxVerifyAttempts + 1,
+                "unresponsive UIA keeps recovering on a slow backoff interval without stalling forever");
+            gate.OnVerifyTimedOutOrUnsupported();
+            Check(gate.EvaluateTick(now + LivePauseResumeGate.SlowVerifyRetryMs - 1, true, false, false, true) == LiveResumeAction.Wait,
+                "slow backoff stays rate-limited between probes");
+
+            now += LivePauseResumeGate.SlowVerifyRetryMs + 100;
+            Check(gate.EvaluateTick(now, false, false, false, true) == LiveResumeAction.Wait && gate.VerifyAttempts == 0,
+                "leaving after the retries resets the attempt budget");
+            Check(gate.EvaluateTick(now + 1, true, false, false, true) == LiveResumeAction.Wait, "fresh return settles");
+            now += 101;
+            for (int i = 0; i < 10; i++)
+            {
+                Check(gate.EvaluateTick(now, true, false, false, true) == LiveResumeAction.VerifyNow
+                    && gate.VerifyAttempts == 1, "responsive editor mismatches get a fresh timeout budget");
+                gate.OnVerifyDifferentEditorOrSelection(now);
+                Check(gate.State == LivePauseState.PausedAway
+                    && gate.EvaluateTick(now + 349, true, false, false, true) == LiveResumeAction.Wait,
+                    "different editor or selection waits 350 ms before a new probe");
+                now += 350;
+            }
+            Check(gate.EvaluateTick(now, true, false, false, true) == LiveResumeAction.VerifyNow, "original editor can be verified again");
+            gate.CompleteResume(33);
+            Check(!gate.IsPaused && gate.SafeForeignGeneration == 33 && gate.VerifyAttempts == 0
+                && !gate.RequiresPostReturnVerification, "verified resume acknowledges generation and clears pause state");
+
+            gate.NoteFocusLeft();
+            Check(gate.IsPaused && gate.EvaluateTick(now + 1, true, false, false, false) == LiveResumeAction.Wait,
+                "second cycle pauses and settles for Tier B/C");
+            Check(gate.EvaluateTick(now + 101, true, false, false, false) == LiveResumeAction.ResumeDirectly
+                && gate.IsPaused && gate.SafeForeignGeneration == 33, "direct resume still requires caller confirmation");
+            gate.CompleteResume(34);
+            gate.EnterPausedAway(true);
+            gate.EnterPausedAway(false);
+            Check(gate.RequiresPostReturnVerification, "repeated pauses preserve a verification requirement");
+            gate.KeepPausedOnMismatch(true);
+            Check(gate.EvaluateTick(now + 200, true, false, false, false) == LiveResumeAction.Wait
+                && gate.EvaluateTick(now + 1000, true, false, false, false) == LiveResumeAction.Wait,
+                "a mismatch can explicitly wait for focus to change");
+            gate.NoteFocusLeft();
+            Check(gate.EvaluateTick(now + 1100, true, false, false, false) == LiveResumeAction.Wait
+                && gate.EvaluateTick(now + 1200, true, false, false, false) == LiveResumeAction.VerifyNow,
+                "focus departure resets the wait without clearing the verification requirement");
+        }
+
+        private static void TestFocusLostWordAlignment()
+        {
+            ReconcilePlan append = LiveTypingReconciler.Plan("Hello, world", "hello world and more", true, true, false);
+            Check(append.Action == ReconcileAction.FocusLostDeliverRemainder && append.Backspaces == 0
+                && append.PasteText == " and more" && append.PreservedEarlierWording
+                && append.OverlayMessage == "Focus changed - delivering rest", "focus-lost wording changes deliver only the remainder");
+            ReconcilePlan exact = LiveTypingReconciler.Plan("Hello, world", "hello world", false, false, false);
+            Check(exact.Action == ReconcileAction.ExactMatch && exact.Backspaces == 0 && exact.PreservedEarlierWording
+                && exact.OverlayMessage == "Typed", "invalid target still accepts equivalent wording with no remainder");
+            ReconcilePlan correction = LiveTypingReconciler.Plan("Hello, world later", "hello world today", true, false, false);
+            Check(correction.Action == ReconcileAction.DivergedClipboardOnly && correction.ClipboardText == "hello world today"
+                && correction.Backspaces == 0, "focus loss keeps a real tail replacement on the clipboard");
+            ReconcilePlan lineBreak = LiveTypingReconciler.Plan("Hello world", "hello\nworld again", true, false, false);
+            Check(lineBreak.Action == ReconcileAction.DivergedClipboardOnly, "word alignment refuses a line break in the preserved prefix");
         }
 
         private static void TestSpeculativeOverhangAndRebase()
