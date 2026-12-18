@@ -859,9 +859,10 @@ namespace Murmur.App.Settings
         }
     }
 
-    internal sealed partial class AboutPane : SettingsPane
+    internal sealed class AboutPane : SettingsPane
     {
         internal const string RepositoryUrl = "https://github.com/AkshayReddyGujjula/murmur";
+        internal const string LatestReleaseUrl = RepositoryUrl + "/releases/latest";
 
         public AboutPane(SettingsForm host) : base(host) { }
 
@@ -882,8 +883,9 @@ namespace Murmur.App.Settings
             Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed by Claude Code, using your own Claude account.");
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
-            Add(Link("Releases and updates", RepositoryUrl + "/releases"));
-            BuildUpdates(); // AboutPaneUpdates.cs
+            Section("Updates");
+            Note("Download the newest Murmur-Setup.exe from GitHub (sign in with an account that has access), quit Murmur, then run it. Your settings and history are kept.");
+            Add(Link("Open the latest release", LatestReleaseUrl));
             Section("Licences");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +

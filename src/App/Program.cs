@@ -27,8 +27,6 @@ namespace Murmur.App
         {
             // The local speech worker child: no tray, mutex, self-install, window or COM UI.
             if (StartupArguments.IsAsrWorker(args)) return AsrWorkerMain.Run(args);
-            // A verified update replacing the installed copy after the tray exits (UpdateWiring).
-            if (Murmur.App.Update.UpdateApplyArguments.IsApplyUpdate(args)) return UpdateWiring.RunApply(args);
             if (StartupArguments.IsHardwareFacts(args)) return PrintHardwareFacts();
             // Invoked by the owned Claude child as VISUAL/EDITOR on Ctrl+G. Copies the unsent
             // prompt to the session handoff file, then empties the prompt so the composer is
@@ -310,7 +308,6 @@ namespace Murmur.App
         private InstanceSignal _reveal;
         private RegisteredWaitHandle _signalWait;
         private Murmur.App.Settings.TrayMessageWindow _messages; // settings-window messages
-        private Murmur.App.Update.UpdateService _updates;          // update checks and installs
         private bool _shortcutsSuspended;                         // a shortcut is being recorded
         private int _suspendGeneration;
         private Process _suspendedBy;
@@ -479,7 +476,6 @@ namespace Murmur.App
             _trayRetry.Start();
             StartShortcuts(background);
             StartSettingsMessages();
-            StartUpdates();
             bool setup = OfferSetupOnStart(); // the wizard then guides the Claude install and sign-in
             if (_settings.LocalSwitchNotice)
             {
@@ -693,25 +689,18 @@ namespace Murmur.App
             }
         }
 
-        private void StartUpdates()
+        // The repository is private, so Murmur can't check for or download updates itself: the browser,
+        // signed in to GitHub, does. Running the downloaded Murmur-Setup.exe updates this copy (SelfInstall).
+        private void OpenReleases()
         {
             try
             {
-                _updates = UpdateWiring.CreateService(_log, delegate(Action action) { Post(delegate { action(); }); },
-                    delegate(string title, string text) { if (_tray != null) _tray.Notify(title, text); },
-                    delegate { return _takeId != 0 ? "a dictation" : IsMeetingActive ? "a meeting recording" : null; },
-                    delegate { Application.ExitThread(); });
-                if (_messages != null)
-                {
-                    _messages.UpdateCheck = _updates.CheckRequested;
-                    _messages.UpdateInstall = _updates.InstallRequested;
-                }
-                _updates.Start();
+                using (Process.Start(new ProcessStartInfo(Murmur.App.Settings.AboutPane.LatestReleaseUrl) { UseShellExecute = true })) { }
             }
             catch (Exception error)
             {
-                _updates = null;
-                _log.Error("Updates unavailable.", error);
+                _log.Error("Could not open the releases page.", error);
+                if (_tray != null) _tray.Notify("Murmur", "Could not open the GitHub releases page.");
             }
         }
 
@@ -2285,7 +2274,7 @@ namespace Murmur.App
             menu.Add(Separator());
 
             menu.Add(Item("Settings…", OpenSettings));
-            if (_updates != null) menu.Add(Item(_updates.MenuLabel, _updates.MenuClicked));
+            menu.Add(Item("Update Murmur…", OpenReleases));
             menu.Add(Item("Run setup…", OpenSetup));
             if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
@@ -2572,7 +2561,6 @@ namespace Murmur.App
             _reveal = null; // Program owns the event and closes it after the tray is disposed.
             if (_input != null) _input.Dispose();
             if (_messages != null) _messages.Dispose();
-            if (_updates != null) _updates.Dispose();
             if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();

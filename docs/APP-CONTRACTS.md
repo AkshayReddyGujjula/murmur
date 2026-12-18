@@ -844,8 +844,6 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
-| `Murmur.UpdateCheck` | PostMessage | manual update check (at most one per 30 s); the tray shows the result (see Updates) |
-| `Murmur.UpdateInstall` | PostMessage | open the tray's own Install / Later / Skip dialog for the update the last check found, else check (as above). At most once per 30 s (its own cooldown, separate from `UpdateCheck`'s). Never installs by itself |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
@@ -1492,133 +1490,16 @@ Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT
 - **Lifecycle.** `Start()` spawns the thread; `Dispose()` stops it (bounded join) and every source unregisters
   its COM/registry callbacks and releases its objects on the detector thread (`LiveRegistrations` → 0).
 
-## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
+## Updates
 
-Test file: `tests/App/UpdateTests.cs` (group `Update`). `UpdateWiring` (namespace `Murmur.App`, in the
-same folder) is the composition file Program.cs calls; `AboutPaneUpdates.cs` is the About pane's
-Updates section (`partial class AboutPane`). The module itself references no other App module.
+The repository is private, so anonymous requests can't see its releases: Murmur never checks for,
+downloads or installs updates, and there is no signing key or update manifest. **Update Murmur…** in the
+tray menu and **Open the latest release** in Settings > About open `AboutPane.LatestReleaseUrl` in the
+browser; GitHub shows it to signed-in accounts with access. Running the downloaded `Murmur-Setup.exe`
+replaces the installed copy through `SelfInstall` (it asks to quit a running Murmur first) and keeps the data.
 
-**Check.** `UpdateClient.Check` GETs `https://api.github.com/repos/AkshayReddyGujjula/murmur/releases/latest`
-(stable only: drafts and prereleases are excluded by GitHub and ignored again here; GitHub's `prerelease`
-flag is not signed, so a release whose version has a prerelease suffix is never offered either. A user
-running a prerelease can move to a newer stable release). Requests carry only
-`User-Agent: Murmur/<version>`, `Accept` and `X-GitHub-Api-Version`: no token, cookies or Windows
-credentials. `StrictJson` parses the answer (RFC 8259, duplicate keys, trailing text, BOM, invalid UTF-8
-and depth > 32 rejected); the tray never loads System.Web.Extensions. `SemanticVersion` orders SemVer 2.0
-including prerelease identifiers; tags are `v<version>`. 404 (no stable release) is "up to date";
-offline, HTTP errors, rate limits (429, or 403 with `x-ratelimit-remaining: 0`) and bad JSON are a quiet
-`Failed` result that only goes to the log for automatic checks.
-
-**Schedule.** `UpdateScheduler` arms one one-shot WinForms timer: about 2 minutes after the tray starts,
-then 24 hours after the last check of any kind (manual checks push it back). Nothing polls while idle.
-If the check time can't be saved, an in-memory guard still limits automatic checks to one per 24 h. A
-check time in the future (clock moved back) is ignored. Automatic checks are off when update.ini says
-`AutoCheck=0` (the timer re-arms daily and does nothing), for development builds without a `VERSION`
-resource, for copies other than the installed one, and while the release key is the placeholder.
-
-**State.** `<data>\app\update.ini` (`UpdateState`): `AutoCheck` (default 1), `SkipVersion`,
-`LastCheckUtc`, `LastResult` ("Checking for updates…" while a check runs), `AvailableVersion`,
-`PendingVersion`. The tray and the settings window each re-read, change their keys and replace the file
-atomically. It is separate from settings.ini on purpose. Any same-user process can write it, so it is
-untrusted UI text: a link or a file over 16 KB is ignored (and never written through), values lose
-control and text-direction characters and are clamped to 300 characters, and the About pane shows
-Install only for a stable `AvailableVersion` newer than the running one.
-
-**Prompt.** An automatic check that finds a newer version shows one tray balloon per version per run
-(none for the skipped version) and the menu item becomes "Install Murmur X…". A manual check (tray menu
-"Update Murmur…" or Settings) shows "Murmur X is available (you have Y). Install now?" with Install /
-Later / Skip this version and a Release notes link (`<releases page>/tag/<tag>`, built from the validated
-tag; GitHub's `html_url` is not used). "You're up to date" and check failures are shown only for manual
-checks. The tray's dialog is the single consent gate: nothing is installed without clicking Install
-there. Settings' Install button (`Murmur.UpdateInstall`, which any same-user process can post) only opens
-that dialog, at most once per 30 s; Settings asks nothing itself. Later is the dialog's focused, default (Enter) and cancel (Esc)
-button, so a key pressed while typing elsewhere never installs; Install needs a click or Tab + Space.
-The same applies to "Install after it finishes" / "Not now". One update dialog is open at a time
-(requests meanwhile are dropped). Skip this version also forgets the offered update until the next check.
-Modal dialogs are still activated when shown (a non-activating modal dialog isn't feasible in WinForms).
-
-**Signed updates.** The release key is RSA-3072. `scripts/release-key.mjs` creates it once (default
-`D:\Murmur\release-key\murmur-release-private.pem`, or `MURMUR_RELEASE_KEY`; refuses to overwrite and
-refuses a linked folder). Before the key exists it locks the key's folder with `icacls /inheritance:r
-/grant:r *<user SID>:(OI)(CI)F *S-1-5-18:(OI)(CI)F` and reads the ACL back; then it writes the key and
-checks the file's ACL. On any failure it deletes the key and prints no public key. Optionally
-(`MURMUR_RELEASE_KEY_PASSPHRASE`) the key is passphrase-encrypted PKCS#8 and package.mjs needs the same
-variable: safer in backups, but a passphrase in an environment variable is readable by the user's own
-processes and a lost passphrase is a lost key, so the default stays unencrypted. It prints the modulus
-and exponent. They are pasted into
-`ReleaseKey.cs`, the only place the key lives; while it is the empty placeholder, installs fail closed
-("Updates are not configured in this build"). `scripts/package.mjs` writes `Murmur-update.json`
-(`{"product":"Murmur","version":"<ver>","file":"Murmur-Setup.exe","size":N,"sha256":"<hex>"}`) and
-`Murmur-update.json.sig` (base64 RSA PKCS#1 v1.5 SHA-256 over the exact manifest bytes), and fails without
-the key unless `--unsigned`. `UpdateClient.Prepare` fails closed on any problem:
-1. The release must list `Murmur-update.json`, `.sig` and `Murmur-Setup.exe`, each at exactly
-   `https://github.com/AkshayReddyGujjula/murmur/releases/download/<tag>/<name>`.
-2. Downloads are HTTPS only, without auto-redirect. Each redirect must go to HTTPS on the default port,
-   without user info, to github.com, objects.githubusercontent.com or release-assets.githubusercontent.com
-   (at most 5). Sizes are capped (manifest and signature 4 KB, the exe at its signed size, at most 32 MB).
-3. The signature must verify (`RSACryptoServiceProvider`, ≥ 3072-bit key, exponent 65537).
-4. product = `Murmur`; version = tag without `v`; version is not a prerelease; version > running
-   version (no downgrade or replay); file = `Murmur-Setup.exe`; the listed asset size = the manifest size.
-5. The exe's size and SHA-256 must match, and `PeResources` (a bounds-checked PE32+/ECMA-335 metadata
-   reader; nothing is loaded or executed; RVA sums are 64-bit and a resource's length prefix and data
-   must lie in one section) must find the `Murmur.VERSION` resource equal to the version.
-6. Downloads also have a 5-minute deadline for the whole body, on top of the 30 s per-read timeout.
-It is saved as `%LOCALAPPDATA%\Murmur\updates\<version>\Murmur-Setup.exe` via `.partial` (links refused
-on `updates\`, `<version>\`, `.partial` and the final file; the delete-and-rename of `.partial` to the final
-name is retried 5 times, 250 ms doubling, for antivirus locks), together with the signed
-`Murmur-update.json` and `.sig`. It is then opened with `FileShare.Read` and verified from that handle
-(length = signed size, SHA-256, embedded version; an earlier file of that name is read at most to the
-signed size, else replaced). The handle (`PreparedUpdate`) stays open until `Process.Start` has
-returned, so the file can't be changed, renamed or deleted, nor its folders renamed, between
-verification and start; it is verified again from the handle just before starting (e.g. after waiting
-for a dictation) and released on errors, after the start and when the service is disposed.
-
-**Apply.** While a dictation take or a meeting recording is active, Install asks "Install Murmur X after it
-finishes?" and then retries every 5 seconds only while that wait is pending. Otherwise the tray saves
-`PendingVersion`, starts the verified exe with `--apply-update <trayPid> "<install>\Murmur.exe" <sha256>`
-and quits through `Application.ExitThread` (so the Claude child and the worker shut down). Main handles
-the switch first. `UpdateWiring.RunApply` refuses unless the target is exactly
-`%LOCALAPPDATA%\Murmur\Murmur.exe` and it runs from `<install>\updates\`. Anyone can start it with any
-arguments, so `UpdateApplier` trusts none of them. BEFORE waiting it refuses links on `<install>`,
-`updates\`, `<version>\` and itself, reads its own bytes once through a `FileShare.Read` handle,
-verifies `Murmur-update.json` + `.sig` beside it against `ReleaseKey`, and requires product, file name,
-size, SHA-256 and embedded `Murmur.VERSION` to match the manifest, the folder name to equal the version,
-the version to be stable and strictly newer than the `Murmur.VERSION` of the installed `Murmur.exe`,
-and the `<sha256>` argument to equal the manifest's (an extra check only). Then it waits up to 60 s for
-the old PID, logs and waits up to 60 s more (an exit then still updates); if it never exits it changes
-nothing and starts the unchanged install with `--background` (a still-running tray's single-instance mutex
-makes that copy exit quietly), and after a refusal it restarts the unchanged install. It
-never re-reads the source: it hashes the current `Murmur.exe`, writes the verified in-memory bytes to
-`Murmur.next.exe` and `File.Replace`s it over `Murmur.exe` keeping `Murmur.previous.exe` (retrying
-briefly for scanners; if an attempt already renamed `Murmur.exe` to the backup and the backup has the
-recorded hash, the retry `File.Move`s the update into place), re-hashes the result and starts the
-installed copy with `--background`. On any failure it restores the backup only if its hash equals the
-recorded one (`File.Replace` when `Murmur.exe` exists, `File.Move` when it is missing; an unverified
-backup is never restored) and restarts the old version. It writes only those two files and logs to
-the installed copy's `<data>\app\murmur.log`. The data folder is untouched, so installs by SelfInstall and by
-`scripts/install.mjs` (with data-location.txt) both work.
-
-**After an update.** At startup the tray compares `PendingVersion` with its own version: equal shows
-"Updated to Murmur X" once; different logs and shows that the update didn't finish. Two minutes later it
-deletes `updates\` (never following links) and, after a successful update, `Murmur.previous.exe`.
-
-**Installed copies only.** Only `%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself. Development and
-portable copies (anywhere else, e.g. beside data-location.txt or a data folder) can check, but Install
-says "Updates are only available for installed copies".
-
-**Publishing.** `scripts/package.mjs` also writes `release/Murmur-build.json` (HEAD commit, whether the
-tree was dirty, version, exe SHA-256; not uploaded). It reads HEAD and `git status --porcelain` before
-and after the build and refuses to package when either changed (`buildStateChange`). `scripts/publish-release.mjs` prints a dry run;
-`--yes` runs `gh release create v<VERSION> <six files> --target <HEAD> --generate-notes` (`--prerelease`
-when VERSION has a suffix, else `--latest`). It refuses a dirty tree, an existing tag (local or origin), a
-HEAD that is not on origin (after `git fetch --no-tags origin`, so stale remote-tracking refs can't pass it), and (`release-lib.mjs` `verifyRelease`) files that don't match VERSION or
-each other: `Murmur.exe` in the zip must equal `Murmur-Setup.exe`; the build record must be a clean build
-of HEAD for this exe; the exe's `Murmur.VERSION` resource must equal the VERSION file exactly and its
-compiled `ReleaseKey` constants must equal `ReleaseKey.cs` (read with the CLR's reflection-only loader,
-nothing runs); the exponent must be `AQAB`; and the signature must verify against that key. It never
-pushes branches. `tests/scripts/release.test.mjs` (run by `build.mjs test`) covers release-key.mjs and
-these checks with throwaway keys.
-The orchestrator asks the user before running it with `--yes`.
+**Publishing.** Push a tag `v<VERSION>`: `.github/workflows/release.yml` tests, runs `scripts/package.mjs` and
+creates the GitHub release with `Murmur-Setup.exe`, the ZIP and their SHA-256 files.
 
 ### Claude Code skill (`src/App/Meetings/ClaudeSkill.cs`)
 

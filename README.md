@@ -8,7 +8,6 @@
   <a href="https://github.com/AkshayReddyGujjula/murmur/releases"><img alt="Windows x64 beta" src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square"></a>
   <a href="#macos"><img alt="macOS 13+ beta" src="https://img.shields.io/badge/macOS-13%2B-000000?style=flat-square"></a>
   <a href="https://github.com/AkshayReddyGujjula/murmur/actions/workflows/checks.yml"><img alt="Build and checks" src="https://github.com/AkshayReddyGujjula/murmur/actions/workflows/checks.yml/badge.svg"></a>
-  <a href="https://github.com/AkshayReddyGujjula/murmur/releases"><img alt="Release" src="https://img.shields.io/github/v/release/AkshayReddyGujjula/murmur?include_prereleases&style=flat-square"></a>
 </p>
 
 <h2 align="center">
@@ -39,6 +38,8 @@ Murmur turns your speech into text **on your own PC** with an offline speech mod
 ## Install
 
 1. **[Download Murmur-Setup.exe](https://github.com/AkshayReddyGujjula/murmur/releases/latest/download/Murmur-Setup.exe).**
+
+   This is a private repository: sign in to GitHub with an account that has been given access, or the link shows a "404" page.
 
    Your browser may say the file "isn't commonly downloaded". Choose **Keep** (in Edge, click the **…** menu next to the download first).
 
@@ -147,8 +148,9 @@ Another app may already use Ctrl+Space. Click the Murmur icon, open **Shortcut**
 <details>
 <summary><strong>How do I update Murmur?</strong></summary>
 
-1. Click the Murmur icon and choose **Quit Murmur**.
-2. [Download the newest Murmur-Setup.exe](https://github.com/AkshayReddyGujjula/murmur/releases/latest/download/Murmur-Setup.exe) and double-click it.
+1. Click the Murmur icon and choose **Update Murmur…**. The newest release opens in your browser. Sign in to GitHub if it asks; a "404" page means your account has no access to this private repository.
+2. Download **Murmur-Setup.exe**.
+3. Click the Murmur icon and choose **Quit Murmur**, then double-click the file you downloaded.
 
 Your settings and sign-in are kept. If you forget to quit first, Murmur will remind you.
 

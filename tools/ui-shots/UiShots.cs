@@ -33,7 +33,6 @@ using Murmur.App.Core;
 using Murmur.App.Meetings;
 using Murmur.App.Settings;
 using Murmur.App.Setup;
-using Murmur.App.Update;
 using Murmur.App.Ui;
 
 namespace Murmur.UiShots
@@ -456,36 +455,6 @@ namespace Murmur.UiShots
                     ShowOffscreen(dialog);
                     Pump(4000);
                     PrintFormToFile(dialog, "dialog-teach-a-word.png", "Teach a word dialog (offline engine not ready in scratch store: Open Models shown; ready state needs a downloaded model)");
-                    dialog.Close();
-                }
-            });
-            Step("dialog update prompt", delegate
-            {
-                int[] result = new int[1];
-                using (Form dialog = UpdateDialogs.Build("Murmur 0.3.0 is available (you have 0.2.0). Install now?\r\n\r\nMurmur closes, updates itself and starts again in a few seconds. Your settings, history and sign-in are kept.", "https://example.invalid/releases", new string[] { "Install", "Later", "Skip this version" }, result))
-                {
-                    ShowOffscreen(dialog);
-                    dialog.TopMost = false;
-                    Pump(800);
-                    dialog.Invalidate(true);
-                    dialog.Update();
-                    Pump(200);
-                    PrintFormSmart(dialog, "dialog-update-offer.png", "Update available prompt (Install / Later / Skip this version + Release notes link)");
-                    dialog.Close();
-                }
-            });
-            Step("dialog update confirm", delegate
-            {
-                int[] result = new int[1];
-                using (Form dialog = UpdateDialogs.Build("Murmur will close now and install the update. Continue?", null, new string[] { "Yes, install", "Not now" }, result))
-                {
-                    ShowOffscreen(dialog);
-                    dialog.TopMost = false;
-                    Pump(800);
-                    dialog.Invalidate(true);
-                    dialog.Update();
-                    Pump(200);
-                    PrintFormSmart(dialog, "dialog-update-confirm.png", "Update confirmation dialog (two buttons, safe choice focused)");
                     dialog.Close();
                 }
             });
