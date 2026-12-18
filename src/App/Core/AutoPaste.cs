@@ -670,6 +670,11 @@ namespace Murmur.App.Core
 
         internal static PasswordCheckResult CheckFocusPassword(IntPtr window, IntPtr focus, bool allowCache)
         {
+            return CheckFocusPassword(window, focus, allowCache, UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.LiveBurstCacheMilliseconds);
+        }
+
+        internal static PasswordCheckResult CheckFocusPassword(IntPtr window, IntPtr focus, bool allowCache, int timeoutMs, int cacheWindowMs)
+        {
             if (window == IntPtr.Zero) return PasswordCheckResult.NotPassword;
             try
             {
@@ -683,7 +688,7 @@ namespace Murmur.App.Core
                     if (focus == IntPtr.Zero) focus = threadFocus;
                 }
                 if (window == GetForegroundWindow() && processId != 0 && processId != CurrentProcessId)
-                    return UiaPasswordCheck.CheckForeground(window, focus, allowCache);
+                    return UiaPasswordCheck.CheckForeground(window, focus, allowCache, timeoutMs, cacheWindowMs);
                 return PasswordCheckResult.NotPassword;
             }
             catch

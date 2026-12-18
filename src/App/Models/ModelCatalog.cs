@@ -77,8 +77,9 @@ namespace Murmur.App.Models
             if (!File.Exists(path)) return EmbeddedModelCatalog.Create();
             ModelCatalog catalog = Parse(ReadJson(path));
             var entries = new List<ModelEntry>(catalog.Entries);
-            entries.RemoveAll(entry => entry.Kind == DiarizationModelPin.Kind);
+            entries.RemoveAll(entry => entry.Kind == DiarizationModelPin.Kind || entry.Kind == VadModelPin.Kind);
             entries.Add(EmbeddedModelCatalog.CreateDiarization());
+            entries.Add(EmbeddedModelCatalog.CreateVad());
             catalog.Entries = entries.ToArray();
             return catalog;
         }
@@ -106,7 +107,8 @@ namespace Murmur.App.Models
             if (entry == null || !IsSafeId(entry.Id) || entry.Id.StartsWith("custom-", StringComparison.OrdinalIgnoreCase)
                 || String.IsNullOrWhiteSpace(entry.DisplayName) || entry.DisplayName.Length > 4096
                 || String.IsNullOrWhiteSpace(entry.Family) || entry.Family.Length > 4096
-                || (entry.Kind != null && entry.Kind != "model" && entry.Kind != "runtime" && entry.Kind != DiarizationModelPin.Kind)
+                || (entry.Kind != null && entry.Kind != "model" && entry.Kind != "runtime" && entry.Kind != DiarizationModelPin.Kind
+                    && entry.Kind != VadModelPin.Kind)
                 || entry.Runtime != "transcribe-cpp" || entry.Files == null || entry.Files.Length > MaxFiles)
                 throw new InvalidDataException("Invalid model catalog entry.");
 
@@ -117,6 +119,15 @@ namespace Murmur.App.Models
                 || !DiarizationModelPin.IsFileName(entry.Files[0].FileName) || entry.Files[0].Url != DiarizationModelPin.Source
                 || entry.Files[0].Sha256 != DiarizationModelPin.Sha256 || entry.Files[0].SizeBytes != DiarizationModelPin.SizeBytes))
                 throw new InvalidDataException("The speaker labeling model does not match the built-in pin.");
+
+            bool vad = entry.Kind == VadModelPin.Kind;
+            if (vad != String.Equals(entry.Id, VadModelPin.Id, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The voice activity model ID is reserved.");
+            if (vad && (entry.Placeholder || entry.Files.Length != 1 || entry.Files[0] == null
+                || !VadModelPin.IsFileName(entry.Files[0].FileName) || entry.Files[0].Url != VadModelPin.Source
+                || entry.Files[0].Sha256 != VadModelPin.Sha256 || entry.Files[0].SizeBytes != VadModelPin.SizeBytes
+                || entry.License != VadModelPin.License || entry.LicenseUrl != VadModelPin.LicenseUrl))
+                throw new InvalidDataException("The voice activity model does not match the built-in pin.");
 
             if (entry.Placeholder)
             {

@@ -41,7 +41,9 @@ namespace Murmur.App.Settings
             if (!String.Equals(before.ModelsDirectory, after.ModelsDirectory, StringComparison.OrdinalIgnoreCase)) change |= SettingsChange.Models;
             if (before.Transcriber != after.Transcriber || before.ClaudeOptIn != after.ClaudeOptIn || before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
                 || before.LocalIdleMinutes != after.LocalIdleMinutes
+                || before.LocalModelMode != after.LocalModelMode
                 || before.LivePreview != after.LivePreview
+                || before.LiveSpeculativeTyping != after.LiveSpeculativeTyping
                 || !String.Equals(before.LocalModelId, after.LocalModelId, StringComparison.OrdinalIgnoreCase)
                 || !String.Equals(before.RuntimeDirectory, after.RuntimeDirectory, StringComparison.OrdinalIgnoreCase))
                 change |= SettingsChange.Local;

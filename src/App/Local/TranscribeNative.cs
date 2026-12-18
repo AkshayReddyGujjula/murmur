@@ -49,9 +49,28 @@ namespace Murmur.App.Local
         internal const int TRANSCRIBE_ABI_SEGMENT = 6;
         internal const int TRANSCRIBE_ABI_WORD = 7;
         internal const int TRANSCRIBE_ABI_TOKEN = 8;
+        internal const int TRANSCRIBE_ABI_STREAM_UPDATE = 9;
+        internal const int TRANSCRIBE_ABI_STREAM_TEXT = 10;
         internal const int TRANSCRIBE_ABI_SESSION_LIMITS = 11;
+        internal const int TRANSCRIBE_ABI_EXT = 12;
         internal const int TRANSCRIBE_ABI_DEVICE_INFO = 13;
         internal const int TRANSCRIBE_ABI_BACKEND_INIT_PARAMS = 15;
+        // include/transcribe/vad.h
+        internal const int TRANSCRIBE_ABI_VAD_INFO = 24;
+        internal const int TRANSCRIBE_ABI_VAD_SESSION_PARAMS = 25;
+        internal const int TRANSCRIBE_ABI_VAD_PARAMS = 26;
+        internal const int TRANSCRIBE_ABI_VAD_RESULT = 27;
+        internal const int TRANSCRIBE_ABI_VAD_SEGMENT = 28;
+
+        // Extension slots / kinds (docs/extension-kinds.md). 'PKST'/'PKBS'/'MSST' little-endian.
+        internal const int TRANSCRIBE_EXT_SLOT_STREAM = 1;
+        internal const uint TRANSCRIBE_EXT_KIND_PARAKEET_STREAM = 0x54534B50u;          // PKST
+        internal const uint TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM = 0x53424B50u; // PKBS
+        internal const uint TRANSCRIBE_EXT_KIND_MOONSHINE_STREAMING_STREAM = 0x5453534Du; // MSST
+
+        internal const int TRANSCRIBE_DEVICE_TYPE_GPU = 1;
+        internal const int TRANSCRIBE_DEVICE_TYPE_IGPU = 2;
+        internal const int TRANSCRIBE_STREAM_COMMIT_AUTO = 0;
 
         // Backend requests (transcribe_backend_request)
         internal const int TRANSCRIBE_BACKEND_AUTO = 0;
@@ -226,6 +245,122 @@ namespace Murmur.App.Local
             public long MaxKvBytes;
         }
 
+        // transcribe_ext: universal first field of every family extension struct.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeExt
+        {
+            public ulong Size;
+            public uint Kind;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeStreamParams
+        {
+            public ulong StructSize;
+            public IntPtr Family;
+            public int CommitPolicy;
+            public uint StablePrefixAgreementN;
+        }
+
+        // C99 bool fields are byte (see note above).
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeStreamUpdate
+        {
+            public ulong StructSize;
+            public byte ResultChanged;
+            public byte IsFinal;
+            public int Revision;
+            public long InputReceivedMs;
+            public long AudioCommittedMs;
+            public long BufferedMs;
+            public byte CommittedChanged;
+            public byte TentativeChanged;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeStreamText
+        {
+            public ulong StructSize;
+            public IntPtr FullText;
+            public ulong FullTextBytes;
+            public IntPtr CommittedText;
+            public ulong CommittedTextBytes;
+            public IntPtr TentativeText;
+            public ulong TentativeTextBytes;
+            public ulong RawTentativeStartBytes;
+        }
+
+        // include/transcribe/parakeet.h (PKST): cache-aware streaming (nemotron-speech-streaming).
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeParakeetStreamExt
+        {
+            public TranscribeExt Ext;
+            public int AttContextRight;
+        }
+
+        // include/transcribe/parakeet.h (PKBS): buffered streaming (parakeet-unified-en-0.6b).
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeParakeetBufferedStreamExt
+        {
+            public TranscribeExt Ext;
+            public int LeftMs;
+            public int ChunkMs;
+            public int RightMs;
+        }
+
+        // include/transcribe/moonshine_streaming.h (MSST).
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeMoonshineStreamingStreamExt
+        {
+            public TranscribeExt Ext;
+            public int MinDecodeIntervalMs;
+        }
+
+        // include/transcribe/vad.h
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeVadInfo
+        {
+            public ulong StructSize;
+            public int SampleRate;
+            public int FrameSamples;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeVadSessionParams
+        {
+            public ulong StructSize;
+            public int NThreads;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeVadParams
+        {
+            public ulong StructSize;
+            public double Threshold;
+            public double NegThreshold;
+            public int MinSpeechMs;
+            public int MinSilenceMs;
+            public int SpeechPadMs;
+            public int MaxSpeechMs;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeVadResult
+        {
+            public ulong StructSize;
+            public int NProbs;
+            public long FirstFrame;
+            public int NSegments;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TranscribeVadSegment
+        {
+            public ulong StructSize;
+            public long StartSample;
+            public long EndSample;
+        }
+
         // transcribe.dll exports
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         internal static extern IntPtr transcribe_version();
@@ -369,6 +504,105 @@ namespace Murmur.App.Local
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int transcribe_get_word(IntPtr session, int index, ref TranscribeWord outWord);
+
+        // ---- Streaming (transcribe_stream_*) + family extensions ----------------------------------
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_stream_params_init(ref TranscribeStreamParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_stream_update_init(ref TranscribeStreamUpdate p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_stream_text_init(ref TranscribeStreamText p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool transcribe_model_accepts_ext_kind(IntPtr model, int slot, uint kind);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_parakeet_stream_ext_init(ref TranscribeParakeetStreamExt p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_parakeet_buffered_stream_ext_init(ref TranscribeParakeetBufferedStreamExt p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_moonshine_streaming_stream_ext_init(ref TranscribeMoonshineStreamingStreamExt p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_begin(IntPtr session, ref TranscribeRunParams runParams, ref TranscribeStreamParams streamParams);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_feed(IntPtr session, IntPtr pcmFloat32, int nSamples, ref TranscribeStreamUpdate update);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_finalize(IntPtr session, ref TranscribeStreamUpdate update);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_stream_reset(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_get_state(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_revision(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_last_status(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_stream_get_text(IntPtr session, ref TranscribeStreamText outText);
+
+        // ---- VAD (transcribe_vad_*, include/transcribe/vad.h) ---------------------------------------
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_info_init(ref TranscribeVadInfo p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_session_params_init(ref TranscribeVadSessionParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_params_init(ref TranscribeVadParams p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_result_init(ref TranscribeVadResult p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_segment_init(ref TranscribeVadSegment p);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_get_info(IntPtr model, ref TranscribeVadInfo outInfo);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_session_init(IntPtr model, ref TranscribeVadSessionParams sessionParams, out IntPtr outSession);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_session_free(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_set_abort_callback(IntPtr session, TranscribeAbortCallback cb, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_run(IntPtr session, IntPtr pcmFloat32, int nSamples, ref TranscribeVadParams vadParams);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_stream_feed(IntPtr session, IntPtr pcmFloat32, int nSamples);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_stream_flush(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void transcribe_vad_stream_reset(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_get_result(IntPtr session, ref TranscribeVadResult outResult);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr transcribe_vad_probs(IntPtr session);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_get_segment(IntPtr session, int index, ref TranscribeVadSegment outSegment);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int transcribe_vad_get_timings(IntPtr session, ref TranscribeTimings outTimings);
 
         // ---- Safe loading -------------------------------------------------------------------
 
@@ -553,13 +787,18 @@ namespace Murmur.App.Local
         internal static string VerifyAbiSizes()
         {
             string[] names = { "backend_init_params", "device_info", "model_load_params", "session_params", "run_params",
-                "capabilities", "timings", "word", "session_limits" };
+                "capabilities", "timings", "word", "session_limits", "stream_params", "stream_update", "stream_text", "ext",
+                "vad_info", "vad_session_params", "vad_params", "vad_result", "vad_segment" };
             int[] ids = { TRANSCRIBE_ABI_BACKEND_INIT_PARAMS, TRANSCRIBE_ABI_DEVICE_INFO, TRANSCRIBE_ABI_MODEL_LOAD_PARAMS,
                 TRANSCRIBE_ABI_SESSION_PARAMS, TRANSCRIBE_ABI_RUN_PARAMS, TRANSCRIBE_ABI_CAPABILITIES, TRANSCRIBE_ABI_TIMINGS,
-                TRANSCRIBE_ABI_WORD, TRANSCRIBE_ABI_SESSION_LIMITS };
+                TRANSCRIBE_ABI_WORD, TRANSCRIBE_ABI_SESSION_LIMITS, TRANSCRIBE_ABI_STREAM_PARAMS, TRANSCRIBE_ABI_STREAM_UPDATE,
+                TRANSCRIBE_ABI_STREAM_TEXT, TRANSCRIBE_ABI_EXT, TRANSCRIBE_ABI_VAD_INFO, TRANSCRIBE_ABI_VAD_SESSION_PARAMS,
+                TRANSCRIBE_ABI_VAD_PARAMS, TRANSCRIBE_ABI_VAD_RESULT, TRANSCRIBE_ABI_VAD_SEGMENT };
             Type[] types = { typeof(TranscribeBackendInitParams), typeof(TranscribeDeviceInfo), typeof(TranscribeModelLoadParams),
                 typeof(TranscribeSessionParams), typeof(TranscribeRunParams), typeof(TranscribeCapabilities), typeof(TranscribeTimings),
-                typeof(TranscribeWord), typeof(TranscribeSessionLimits) };
+                typeof(TranscribeWord), typeof(TranscribeSessionLimits), typeof(TranscribeStreamParams), typeof(TranscribeStreamUpdate),
+                typeof(TranscribeStreamText), typeof(TranscribeExt), typeof(TranscribeVadInfo), typeof(TranscribeVadSessionParams),
+                typeof(TranscribeVadParams), typeof(TranscribeVadResult), typeof(TranscribeVadSegment) };
             for (int i = 0; i < ids.Length; i++)
             {
                 ulong native = transcribe_abi_struct_size(ids[i]).ToUInt64();
@@ -587,6 +826,14 @@ namespace Murmur.App.Local
             while (Marshal.ReadByte(ptr, length) != 0) length++;
             byte[] bytes = new byte[length];
             Marshal.Copy(ptr, bytes, 0, length);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        internal static string PtrToUtf8String(IntPtr ptr, ulong length)
+        {
+            if (ptr == IntPtr.Zero || length == 0) return "";
+            byte[] bytes = new byte[(int)length];
+            Marshal.Copy(ptr, bytes, 0, (int)length);
             return Encoding.UTF8.GetString(bytes);
         }
 

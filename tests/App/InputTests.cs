@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using Murmur.App.Core;
 
@@ -34,7 +36,10 @@ namespace Murmur.Tests.App
                 TestExtrasAndMouse();
                 TestTakeSync();
                 TestDeduper();
-                Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse, hook/RegisterHotKey de-dup.");
+                TestForeignInputDetection();
+                TestForeignInputFlag();
+                TestForeignInputGenerationAndAbort();
+                Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse, hook/RegisterHotKey de-dup, foreign-input detection.");
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-input-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
@@ -321,6 +326,164 @@ namespace Murmur.Tests.App
             Check(wrap.Accept(ShortcutSource.Hook, ShortcutAction.Start, 5000) && wrap.Accept(ShortcutSource.HotKey, ShortcutAction.Start, 100), "dedup: a clock that went backwards never blocks");
         }
 
+        private static void TestForeignInputDetection()
+        {
+            InputEvent key = new InputEvent(KeyC, true, 1000);
+            InputResult none = new InputResult();
+            Check(ShortcutHook.IsForeignKeyboardInput(key, none, true), "ordinary keydown during active take is foreign input");
+            Check(!ShortcutHook.IsForeignKeyboardInput(key, none, false), "keydown outside a take is ignored");
+            InputEvent up = new InputEvent(KeyC, false, 1010);
+            Check(!ShortcutHook.IsForeignKeyboardInput(up, none, true), "keyup is not foreign input");
+            InputEvent injected = new InputEvent(KeyC, true, 1020);
+            injected.Injected = true;
+            Check(!ShortcutHook.IsForeignKeyboardInput(injected, none, true), "injected flag is ignored");
+            InputEvent tagged = new InputEvent(KeyC, true, 1030);
+            tagged.ExtraInfo = AutoPaste.InjectedTag;
+            Check(!ShortcutHook.IsForeignKeyboardInput(tagged, none, true), "MRMR-tagged input is ignored");
+            InputResult swallow = new InputResult();
+            swallow.Swallow = true;
+            swallow.Action = ShortcutAction.Start;
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(Space, true, 1040), swallow, true), "dictation shortcut is not foreign");
+            InputResult stop = new InputResult();
+            stop.Swallow = true;
+            stop.Action = ShortcutAction.Stop;
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(Space, true, 1050), stop, true), "stop shortcut is not foreign");
+            InputResult cancel = new InputResult();
+            cancel.Swallow = true;
+            cancel.Action = ShortcutAction.Cancel;
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(Esc, true, 1060), cancel, true), "cancel shortcut is not foreign");
+            InputResult pasteLast = new InputResult();
+            pasteLast.Swallow = true;
+            pasteLast.Action = ShortcutAction.PasteLast;
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(0x56, true, 1070), pasteLast, true), "paste-last shortcut is not foreign");
+            InputResult modOnly = new InputResult();
+            modOnly.Action = ShortcutAction.Start;
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(LCtrl, true, 1080), modOnly, true), "lone modifier key is not foreign");
+            Check(!ShortcutHook.IsForeignKeyboardInput(new InputEvent(LShift, true, 1090), none, true), "lone shift key is not foreign");
+            InputEvent altgr = new InputEvent(LCtrl, true, 1100);
+            altgr.ScanCode = 0x21D;
+            Check(!ShortcutHook.IsForeignKeyboardInput(altgr, none, true), "AltGr synthetic Ctrl is not foreign");
+
+            Check(ShortcutHook.IsForeignMouseButton(0x201, false, 0, true), "left mouse down during active take is foreign");
+            Check(ShortcutHook.IsForeignMouseButton(0x204, false, 0, true), "right mouse down during active take is foreign");
+            Check(ShortcutHook.IsForeignMouseButton(0x207, false, 0, true), "middle mouse down during active take is foreign");
+            Check(!ShortcutHook.IsForeignMouseButton(0x201, false, 0, false), "mouse down outside take is ignored");
+            Check(!ShortcutHook.IsForeignMouseButton(0x201, true, 0, true), "injected mouse is ignored");
+            Check(!ShortcutHook.IsForeignMouseButton(0x201, false, AutoPaste.InjectedTag, true), "MRMR-tagged mouse is ignored");
+            Check(!ShortcutHook.IsForeignMouseButton(0x202, false, 0, true), "mouse up is ignored");
+            Check(!ShortcutHook.IsForeignMouseButton(0x20B, false, 0, true), "side button is handled by the trigger machine");
+        }
+
+        private static void TestForeignInputFlag()
+        {
+            ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { });
+            try
+            {
+                FieldInfo flagField = typeof(ShortcutHook).GetField("_foreignInputFlag", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(flagField != null, "foreign input flag field exists");
+                Check(!hook.HasForeignInput, "foreign input flag starts clear");
+                flagField.SetValue(hook, 1);
+                Check(hook.HasForeignInput, "foreign input flag reports synchronous state");
+                hook.ResetForeignInput();
+                Check(!hook.HasForeignInput, "ResetForeignInput clears the flag");
+                flagField.SetValue(hook, 1);
+                hook.SetTakeActive(true);
+                Check(!hook.HasForeignInput, "starting a take clears a stale foreign-input flag");
+                flagField.SetValue(hook, 1);
+                hook.SetTakeActive(true);
+                Check(hook.HasForeignInput, "repeated active=true does not clear the flag mid-take");
+                hook.SetTakeActive(false);
+                hook.SetTakeActive(true);
+                Check(!hook.HasForeignInput, "a new take after the previous one ended clears the flag");
+            }
+            finally
+            {
+                hook.Dispose();
+            }
+        }
+
+        private static void InvokeHookKeyboard(ShortcutHook hook, int vk)
+        {
+            IntPtr memory = Marshal.AllocHGlobal(32);
+            try
+            {
+                for (int i = 0; i < 32; i++) Marshal.WriteByte(memory, i, 0);
+                Marshal.WriteInt32(memory, 0, vk);
+                MethodInfo callback = typeof(ShortcutHook).GetMethod("KeyboardCallback", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(callback != null, "keyboard hook callback exists");
+                callback.Invoke(hook, new object[] { 0, new IntPtr(0x100), memory });
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(memory);
+            }
+        }
+
+        private static void InvokeHookMouse(ShortcutHook hook, int message)
+        {
+            IntPtr memory = Marshal.AllocHGlobal(32);
+            try
+            {
+                for (int i = 0; i < 32; i++) Marshal.WriteByte(memory, i, 0);
+                MethodInfo callback = typeof(ShortcutHook).GetMethod("MouseCallback", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(callback != null, "mouse hook callback exists");
+                callback.Invoke(hook, new object[] { 0, new IntPtr(message), memory });
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(memory);
+            }
+        }
+
+        private static void TestForeignInputGenerationAndAbort()
+        {
+            ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { });
+            try
+            {
+                long start = hook.ForeignInputGeneration;
+                hook.SetTakeActive(true);
+                hook.SetTakeActive(false);
+                hook.SetDeliveryWatch(true);
+                Check(hook.DeliveryWatchActive, "delivery watch activates after take stop");
+                InvokeHookKeyboard(hook, KeyC);
+                Check(hook.ForeignInputGeneration == start + 1, "foreign keyboard input increments the generation counter");
+                InvokeHookMouse(hook, 0x201);
+                Check(hook.ForeignInputGeneration == start + 2, "foreign mouse input increments the generation counter");
+                hook.SetDeliveryWatch(false);
+                InvokeHookKeyboard(hook, KeyC);
+                Check(hook.ForeignInputGeneration == start + 2, "foreign input outside monitoring does not increment");
+            }
+            finally
+            {
+                hook.Dispose();
+            }
+
+            int abortChecks = 0;
+            bool sent = UnicodeTextInjector.SendPatch(0, "hello", delegate
+            {
+                abortChecks++;
+                return true;
+            });
+            Check(!sent && abortChecks == 1, "shouldAbort stops SendPatch before SendInput");
+            abortChecks = 0;
+            sent = UnicodeTextInjector.SendText("hello", delegate
+            {
+                abortChecks++;
+                return true;
+            });
+            Check(!sent && abortChecks == 1, "shouldAbort stops SendText before SendInput");
+            abortChecks = 0;
+            uint sentInputs;
+            string error;
+            bool rawSent = UnicodeTextInjector.TrySendRaw(0, "hello", delegate
+            {
+                abortChecks++;
+                return true;
+            }, out sentInputs, out error);
+            Check(!rawSent && abortChecks == 1 && sentInputs == 0 && !String.IsNullOrEmpty(error),
+                "shouldAbort stops TrySendRaw before SendInput with zero inputs sent");
+        }
+
         private static void TestSettings(string baseDir)
         {
             AppSettings fresh = AppSettings.Load(Path.Combine(baseDir, "missing.ini"));
@@ -328,6 +491,8 @@ namespace Murmur.Tests.App
             Check(fresh.HoldThresholdMs == 300 && fresh.MouseTrigger == MouseTrigger.None, "new install hold threshold and mouse");
             Check(fresh.DictationShortcut.ToString() == "Ctrl+Space", "default dictation shortcut");
             Check(fresh.PasteLastShortcut.ToString() == "Ctrl+Alt+V" && fresh.MeetingShortcut.ToString() == "Ctrl+Alt+M", "default extras");
+            Check(!fresh.AllowLivePreviewOnBattery && fresh.LiveSpeculativeTyping,
+                "new installs are AC-only for live preview and enable speculative typing by default");
 
             string legacy = Path.Combine(baseDir, "legacy.ini");
             File.WriteAllText(legacy, "Hotkey=CtrlShiftSpace\nAutoPaste=True\n", new UTF8Encoding(false));

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Local;
 
@@ -33,11 +35,118 @@ namespace Murmur.App
         private readonly StringBuilder _liveTypedBuilder = new StringBuilder();
         private readonly List<string> _liveHeldPrefixWords = new List<string>();
         private Stopwatch _liveModifierWaitWatch;
-        private int _livePreviewTakeId;
+        private volatile int _livePreviewTakeId;
         private LivePreviewMode _liveActiveMode;
         private ulong _liveNextRevision;
         private ulong _liveLastAppliedRevision;
-        private bool _liveInFlight;
+        private volatile bool _liveInFlight;
+        private volatile bool _livePauseDetected;
+        private volatile bool _liveSpeculativePause;
+        private int _lastActivityPauseEpoch;
+        private int _lastSpeechFrames;
+        private bool _liveVadUsed;
+        private bool _liveVadHasSpeech;
+        private long _liveVadTrailingSilenceMs;
+        private int _liveVadSilenceUpToSamples;
+        private double _liveLastDecodeMs;
+        private LiveSpeculativePatcher _livePatcher;
+        private LiveTargetTier _liveTargetTier;
+        private bool _liveUseSpeculative;
+        private string _liveQueuedCommittedText;
+        private LiveInputSender _liveSenderOverride;
+        private bool _liveStreamingWanted;
+        private volatile bool _liveStreamingBegun;
+        private volatile bool _liveStreamingFailed;
+        private volatile bool _liveStreamingSealed;
+        private volatile int _liveStreamSampleCursor;
+        private string _liveStreamCommittedText;
+        private string _liveStreamTentativeText;
+        private string _liveStreamLastCommittedText;
+        private double _liveStreamRunMsTotal;
+        private object _speculativeLock = new object();
+        private SpeculativeFinalRun _speculativeFinal;
+        private int _speculativePauseEpoch;
+        private int _speculativeAttemptedEpoch = -1;
+        private LiveStreamTakeState _liveStreamState;
+        // Signalled by the stream worker's finally block (Astra L5) so key-up finalization
+        // waits on a real completion signal instead of polling _liveInFlight.
+        private ManualResetEventSlim _liveStreamDone;
+
+        // Background chunk cache for long rolling takes (>34.5 s): sealed chunks store only
+        // their core range + decoded text (no PCM), so key-up decodes just the tail.
+        private sealed class CachedChunkEntry
+        {
+            public readonly int TakeId;
+            public readonly int CoreStartSample;
+            public readonly int CoreEndSample;
+            public readonly string Text;
+            public readonly string ModelId;
+            public readonly string Backend;
+            public readonly AsrStyle Style;
+            public readonly bool Suspect;
+            public readonly bool Truncated;
+
+            public CachedChunkEntry(int takeId, int coreStartSample, int coreEndSample, string text,
+                string modelId, string backend, AsrStyle style, bool suspect, bool truncated)
+            {
+                TakeId = takeId;
+                CoreStartSample = coreStartSample;
+                CoreEndSample = coreEndSample;
+                Text = text ?? "";
+                ModelId = modelId ?? "";
+                Backend = backend ?? "";
+                Style = style;
+                Suspect = suspect;
+                Truncated = truncated;
+            }
+        }
+
+        private const int ChunkCacheThresholdSamples = 552000; // 34.5 s at 16 kHz
+        private readonly List<CachedChunkEntry> _cachedChunks = new List<CachedChunkEntry>();
+        private object _cachedChunkLock = new object();
+        private int _cachedChunkNextCoreStart;
+        private bool _cachedChunkDecodeInFlight;
+        private bool _cachedChunkFailed;
+
+        // Immutable per-run speculative pause decode: identity/samples/epoch never change, the
+        // outcome is published exactly once (Outcome before Completed), and Done is always set
+        // by the worker so key-up can adopt an in-flight decode instead of re-decoding.
+        private sealed class SpeculativeFinalRun
+        {
+            public readonly int TakeId;
+            public readonly int SampleCount;
+            public readonly int PauseEpoch;
+            public volatile LocalOutcome Outcome;
+            public volatile bool Completed;
+            public volatile bool Cancelled;
+            public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+
+            public SpeculativeFinalRun(int takeId, int sampleCount, int pauseEpoch)
+            {
+                TakeId = takeId;
+                SampleCount = sampleCount;
+                PauseEpoch = pauseEpoch;
+            }
+        }
+
+        // Per-take streaming identity: background stream callbacks capture the instance and
+        // bail when it is no longer current, so a stale worker can never mutate a new take.
+        private sealed class LiveStreamTakeState
+        {
+            public readonly int TakeId;
+            public volatile bool Abandoned;
+
+            public LiveStreamTakeState(int takeId)
+            {
+                TakeId = takeId;
+            }
+        }
+
+        private bool IsLiveStreamStateCurrent(LiveStreamTakeState state)
+        {
+            return state != null && state == _liveStreamState && !state.Abandoned
+                && state.TakeId == _livePreviewTakeId;
+        }
         private bool _liveTypingEligible;
         private bool _liveTypingFocusLost;
         private bool _liveTypingPausedForCommand;
@@ -63,7 +172,8 @@ namespace Murmur.App
             long freeVramMiB;
             if (!local.TryGetPlanInfo(out tier, out backend, out freeVramMiB)) return;
 
-            LivePreviewScheduler scheduler = new LivePreviewScheduler(WindowsPowerStateProvider.Instance, false);
+            // Battery is never throttled: live preview runs identically on any power state.
+            LivePreviewScheduler scheduler = new LivePreviewScheduler(WindowsPowerStateProvider.Instance, true);
             string disabledReason;
             if (!scheduler.BeginTake(tier, backend, freeVramMiB, IsMeetingActive, out disabledReason))
             {
@@ -79,11 +189,47 @@ namespace Murmur.App
             _liveNextRevision = 0;
             _liveLastAppliedRevision = 0;
             _liveInFlight = false;
+            _livePauseDetected = false;
+            _liveSpeculativePause = false;
+            _lastActivityPauseEpoch = 0;
+            _lastSpeechFrames = 0;
+            _liveVadUsed = false;
+            _liveVadHasSpeech = false;
+            _liveVadTrailingSilenceMs = 0;
+            _liveVadSilenceUpToSamples = 0;
+            _liveLastDecodeMs = 0;
+            _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
+            _livePatcher = new LiveSpeculativePatcher();
+            _liveUseSpeculative = false;
+            _liveQueuedCommittedText = "";
+            _liveStreamingWanted = local.SupportsStreaming;
+            _liveStreamingBegun = false;
+            _liveStreamingFailed = false;
+            _liveStreamingSealed = false;
+            _liveStreamSampleCursor = 0;
+            _liveStreamCommittedText = "";
+            _liveStreamTentativeText = "";
+            _liveStreamLastCommittedText = "";
+            _liveStreamRunMsTotal = 0;
+            _liveStreamState = new LiveStreamTakeState(takeId);
+            _liveStreamDone = new ManualResetEventSlim(false);
+            ResetCachedChunkState();
+            lock (SpeculativeLock())
+            {
+                _speculativeFinal = null;
+                _speculativePauseEpoch = 0;
+                _speculativeAttemptedEpoch = -1;
+            }
 
             bool wantsTyping = mode == LivePreviewMode.TypeLive || mode == LivePreviewMode.Both;
             if (wantsTyping)
             {
                 try { ReloadTextRules(false); }
+                catch (Exception) { }
+                try
+                {
+                    if (_textPipeline == null && _textRules != null) _textPipeline = new TextPipeline(_textRules);
+                }
                 catch (Exception) { }
                 _liveCommandGuard = new LiveTypingCommandGuard(_textRules);
                 string targetReason;
@@ -95,6 +241,11 @@ namespace Murmur.App
                 {
                     _log.Info("Live typing disabled for take " + takeId + ": " + targetReason);
                 }
+                _liveTargetTier = _liveTarget != null ? LiveTargetClassifier.Classify(_liveTarget) : LiveTargetTier.TierC_CommittedOnly;
+                bool speculativeSetting = _settings != null && _settings.LiveSpeculativeTyping;
+                // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
+                // committed-only typing, zero mid-speech backspaces.
+                _liveUseSpeculative = speculativeSetting && _liveTargetTier != LiveTargetTier.TierC_CommittedOnly && _input != null;
             }
 
             if (_livePreviewTimer == null)
@@ -104,6 +255,61 @@ namespace Murmur.App
             }
             _livePreviewTimer.Interval = scheduler.PollIntervalMs;
             _livePreviewTimer.Start();
+        }
+
+        // Zero-copy Int16 range writer over the take buffer: segment slices are borrowed
+        // read-only for the duration of one emit pass, so no float32/short[] copy is made.
+        private Int16SegmentWriter TakeAudioSegmentWriter(int takeId, int startSample, int sampleCount)
+        {
+            TakeAudioBuffer buffer = _takeAudio;
+            int expectedTakeId = takeId;
+            int start = startSample;
+            int count = sampleCount;
+            return delegate(Action<short[], int, int> emit)
+            {
+                // -1: the buffer moved to a new take, so this writer's audio is stale.
+                // Throwing before any segment is emitted aborts the pipe write cleanly
+                // (AsrClient propagates OperationCanceledException pre-write).
+                if (buffer != null && buffer.ForEachInt16Segment(expectedTakeId, start, count, emit) < 0)
+                    throw new OperationCanceledException("Take superseded.");
+            };
+        }
+
+        private bool HasActiveSpeculativeRun()
+        {
+            lock (SpeculativeLock())
+            {
+                SpeculativeFinalRun run = _speculativeFinal;
+                return run != null && !run.Cancelled;
+            }
+        }
+
+        // Applies one O(1) activity snapshot (called on every preview tick): speech
+        // resume after a pause cancels the speculative run and advances its epoch at
+        // once, and the preview/speculative pause flags follow the buffer immediately.
+        // A latest Silero verdict of VadUsed && !VadHasSpeech wins over activity, so
+        // room noise/clicks never clear a VAD pause or cancel its speculative decode.
+        private void ApplyActivitySnapshot(TakeActivitySnapshot activity, LocalTranscriber local)
+        {
+            if (activity == null) return;
+            bool vadSaysSilence = _liveVadUsed && !_liveVadHasSpeech;
+            if (vadSaysSilence && activity.TotalSamples > _liveVadSilenceUpToSamples + 1600)
+            {
+                // The negative Silero verdict covered audio only up to the watermark
+                // (+100 ms grace): newer samples are judged by activity so fresh
+                // speech is detected immediately instead of staying suppressed.
+                _liveVadUsed = false;
+                _liveVadHasSpeech = false;
+                vadSaysSilence = false;
+            }
+            bool resumed = activity.PauseEpoch != _lastActivityPauseEpoch
+                || (activity.TrailingSilenceMs < 100 && activity.SpeechFrames > _lastSpeechFrames);
+            _lastActivityPauseEpoch = activity.PauseEpoch;
+            _lastSpeechFrames = activity.SpeechFrames;
+            if (vadSaysSilence) return;
+            if (resumed) HandlePossibleSpeechResume(activity, local);
+            _livePauseDetected = activity.PreviewPauseDetected;
+            _liveSpeculativePause = activity.SpeculativePauseDetected;
         }
 
         private void OnLivePreviewTick(object sender, EventArgs e)
@@ -118,11 +324,54 @@ namespace Murmur.App
                 StopLocalLivePreviewTimers();
                 return;
             }
+            int totalSamples = _takeAudio.SampleCount;
+            if (totalSamples <= 0) return;
+            long totalAudioMs = totalSamples * 1000L / TranscribeRequest.SampleRate;
+            int takeId = _takeId;
+            LocalTranscriber local = EnsureLocal();
+            string[] vocabulary = TakeVocabularyTerms();
+
+            // O(1) incremental activity: no PCM copy on the tick. Applied even while a
+            // preview is in flight so speech resume cancels a stale speculative decode
+            // within one tick (~30 ms) instead of waiting for the next preview stride.
+            TakeActivitySnapshot activity = _takeAudio.GetActivitySnapshot();
+            ApplyActivitySnapshot(activity, local);
+
             if (_liveInFlight) return;
 
-            int totalSamples = _takeAudio.SampleCount;
-            long totalAudioMs = totalSamples * 1000L / TranscribeRequest.SampleRate;
-            PreviewWindowPlan plan = _liveScheduler.PlanNext(totalAudioMs, _liveCommitter.CommittedEndMs, false, IsMeetingActive);
+            // Astra L3: start the speculative pre-final directly from the tick as soon as
+            // the 400 ms pause turns true, not only after a preview result lands.
+            bool streamingActive = _liveStreamingWanted && !_liveStreamingFailed;
+            if (_liveSpeculativePause && !_stopping && !streamingActive)
+                MaybeStartSpeculativeFinal(takeId, totalSamples, true, vocabulary, local);
+
+            // Background chunk cache (rolling takes >34.5 s): at most one decode between
+            // previews, single-flight, and never contending with a stream/preview worker.
+            if (MaybeStartBackgroundChunkDecode(takeId, totalSamples, local)) return;
+
+            // Lazy switch: the model may finish loading (Prewarm) after the take started.
+            // Adopt native streaming only before anything has been previewed either way.
+            if (!_liveStreamingWanted && !_liveStreamingFailed && _liveRunCount == 0 && local.SupportsStreaming
+                && String.IsNullOrEmpty(_liveStreamLastCommittedText)
+                && (_liveCommitter == null || String.IsNullOrEmpty(_liveCommitter.CommittedText)))
+                _liveStreamingWanted = true;
+
+            if (_liveStreamingWanted && !_liveStreamingFailed)
+            {
+                if (_liveStreamingBegun && totalSamples - _liveStreamSampleCursor < StreamFeedMinSamples) return;
+                ulong streamRevision = ++_liveNextRevision;
+                CancellationToken streamCancellation = _livePreviewCancellation.Token;
+                ManualResetEventSlim streamDone = _liveStreamDone;
+                if (streamDone != null) streamDone.Reset();
+                _liveInFlight = true;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    RunStreamPreviewWorker(takeId, totalSamples, streamRevision, vocabulary, local, streamCancellation);
+                });
+                return;
+            }
+
+            PreviewWindowPlan plan = _liveScheduler.PlanNext(totalAudioMs, _liveCommitter.CommittedEndMs, false, IsMeetingActive, _livePauseDetected);
             if (!plan.ShouldRun)
             {
                 if (_liveScheduler.DisabledForTake)
@@ -133,29 +382,496 @@ namespace Murmur.App
                 return;
             }
 
-            float[] windowPcm = _takeAudio.SnapshotFloat32(plan.StartSample, plan.SampleCount);
-            if (windowPcm == null || windowPcm.Length == 0 || !TranscriberPolicy.HasSound(windowPcm)) return;
+            // Silence short-circuit on the tick: no thread-pool dispatch and no IPC for a
+            // silent window; hand the trigger back so the next plan re-checks sooner.
+            if (!_takeAudio.HasSoundInRange(plan.StartSample, plan.SampleCount))
+            {
+                _liveScheduler.CancelLastTrigger(totalAudioMs);
+                return;
+            }
 
-            int takeId = _takeId;
             ulong revision = ++_liveNextRevision;
-            string[] vocabulary = VocabularyTerms();
-            LocalTranscriber local = EnsureLocal();
             CancellationToken cancellation = _livePreviewCancellation.Token;
             _liveInFlight = true;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                AsrPreviewResult result;
+                RunRollingPreviewWorker(takeId, plan, revision, vocabulary, local, cancellation);
+            });
+        }
+
+        private const int StreamFeedMinSamples = 1920; // ~120 ms of new audio per native-stream tick
+
+        // Rolling-window worker (ThreadPool): pause state comes from the tick's O(1)
+        // activity snapshot, silent windows are skipped without burning a stride, and
+        // the window streams to the worker as Int16 segments with no PCM copy. A
+        // speculative full-take decode is queued during a >= 400 ms pause.
+        private void RunRollingPreviewWorker(int takeId, PreviewWindowPlan plan, ulong revision,
+            string[] vocabulary, LocalTranscriber local, CancellationToken cancellation)
+        {
+            int totalSamplesAtPlan = plan.StartSample + plan.SampleCount;
+            if (plan.SampleCount <= 0 || _takeAudio == null || !_takeAudio.HasSoundInRange(plan.StartSample, plan.SampleCount))
+            {
+                long windowEndMs = plan.WindowEndMs;
+                Post(delegate
+                {
+                    if (takeId != _livePreviewTakeId) return;
+                    _liveInFlight = false;
+                    if (_liveScheduler != null) _liveScheduler.CancelLastTrigger(windowEndMs);
+                });
+                return;
+            }
+
+            AsrPreviewResult result;
+            try
+            {
+                // Current style override keeps live previews in sync when Clean/Verbatim
+                // changes, instead of sticking to the load-time style.
+                byte styleOverride = StreamStyleForTake() == AsrStyle.Verbatim ? (byte)2 : (byte)1;
+                Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.SampleCount);
+                result = local.PreviewInt16(writer, plan.SampleCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
+            }
+            catch (Exception error)
+            {
+                result = AsrPreviewResult.Failure(0, revision, plan.WindowStartMs, AsrError.RunFailed, error.GetType().Name);
+            }
+            MaybeStartSpeculativeFinal(takeId, totalSamplesAtPlan, _liveSpeculativePause, vocabulary, local);
+            Post(delegate { OnLivePreviewResult(takeId, plan.WindowStartMs, plan.WindowEndMs, result); });
+        }
+
+        // Native-streaming worker (ThreadPool): begins the stream lazily, feeds only the new
+        // samples since the cursor, and posts committed/tentative text to the UI thread.
+        // Astra L5: the finally block signals _liveStreamDone directly, so key-up
+        // finalization waits bounded on this event instead of polling _liveInFlight.
+        private void RunStreamPreviewWorker(int takeId, int totalSamplesAtTick, ulong revision,
+            string[] vocabulary, LocalTranscriber local, CancellationToken cancellation)
+        {
+            ManualResetEventSlim done = _liveStreamDone;
+            try
+            {
+                RunStreamPreviewWorkerCore(takeId, totalSamplesAtTick, revision, vocabulary, local, cancellation);
+            }
+            finally
+            {
+                if (done != null)
+                {
+                    try { done.Set(); }
+                    catch (Exception) { }
+                }
+            }
+        }
+
+        private void RunStreamPreviewWorkerCore(int takeId, int totalSamplesAtTick, ulong revision,
+            string[] vocabulary, LocalTranscriber local, CancellationToken cancellation)
+        {
+            LiveStreamTakeState state = _liveStreamState;
+            if (_liveStreamingSealed || takeId != _livePreviewTakeId || !IsLiveStreamStateCurrent(state))
+            {
+                Post(delegate { if (takeId == _livePreviewTakeId) _liveInFlight = false; });
+                return;
+            }
+            if (!_liveStreamingBegun)
+            {
+                StreamBeginRequest begin = new StreamBeginRequest();
+                begin.Id = revision;
+                begin.Vocabulary = vocabulary;
+                begin.Style = StreamStyleForTake();
+                StreamUpdateResult beginResult;
+                try { beginResult = local.StreamBegin(begin); }
+                catch (Exception error) { beginResult = StreamUpdateResult.Failure(revision, AsrError.RunFailed, error.GetType().Name); }
+                if (beginResult == null || !beginResult.Ok)
+                {
+                    if (IsLiveStreamStateCurrent(state))
+                    {
+                        _liveStreamingFailed = true;
+                        try { local.StreamReset(); }
+                        catch (Exception) { }
+                    }
+                    Post(delegate { OnStreamPreviewResult(takeId, state, totalSamplesAtTick, null); });
+                    return;
+                }
+                if (!IsLiveStreamStateCurrent(state))
+                {
+                    Post(delegate { if (takeId == _livePreviewTakeId) _liveInFlight = false; });
+                    return;
+                }
+                _liveStreamingBegun = true;
+            }
+
+            int cursor = _liveStreamSampleCursor;
+            if (totalSamplesAtTick <= cursor)
+            {
+                Post(delegate { if (takeId == _livePreviewTakeId) _liveInFlight = false; });
+                return;
+            }
+            int deltaSamples = totalSamplesAtTick - cursor;
+            // A sealed stream (key-up raced this worker) must not feed past the cursor the
+            // finalizer will use: the finalizer feeds the tail itself.
+            if (_liveStreamingSealed || !IsLiveStreamStateCurrent(state))
+            {
+                Post(delegate { if (takeId == _livePreviewTakeId) _liveInFlight = false; });
+                return;
+            }
+            StreamUpdateResult result;
+            try
+            {
+                Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, cursor, deltaSamples);
+                result = local.StreamFeedInt16(writer, deltaSamples);
+            }
+            catch (OperationCanceledException) { result = StreamUpdateResult.Failure(revision, AsrError.Cancelled, "Take superseded."); }
+            catch (Exception error) { result = StreamUpdateResult.Failure(revision, AsrError.RunFailed, error.GetType().Name); }
+            if (!IsLiveStreamStateCurrent(state))
+            {
+                Post(delegate { if (takeId == _livePreviewTakeId) _liveInFlight = false; });
+                return;
+            }
+            if (result != null && result.Ok)
+            {
+                _liveStreamSampleCursor = cursor + deltaSamples;
+                _liveStreamRunMsTotal += result.RunMs;
+            }
+            else
+            {
+                _liveStreamingFailed = true;
+                try { local.StreamReset(); }
+                catch (Exception) { }
+            }
+            Post(delegate { OnStreamPreviewResult(takeId, state, totalSamplesAtTick, result); });
+        }
+
+        private AsrStyle StreamStyleForTake()
+        {
+            try
+            {
+                if (_settings != null && _settings.LocalStyle == LocalStyleMode.Verbatim) return AsrStyle.Verbatim;
+                if (_textRules != null && _textRules.Verbatim) return AsrStyle.Verbatim;
+            }
+            catch (Exception) { }
+            return AsrStyle.Clean;
+        }
+
+        private void OnStreamPreviewResult(int takeId, LiveStreamTakeState state, int totalSamplesAtTick, StreamUpdateResult result)
+        {
+            if (_disposed || takeId != _takeId || takeId != _livePreviewTakeId) return;
+            _liveInFlight = false;
+            if (!_takeLocal || _stopping) return;
+            if (!IsLiveStreamStateCurrent(state)) return;
+            if (result == null || !result.Ok)
+            {
+                // Any stream error abandons native streaming for this take; the rolling
+                // window takes over on the next ticks and the final pass stays authoritative.
+                // Astra Q8: if words were already live-typed, suspend live typing instead of
+                // letting a fresh rolling committer type a duplicate prefix (the final pass
+                // reconciles against what is already in the document).
+                _liveStreamingFailed = true;
+                _liveStreamingWanted = false;
+                if (HasLiveTypedText())
+                {
+                    _liveTypingEligible = false;
+                    if (_liveTypeQueue != null) _liveTypeQueue.Clear();
+                    if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
+                    _liveModifierWaitWatch = null;
+                    StopLiveTypeTimer();
+                    if (_log != null) _log.Info("Live typing suspended: native stream failed after text was typed; final pass will reconcile.");
+                }
+                return;
+            }
+            _liveRunCount++;
+            _liveRunMsTotal += result.RunMs;
+            if (result.RunMs > 0) _liveLastDecodeMs = result.RunMs;
+            _liveStreamCommittedText = result.CommittedText ?? "";
+            _liveStreamTentativeText = result.TentativeText ?? "";
+            LiveAgreementUpdate update = new LiveAgreementUpdate();
+            update.CommittedText = _liveStreamCommittedText;
+            update.TentativeText = _liveStreamTentativeText;
+            update.LatestHypothesisText = result.FullText ?? LiveSpeculativePatcher.JoinParts(update.CommittedText, update.TentativeText);
+            update.CommittedEndMs = totalSamplesAtTick * 1000L / TranscribeRequest.SampleRate;
+            string previousCommitted = _liveStreamLastCommittedText ?? "";
+            if (_liveStreamCommittedText.StartsWith(previousCommitted, StringComparison.Ordinal))
+                update.NewlyCommittedText = _liveStreamCommittedText.Substring(previousCommitted.Length).TrimStart();
+            else
+                update.NewlyCommittedText = _liveStreamCommittedText;
+            update.CommittedChanged = update.NewlyCommittedText.Length > 0;
+            _liveStreamLastCommittedText = _liveStreamCommittedText;
+            ApplyLivePreviewUpdate(update);
+        }
+
+        private object SpeculativeLock()
+        {
+            object existing = _speculativeLock;
+            if (existing != null) return existing;
+            _speculativeLock = new object();
+            return _speculativeLock;
+        }
+
+        // Claims the single speculative attempt for one pause epoch. The 1.5 s..20 s cap keeps
+        // the decode fast (~150-300 ms on Vulkan) and bounds adoption wait at key-up; a rejected
+        // claim never consumes the epoch.
+        private SpeculativeFinalRun ClaimSpeculativeFinal(int takeId, int sampleCount, int pauseEpoch)
+        {
+            if (sampleCount < TranscribeRequest.SampleRate * 3 / 2) return null;
+            if (sampleCount > 20 * TranscribeRequest.SampleRate) return null;
+            lock (SpeculativeLock())
+            {
+                if (_speculativeAttemptedEpoch == pauseEpoch) return null;
+                SpeculativeFinalRun existing = _speculativeFinal;
+                if (existing != null && !existing.Cancelled && existing.TakeId == takeId && existing.PauseEpoch == pauseEpoch)
+                    return null;
+                _speculativeAttemptedEpoch = pauseEpoch;
+                SpeculativeFinalRun run = new SpeculativeFinalRun(takeId, sampleCount, pauseEpoch);
+                _speculativeFinal = run;
+                return run;
+            }
+        }
+
+        // Speech resumed after a pause: advance the epoch (a new pause may claim again), cancel
+        // the paused run and drop it. The caller cancels the in-flight decode on the transcriber.
+        private SpeculativeFinalRun NoteSpeechResumedAfterPause()
+        {
+            lock (SpeculativeLock())
+            {
+                _speculativePauseEpoch++;
+                SpeculativeFinalRun run = _speculativeFinal;
+                _speculativeFinal = null;
+                if (run != null) run.Cancelled = true;
+                return run;
+            }
+        }
+
+        // Speech resume after a pause is handled here from the activity snapshot (see
+        // ApplyActivitySnapshot, called before the pause flags are overwritten).
+        private void HandlePossibleSpeechResume(TakeActivitySnapshot activity, LocalTranscriber local)
+        {
+            if (activity == null || activity.SpeculativePauseDetected) return;
+            if (!_livePauseDetected && !_liveSpeculativePause && !HasActiveSpeculativeRun()) return;
+            SpeculativeFinalRun run = NoteSpeechResumedAfterPause();
+            // Cancel() frees the transcriber gate/request lock immediately for live preview.
+            if (run != null && !run.Completed && local != null)
+            {
+                try { local.Cancel(); }
+                catch (Exception) { }
+            }
+        }
+
+        private void MaybeStartSpeculativeFinal(int takeId, int totalSamplesAtPlan, bool speculativePause,
+            string[] vocabulary, LocalTranscriber local)
+        {
+            if (!speculativePause || _liveStreamingWanted) return;
+            if (_stopping || _disposed || _takeAudio == null || totalSamplesAtPlan <= 0) return;
+            lock (CachedChunkLock()) { if (_cachedChunkDecodeInFlight) return; }
+            if (_livePreviewTakeId != takeId) return;
+            CancellationTokenSource cancellation = _livePreviewCancellation;
+            if (cancellation == null || cancellation.IsCancellationRequested) return;
+            int epoch;
+            lock (SpeculativeLock()) epoch = _speculativePauseEpoch;
+            SpeculativeFinalRun run = ClaimSpeculativeFinal(takeId, totalSamplesAtPlan, epoch);
+            if (run == null) return;
+            string[] vocabularySnapshot = vocabulary;
+            int sampleCount = totalSamplesAtPlan;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
                 try
                 {
-                    result = local.Preview(windowPcm, plan.WindowStartMs, revision, vocabulary, 8000, cancellation);
+                    LocalOutcome outcome;
+                    if (run.Cancelled || _stopping || takeId != Volatile.Read(ref _takeId))
+                    {
+                        outcome = CancelledOutcome();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, 0, sampleCount);
+                            outcome = local.TranscribeInt16(writer, sampleCount, vocabularySnapshot);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            outcome = CancelledOutcome();
+                        }
+                        catch (Exception error)
+                        {
+                            outcome = new LocalOutcome();
+                            outcome.Error = AsrError.RunFailed;
+                            outcome.Message = error.GetType().Name;
+                        }
+                    }
+                    run.Outcome = outcome;
+                    if (outcome != null && outcome.RunMs > 0) _liveLastDecodeMs = outcome.RunMs;
                 }
-                catch (Exception error)
+                finally
                 {
-                    result = AsrPreviewResult.Failure(0, revision, plan.WindowStartMs, AsrError.RunFailed, error.GetType().Name);
+                    run.Completed = true;
+                    run.Done.Set();
                 }
-                Post(delegate { OnLivePreviewResult(takeId, plan.WindowStartMs, plan.WindowEndMs, result); });
             });
+        }
+
+        // Atomic snapshot for key-up: the field is cleared under the same lock that publishes
+        // runs, so each run is taken exactly once.
+        private SpeculativeFinalRun TakeSpeculativeFinalRun()
+        {
+            lock (SpeculativeLock())
+            {
+                SpeculativeFinalRun run = _speculativeFinal;
+                _speculativeFinal = null;
+                return run;
+            }
+        }
+
+        // Sound check over one [offset, offset+count) range in 100 ms windows aligned to
+        // the range start, mirroring TranscriberPolicy.HasSound without copying the tail.
+        private static bool HasSoundFloatRange(float[] pcm, int offset, int count)
+        {
+            if (pcm == null || count <= 0) return false;
+            const int window = 1600;
+            int end = Math.Min(pcm.Length, offset + count);
+            for (int start = offset; start < end; start += window)
+            {
+                int windowEnd = Math.Min(end, start + window);
+                double sum = 0;
+                for (int i = start; i < windowEnd; i++) sum += pcm[i] * (double)pcm[i];
+                if (windowEnd > start && Math.Sqrt(sum / (windowEnd - start)) >= TranscriberPolicy.SoundThresholdRms) return true;
+            }
+            return false;
+        }
+
+        private static bool HasSoundInt16InRange(short[] pcm16, int offset, int count)
+        {
+            if (pcm16 == null || count <= 0) return false;
+            const int window = 1600;
+            int end = Math.Min(pcm16.Length, offset + count);
+            for (int start = offset; start < end; start += window)
+            {
+                int windowEnd = Math.Min(end, start + window);
+                double sum = 0;
+                for (int i = start; i < windowEnd; i++)
+                {
+                    double value = pcm16[i] / 32768.0;
+                    sum += value * value;
+                }
+                if (windowEnd > start && Math.Sqrt(sum / (windowEnd - start)) >= TranscriberPolicy.SoundThresholdRms) return true;
+            }
+            return false;
+        }
+
+        // Eligible only for the same take, never cancelled, covering no more audio than the
+        // final pcm, with nothing but silence after the speculative sample count.
+        private static bool IsSpeculativeRunEligible(SpeculativeFinalRun run, int takeId, float[] pcm)
+        {
+            if (run == null || pcm == null || run.Cancelled || run.TakeId != takeId) return false;
+            if (run.SampleCount < 0 || run.SampleCount > pcm.Length) return false;
+            if (pcm.Length - run.SampleCount > 0 && HasSoundFloatRange(pcm, run.SampleCount, pcm.Length - run.SampleCount)) return false;
+            return true;
+        }
+
+        private static bool IsSpeculativeRunEligibleInt16(SpeculativeFinalRun run, int takeId, short[] pcm16)
+        {
+            if (run == null || pcm16 == null || run.Cancelled || run.TakeId != takeId) return false;
+            if (run.SampleCount < 0 || run.SampleCount > pcm16.Length) return false;
+            if (pcm16.Length - run.SampleCount > 0 && HasSoundInt16InRange(pcm16, run.SampleCount, pcm16.Length - run.SampleCount)) return false;
+            return true;
+        }
+
+        // Adoption: waits (when still running) on the worker's Done signal, then yields the
+        // outcome only when it completed successfully and was never cancelled. The caller bounds
+        // the wait when adopting at key-up.
+        private static bool TryAdoptSpeculativeFinal(SpeculativeFinalRun run, out LocalOutcome outcome)
+        {
+            outcome = null;
+            if (run == null || run.Cancelled) return false;
+            if (!run.Completed) run.Done.Wait();
+            if (run.Cancelled) return false;
+            outcome = run.Outcome;
+            return outcome != null && outcome.Ok;
+        }
+
+        // Pool-thread streaming finalization: waits for any in-flight feed, feeds the trailing
+        // delta, and finalizes. Returns null when the stream had any error or gap (caller
+        // falls back to a normal Transcribe).
+        private LocalOutcome FinishStreamingTake(int id, LiveStreamTakeState capturedStream, float[] pcm, LocalTranscriber local)
+        {
+            return FinishStreamingTakeCore(id, capturedStream, pcm, null, local);
+        }
+
+        private LocalOutcome FinishStreamingTakeInt16(int id, LiveStreamTakeState capturedStream, short[] pcm16, LocalTranscriber local)
+        {
+            return FinishStreamingTakeCore(id, capturedStream, null, pcm16, local);
+        }
+
+        // The take id and stream state are captured immutably on the UI thread at
+        // StartLocalTranscriptionCore; this pool worker never reads the mutable
+        // _liveStreamState field, so a superseded take can never finalize (or feed)
+        // a newer take's stream. A cancelled/superseded take returns a Cancelled
+        // outcome; other stream failures return null so the caller falls back to
+        // the authoritative offline decode.
+        private LocalOutcome FinishStreamingTakeCore(int id, LiveStreamTakeState capturedStream, float[] pcm, short[] pcm16, LocalTranscriber local)
+        {
+            int totalSamples = pcm16 != null ? pcm16.Length : (pcm == null ? 0 : pcm.Length);
+            if (local == null) return null;
+            if (id != Volatile.Read(ref _takeId) || capturedStream == null || capturedStream.Abandoned || capturedStream.TakeId != id)
+                return CancelledOutcome();
+            // Astra L5: wait bounded on the stream worker's completion signal (its finally
+            // block), not a 2 s poll loop. Any remaining _liveInFlight time is just the UI
+            // thread running the already-posted result callback, capped by the same budget.
+            Stopwatch waitWatch = Stopwatch.StartNew();
+            ManualResetEventSlim done = _liveStreamDone;
+            if (done != null)
+            {
+                done.Wait(1500);
+                while (_liveInFlight && waitWatch.ElapsedMilliseconds < 1750)
+                    Thread.Sleep(5);
+            }
+            else
+            {
+                while (_liveInFlight && waitWatch.ElapsedMilliseconds < 1500)
+                    Thread.Sleep(5);
+            }
+            if (_liveInFlight) return null;
+            if (id != Volatile.Read(ref _takeId) || capturedStream.Abandoned || capturedStream.TakeId != id)
+                return CancelledOutcome();
+            int cursor = _liveStreamSampleCursor;
+            if (cursor < 0 || cursor > totalSamples) return null;
+            if (cursor < totalSamples)
+            {
+                if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                StreamUpdateResult feed;
+                try
+                {
+                    if (pcm16 != null) feed = local.StreamFeedInt16(pcm16, cursor, totalSamples - cursor);
+                    else
+                    {
+                        float[] tail = new float[totalSamples - cursor];
+                        Array.Copy(pcm, cursor, tail, 0, tail.Length);
+                        feed = local.StreamFeed(tail);
+                    }
+                }
+                catch (Exception) { return null; }
+                if (id != Volatile.Read(ref _takeId) || capturedStream.Abandoned || capturedStream.TakeId != id)
+                    return CancelledOutcome();
+                if (feed == null || !feed.Ok) return null;
+                _liveStreamSampleCursor = totalSamples;
+                _liveStreamRunMsTotal += feed.RunMs;
+            }
+            if (id != Volatile.Read(ref _takeId) || capturedStream.Abandoned || capturedStream.TakeId != id)
+                return CancelledOutcome();
+            StreamUpdateResult final;
+            try { final = local.StreamFinalize(); }
+            catch (Exception) { return null; }
+            if (final == null || !final.Ok) return null;
+            string text = !String.IsNullOrWhiteSpace(final.FullText) ? final.FullText : (final.CommittedText ?? "");
+            RepetitionResult guard = RepetitionGuard.Check(text ?? "");
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.Ok = true;
+            outcome.Error = AsrError.Ok;
+            outcome.Text = guard.Text ?? "";
+            outcome.Suspect = guard.Suspect;
+            // RepetitionResult carries no Truncated flag: a suspect guard cut the
+            // loop tail off, which is exactly the truncation long-stream recovery
+            // must see (ShouldRecoverLongStreamFinal checks Truncated || Suspect).
+            outcome.Truncated = guard.Suspect && guard.Text != null && text != null && guard.Text.Length < text.Length;
+            outcome.RunMs = _liveStreamRunMsTotal + final.RunMs;
+            outcome.AudioSeconds = totalSamples / (double)TranscribeRequest.SampleRate;
+            return outcome;
         }
 
         private void OnLivePreviewResult(int takeId, long windowStartMs, long windowEndMs, AsrPreviewResult result)
@@ -177,6 +893,40 @@ namespace Murmur.App
                 _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
                 StopLocalLivePreviewTimers();
                 return;
+            }
+            if (result.RunMs > 0) _liveLastDecodeMs = result.RunMs;
+            // Record the latest Silero verdict: the tick's activity handling respects
+            // VadUsed && !VadHasSpeech, otherwise trusts the O(1) activity snapshot.
+            _liveVadUsed = result.VadUsed;
+            _liveVadHasSpeech = result.VadHasSpeech;
+            _liveVadTrailingSilenceMs = result.VadTrailingSilenceMs;
+            if (result.VadUsed && !result.VadHasSpeech)
+            {
+                int windowEndSamples = (int)(windowEndMs * TranscribeRequest.SampleRate / 1000L);
+                _liveVadSilenceUpToSamples = Math.Max(_liveVadSilenceUpToSamples, windowEndSamples);
+            }
+            // Silero VAD drives pause feedback when the worker used it; the O(1)
+            // activity snapshot drives pauses as the fallback when VadUsed is false.
+            if (result.VadUsed)
+            {
+                bool wasSpeculativePause = _liveSpeculativePause;
+                _livePauseDetected = result.VadTrailingSilenceMs >= 250;
+                _liveSpeculativePause = result.VadTrailingSilenceMs >= 400;
+                if (!result.VadHasSpeech)
+                {
+                    // Silence window: back the scheduler trigger off, but never invalidate
+                    // an existing valid speculative final decode.
+                    _liveScheduler.CancelLastTrigger(windowEndMs);
+                }
+                else if (wasSpeculativePause && result.VadTrailingSilenceMs < 250)
+                {
+                    SpeculativeFinalRun resumed = NoteSpeechResumedAfterPause();
+                    if (resumed != null && !resumed.Completed && _local != null)
+                    {
+                        try { _local.Cancel(); }
+                        catch (Exception) { }
+                    }
+                }
             }
             if (!result.Ok) return;
             _liveRunCount++;
@@ -201,16 +951,121 @@ namespace Murmur.App
                 && !_liveTypingUiaTimedOut;
         }
 
+        private string ApplyLiveSafeText(string text)
+        {
+            return ApplyLiveSafeText(text, _takeContextTerms);
+        }
+
+        private string ApplyLiveSafeText(string text, string[] contextTerms)
+        {
+            if (text == null) return "";
+            try
+            {
+                TextPipeline pipeline = _textPipeline;
+                if (pipeline == null && _textRules != null)
+                {
+                    pipeline = new TextPipeline(_textRules);
+                    _textPipeline = pipeline;
+                }
+                if (pipeline == null) return text;
+                if (contextTerms != null && contextTerms.Length > 0)
+                    return pipeline.ApplyLiveSafe(text, contextTerms) ?? "";
+                return pipeline.ApplyLiveSafe(text) ?? "";
+            }
+            catch (Exception) { return text; }
+        }
+
+        private LiveInputSender GetLiveSender()
+        {
+            LiveInputSender custom = _liveSenderOverride;
+            return custom != null ? custom : SendLiveInput;
+        }
+
+        private bool HasLiveTypedText()
+        {
+            if (_liveTypedBuilder != null && _liveTypedBuilder.Length > 0) return true;
+            return _livePatcher != null && !String.IsNullOrEmpty(_livePatcher.TypedText);
+        }
+
+        // Caret formatting for the FIRST live-typed text only (Astra Q10): the same
+        // FormatForCaret the final delivery applies in DeliverTake, so the live prefix
+        // and the authoritative final text stay aligned from the first character.
+        private string FormatFirstLiveTypedText(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return text;
+            if (_liveTypedBuilder != null && _liveTypedBuilder.Length > 0) return text;
+            if (_livePatcher != null && !String.IsNullOrEmpty(_livePatcher.TypedText)) return text;
+            if (_liveTypeQueue != null && _liveTypeQueue.Count > 0) return text;
+            if (_liveQueuedCommittedText != null && _liveQueuedCommittedText.Length > 0) return text;
+            return FormatDeliveryTextForCaret(text, false);
+        }
+
+        // Astra Q3: every live send re-checks foreign input (flag + generation) inside the
+        // shouldAbort callback right before SendInput. A test sender override stays a plain
+        // delegate call (the caller already checked HasForeignInputNow before sending).
+        private LiveSendResult SendLiveGuarded(LiveTypingTarget target, int backspaces, string text,
+            bool allowPasswordCache, out bool partialInsert, out string error)
+        {
+            LiveInputSender custom = _liveSenderOverride;
+            if (custom != null)
+                return custom(target, backspaces, text, allowPasswordCache, out partialInsert, out error);
+            ShortcutHook inputAtSend = _input;
+            long expectedGeneration = inputAtSend != null ? inputAtSend.ForeignInputGeneration : 0;
+            return UnicodeTextInjector.TrySendGuarded(target, backspaces, text, allowPasswordCache,
+                out partialInsert, out error,
+                delegate
+                {
+                    return HasForeignInputNow()
+                        || (inputAtSend != null && inputAtSend.ForeignInputGeneration != expectedGeneration);
+                });
+        }
+
         private void ApplyLivePreviewUpdate(LiveAgreementUpdate update)
         {
+            if (update == null) return;
             bool typingMode = _liveActiveMode == LivePreviewMode.TypeLive || _liveActiveMode == LivePreviewMode.Both;
             bool typingActive = typingMode && IsLiveTypingActive();
 
+            // Single-pass cleanup: clean committed once, then clean the combined hypothesis
+            // (committed + tentative) once and derive the tentative tail from that result,
+            // instead of re-cleaning committed/tentative/newly/combined separately (the seam
+            // filler between committed and tentative is dropped by the combined pass).
+            string[] contextTerms = _takeContextTerms;
+            string cleanCommitted = ApplyLiveSafeText(update.CommittedText, contextTerms);
+            string combinedRaw = LiveSpeculativePatcher.JoinParts(cleanCommitted, update.TentativeText ?? "");
+            string cleanedCombined = ApplyLiveSafeText(combinedRaw, contextTerms);
+            string cleanTentative;
+            if (cleanedCombined.StartsWith(cleanCommitted, StringComparison.Ordinal))
+                cleanTentative = cleanedCombined.Substring(cleanCommitted.Length).TrimStart();
+            else if (String.IsNullOrEmpty(cleanCommitted))
+            {
+                cleanTentative = cleanedCombined;
+                cleanCommitted = "";
+            }
+            else
+                cleanTentative = ApplyLiveSafeText(update.TentativeText, contextTerms);
+
+            // Caret formatting applies to typing only (caption shows the cleaned hypothesis);
+            // only the first typed text is formatted so the final delivery stays aligned.
+            string typedCommitted = cleanCommitted;
+            string typedTentative = cleanTentative;
             if (typingActive)
             {
+                if (!String.IsNullOrEmpty(typedCommitted))
+                    typedCommitted = FormatFirstLiveTypedText(typedCommitted);
+                else if (!String.IsNullOrEmpty(typedTentative))
+                    typedTentative = FormatFirstLiveTypedText(typedTentative);
+            }
+
+            if (typingActive)
+            {
+                // Narrowed guard: hard voice commands / anywhere snippets anywhere in the cleaned
+                // text, plus an active self-correction in committed text only. A casual tentative
+                // "actually"/"sorry" never pauses typing for the whole take.
                 if (_liveCommandGuard != null
-                    && (_liveCommandGuard.ContainsCommandOrCorrection(update.NewlyCommittedText)
-                        || _liveCommandGuard.ContainsCommandOrCorrection(update.TentativeText)))
+                    && (_liveCommandGuard.ContainsHardCommand(cleanCommitted)
+                        || _liveCommandGuard.ContainsHardCommand(cleanTentative)
+                        || _liveCommandGuard.ContainsActiveCorrection(cleanCommitted)))
                 {
                     _liveTypingPausedForCommand = true;
                     _liveHeldPrefixWords.Clear();
@@ -219,17 +1074,213 @@ namespace Murmur.App
                     StopLiveTypeTimer();
                     _log.Info("Live typing paused: voice command or self-correction detected; final pass will reconcile.");
                 }
-                else if (update.CommittedChanged && !String.IsNullOrWhiteSpace(update.NewlyCommittedText))
+                else if (_liveUseSpeculative && _livePatcher != null)
                 {
-                    EnqueueCommittedForTyping(update.NewlyCommittedText);
+                    ApplySpeculativeUpdate(typedCommitted, typedTentative);
+                }
+                else if (update.CommittedChanged && !String.IsNullOrWhiteSpace(cleanCommitted)
+                    && !String.IsNullOrWhiteSpace(update.NewlyCommittedText))
+                {
+                    // The delta is only needed when re-cleaning changed the committed prefix;
+                    // EnqueueCleanCommittedForTyping derives it from the prefix in the common case.
+                    string cleanDelta = typedCommitted.StartsWith(_liveQueuedCommittedText ?? "", StringComparison.Ordinal)
+                        ? "" : ApplyLiveSafeText(update.NewlyCommittedText, contextTerms);
+                    EnqueueCleanCommittedForTyping(typedCommitted, cleanDelta);
                 }
             }
 
             if (_liveActiveMode == LivePreviewMode.CaptionPill || _liveActiveMode == LivePreviewMode.Both)
             {
-                _overlay.SetLiveCaption(update.CommittedText, update.TentativeText, _liveScheduler.CurrentStrideMs);
-                _liveShownCaption |= !String.IsNullOrWhiteSpace(update.CommittedText) || !String.IsNullOrWhiteSpace(update.TentativeText);
+                int strideMs = _liveScheduler != null ? _liveScheduler.CurrentStrideMs : 0;
+                _overlay.SetLiveCaption(cleanCommitted, cleanTentative, strideMs);
+                _liveShownCaption |= !String.IsNullOrWhiteSpace(cleanCommitted) || !String.IsNullOrWhiteSpace(cleanTentative);
             }
+        }
+
+        private static string TrimTrailingWords(string text, int wordCount)
+        {
+            if (String.IsNullOrEmpty(text) || wordCount <= 0) return text ?? "";
+            string[] words = text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (wordCount >= words.Length) return "";
+            return String.Join(" ", words, 0, words.Length - wordCount);
+        }
+
+        private void ApplySpeculativeUpdate(string cleanCommitted, string cleanTentative)
+        {
+            string plannedCommitted = cleanCommitted ?? "";
+            string plannedTentative = cleanTentative ?? "";
+            if (_liveCommandGuard != null)
+            {
+                int holdTentative = _liveCommandGuard.TrailingCommandPrefixWordCount(plannedTentative);
+                if (holdTentative > 0)
+                {
+                    plannedTentative = TrimTrailingWords(plannedTentative, holdTentative);
+                }
+                else if (String.IsNullOrWhiteSpace(plannedTentative))
+                {
+                    int holdCommitted = _liveCommandGuard.TrailingCommandPrefixWordCount(plannedCommitted);
+                    if (holdCommitted > 0) plannedCommitted = TrimTrailingWords(plannedCommitted, holdCommitted);
+                }
+            }
+
+            // The caller already live-cleaned the combined hypothesis once, so the parts are
+            // only trimmed here (JoinParts re-joins with AttachesLeftForTyping spacing).
+            plannedCommitted = (plannedCommitted ?? "").TrimEnd();
+            plannedTentative = (plannedTentative ?? "").TrimStart();
+
+            if (_liveTarget == null) return;
+
+            // Astra Q1/Q2: on TierA verify the UIA tail BEFORE planning, and cap the patch to
+            // the chars UIA actually verified so Murmur never backspaces more than verified.
+            int verifiedChars = -1;
+            if (_liveTargetTier == LiveTargetTier.TierA_Verified
+                && _liveTypedBuilder != null && _liveTypedBuilder.Length > 0)
+            {
+                int tailChars = Math.Min(Math.Max(_liveTypedBuilder.Length + 16, 32), 160);
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
+                    _liveTarget.WindowHandle, _liveTarget.FocusHandle, tailChars, 40);
+                bool tailVerified;
+                bool tailDiverged;
+                LiveTypingReconciler.VerifyUiaTail(_liveTypedBuilder.ToString(), tail, out tailVerified, out tailDiverged, out verifiedChars);
+                if (tailDiverged)
+                {
+                    _liveTypingDiverged = true;
+                    StopLiveTypeTimer();
+                    if (_log != null) _log.Info("Live typing stopped: document tail does not match typed text.");
+                    return;
+                }
+                if (!tailVerified)
+                {
+                    // Unverified (unsupported/timeout): never backspace blind. Skip this
+                    // patch; the next preview tick replans and retries the tail read.
+                    return;
+                }
+            }
+
+            bool patchDiverged;
+            LivePatchPlan patch = _livePatcher.PlanUpdate(plannedCommitted, plannedTentative, _liveTargetTier, true, out patchDiverged, verifiedChars);
+            if (patchDiverged || patch.IsNoOp) return;
+
+            if (patch.Backspaces > 0)
+            {
+                IntPtr focusHandle = _liveTarget.FocusHandle;
+                if (ImeState.IsComposing(focusHandle))
+                {
+                    // IME opened mid-take: never backspace into a composition. Downgrade for the
+                    // rest of the take and stop live typing so the final pass stays authoritative.
+                    _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
+                    _liveUseSpeculative = false;
+                    _liveTypingDiverged = true;
+                    _liveTypeQueue.Clear();
+                    _liveModifierWaitWatch = null;
+                    StopLiveTypeTimer();
+                    _log.Info("Live typing stopped: IME composition detected during the take.");
+                    return;
+                }
+            }
+
+            if (HasForeignInputNow())
+            {
+                HandleForeignInputDuringTakeOnUi();
+                return;
+            }
+
+            bool partialInsert;
+            string error;
+            Stopwatch sendWatch = Stopwatch.StartNew();
+            LiveSendResult result = SendLiveGuarded(_liveTarget, patch.Backspaces, patch.InsertText, true, out partialInsert, out error);
+            _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
+            if (result == LiveSendResult.Sent)
+            {
+                _liveModifierWaitWatch = null;
+                _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
+                _liveTypedBuilder.Length = 0;
+                _liveTypedBuilder.Append(_livePatcher.TypedText);
+                return;
+            }
+            if (result == LiveSendResult.ModifierHeld)
+            {
+                // The patch is not recorded, so the next preview tick replans the same batch.
+                // Bounded like the queued path: a key held past the limit pauses live typing.
+                if (_liveModifierWaitWatch == null) _liveModifierWaitWatch = Stopwatch.StartNew();
+                if (_liveModifierWaitWatch.ElapsedMilliseconds >= LiveModifierWaitLimitMs)
+                {
+                    _liveTypingPausedForCommand = true;
+                    _liveTypeQueue.Clear();
+                    _liveModifierWaitWatch = null;
+                    StopLiveTypeTimer();
+                    _log.Info("Live typing paused: modifier key held.");
+                }
+                return;
+            }
+            _liveTypeQueue.Clear();
+            _liveModifierWaitWatch = null;
+            StopLiveTypeTimer();
+            if (result == LiveSendResult.PasswordField)
+            {
+                _liveTypingPasswordDetected = true;
+                _liveTypingFocusLost = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else if (result == LiveSendResult.FocusLost)
+            {
+                _liveTypingFocusLost = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else if (result == LiveSendResult.UiaTimeout)
+            {
+                _liveTypingUiaTimedOut = true;
+                _log.Info("Live typing stopped: " + error);
+            }
+            else
+            {
+                if (partialInsert || _liveTypedBuilder.Length > 0) _liveTypingDiverged = true;
+                else _liveTypingEligible = false;
+                _log.Info("Live typing stopped after input failure: " + error);
+            }
+        }
+
+        // Committed-only queue input: enqueue only the cleaned suffix that has not been queued
+        // before (prefix derivation), falling back to the cleaned newly-committed delta when
+        // live-safe re-cleaning changed the prefix (batch e.g. a filler dropping out).
+        // A committed snapshot extends already-queued text only at a word boundary:
+        // "send the file" -> "send the files today" is a textual prefix match but
+        // would enqueue "s today" after the typed "file", duplicating text.
+        private static bool IsCommittedTextExtension(string queued, string cleanCommitted)
+        {
+            if (queued == null || cleanCommitted == null) return false;
+            if (!cleanCommitted.StartsWith(queued, StringComparison.Ordinal)) return false;
+            if (cleanCommitted.Length == queued.Length) return true;
+            char next = cleanCommitted[queued.Length];
+            char last = queued.Length > 0 ? queued[queued.Length - 1] : ' ';
+            return Char.IsWhiteSpace(next) || Char.IsWhiteSpace(last);
+        }
+
+        private void EnqueueCleanCommittedForTyping(string cleanCommitted, string cleanDelta)
+        {
+            string queued = _liveQueuedCommittedText ?? "";
+            string delta;
+            if (String.IsNullOrEmpty(queued))
+                delta = cleanCommitted;
+            else if (IsCommittedTextExtension(queued, cleanCommitted))
+                delta = cleanCommitted.Substring(queued.Length);
+            else
+            {
+                // Prefix break (stream snapshot rewrote already-queued committed
+                // text): stop live typing cleanly for the rest of the take and let
+                // final reconciliation handle the replacement. Never append the
+                // whole replacement string after text that is already typed.
+                _liveTypingEligible = false;
+                if (_liveTypeQueue != null) _liveTypeQueue.Clear();
+                if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
+                _liveModifierWaitWatch = null;
+                StopLiveTypeTimer();
+                _liveQueuedCommittedText = cleanCommitted ?? "";
+                if (_log != null) _log.Info("Live typing stopped: committed text changed its prefix; final pass will reconcile.");
+                return;
+            }
+            _liveQueuedCommittedText = cleanCommitted ?? "";
+            if (!String.IsNullOrWhiteSpace(delta)) EnqueueCommittedForTyping(delta);
         }
 
         private void EnqueueCommittedForTyping(string newlyCommitted)
@@ -245,7 +1296,9 @@ namespace Murmur.App
             }
             for (int i = 0; i < words.Length; i++) ready.Add(words[i]);
 
-            if (_liveCommandGuard != null && _liveCommandGuard.ContainsCommandOrCorrection(String.Join(" ", ready.ToArray())))
+            string readyText = String.Join(" ", ready.ToArray());
+            if (_liveCommandGuard != null
+                && (_liveCommandGuard.ContainsHardCommand(readyText) || _liveCommandGuard.ContainsActiveCorrection(readyText)))
             {
                 _liveTypingPausedForCommand = true;
                 _liveTypeQueue.Clear();
@@ -256,8 +1309,11 @@ namespace Murmur.App
             }
 
             // Hold back trailing tokens matching ANY proper prefix of a multi-word trigger
-            // (e.g. "scratch" before "that", or "my sign" before "my sign off").
+            // (e.g. "scratch" before "that", or "my sign" before "my sign off") and trailing
+            // filler words ("um"/"uh") the final TextPipeline would drop after they were typed.
             int holdCount = _liveCommandGuard != null ? _liveCommandGuard.TrailingCommandPrefixWordCount(ready) : 0;
+            int fillerHoldCount = _liveCommandGuard != null ? _liveCommandGuard.TrailingFillerWordCount(ready) : 0;
+            if (fillerHoldCount > holdCount) holdCount = fillerHoldCount;
             if (holdCount > 0 && holdCount <= ready.Count)
             {
                 int start = ready.Count - holdCount;
@@ -265,6 +1321,7 @@ namespace Murmur.App
                 ready.RemoveRange(start, holdCount);
             }
 
+            bool wasIdle = _liveTypeQueue.Count == 0 && _liveTypeWord == null && _liveTypeOffset == 0;
             for (int i = 0; i < ready.Count; i++)
             {
                 string sanitized = UnicodeTextInjector.SanitizeForTyping(ready[i]);
@@ -272,8 +1329,12 @@ namespace Murmur.App
             }
             if (_liveTypeQueue.Count > 0)
             {
-                _liveTypeWordDelayMs = LiveTypingPace.WordDelayMs(_liveTypeQueue.Count, _liveScheduler.CurrentStrideMs);
+                int strideMs = _liveScheduler != null ? _liveScheduler.CurrentStrideMs : 0;
+                _liveTypeWordDelayMs = LiveTypingPace.WordDelayMs(_liveTypeQueue.Count, strideMs);
                 EnsureLiveTypeTimer();
+                // Send the first run synchronously when the queue was idle (zero timer wait);
+                // remaining runs keep the paced timer cadence.
+                if (wasIdle && _liveTarget != null) SendNextLiveTypeRun(GetLiveSender());
             }
         }
 
@@ -300,7 +1361,10 @@ namespace Murmur.App
 
         internal void SendNextLiveTypeRun(LiveInputSender send)
         {
-            if (_disposed || _takeId == 0 || !_takeLocal || _stopping || _livePreviewTakeId != _takeId
+            // Deliberately no _stopping bail: already-committed words keep draining on the type
+            // timer while the final decode runs. TryDeliverLiveTypedTake stops the timer before
+            // reconciliation so no run can interleave with the final patch.
+            if (_disposed || _takeId == 0 || !_takeLocal || _livePreviewTakeId != _takeId
                 || !IsLiveTypingActive() || _liveTypeQueue.Count == 0)
             {
                 StopLiveTypeTimer();
@@ -310,14 +1374,23 @@ namespace Murmur.App
             if (_liveTypeWord == null)
             {
                 string word = _liveTypeQueue.Peek();
-                _liveTypeWord = _liveTypedBuilder.Length > 0 && !AttachesLeftForTyping(word[0]) ? " " + word : word;
+                _liveTypeWord = _liveTypedBuilder.Length > 0 && !UnicodeTextInjector.AttachesLeftForTyping(word[0]) ? " " + word : word;
             }
             int runLength = LiveTypingPace.RunLength(_liveTypeWord, _liveTypeOffset);
             string chunk = _liveTypeWord.Substring(_liveTypeOffset, runLength);
+            if (HasForeignInputNow())
+            {
+                HandleForeignInputDuringTakeOnUi();
+                return;
+            }
             bool partialInsert;
             string error;
             Stopwatch sendWatch = Stopwatch.StartNew();
-            LiveSendResult result = send(_liveTarget, 0, chunk, true, out partialInsert, out error);
+            // Default sender path re-checks foreign input inside shouldAbort right before
+            // SendInput; an injected sender (tests) keeps the plain delegate call above.
+            LiveSendResult result = send == SendLiveInput && _liveSenderOverride == null
+                ? SendLiveGuarded(_liveTarget, 0, chunk, true, out partialInsert, out error)
+                : send(_liveTarget, 0, chunk, true, out partialInsert, out error);
             _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
             if (result == LiveSendResult.Sent)
             {
@@ -382,28 +1455,97 @@ namespace Murmur.App
             }
         }
 
-        private static bool AttachesLeftForTyping(char c)
-        {
-            return c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':';
-        }
-
         // Called at key-up before starting the final local transcription: aborts any in-flight
         // preview immediately so the final decode is never delayed, while preserving the live-typed
         // record for final reconciliation. Returns committed text to display during final decoding.
         private string StopLocalLivePreviewForFinal()
         {
+            string committed;
+            string tentative;
+            StopLocalLivePreviewForFinal(out committed, out tentative);
+            return committed;
+        }
+
+        // Full form: also returns the tentative tail so the caption freezes with tentative words
+        // softly visible during finalization instead of vanishing. The type queue is NOT cleared
+        // and the type timer keeps draining committed words during the final decode;
+        // TryDeliverLiveTypedTake stops it before reconciliation.
+        private void StopLocalLivePreviewForFinal(out string committed, out string tentative)
+        {
+            committed = null;
+            tentative = null;
             if (_liveRunCount > 0 && _liveScheduler != null)
                 _log.Info(String.Format(System.Globalization.CultureInfo.InvariantCulture,
                     "Live preview timings: {0} decodes, avg {1:F0} ms, stride {2} ms, {3} commits, avg lag {4:F0} ms, slowest input {5:F0} ms.",
                     _liveRunCount, _liveRunMsTotal / _liveRunCount, _liveScheduler.CurrentStrideMs, _liveCommitCount,
                     _liveCommitCount > 0 ? _liveLagMsTotal / _liveCommitCount : 0, _liveMaxSendMs));
-            StopLocalLivePreviewTimers();
-            _liveTypeQueue.Clear();
-            _liveHeldPrefixWords.Clear();
-            _liveModifierWaitWatch = null;
+            if (_livePreviewTimer != null) _livePreviewTimer.Stop();
+            _liveStreamingSealed = true;
+            // Key-up cancels any background chunk decode immediately; sealed chunks stay
+            // usable for the cached final, an unfinished decode is discarded.
+            bool chunkInFlight = false;
+            lock (CachedChunkLock()) chunkInFlight = _cachedChunkDecodeInFlight;
+            if (chunkInFlight && _local != null)
+            {
+                try { _local.Cancel(); }
+                catch (Exception) { }
+            }
             AbortLocalLivePreview();
-            _liveInFlight = false;
-            return _liveShownCaption && _liveCommitter != null ? _liveCommitter.CommittedText : null;
+            if (_liveShownCaption)
+            {
+                if (_liveStreamingBegun || _liveStreamingWanted)
+                {
+                    committed = _liveStreamCommittedText;
+                    tentative = _liveStreamTentativeText;
+                }
+                if (_liveCommitter != null)
+                {
+                    if (String.IsNullOrEmpty(committed)) committed = _liveCommitter.CommittedText;
+                    if (String.IsNullOrEmpty(tentative)) tentative = _liveCommitter.TentativeText;
+                }
+            }
+        }
+
+        // ShortcutHook.ForeignInput fires on the hook thread; marshal to the UI thread first.
+        private void OnForeignInputDuringTake()
+        {
+            Post(delegate { HandleForeignInputDuringTakeOnUi(); });
+        }
+
+        // Synchronous volatile read for send sites: catches foreign input whose posted UI
+        // handler has not run yet. _input is null in the RegisterHotKey fallback (no detection).
+        private bool HasForeignInputNow()
+        {
+            if (_liveTypingDiverged) return true;
+            ShortcutHook input = _input;
+            return input != null && input.HasForeignInput;
+        }
+
+        private void HandleForeignInputDuringTakeOnUi()
+        {
+            if (_disposed || _takeId == 0 || !_takeLocal) return;
+            if (_liveTypingDiverged) return;
+            bool typedLive = _liveTypedBuilder != null && _liveTypedBuilder.Length > 0;
+            bool patcherTyped = _livePatcher != null && !String.IsNullOrEmpty(_livePatcher.TypedText);
+            if (!typedLive && !patcherTyped)
+            {
+                // Early click/key before anything was typed: disable live typing only, so the
+                // normal Deliver/AutoPaste path still runs at take end (no divergence).
+                if (!_liveTypingEligible) return;
+                _liveTypingEligible = false;
+                if (_liveTypeQueue != null) _liveTypeQueue.Clear();
+                if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
+                _liveModifierWaitWatch = null;
+                StopLiveTypeTimer();
+                _log.Info("Live typing disabled: user input before any live text was typed.");
+                return;
+            }
+            _liveTypingDiverged = true;
+            if (_liveTypeQueue != null) _liveTypeQueue.Clear();
+            if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
+            _liveModifierWaitWatch = null;
+            StopLiveTypeTimer();
+            _log.Info("Live typing stopped: user typed or clicked during the take.");
         }
 
         private void CancelLocalLivePreview()
@@ -427,6 +1569,8 @@ namespace Murmur.App
             if (id != _livePreviewTakeId || (_liveTypedBuilder.Length == 0 && !_liveTypingDiverged))
                 return false;
 
+            // Final delivery owns the caret now: no queued run may interleave with reconciliation.
+            StopLiveTypeTimer();
             string typedText = _liveTypedBuilder.ToString();
             string final = finalText ?? "";
             bool focusLost = _liveTypingFocusLost;
@@ -447,13 +1591,46 @@ namespace Murmur.App
                 }
             }
 
-            ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged);
+            if (HasForeignInputNow()) inputDiverged = true;
+
+            bool tailVerifiedByUia = false;
+            int verifiedChars = -1;
+            if (targetValid && !targetPassword && !focusLost && !inputDiverged && _liveTarget != null)
+            {
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
+                    _liveTarget.WindowHandle, _liveTarget.FocusHandle,
+                    Math.Min(Math.Max(typedText.Length, 32), 160), 60);
+                bool tailVerified;
+                bool tailDiverged;
+                int tailVerifiedChars;
+                LiveTypingReconciler.VerifyUiaTail(typedText, tail, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                if (tailDiverged) inputDiverged = true;
+                else if (tailVerified)
+                {
+                    tailVerifiedByUia = true;
+                    verifiedChars = tailVerifiedChars;
+                }
+            }
+
+            // verifiedChars caps destructive backspaces to the chars UIA actually verified.
+            ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged, tailVerifiedByUia, verifiedChars);
             if (plan.Action == ReconcileAction.DeliverNormally)
                 return false;
 
             string note = rescued ? " · transcribed locally" : "";
+            string pendingNote = _resultNote;
+            if (!String.IsNullOrEmpty(pendingNote))
+            {
+                string suffix = pendingNote;
+                if (rescued && suffix.StartsWith(" · transcribed locally", StringComparison.Ordinal))
+                    suffix = suffix.Substring(" · transcribed locally".Length);
+                note += suffix;
+            }
             LiveTypingTarget target = _liveTarget;
             string finalCaption = HasLiveCaptionForTake(id) ? final : null;
+            // Keep foreign-input watch live through the pending final tail patch: enable it
+            // BEFORE EndTakeUi turns hook take-active off (BeginLiveTailPatch re-asserts it).
+            if (plan.Action == ReconcileAction.TailPatch && _input != null) _input.SetDeliveryWatch(true);
             EndTakeUi(false);
             if (rescued && final.Length > 0) NoteRescue();
             if (!_settings.KeepHistory && final.Length > 0) _lastTranscript = final;
@@ -478,10 +1655,13 @@ namespace Murmur.App
                     if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     _lastResultNotice = null;
                     _overlay.ShowResult(true, plan.OverlayMessage + note, finalCaption);
+                    if (target != null && target.WindowHandle != IntPtr.Zero
+                        && !(target.Decision != null && target.Decision.IsTerminal))
+                        ScheduleCorrectionCheck(target.WindowHandle, target.FocusHandle, final);
                 }
                 else if (plan.Action == ReconcileAction.TailPatch)
                 {
-                    BeginLiveTailPatch(id, target, plan, final, origin, note, pressEnter, hasLineBreakCommand, finalCaption);
+                    BeginLiveTailPatch(id, target, plan, typedText, final, origin, note, pressEnter, hasLineBreakCommand, finalCaption);
                 }
                 else if (plan.Action == ReconcileAction.FocusLostDeliverRemainder)
                 {
@@ -519,10 +1699,17 @@ namespace Murmur.App
             return true;
         }
 
-        private void BeginLiveTailPatch(int id, LiveTypingTarget target, ReconcilePlan plan, string finalText,
+        private void BeginLiveTailPatch(int id, LiveTypingTarget target, ReconcilePlan plan, string typedText, string finalText,
             TakeTarget origin, string note, bool pressEnter, bool hasLineBreakCommand, string finalCaption)
         {
             CancelPendingLivePatch();
+            // Astra Q3: foreign-input watch stays active through the pending tail patch.
+            // Capture the generation after enabling the watch; the shouldAbort callback
+            // below aborts the send if any foreign input lands before SendInput.
+            if (_input != null) _input.SetDeliveryWatch(true);
+            long expectedGen = _input != null ? _input.ForeignInputGeneration : 0;
+            ShortcutHook inputAtPatch = _input;
+            Func<bool> shouldAbort = delegate { return inputAtPatch != null && inputAtPatch.ForeignInputGeneration != expectedGen; };
             System.Windows.Forms.Timer patchTimer = new System.Windows.Forms.Timer();
             _livePatchTimer = patchTimer;
             patchTimer.Interval = 25;
@@ -533,13 +1720,39 @@ namespace Murmur.App
             {
                 if (_disposed || _livePatchTimer != patchTimer) return;
                 if (_takeId != 0) { CancelPendingLivePatch(); return; }
+                // EndTakeUi already turned hook take-active off, so re-verify right before any
+                // destructive backspace: foreign flag plus a strict UIA tail match. Append-only
+                // patches (Backspaces == 0) remain non-destructive.
+                string abortError = null;
+                if (HasForeignInputNow()) abortError = "Foreign input during final tail patch.";
+                else if (plan.Backspaces > 0 && target != null)
+                {
+                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
+                        target.WindowHandle, target.FocusHandle,
+                        Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40);
+                    bool tailVerified;
+                    bool tailDiverged;
+                    int tailVerifiedChars;
+                    LiveTypingReconciler.VerifyUiaTail(typedText ?? "", tail, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                    if (tailDiverged) abortError = "UIA tail mismatch during final tail patch.";
+                    else if (!tailVerified) abortError = "UIA tail unverified during final tail patch.";
+                    else if (tailVerifiedChars < plan.Backspaces) abortError = "UIA tail too short during final tail patch.";
+                }
+                if (abortError != null)
+                {
+                    _log.Info("Live typing tail patch aborted: " + abortError);
+                    CancelPendingLivePatch();
+                    HandleTailPatchFailure(id, plan, finalText, origin, note, pressEnter, hasLineBreakCommand,
+                        LiveSendResult.FocusLost, abortError);
+                    return;
+                }
                 LiveSendResult sendResult;
                 string patchError;
                 bool partialInsert = false;
                 TailPatchProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
                     delegate(out string message)
                     {
-                        return UnicodeTextInjector.TrySendGuarded(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message);
+                        return UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message, shouldAbort);
                     },
                     out sendResult, out patchError);
                 if (progress == TailPatchProgress.WaitingForKeys) return;
@@ -557,6 +1770,9 @@ namespace Murmur.App
                     {
                         _lastResultNotice = null;
                         _overlay.ShowResult(true, plan.OverlayMessage + note, finalCaption);
+                        if (target != null && target.WindowHandle != IntPtr.Zero
+                            && !(target.Decision != null && target.Decision.IsTerminal))
+                            ScheduleCorrectionCheck(target.WindowHandle, target.FocusHandle, finalText);
                     }
                 }
                 else
@@ -657,6 +1873,9 @@ namespace Murmur.App
             System.Windows.Forms.Timer timer = _livePatchTimer;
             _livePatchTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
+            // The delivery watch only lives for a pending tail patch; cancelling (or
+            // finishing) the patch always turns it back off.
+            if (_input != null) _input.SetDeliveryWatch(false);
         }
 
         private void ClearLiveTakeState()
@@ -666,6 +1885,57 @@ namespace Murmur.App
             _liveCommitter = null;
             _liveCommandGuard = null;
             _liveTarget = null;
+            _livePauseDetected = false;
+            _liveSpeculativePause = false;
+            _lastActivityPauseEpoch = 0;
+            _lastSpeechFrames = 0;
+            _liveVadUsed = false;
+            _liveVadHasSpeech = false;
+            _liveVadTrailingSilenceMs = 0;
+            _liveVadSilenceUpToSamples = 0;
+            _liveLastDecodeMs = 0;
+            _livePatcher = null;
+            _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
+            _liveUseSpeculative = false;
+            _liveQueuedCommittedText = "";
+            _liveSenderOverride = null;
+            _liveStreamingWanted = false;
+            _liveStreamingBegun = false;
+            _liveStreamingFailed = false;
+            _liveStreamingSealed = false;
+            _liveStreamSampleCursor = 0;
+            _liveStreamCommittedText = "";
+            _liveStreamTentativeText = "";
+            _liveStreamLastCommittedText = "";
+            _liveStreamRunMsTotal = 0;
+            LiveStreamTakeState streamState = _liveStreamState;
+            _liveStreamState = null;
+            if (streamState != null) streamState.Abandoned = true;
+            ManualResetEventSlim streamDone = _liveStreamDone;
+            _liveStreamDone = null;
+            if (streamDone != null)
+            {
+                try { streamDone.Dispose(); }
+                catch (Exception) { }
+            }
+            ResetCachedChunkState();
+            SpeculativeFinalRun speculativeRun;
+            lock (SpeculativeLock())
+            {
+                speculativeRun = _speculativeFinal;
+                _speculativeFinal = null;
+                _speculativePauseEpoch = 0;
+                _speculativeAttemptedEpoch = -1;
+            }
+            if (speculativeRun != null)
+            {
+                speculativeRun.Cancelled = true;
+                if (!speculativeRun.Completed && _local != null)
+                {
+                    try { _local.Cancel(); }
+                    catch (Exception) { }
+                }
+            }
             _liveTypeQueue.Clear();
             _liveTypedBuilder.Length = 0;
             _liveHeldPrefixWords.Clear();
@@ -682,6 +1952,310 @@ namespace Murmur.App
             _liveShownCaption = false;
             _liveRunCount = _liveCommitCount = 0;
             _liveRunMsTotal = _liveLagMsTotal = _liveMaxSendMs = 0;
+        }
+
+        // ---- Background chunk cache (long rolling takes) ----
+
+        private object CachedChunkLock()
+        {
+            object existing = _cachedChunkLock;
+            if (existing != null) return existing;
+            _cachedChunkLock = new object();
+            return _cachedChunkLock;
+        }
+
+        private List<CachedChunkEntry> CachedChunksList()
+        {
+            List<CachedChunkEntry> list = _cachedChunks;
+            if (list == null)
+            {
+                list = new List<CachedChunkEntry>();
+                // Reflection-free field may be null on uninitialized test doubles; the
+                // readonly field cannot be reseated, so fall back to a transient list
+                // (callers snapshot under lock and sealing is best-effort there).
+            }
+            return list;
+        }
+
+        private void ResetCachedChunkState()
+        {
+            lock (CachedChunkLock())
+            {
+                CachedChunksList().Clear();
+                _cachedChunkNextCoreStart = 0;
+                _cachedChunkDecodeInFlight = false;
+                _cachedChunkFailed = false;
+            }
+        }
+
+        private List<CachedChunkEntry> SnapshotCachedChunks(int takeId)
+        {
+            List<CachedChunkEntry> snapshot = new List<CachedChunkEntry>();
+            lock (CachedChunkLock())
+            {
+                foreach (CachedChunkEntry entry in CachedChunksList())
+                    if (entry != null && entry.TakeId == takeId) snapshot.Add(entry);
+            }
+            return snapshot;
+        }
+
+        // Astra Q9 validation: entries must match the take/style, be neither suspect nor
+        // truncated, and tile contiguously from 0 with zero gaps. Returns the last core
+        // end, or -1 when the cache cannot be used.
+        private static int ValidatedCachedChunkEnd(List<CachedChunkEntry> entries, int takeId, AsrStyle style)
+        {
+            return ValidatedCachedChunkEnd(entries, takeId, style, null, null);
+        }
+
+        // Effective-config fingerprint: every entry must also match the current
+        // planned/active model and backend (or, when the plan is unavailable, the
+        // first entry), so a model/backend switch mid-take rejects the cache and
+        // the caller runs the authoritative full decode instead.
+        private static int ValidatedCachedChunkEnd(List<CachedChunkEntry> entries, int takeId, AsrStyle style, string currentModelId, string currentBackend)
+        {
+            if (entries == null || entries.Count == 0) return -1;
+            string expectedModelId = !String.IsNullOrEmpty(currentModelId)
+                ? currentModelId : (entries[0] == null ? null : entries[0].ModelId);
+            string expectedBackend = !String.IsNullOrEmpty(currentBackend)
+                ? currentBackend : (entries[0] == null ? null : entries[0].Backend);
+            int expectedStart = 0;
+            int lastEnd = -1;
+            foreach (CachedChunkEntry entry in entries)
+            {
+                if (entry == null || entry.TakeId != takeId || entry.Style != style) return -1;
+                if (expectedModelId != null && !String.Equals(entry.ModelId ?? "", expectedModelId, StringComparison.OrdinalIgnoreCase)) return -1;
+                if (expectedBackend != null && !String.Equals(entry.Backend ?? "", expectedBackend, StringComparison.OrdinalIgnoreCase)) return -1;
+                if (entry.Suspect || entry.Truncated) return -1;
+                if (entry.CoreStartSample != expectedStart) return -1;
+                if (entry.CoreEndSample <= entry.CoreStartSample) return -1;
+                expectedStart = entry.CoreEndSample;
+                lastEnd = entry.CoreEndSample;
+            }
+            return lastEnd;
+        }
+
+        // Current planned model/backend for cache fingerprinting; both stay null
+        // when the engine was never configured (first-entry fallback then applies).
+        private static void GetPlannedModelBackend(LocalTranscriber local, out string modelId, out string backend)
+        {
+            modelId = null;
+            backend = null;
+            if (local == null) return;
+            LocalModelTier tier;
+            AsrBackend plannedBackend;
+            long freeVramMiB;
+            string plannedModelId;
+            if (local.TryGetPlanInfo(out tier, out plannedBackend, out freeVramMiB, out plannedModelId))
+            {
+                modelId = plannedModelId;
+                backend = plannedBackend.ToString();
+            }
+        }
+
+        private static string JoinCachedChunkTexts(List<CachedChunkEntry> entries)
+        {
+            string text = "";
+            if (entries != null)
+                foreach (CachedChunkEntry entry in entries)
+                    text = TextJoin.Join(text, entry == null ? "" : entry.Text);
+            return text;
+        }
+
+        private static long LocalMaxAudioMs(LocalTranscriber local)
+        {
+            return local == null ? 0 : local.MaxAudioMs;
+        }
+
+        private static double ChunkSecondsForLocal(LocalTranscriber local)
+        {
+            long maxAudioMs = LocalMaxAudioMs(local);
+            if (maxAudioMs >= 34000) return 34.0;
+            // Before load (or when the runtime reports no cap) MaxAudioMs is 0: a Cohere
+            // plan still chunks at 34 s, matching AsrWorker.TranscribeCore, so sealed
+            // background chunks stay aligned with the key-up final decode.
+            if (local != null && maxAudioMs == 0 && IsCoherePlan(local)) return 34.0;
+            return 30.0;
+        }
+
+        private static bool IsCoherePlan(LocalTranscriber local)
+        {
+            LocalModelTier tier;
+            AsrBackend backend;
+            long freeVramMiB;
+            string modelId;
+            if (!local.TryGetPlanInfo(out tier, out backend, out freeVramMiB, out modelId)) return false;
+            if (tier == LocalModelTier.Cohere2B || tier == LocalModelTier.CohereNano) return true;
+            return modelId != null && modelId.IndexOf("cohere", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static int ChunkMaxSamplesForLocal(LocalTranscriber local)
+        {
+            return (int)(ChunkSecondsForLocal(local) * TranscribeRequest.SampleRate);
+        }
+
+        private static int ChunkPadSamples()
+        {
+            return (int)(AudioChunker.DefaultPaddingSeconds * TranscribeRequest.SampleRate);
+        }
+
+        // Starts at most one background chunk decode. Returns true when a decode is running
+        // (started now or already in flight) so the preview tick never contends with it.
+        private bool MaybeStartBackgroundChunkDecode(int takeId, int totalSamples, LocalTranscriber local)
+        {
+            if (totalSamples < ChunkCacheThresholdSamples) return false;
+            if (_stopping || _disposed || local == null) return false;
+            if (_liveStreamingWanted || _liveStreamingBegun) return false;
+            int nextCoreStart;
+            double chunkSeconds;
+            int maxChunkSamples;
+            lock (CachedChunkLock())
+            {
+                if (_cachedChunkDecodeInFlight) return true;
+                if (_cachedChunkFailed) return false;
+                nextCoreStart = _cachedChunkNextCoreStart;
+                chunkSeconds = ChunkSecondsForLocal(local);
+                maxChunkSamples = ChunkMaxSamplesForLocal(local);
+                int padSamples = ChunkPadSamples();
+                int maxCoreSamples = Math.Max(1, maxChunkSamples - 2 * padSamples);
+                // Only seal a chunk whose full right padding is already captured.
+                if (totalSamples < nextCoreStart + maxCoreSamples + padSamples) return false;
+                // Never contend with a speculative pause decode on the same worker gate.
+                SpeculativeFinalRun speculative = _speculativeFinal;
+                if (speculative != null && !speculative.Completed && !speculative.Cancelled) return false;
+                _cachedChunkDecodeInFlight = true;
+            }
+            string[] vocabulary = TakeVocabularyTerms();
+            AsrStyle style = StreamStyleForTake();
+            int triggerTotalSamples = totalSamples;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    RunBackgroundChunkDecode(takeId, triggerTotalSamples, nextCoreStart, chunkSeconds, vocabulary, style, local);
+                }
+                finally
+                {
+                    lock (CachedChunkLock()) _cachedChunkDecodeInFlight = false;
+                }
+            });
+            return true;
+        }
+
+        private void RunBackgroundChunkDecode(int takeId, int totalSamplesAtTrigger, int nextCoreStart,
+            double chunkSeconds, string[] vocabulary, AsrStyle style, LocalTranscriber local)
+        {
+            if (_stopping || _disposed || takeId != _livePreviewTakeId || Volatile.Read(ref _takeId) != takeId) return;
+            if (_takeAudio == null || totalSamplesAtTrigger <= 0 || nextCoreStart < 0 || nextCoreStart > totalSamplesAtTrigger) return;
+            // Plan exactly like AudioChunker.PlanCompletedChunk, but only the 5 s quiet-split
+            // search window is materialized as float32 (80,000 samples); the full chunk then
+            // streams to the worker as Int16 segments with no whole-take copy.
+            int total = totalSamplesAtTrigger;
+            int sampleRate = TranscribeRequest.SampleRate;
+            int pad = ChunkPadSamples();
+            int maxCore = Math.Max(1, (int)(chunkSeconds * sampleRate) - 2 * pad);
+            int end;
+            if (total - nextCoreStart <= maxCore) end = total;
+            else
+            {
+                int searchBack = Math.Min(5 * sampleRate, maxCore / 2);
+                int window = Math.Max(1, sampleRate / 10);
+                int searchStart = nextCoreStart + maxCore - searchBack;
+                int searchEnd = nextCoreStart + maxCore - window;
+                if (searchEnd >= searchStart)
+                {
+                    float[] searchPcm = _takeAudio.SnapshotFloat32(searchStart, (searchEnd + window) - searchStart);
+                    if (searchPcm == null || searchPcm.Length == 0) return;
+                    int hi = Math.Min(searchPcm.Length - window, searchEnd - searchStart);
+                    if (hi < 0) hi = 0;
+                    end = searchStart + AudioChunker.FindQuietSplit(searchPcm, 0, hi, sampleRate);
+                }
+                else end = Math.Min(total, nextCoreStart + maxCore);
+                if (end <= nextCoreStart) end = Math.Min(total, nextCoreStart + maxCore);
+            }
+            AudioChunk planned = new AudioChunk();
+            planned.CoreStart = nextCoreStart;
+            planned.CoreEnd = end;
+            planned.Start = Math.Max(0, nextCoreStart - pad);
+            planned.Length = Math.Min(total, end + pad) - planned.Start;
+            // Seal only once the full padded chunk is captured; a tail plan (core reaching
+            // the trigger end) is not a completed chunk.
+            if (planned.CoreEnd <= planned.CoreStart) return;
+            if (planned.CoreEnd >= total) return;
+            if (totalSamplesAtTrigger < planned.Start + planned.Length) return;
+            if (_stopping || _disposed || takeId != _livePreviewTakeId || Volatile.Read(ref _takeId) != takeId) return;
+            int plannedStart = planned.Start;
+            int plannedLength = planned.Length;
+            AsrStyle plannedStyle = style;
+            Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, plannedStart, plannedLength);
+            LocalOutcome outcome = TranscribeSafeInt16Segments(local, writer, plannedLength, vocabulary, plannedStyle);
+            // Cancelled immediately at key-up: discard anything that raced the stop.
+            if (_stopping || _disposed || takeId != _livePreviewTakeId || Volatile.Read(ref _takeId) != takeId) return;
+            if (outcome == null || !outcome.Ok)
+            {
+                lock (CachedChunkLock()) _cachedChunkFailed = true;
+                return;
+            }
+            CachedChunkEntry entry = new CachedChunkEntry(takeId, planned.CoreStart, planned.CoreEnd,
+                outcome.Text ?? "", outcome.ModelId, outcome.Backend, style, outcome.Suspect, outcome.Truncated);
+            lock (CachedChunkLock())
+            {
+                if (_cachedChunkNextCoreStart == planned.CoreStart)
+                {
+                    CachedChunksList().Add(entry);
+                    _cachedChunkNextCoreStart = planned.CoreEnd;
+                }
+            }
+        }
+
+        // Cached final: decode only [lastCoreEnd - pad .. end] and join with the identical
+        // TextJoin seam join the worker uses. Returns null on any gap/failure/suspect tail
+        // so the caller falls back seamlessly to a full Transcribe.
+        private LocalOutcome TryTranscribeWithCachedChunks(int takeId, float[] pcm, List<CachedChunkEntry> entries,
+            LocalTranscriber local, string[] vocabulary, AsrStyle style)
+        {
+            return TryTranscribeWithCachedChunksCore(takeId, pcm, null, entries, local, vocabulary, style);
+        }
+
+        private LocalOutcome TryTranscribeWithCachedChunksInt16(int takeId, short[] pcm16, List<CachedChunkEntry> entries,
+            LocalTranscriber local, string[] vocabulary, AsrStyle style)
+        {
+            return TryTranscribeWithCachedChunksCore(takeId, null, pcm16, entries, local, vocabulary, style);
+        }
+
+        private LocalOutcome TryTranscribeWithCachedChunksCore(int takeId, float[] pcm, short[] pcm16, List<CachedChunkEntry> entries,
+            LocalTranscriber local, string[] vocabulary, AsrStyle style)
+        {
+            int totalSamples = pcm16 != null ? pcm16.Length : (pcm == null ? 0 : pcm.Length);
+            string plannedModelId;
+            string plannedBackend;
+            GetPlannedModelBackend(local, out plannedModelId, out plannedBackend);
+            int lastCoreEnd = ValidatedCachedChunkEnd(entries, takeId, style, plannedModelId, plannedBackend);
+            if (lastCoreEnd < 0 || totalSamples <= lastCoreEnd) return null;
+            int padSamples = ChunkPadSamples();
+            int tailStart = Math.Max(0, lastCoreEnd - padSamples);
+            int tailCount = totalSamples - tailStart;
+            LocalOutcome tailOutcome;
+            if (pcm16 != null) tailOutcome = TranscribeSafeInt16(local, pcm16, tailStart, tailCount, vocabulary);
+            else
+            {
+                float[] tail = new float[tailCount];
+                Array.Copy(pcm, tailStart, tail, 0, tail.Length);
+                tailOutcome = TranscribeSafe(local, tail, vocabulary);
+            }
+            if (tailOutcome == null || !tailOutcome.Ok || tailOutcome.Suspect || tailOutcome.Truncated) return null;
+            string text = TextJoin.Join(JoinCachedChunkTexts(entries), tailOutcome.Text ?? "");
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.Ok = true;
+            outcome.Error = AsrError.Ok;
+            outcome.Text = text;
+            outcome.ModelId = tailOutcome.ModelId ?? (entries.Count > 0 ? entries[0].ModelId : "");
+            outcome.Backend = tailOutcome.Backend ?? (entries.Count > 0 ? entries[0].Backend : "");
+            outcome.RunMs = tailOutcome.RunMs;
+            outcome.AudioSeconds = totalSamples / (double)TranscribeRequest.SampleRate;
+            outcome.Suspect = false;
+            outcome.Truncated = false;
+            outcome.Words = new AsrWord[0];
+            return outcome;
         }
 
         private void AbortLocalLivePreview()

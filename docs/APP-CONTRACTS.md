@@ -154,11 +154,18 @@ public sealed class AppSettings {
     public TranscriberMode Transcriber = Local; // Local | Claude | Auto; Claude and Auto take effect only with ClaudeOptIn (Load moves them to Local otherwise)
     public bool ClaudeOptIn = false;            // the user accepted the Claude terms warning (Settings > Engine or setup); never set by default
     public bool LocalSwitchNotice = false;      // a pre-0.3 file on Claude/Auto (incl. the old Auto default) was moved to Local; the tray shows a one-time notice and clears it
-    public string LocalModelId = null;          // .gguf file name without extension; null = recommended
+    public string LocalModelId = null;          // .gguf file name without extension; Specific preset only (pre-preset files with an id load as Specific)
+    public LocalModelMode LocalModelMode = Auto; // Auto | Fastest | BestQuality | Specific
     public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
     public int LocalIdleMinutes = 5;            // clamp 1..240; the local worker exits after this long idle
     public LocalStyleMode LocalStyle = Clean;   // Clean | Verbatim; TextRules.Verbatim forces Verbatim
+    public bool AdaptiveMicDsp = true;          // whisper-lift HPF/AGC/limiter + SNR multi-channel downmix
+    public bool CaretAwareInsertion = true;     // caret-aware spacing/capitalization from the take-start UIA tail
+    public bool ContextVocabulary = true;       // ephemeral title/caret terms merged into the take vocabulary
+    public bool AutoLearnCorrections = true;    // offer saving repeated post-dictation word corrections
     public LivePreviewMode LivePreview = CaptionPill; // Off | CaptionPill | TypeLive | Both (offline mode only)
+    public bool AllowLivePreviewOnBattery = false; // legacy INI-only key; parsed/saved, no runtime throttling
+    public bool LiveSpeculativeTyping = true;   // type tentative words live and refine in place (TypeLive/Both)
     public string RuntimeDirectory = null;      // absolute folder; null = <models root>\runtime\transcribe-cpp-0.6.0
     public string MeetingsDirectory = null;     // absolute folder; null = %USERPROFILE%\Documents\Murmur Meetings
     public int MeetingAudioRetentionDays = 7;   // clamp 0..3650; 0 = keep forever; deletes WAVs only
@@ -300,7 +307,9 @@ replace that session's clipboard. Neither test mode sends input.
   WinForms edit classes) and, when the target is the foreground window, COM UI Automation
   (`CUIAutomation.GetFocusedElement` → `CurrentIsPassword` via direct `UIAutomationCore` interop on a
   lazy background MTA worker bounded by a 150 ms timeout, covering browsers, Electron, WPF and UWP
-  without loading managed `System.Windows.Automation` assemblies). The take still goes to Recent.
+  without loading managed `System.Windows.Automation` assemblies). Tail/caret reads use a separate
+  identity-verified UIA text-pattern MTA worker (60 ms bound, 512-char cap; password controls surface no
+  text). The take still goes to Recent.
   The check is repeated just before injection (and before Enter-after-paste); when paste is skipped
   because of a password field, tray notices never tell the user to press Ctrl+V. With auto paste off
   the destination is unknown and the transcript is always copied.
@@ -505,7 +514,12 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
     public ShortcutHook(Action<ShortcutAction> sink);  // sink runs on the hook thread and must only post
     public bool Start(ShortcutConfig config, int timeoutMs); // false: SetWindowsHookEx failed
     public void Configure(ShortcutConfig config); public void SetTakeActive(bool active);
+    public void SetDeliveryWatch(bool active);       // keep foreign-input + mouse monitoring after take end
     public event Action<string> Diagnostic;     // from the hook thread's loop, never from the callback
+    public event Action ForeignInput;           // posted to the hook thread queue, never from the callback
+    public bool HasForeignInput { get; }        // reset when a take starts
+    public long ForeignInputGeneration { get; } // incremented on every foreign input event
+    public void ResetForeignInput();
 }
 ```
 
@@ -548,6 +562,12 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   every 5 minutes while no trigger is held. Each reinstall sets the new hook before removing the old one.
   Before each key-down the machine forgets held keys that `GetAsyncKeyState` reports up (missed key-ups
   after Win+L or a dead hook); swallowed keys are skipped because Windows never recorded them.
+- **Foreign input.** While a take is active (or the delivery watch is on for a pending live tail patch), a
+  non-injected keyboard down or mouse button down that is neither swallowed nor a shortcut action sets
+  `HasForeignInput` and increments `ForeignInputGeneration`, then posts `ForeignInput` on the hook thread.
+  Modifier keys, AltGr's synthetic Left Ctrl (scan bit 0x200 or same-timestamp Left Ctrl down), and events
+  tagged `Injected`/`AutoPaste.InjectedTag` are ignored. Live typing checks the flag and generation before
+  sends and below aborts an in-flight tail patch; `SetTakeActive(true)` clears the flag for a new take.
 - **Fallback.** If `SetWindowsHookEx` fails, `GlobalHotkeys` registers the dictation binding (Toggle only;
   modifier-only bindings use Ctrl+Space) and paste-last when representable, Esc as before, and the tray
   Shortcut menu shows "Hold-to-talk unavailable; using toggle".
@@ -587,6 +607,14 @@ public sealed class PcmResampler {       // stateful streaming anti-aliasing Kai
     public int Process(float[] input, int inputOffset, int inputCount, short[] output, int outputOffset);
     public int Flush(short[] output, int outputOffset);
 }
+public sealed class TakeActivitySnapshot {   // O(1) snapshot of incremental 20 ms frame activity
+    public int TotalSamples, TotalFrames, SpeechFrames, FirstSpeechFrame, LastSpeechFrame;
+    public int TrailingSilenceMs, LeadingSilenceMs;
+    public bool HasSpeechLevelSound;          // >= 10 speech frames (200 ms) or a >= 0.5 peak frame
+    public bool PreviewPauseDetected;         // trailing silence >= 250 ms with speech-level sound
+    public bool SpeculativePauseDetected;     // trailing silence >= 400 ms with speech-level sound
+    public int PauseEpoch;                    // increments when speech resumes after a >= 250 ms pause
+}
 public sealed class TakeAudioSnapshot {
     public readonly int TakeId, SampleRate, SampleCount; public readonly bool Truncated;
     public short[] ToInt16(); public float[] ToFloat32(); public void Clear();
@@ -597,21 +625,55 @@ public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB seg
     public void End(); public void MarkUnavailable(string reason);
     public void KeepForRescue(int takeId); public bool ExpireRescue(); public void Discard();
     public TakeAudioSnapshot Snapshot(); public short[] SnapshotInt16(); public float[] SnapshotFloat32();
-    public float[] SnapshotFloat32(int startSample, int count); // ranged copy without cloning the whole take
+    public short[] SnapshotInt16(int startSample, int maxSamples); // ranged copies without cloning the take
+    public float[] SnapshotFloat32(int startSample, int count);
+    public int CopyInt16Range(int startSample, short[] destination, int destOffset, int maxSamples);
+    public int ForEachInt16Segment(int startSample, int maxSamples, Action<short[], int, int> visitor);
+    public int ForEachInt16Segment(int expectedTakeId, int startSample, int maxSamples, Action<short[], int, int> visitor);
+    public TakeActivitySnapshot GetActivitySnapshot();
+    public bool HasSoundInRange(int startSample, int sampleCount, float minRms = 0.004f);
+    public bool HasSpeechAtMargins(int marginMs = 450, int minSpeechFrames = 4);
     public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot);
+}
+public sealed class MicAudioProcessor {   // stateful whisper-only DSP: 75 Hz HPF -> speech-gated AGC -> limiter
+    public MicAudioProcessor(int sampleRate);
+    public event Action ClippingWarning;       // raw >= 0.99, raised at most once per take
+    public bool Enabled { get; set; } public bool ClippingDetected { get; }
+    public int ClippingSampleCount { get; } public int SampleRate { get; }
+    public float Gain { get; } public float NoiseFloorRms { get; }
+    public float LastPreGainRms { get; } public float PeakPreGainRms { get; }
+    public void Reset();                       // clears filter, AGC and clipping latch
+    public void ResetSignalState();            // clears filter/AGC tail, keeps clipping latch
+    public void NotifyPreGainClipping(int sampleCount);
+    public void ProcessInPlace(float[] mono, int frames);  // zero allocations once warm
+}
+public sealed class MultiChannelDownmixer { // SNR-weighted float32 stereo/quad downmix, per-session state
+    public MultiChannelDownmixer();
+    public int Process(AudioFormat format, byte[] raw, int byteCount, float[] monoOut, int maxFrames);
+    public int Process(AudioFormat format, byte[] raw, int byteCount, float[] monoOut, int maxFrames, out double sumSquares);
+    public void Reset(); public float GetSmoothedWeight(int channel); public float GetNoiseFloor(int channel);
+    public int ReferenceChannel { get; } public int LastRejectedClippedSamples { get; }
 }
 public sealed class MicLevelMeter : IDisposable {
     public MicLevelMeter(); public MicLevelMeter(TakeAudioBuffer takeBuffer);
     public event Action<float> Level;     // 0..1 meter value ~25-30/s, raised on a background thread
     public event Action<string> Error;    // device open failure / invalidation; never throws from Start
     public event Action<string> Diagnostic;
+    public event Action ClippingDetected;
     public bool IsRunning { get; }
+    public bool EnableDsp { get; set; }   // default true: smart downmix + MicAudioProcessor before resampling
     public void Start();                  // WASAPI shared-mode event-driven capture (eCapture/eConsole, ~20 ms)
     public void Stop();                   // on dedicated MTA thread; falls back to waveIn (winmm) if WASAPI init fails
     public void Dispose();                // idempotent; non-blocking Start/Stop; suppresses callbacks & appends after Stop
 }
 ```
 The capture stream feeds both the on-screen waveform meter and an in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, hard-capped at 15 min / 28.8 MB). Capture runs only during active takes; audio is never written to disk and buffers are overwritten with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel, retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`), and marks the buffer unavailable if WASAPI falls back to `waveIn`.
+
+**Adaptive mic DSP (`AdaptiveMicDsp`, default on).** Each WASAPI packet (unless driver-marked silent) runs `MultiChannelDownmixer` then `MicAudioProcessor` before `PcmResampler` converts to 16 kHz s16; non-float/stereo/quad formats fall back to `PcmConverter.DecodeAndDownmixToMono`. `MultiChannelDownmixer` (float32 stereo/quad only) tracks a per-channel noise floor (50 ms fall / 5 s rise), rejects DC-stuck or clipped channels (forwards rejected clipped sample counts to `NotifyPreGainClipping`), weights channels by RMS excess above their floor (excess > 1e-4 and RMS > 1.25× floor; 80 ms weight smoothing; fallback to energy weights ignoring < 1% channels), keeps a sticky reference channel (1.5× hysteresis) and polarity-aligns channels (0.35 smoothing, ±0.30 flip). `MicAudioProcessor` runs a 75 Hz 2nd-order Butterworth high-pass in 10 ms blocks, then a speech-gated AGC that lifts only whisper-quiet speech (gate: RMS ≥ -44 dBFS, > 2.5× tracked floor, and ≥ 2 zero crossings per block; target -30 dBFS RMS clamped to 1.0–2.5× / +8 dB; 150 ms attack, 600 ms release; normal speech stays at unity gain), and finally a soft-knee limiter above 0.88 toward the 0.975 ceiling. Raw pre-AGC clipping (|sample| ≥ 0.99) latches and raises `ClippingWarning` once per take. A silent WASAPI packet clears filter/AGC signal state (keeping the clipping latch); disabling `AdaptiveMicDsp` bypasses the downmixer/DSP for generic decode.
+
+**Graceful stop.** `MicLevelMeter.Stop()` signals the worker, waits at most 50 ms (`CaptureDrainTimeoutMs = 50`) for it to stop the capture client for the drain, drain already-queued packets (at most 8), and flush the resampler tail into the take buffer, then seals the session so late driver packets cannot reach a newer take, and suppresses callbacks/appends before returning. Device stop/close continues asynchronously on the worker.
+
+`TakeAudioBuffer` records incremental 20 ms frame RMS/activity while appending (incremental counts only; no PCM copies), exposed as an O(1) `TakeActivitySnapshot` (`GetActivitySnapshot`, `HasSoundInRange`, `HasSpeechAtMargins`) for live preview, speculative finalization, and clipping/speech checks. `ForEachInt16Segment` exposes borrowed read-only segment slices (validated against the expected take id; zeroing is deferred while a reader is active) for zero-copy Int16 streaming.
 
 ## UI (`src/App/Ui/`, namespace `Murmur.App.Ui`)
 
@@ -748,9 +810,12 @@ its buttons and label the same measured way.
 ## Model store (`src/App/Models/`)
 
 `ModelStore` takes a caller-selected root. `ModelCatalog.Load` uses the embedded
-catalogue or a replacement at `<root>\models.json` that keeps the embedded speaker labeling pin.
-The embedded catalogue includes five ASR GGUFs, an optional diarization GGUF,
-and the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan bundle. All entries pin
+catalogue or a replacement at `<root>\models.json` that keeps the embedded speaker labeling
+and Silero VAD pins (the reserved `diarization` and `vad` entries are replaced with the
+built-in pins). The embedded catalogue includes seven ASR GGUFs (Cohere Transcribe 2B
+Q8_0/Q4_K_M, Cohere Nano Q8_0/Q4_K_M, Nemotron Speech Streaming Q8_0, Parakeet Unified Q8_0,
+Parakeet TDT 0.6B v2 Q8_0), an optional diarization GGUF, the pinned Silero VAD v6.2 GGUF, and
+the Windows x64 transcribe.cpp 0.6.0 CPU/Vulkan bundle. All entries pin
 HTTPS URLs, file sizes and SHA-256 hashes. Embedded ASR GGUF IDs match their
 filenames without the extension, as used by the local resolver.
 
@@ -758,6 +823,13 @@ filenames without the extension, as used by the local resolver.
 [Nemotron-3-Diarization GGUF repository](https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf)
 under [OpenMDW-1.1](https://openmdw.ai/license/1-1/).
 Its SHA-256 is `8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028`.
+`silero-vad-v6.2-F32.gguf` (1,241,056 bytes) comes from the
+[silero-vad-v6.2 GGUF repository](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf)
+under [MIT](https://opensource.org/licenses/MIT); its SHA-256 is
+`0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6`. It is an optional
+model entry (not part of recommendation) downloaded through the normal verified pipeline
+("Downloading Silero VAD…"); the local worker's optional VAD path is
+`<root>\silero-vad-v6.2-F32\silero-vad-v6.2-F32.gguf`.
 The Models and Meetings panes share the resumable downloader. The downloader creates a private
 Windows DACL for the model folder and publishes the verified payload with the standard completion
 marker. The speaker labeling model has no ASR recommendation or activation.
@@ -850,10 +922,11 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
 old menu did; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
 `HistoryLimit` → `TranscriptHistory.Limit`; `Paste` (auto paste, destination) → cancel a pending
-paste; `Models` and `Local` (transcriber, local model, backend, style, local idle minutes, runtime
-folder) → reconfigure the local engine; a transcriber change also unloads Claude (Local only) or warms it
-as at startup (Auto/Claude only), and Claude only stops the local worker. Idle minutes, private clipboard
-and Enter-after-paste are read live.
+paste; `Models` and `Local` (transcriber, local model mode/id, backend, style, local idle minutes, runtime
+folder, live preview mode, speculative typing) → reconfigure the local engine; a transcriber change also unloads
+Claude (Local only) or warms it as at startup (Auto/Claude only), and Claude only stops the local worker.
+Idle minutes, private clipboard, Enter-after-paste, adaptive mic DSP, caret/context/learn toggles and live-preview
+settings are read live.
 
 **History ownership.** The tray keeps history in memory and rewrites history.dat on every take,
 so a write from the settings process would be lost on the next take (TranscriptHistory's lock is
@@ -865,11 +938,14 @@ folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, h
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
 Auto / Claude only / Local only with a one-line explanation; Claude lifetime with idle minutes 1–240;
-local engine: model = "Recommended (auto)" or a scanned model, backend Auto / GPU (Vulkan) / CPU, style
-Clean / Verbatim, keep loaded 1–240 minutes, runtime folder with Change… and Use default, and "Test local
-engine", which probes the GPU in a child, then loads the model in a worker child of the settings process
-and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone audio) ·
-Text (five clean-up toggles; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
+local engine: model preset Auto / Fastest / Best quality / Specific model (with resolved-model note), backend Auto / GPU
+(Vulkan) / CPU, style Clean / Verbatim, adaptive microphone cleanup toggle, live preview Off / Caption pill / Type
+live into the app / Both, speculative typing toggle, keep loaded 1–240 minutes, runtime folder with Change… and Use
+default, and "Test local engine", which probes the GPU in a child, then loads the model in a worker child of the
+settings process and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone
+audio) ·
+Text (five clean-up toggles plus caret-aware spacing/capitalization, context vocabulary and auto-learn correction
+suggestions; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
 column (`Anywhere`); vocabulary CSV import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting,
 merged by term; Add word… and Teach a word…; a live Test tab that also notes "then presses Enter"; open the
 rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to defaults and a link to
@@ -1050,10 +1126,15 @@ other users can write.
 - `Murmur.exe --asr-worker <pipe-name>` calls `AsrWorkerMain.Run(args)` (pipe name = last
   argument, `[A-Za-z0-9._-]{1,100}`). `StartupArguments.IsAsrWorker` (exactly `--asr-worker <name>`,
   case-sensitive) is the first check in `Main`: no tray, mutex, self-install, DPI, window or COM UI.
+  The worker opts out of Windows 11 EcoQoS execution-speed throttling (`SetProcessInformation`
+  ProcessPowerThrottling, best-effort) so it is never parked on efficiency cores on battery or
+  Battery Saver.
 - `Murmur.exe --hardware-facts` (exact, alone) runs `HardwareProbe` and prints `LocalHardwareFacts`
-  (`vulkan=0|1`, `freeVramMiB`, `key=<GPU name>|<vendor:device>` or `cpu|<CPU name>`). The tray runs it
+  (`vulkan=0|1`, `integrated=0|1`, `freeVramMiB`, `key=<GPU name>|<vendor:device>` or `cpu|<CPU name>`).
+  The tray runs it
   as a child on the first local use and caches it for 30 minutes, so WMI and GPU driver libraries never
-  load in the tray. Integrated GPUs report less than the 2B threshold.
+  load in the tray. `IntegratedGpu` marks unified-memory GPUs (e.g. Intel Arc 140V) whose Vulkan
+  weights count fully against system RAM; integrated GPUs report less than the 2B threshold.
 - The **client** (`AsrClient`) creates a named pipe `murmur-asr-<guid>` (one instance, ACL =
   current user only), starts the worker, and waits for it to connect. Both ends use
   overlapped handles (a synchronous handle serialises the reader thread and the writer).
@@ -1065,22 +1146,36 @@ other users can write.
 ### Framing
 `u32 LE length` (type byte + payload, 1..64 MiB) `| u8 type | payload`. Payload fields are
 little-endian; strings are `u32 byte length + UTF-8` (invalid UTF-8 is rejected); bools are
-0/1; enums are range-checked; trailing bytes are an error. A bad length prefix cannot be
+0/1; enums are range-checked; trailing bytes are an error except documented trailing
+legacy-compatible extensions. A bad length prefix cannot be
 resynchronised: the worker sends `ErrorReply` and exits 4. A bad payload gets an `ErrorReply`
-and the worker keeps serving.
+and the worker keeps serving. PCM travels as Int16 by default (`format=1`); direct Int16
+sources (`short[]` slices or `Int16SegmentWriter` borrowed segments) stream with no float[] or
+combined short[] allocation, and large frames stream through one pooled per-thread 64 KiB
+scratch buffer (`WireScratch`, below the 85 KB LOH threshold).
 
 | Type | Request | Reply |
 |---|---|---|
 | 0x01 Hello | `u32 protocol(=1), str runtimeDir (absolute), u32 idleExitSeconds` | 0x81 `i32 error, str msg, u32 protocol, str runtimeVersion, str commit, i32 pid` |
-| 0x02 Load | `str modelPath, u8 backend(0 cpu, 1 vulkan), i32 threads(0 auto), u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word), u32 memoryLimitMB(0 default), u8 maxSystemRamPercent(0 = 90), bool allowCpuFallback` | 0x82 `i32 error, str msg, str backendUsed, bool fellBackToCpu, str arch, f64 loadMs, bool vocab, bool style, u64 privateBytes` |
-| 0x03 Transcribe | `u64 id, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 10 min), bytes pcm, str[] vocabulary(<= 1024)` | 0x83 `u64 id, i32 error, str msg, str text, bool suspect, bool truncated, i32 chunks, f64 runMs, f64 audioMs, str backend, u64 peakPrivate, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
-| 0x04 Cancel | `u64 id` (handled on the reader thread; no reply; the Transcribe returns `Cancelled`) | none |
+| 0x02 Load | `str modelPath, u8 backend(0 cpu, 1 vulkan), i32 threads(0 auto), u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word), u32 memoryLimitMB(0 default), u8 maxSystemRamPercent(0 = 90), bool allowCpuFallback, bool integratedGpu, str vadModelPath` | 0x82 `i32 error, str msg, str backendUsed, bool fellBackToCpu, str arch, f64 loadMs, bool vocab, bool style, u64 privateBytes, bool supportsStreaming, i64 maxAudioMs` |
+| 0x03 Transcribe | `u64 id, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 10 min), bytes pcm, str[] vocabulary(<= 1024), bool hasOverrides, u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word)` | 0x83 `u64 id, i32 error, str msg, str text, bool suspect, bool truncated, i32 chunks, f64 runMs, f64 audioMs, str backend, u64 peakPrivate, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
+| 0x04 Cancel | `u64 id` (reader thread; no reply; aborts a matching active Transcribe/Preview/StreamFeed/StreamFinalize, and answers a matching queued coalesced Preview with `Cancelled`) | none |
 | 0x05 Unload | empty | 0x85 `i32 error, str msg` |
 | 0x06 Status | empty (answered on the reader thread, even while busy) | 0x86 `i32 error, str msg, u8 state(0 empty, 1 loaded, 2 busy), str model, str backend, u64 private, u64 workingSet, u64 peakPrivate, i64 idleMs, i32 pid` |
 | 0x07 Shutdown | empty | 0x87 `i32 error, str msg`, then exit 0 |
 | 0x08 Diarize | `u64 id, str modelPath, str systemWavPath, u8 maxSystemRamPercent` | 0x88 `u64 id, i32 error, str msg, i64 audioMs, f64 runMs, u32 n, (i64 startMs, i64 endMs, i32 speakerId) x n` |
-| 0x09 Preview | `u64 id, u64 revision, i64 windowStartMs, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 30 s), bytes pcm, str[] vocabulary(<= 1024)` | 0x89 `u64 id, u64 revision, i64 windowStartMs, i32 error, str msg, str text, bool aborted, f64 runMs, f64 encodeMs, f64 audioMs, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
+| 0x09 Preview | `u64 id, u64 revision, i64 windowStartMs, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 30 s), bytes pcm, str[] vocabulary(<= 1024), bool bypassVad, u8 styleOverride(0 loaded, 1 clean, 2 verbatim)` | 0x89 `u64 id, u64 revision, i64 windowStartMs, i32 error, str msg, str text, bool aborted, f64 runMs, f64 encodeMs, f64 audioMs, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n, f64 melMs, f64 decodeMs, bool vadUsed, bool vadHasSpeech, i64 vadTrailingSilenceMs` |
+| 0x0A StreamBegin | `u64 id, bool hasOverrides, u8 style, u8 timestamps, str[] vocabulary(<= 1024), i32 attContextRight(=6), i32 bufferedLeftMs(=5600), i32 bufferedChunkMs(=320), i32 bufferedRightMs(=320), i32 moonshineMinDecodeIntervalMs(=120)` | 0x8A StreamUpdate: `u64 id, i32 error, str msg, str committedText, str tentativeText, str fullText, i32 revision, f64 runMs, bool isFinal, bool isDelta, i32 committedBaseLength, str committedDelta` |
+| 0x0B StreamFeed | `u64 id, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 10 min), bytes pcm` | 0x8B StreamUpdate (same layout; `isDelta` replies carry only the extension past `committedBaseLength`) |
+| 0x0C StreamFinalize | `u64 id` (empty legacy payload = id 0) | 0x8C StreamUpdate (`isFinal=true`, always full snapshot) |
+| 0x0D StreamReset | empty | 0x8D StreamUpdate (`Ok`, empty snapshot) |
 | — | any request before Hello, unknown type, bad payload | 0x8F `i32 error, str msg` |
+
+Trailing legacy-compatible fields default as documented on decode: `Load` `integratedGpu`
+(false) and `vadModelPath` (none); `Preview` `bypassVad` (false) and `styleOverride` (0);
+`PreviewReply` VAD fields (false/false/0). `Transcribe`'s `hasOverrides`/`style`/`timestamps`
+apply style and word timestamps to that run only without reloading; `Load` style/timestamps are
+the defaults when no override is present. Stream extension values must be ≥ -1.
 
 Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 RuntimeMissing,
 5 AbiMismatch, 6 VersionMismatch, 7 LoadFailed, 8 InsufficientMemory, 9 BackendUnavailable,
@@ -1117,21 +1212,72 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   into a private-DACL folder, or to remove write access for other users. The log callback
   delegate is pinned for the process.
 - **Backends:** `transcribe_init_backends_ex` runs once, at the first Load: CPU-only mask for a
-  CPU load (the Vulkan driver never loads), CPU+Vulkan for a Vulkan load. A later Load that
-  needs a backend outside the mask returns `BackendLocked`; the client restarts the worker.
-  `backendUsed` comes from `transcribe_device_get_info(model device).kind`. A Vulkan load
-  failure, or a backend error mid-run, reloads on CPU when `allowCpuFallback`.
-- **RAM gate before Load:** projected system RAM (used + estimate: CPU = file size + 384 MiB,
-  Vulkan = file size / 8 + 384 MiB) must be ≤ `maxSystemRamPercent` (default 90), else
-  `InsufficientMemory`. One model per worker.
-- **Chunking:** every native call is ≤ 30 s (hard cap 35 s; the engine refuses more). Cuts are
-  at the lowest-energy 100 ms window in the last 5 s before the limit (the same rule as
-  Cohere's internal chunker); each chunk is fed with 0.25 s of padding on both sides. Text is
-  joined dropping up to 3 leading words of the next chunk that repeat the previous tail;
-  word timestamps are kept by midpoint inside each chunk's own core range.
-- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Diarize/Unload in order.
+  CPU load (the Vulkan driver never loads), CPU+Vulkan for a Vulkan load. Backend verification
+  locks stay held until init succeeds. A later Load that needs a backend outside the mask returns
+  `BackendLocked`; the client restarts the worker. `backendUsed` comes from
+  `transcribe_device_get_info(model device).kind`. A Vulkan load prefers a discrete Vulkan device
+  (`TRANSCRIBE_DEVICE_TYPE_GPU`) before falling back to the first Vulkan device, so an iGPU never
+  wins by registry order. A Vulkan load failure, or a backend error mid-run, reloads on CPU when
+  `allowCpuFallback`.
+- **RAM gate before Load:** projected system RAM (used + `MemoryGate.EstimateLoadBytes(size,
+  backend, integratedGpu)`: CPU = file size + 384 MiB; Vulkan = file size / 8 + 384 MiB; unified
+  memory iGPU Vulkan = file size + 384 MiB because shared VRAM counts against RAM) must be ≤
+  `maxSystemRamPercent` (default 90), else `InsufficientMemory`. One model per worker.
+- **Chunking & recovery:** every native call is ≤ 35 s (hard cap; the engine refuses more).
+  Cohere models (`arch` starts with `cohere`) and models reporting `maxAudioMs ≥ 34 s` chunk at
+  34 s; everything else keeps 30 s. Cuts are at the lowest-energy 100 ms window in the last 5 s
+  before the limit (the same rule as Cohere's internal chunker); each chunk is fed with 0.25 s
+  of padding on both sides. Text is joined dropping up to 3 leading words of the next chunk that
+  repeat the previous tail; word timestamps are kept by midpoint inside each chunk's own core
+  range. A truncated or suspect chunk triggers one bounded recovery: split it at the quietest
+  point in its middle 40% and decode both halves; accept only when both halves are clean,
+  neither empty side contains speech-level sound, the joined word count is at least the chopped
+  count and ≤ 6 words/s + 12, and no more than the halves' combined words. A `BackendUnavailable`
+  chunk error on a fallback-allowed Vulkan load reloads on CPU once and retries that chunk.
+- **Serialised runs:** one work thread runs Hello/Load/Transcribe/Diarize/Preview/Stream* and
+  Unload in order. `Status` and `Cancel` are answered on the reader thread even while busy. A
+  queued `Preview` is coalesced: only the newest pending window is kept and the dropped frame
+  gets a `Cancelled` reply. `Transcribe`/`Diarize`/`Load`/`Unload`/`Shutdown`/`Stream*` preempt
+  queued previews, and in-flight previews are aborted by `Cancel(previewId)`, those requests, or
+  the client's key-up preview cancellation.
+- **Offline preview:** reuses the loaded model and its main `transcribe_session` (no second
+  preview session or headroom; `MemoryGate.PreviewSessionHeadroomMB` is kept only for API
+  compatibility) and resets any active native stream first. `styleOverride` applies 0 loaded /
+  1 Clean / 2 Verbatim to that preview only. With the pinned Silero VAD loaded and `bypassVad`
+  false, the worker runs Silero first and skips the decode only when VAD succeeded, reported no
+  speech, and the audio has no speech-level sound; VAD failure never counts as silence, and
+  `bypassVad` (Vulkan shader warm-up) forces a real decode. Words are offset by
+  `windowStartMs` and trimmed to guarded text.
+- **Silero VAD:** optional pinned `silero-vad-v6.2-F32.gguf` (`VadModelPin`/`LocalModels` path
+  `<models root>\silero-vad-v6.2-F32\silero-vad-v6.2-F32.gguf`, 1,241,056 bytes, SHA-256
+  `0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6`, MIT). `EnsureVadLoaded`
+  validates the folder and size+SHA-256 under a read lock, then loads on CPU with 2 threads on
+  ≥ 4-core machines (1 otherwise); VAD success never gates the ASR load. Defaults: threshold
+  0.5, MinSpeechMs 120, MinSilenceMs 100, SpeechPadMs 30. The abort callback is wired into
+  native VAD runs; a result-read failure is a VAD failure (`Ok=false`), never success-shaped
+  silence. Final `Transcribe` decodes only `[first speech − 250 ms, last speech + 250 ms]`
+  (clamped); no speech with peak below -44 dBFS returns empty `Ok` without a decode, loud audio
+  the VAD missed still decodes, and failed VAD falls back to the full untrimmed clip. Margin
+  fast-skip: a tight single-chunk take (2..34 s) whose first AND last 450 ms each hold ≥ 4
+  speech-level (-36 dBFS) 20 ms frames with > 1.35 max/min RMS modulation (hum/fan guard) skips
+  the VAD pass because the trim span would already be the whole clip. Preview reports
+  `vadUsed`, `vadHasSpeech` and `vadTrailingSilenceMs` (returning `Ok` empty text for silent
+  windows), and Silero silence overrides activity pause state in live preview.
+- **Native streaming:** `StreamBegin` lazily creates a dedicated `streamSession` on the same
+  loaded model and applies the optimal family extension accepted on the STREAM slot: Parakeet
+  Streaming `att_context_right=6`, Parakeet Unified buffered stream 4000/240/240 ms on Vulkan
+  (default 5600/320/320 on CPU or when explicit values differ), Moonshine Streaming min decode
+  interval 120 ms; `CommitPolicy = TRANSCRIBE_STREAM_COMMIT_AUTO`. `StreamFeed` returns native
+  committed/tentative/full text. The worker emits incremental replies (`isDelta=true`,
+  `committedText`/`fullText` empty, `committedDelta` = extension past `committedBaseLength`)
+  when committed text extends a non-empty previous snapshot, resetting the base on
+  Begin/Reset/Unload/errors; `StreamFinalize` returns a full snapshot (`isFinal=true`).
+  `StreamReset` clears stream state. Any offline `Run`/`RunPreview` resets an abandoned active
+  stream first. Stream errors map to `BackendUnavailable`, `BadAudio`, `Cancelled`,
+  `InsufficientMemory` or `RunFailed`.
 - **Speaker labeling:** Hello checks for the pinned DLL's DIARIZE exports. Diarize unloads any
-  ASR model and uses CPU with the existing RAM gate (90% maximum projected physical use) and private
+  ASR model and VAD, and uses CPU with the existing RAM gate (90% maximum projected physical
+  use) and private
   memory watchdog. It verifies the built-in model size and SHA-256 under a read lock before native
   load, checks the file and folder for untrusted write access, and rejects links. The worker reads the
   canonical finalized s16 `system.wav` in 30 s blocks into one native session using the default
@@ -1139,15 +1285,27 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   request ID and the native abort callback. The client timeout is the load budget plus three times
   the WAV duration. The next speech transcription reloads its ASR model.
 - **Repetition guard:** a 3+-word n-gram repeated ≥ 4 times in a row marks the reply `suspect`
-  and cuts the chunk text after the first copy.
-- **Memory guard:** private bytes are sampled every 200 ms. Over the limit, the native abort
-  callback stops the run between decode steps, the model is unloaded and the reply is
-  `MemoryLimit`; if still over after 5 s (e.g. stuck in the encoder) the worker kills itself
-  (exit 86, which the client reports as `MemoryLimit`). Default limit: 3584 MiB for model
-  files > 1 GiB, else 1536 MiB; on Vulkan add the file size + 1024 MiB, because WDDM mirrors
-  VRAM allocations into private commit (Cohere 2B on Vulkan peaked at 3.6 GB private with
-  ~0.2 GB resident).
-- **Idle exit:** no request for `idleExitSeconds` (client sends idle-unload + 60 s) → exit 5.
+  and cuts the chunk text after the first copy; word timestamps are trimmed to the guarded text
+  so live commit never emits words the guard already stripped.
+- **Private-commit memory guard:** private bytes are sampled every 200 ms. The default cap is
+  `memoryLimitMB` when set, else `MemoryGate.MaxPrivateBytes(modelBytes, backend,
+  integratedGpu)`: 3584 MiB for model files > 1 GiB, else 1536 MiB, with Vulkan WDDM mirror
+  headroom `file size + 1024 MiB` because WDDM mirrors VRAM allocations into private commit
+  (Cohere 2B Vulkan peaked at 3.6 GB private with ~0.2 GB resident). Models up to 1.6 GiB
+  (`CompactModelMaxBytes = 1717986918`, e.g. Cohere 2B Q4_K_M) cap instead at 2304 MiB on CPU
+  and 3328 MiB on Vulkan (measured Arc 140V peak ~2780 MiB private / 2092 MiB working set);
+  `integratedGpu` does not lower the cap. Over the cap, `memoryTripped` stops the native run via
+  the abort callback between decode steps, unloads model and VAD, and replies `MemoryLimit`;
+  if still over after 5 s continuous (`GuardGraceMs = 5000`, e.g. stuck in the encoder) the
+  worker kills itself (exit 86, which the client reports as `MemoryLimit`).
+- **System RAM watchdog:** the guard thread also reads `GlobalMemoryStatusEx` every 200 ms while
+  a model is loaded. At continuous ≥ 93% system RAM (`CriticalSystemMemoryPercent = 93`), an
+  idle loaded model is queued for immediate unload so RAM returns to Windows; a busy run trips
+  the abort flag at once and escalates to exit 86 only after 5 continuous seconds at ≥ 93%. A
+  transient external spike recovers: once below 90% while idle and private bytes are under the
+  cap the trip flag clears without poisoning later runs; Load/Unload reset it too.
+- **Idle exit:** no request for `idleExitSeconds` (worker default 1800; client sends
+  idle-unload + 60 s) → unloads model/VAD and exits 5.
 - Cohere models get `language = "en"`; style is set only when the model supports it;
   vocabulary goes only to models that support it, minus terms with `: @ / \` (they break
   Parakeet's boosting), at most 256.
@@ -1156,18 +1314,32 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
 
 ### Client (`AsrClient`, never throws to the caller)
 - `Load(request)`, `Prewarm(request)` (background start + load; call when a take starts),
-  `Transcribe(float[] pcm16k, string[] vocabulary)`, `Cancel()` (any thread), `Status()`,
-  `Unload()`, `Stop()` (Shutdown, then kill), `Dispose()`.
-- Timeouts: connect + Hello 15 s, Load 180 s, Transcribe `max(10 s, 3 × audio length)`.
-  No reply in time → the worker is killed. On Timeout, WorkerCrashed, or a Protocol error the
-  client itself detected, the client restarts the worker once, reloads the last model and retries;
-  `Restarted` is set. A request the worker rejected with an `ErrorReply` is returned as is: the
-  worker is still serving, so it is not restarted. `MemoryLimit` and `Cancelled` are not retried.
+  `Transcribe(float[] / short[] slice / Int16SegmentWriter, vocabulary, style, timestamps)`,
+  `Preview` (float / Int16 / Int16SegmentWriter; `bypassVad`, `styleOverride`), `StreamBegin`,
+  `StreamFeed` (float / Int16 / Int16SegmentWriter), `StreamFinalize`, `StreamReset`,
+  `CancelPreview()`, `Cancel()` (any thread), `Status()`, `Unload()`, `Stop()` (Shutdown, then
+  kill), `Dispose()`.
+- Timeouts: connect + Hello 15 s, Load 180 s, Transcribe `max(10 s, 3 × audio length)`;
+  StreamBegin ≥ 30 s, StreamFeed `max(10 s, 3 × chunk audio)`, StreamFinalize 15 s, control 5 s.
+  No reply in time → the worker is killed and `Timeout` returned. On Timeout, WorkerCrashed or a
+  client-detected Protocol error for a non-streaming request, the client restarts the worker
+  once, reloads the last model and retries; `Restarted` is set. A request the worker rejected
+  with an `ErrorReply` is returned as is: the worker is still serving, so it is not restarted.
+  `MemoryLimit` and `Cancelled` are not retried. A slow Preview does not kill the worker: at its
+  timeout (default 8 s at callers) it cancels the preview, waits 2 s for the aborted reply,
+  returns `Timeout`, and kills only on a hang. Stream rounds are not auto-retried; a delta-base
+  mismatch or a segment writer that breaks framing invalidates/kills the stream
+  (`streamInvalidated` rejects further feeds with `Protocol` until `StreamBegin`/`StreamReset`).
+- Delta reconstruction: the client keeps `lastClientStreamCommitted` and applies
+  `committed = base + committedDelta`, `full = join(committed, tentative)`, verifying
+  `committedBaseLength == lastClientStreamCommitted.Length`; any mismatch fails safe rather than
+  splicing wrong text. `StreamBegin` mints a fresh request id so caller revision counters never
+  collide with request ids.
 - NaN and infinite samples are replaced with 0 before sending (the worker rejects them); the
-  caller's buffer is not changed.
+  caller's buffer is not changed. Direct Int16 paths never materialize a float array.
 - Idle policy (`AsrIdlePolicy`): after `IdleUnload` (default 5 min) without a request the
   worker is stopped, so all its memory returns to the OS; the next Transcribe restarts it and
-  reloads the last model.
+  reloads the last model. The idle timer is armed only while a worker runs (30 s check).
 
 ### Backend validation (`BackendValidator`, `BenchStore`)
 `Validate(client, modelPath, wavPath, expectedText, hardwareKey, modelsRoot, threads)` runs
@@ -1177,7 +1349,9 @@ with fallback disabled, twice (the second, warm run is timed). Empty output, nor
 load on the wrong backend marks Vulkan `bad`, and the recommendation is CPU. Results go to
 `<modelsRoot>\bench.json`: `hardwareKey → model id (file name) → "cpu"|"vulkan" →
 {Status, LatencyMs, LoadMs, Wer, Reason, CheckedUtc}`. A corrupt file is ignored. At any level,
-a `null` or non-object value counts as absent.
+a `null` or non-object value counts as absent. A `bad` Vulkan record stops applying after
+`BenchStore.BadRecordTtl` = 7 days (`IsBadExpired`/`IsBadUnexpired`); a missing or unparseable
+`CheckedUtc` is treated as unexpired so records from older builds stay in force.
 
 ### Tray integration (Phase 5b)
 
@@ -1185,21 +1359,35 @@ Pure pieces live in `LocalSelection.cs` (tested in group `Local`); `LocalTranscr
 controller; Program wires them.
 
 - **Models without the store marker.** `LocalModels.Scan(root)`: every non-link, non-dot-named folder directly
-  under the models root that holds exactly one `.gguf` is a model. Dot-named folders are the store's work
+  under the models root that holds exactly one `.gguf` is a model; pinned diarization and Silero VAD files are
+  skipped. Dot-named folders are the store's work
   folders (`.import-*`, `.deleting-*`); its id is the file name without extension (the
   bench.json key). Tier by name: `cohere-transcribe` + `nano` → Nano, `cohere-transcribe` → 2B,
-  `parakeet` → Parakeet, else Other. Pointing `ModelsDirectory` at `D:\murmur-dev\models` works.
+  `parakeet` or `nemotron` → Parakeet, else Other. `LocalModels.FindVadModelPath(root)` returns the
+  optional pinned VAD path. Pointing `ModelsDirectory` at `D:\murmur-dev\models` works.
 - **Runtime.** `LocalRuntime.Resolve(setting, modelsRoot)`: the configured folder only, else
   `<models root>\runtime\transcribe-cpp-0.6.0`, else `%LOCALAPPDATA%\Murmur\runtime\transcribe-cpp-0.6.0`
   (no parent-directory fallback). Relative, UNC/network, device, and reparse-point paths are rejected.
   A candidate counts when it, or exactly one of its non-reparse-point subfolders (the release zip's
   platform folder), holds a non-reparse-point `transcribe.dll`. Future runtime downloads (Phase 6c)
   must verify the pinned tarball SHA-256 and satisfy the same per-DLL pins.
-- **Resolver** (`LocalModelResolver.Resolve`). A chosen model wins (backend: forced, else Vulkan when
-  usable and not marked bad). Otherwise: 2B on Vulkan when Vulkan is usable, not bad for 2B and free VRAM
-  ≥ 4096 MiB (forced CPU never picks 2B); else Nano, then Parakeet, then Other, then 2B, each on Vulkan
-  when usable, not bad and free VRAM is unknown or ≥ 1536 MiB, else CPU. Within a tier the largest file
-  wins (Q8_0 before Q4_K_M). A chosen id that is no longer installed falls back to the recommendation.
+- **Model presets** (`LocalModelPreset`, setting `LocalModelMode`). `Auto` / `Fastest` /
+  `BestQuality` / `Specific`, wired from Settings > Engine; selection never depends on battery/AC
+  state. Only `Specific` pins `LocalModelId` (case-insensitive; a stale id falls back to Auto with
+  a "chosen model not found" reason; the legacy 5-arg `Resolve` maps non-empty modelId to
+  Specific and empty to Auto; a pre-preset settings file with an explicit model id loads as
+  Specific). `Auto` picks compact Cohere 2B (Q4_K_M preferred, any ≤ 1.6 GiB 2B otherwise) on
+  Vulkan when usable, not bad, and projected RAM stays within 85%; else CohereNano → Parakeet →
+  Other → compact Cohere 2B. `Fastest` prefers streaming-native models first
+  (`parakeet-unified-en-0.6b`, then `nemotron-speech-streaming-en-0.6b`), then the same order.
+  `BestQuality` allows a > 1.6 GiB Cohere 2B only on a discrete GPU with free VRAM ≥ 4096 MiB and
+  a Vulkan-not-bad model within 85% projected RAM; else compact Cohere 2B, then Nano → Parakeet →
+  Other. In Auto/Fastest a > 1.6 GiB 2B is eligible only when it is the sole installed model (and
+  BestQuality also falls back to a sole installed 2B). Projected RAM uses
+  `MemoryGate.EstimateLoadBytes` with `IntegratedGpu` (shared VRAM counts fully) and discounts a
+  model already resident in the worker to zero. Backend per chosen model: forced backend wins
+  (even over a bad mark), else Vulkan when usable, not bad, and (2B or free VRAM unknown or ≥
+  1536 MiB), else CPU. Within a tier the largest file wins (Q8_0 before Q4_K_M).
 - **Policy** (`TranscriberPolicy`). Auto = Claude allowed + local allowed; Claude only = Claude;
   Local only = local. `RouteAtStart`: Claude when allowed and usable; else local when allowed and ready;
   else Claude if allowed (it reports its own problem); else None ("No local model installed"). Local only
@@ -1213,11 +1401,16 @@ controller; Program wires them.
 - **Capture from the press.** Murmur's mic capture now starts when the take starts, in every mode, so the
   rescue copy holds the whole take; it stops at stop/cancel/end, not when Claude leaves Recording.
 - **Local take.** Overlay shows Recording at once; ids start at 1,000,000,000 so they never match an
-  engine id; `LocalTranscriber.Prewarm` loads the model in the background. Stop → `TakeAudioBuffer`
-  snapshot → `Transcribe` on a pool thread → posted back → the same `DeliverTake` path as Claude (text
-  rules, clipboard, auto paste, history, buffer discard). Takes over 2 minutes set the tray tooltip to
-  "Transcribing locally..." while the overlay shows Working. Failures keep the audio for rescue (10 min)
-  and show "Local transcription failed: …" or "No speech heard". Cancel cancels the run in flight.
+  engine id; `LocalTranscriber.Prewarm` loads the model + VAD in the background and warms Vulkan
+  shaders once per model/backend/worker generation with a silent preview (`bypassVad=true`; only
+  `!vadUsed` counts as warmed). Stop → one isolated `TakeAudioBuffer.SnapshotInt16()` (no float32 copy
+  in the tray) → `TranscribeInt16` (direct Int16 wire, no float[] on either hop) on a pool thread →
+  posted back → the same `DeliverTake` path as Claude (text rules, clipboard, auto paste, history,
+  buffer discard). Long takes can reuse the background chunk cache or a speculative pause decode (see
+  Offline live preview). Takes over 2 minutes set the tray tooltip to "Transcribing locally..." while
+  the overlay shows Working. Failures keep the audio for rescue (10 min) and show "Local transcription
+  failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
+  diarizing pass).
 - **Auto fallback.** At the press, if Claude is not usable and local is ready, the whole take runs locally.
   A Claude take that fails while the user is still speaking continues on the local engine (mic keeps
   running). After the stop, a failed, discarded ("no speech") or empty Claude take is rescued: 
@@ -1228,55 +1421,119 @@ controller; Program wires them.
   the worker starts only for a take that runs locally.
 - **Lifetime.** The worker exits after `LocalIdleMinutes` (AsrClient idle policy) or on quit; changing the
   runtime folder or idle minutes replaces the client.
-- **Threading.** `LocalTranscriber.Configure` runs on the UI thread. It publishes the new config without
+- **Threading.** `LocalTranscriber.Configure` publishes the new config without
   waiting for the engine lock, which a load or run can hold for up to 180 s. It drops an idle stale worker
-  only when that lock is free. Each `Transcribe` and `Prewarm` reads the config once when it starts. The
-  next call replaces the worker when the process settings changed. `Cancel()` cancels every call that
-  started before it, whether running or waiting. A call that starts later never clears that cancel. Local only unloads Claude and never warms it.
+  only when that lock is free. Each `Transcribe`/`TranscribeInt16` and `Prewarm` reads the config once when it
+  starts; the next call replaces the worker when the process settings changed. `Prewarm` also runs
+  `WarmVulkanShaders` once (`WarmedKeyFor(loadedKey, workerGeneration)`); a restarted worker has a new
+  generation and warms again. The load key is model path + backend + VAD path; style/timestamps are per-run
+  overrides and never reload. `EnsureLoaded` passes `IntegratedGpu` and the optional `VadModelPath`.
+  `Cancel()` increments the cancel epoch and cancels every call that started before it, whether running or
+  waiting (except a `Diarize` pass); a call that starts later never clears that cancel. `CancelPreview()`
+  aborts an in-flight preview. `Stop()` disposes the client and drops load state. Local only unloads Claude and
+  never warms it.
 - **Vulkan validation (simplified).** No separate validation clip and no user audio is persisted. Vulkan is
-  trusted until it misbehaves on a real take: a Vulkan load that fell back to CPU, a run that ended on CPU,
-  a backend/load/run error or a crash, or empty text from audio with sound. Each is a strike (in memory,
-  per hardware key and model); the take is retried on CPU right away when its output was not already from
-  CPU. The second strike writes `vulkan: {Status: "bad"}` to `<models root>\bench.json`, and the resolver
-  then plans CPU for that model. The first good Vulkan take writes an `ok` record if none exists.
+  trusted until it misbehaves on a real take; `vulkanVerifiedWorking` remembers per-hardware-key+model whether
+  Vulkan produced text this session. Hard failures (`RunFailed`, `BackendUnavailable`, `LoadFailed`,
+  `WorkerCrashed`, `Timeout`) and a Vulkan load that fell back to CPU are strikes (in memory, per hardware key
+  and model) and retry on CPU immediately (when the output was not already CPU). `InsufficientMemory` is
+  system RAM pressure: it retries on CPU below but never strikes Vulkan and writes no bench `bad` mark. Empty
+  Vulkan text is cross-checked only on speech-level audio (≥ 200 ms above -36 dBFS; ≥ 1500 ms once the model
+  is verified working this session): CPU runs the same audio; if CPU finds text Vulkan missed, that is a
+  strike and the CPU result becomes the outcome; if CPU finds no text (empty or failed) it returns that
+  outcome without a strike. The second strike writes `vulkan: {Status: "bad"}` to `<models root>\bench.json` (7-day TTL in
+  `BenchStore`), and the resolver then plans CPU for that model; the first good Vulkan take clears strikes
+  and writes an `ok` record unless one exists (stale `bad` is overwritten with `ok`).
   `BackendValidator` stays available for an explicit check.
 - **Transcript text** is never logged; the tray logs model, backend, load/run ms and audio seconds.
 
 ### Offline live preview (`LivePreview.cs`, `LiveTyping.cs`, `OverlayLivePreview.cs`, `LivePreviewWiring.cs`)
 
 Offline mode only (Claude mode has no interim text; Settings > Engine states this explicitly under
-**Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`).
+**Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`;
+`LiveSpeculativeTyping` defaults on and applies only to typing modes with the hook present).
 
-- **Rolling-window two-session decode (`0x09 Preview` / `0x89 PreviewReply`).** Uses the same loaded
-  model instance with a lazily created second `transcribe_session` (`previewSession`) and its own abort
-  callback (`RunPreview`, `TRANSCRIBE_TIMESTAMPS_WORD` with the shared `TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS`
-  fallback to `TRANSCRIBE_TIMESTAMPS_NONE`, adding `MemoryGate.PreviewSessionHeadroomMB` = 256 MiB to
-  the default private-byte cap when used). The worker coalesces pending `Preview` frames (keeping only
-  the latest window) and always prioritizes `Transcribe`/`Diarize`/`Unload`/`Shutdown`. Sending
-  `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview. At key-up,
-  a take cancellation token also prevents queued preview requests from reaching the worker.
-- **Cadence & guardrails (`LivePreviewScheduler`).** Discrete Vulkan GPUs start at 1.1 s with a
-  5 s window, 550 ms stride, and 50 ms polling. CPU with Nano, Parakeet, or Other is the same with a
-  700 ms stride. Integrated Vulkan GPUs use a 6 s window and 1.5 s stride, start at 2.5 s and poll
-  every 250 ms. Cohere 2B on CPU has no live preview. Windowing keeps up to 1.3 s of committed audio
-  for context on discrete Vulkan GPUs and CPU, and 1 s on integrated GPUs. When a decode starts more
-  than two strides late, the window may be twice as long so no uncommitted speech is skipped.
-  Auto-off on battery (default), Windows Battery Saver
-  (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. The next
-  decode waits long enough to keep the observed decode cost within 30% duty, and one cheap decode
-  restores the normal cadence. Drift is measured against the slower of the calibrated and the
-  profile's nominal RTF, so cheap short first windows don't make full windows look slow. RTF drift
-  above 1.5× for three updates raises the minimum stride by 50%. A 5 s stride cap triggers window reduction when further backoff
-  is needed. RTF drift above 2.5× for two updates or budget exhaustion disables preview for the
-  rest of the take. Power state is injectable
-  (`IPowerStateProvider`) for offline testing.
-- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with
-  seam deduplication. The live-edge stability margin is 180 ms on discrete Vulkan GPUs
-  and CPU, and 300 ms on integrated GPUs. Standalone left-attaching punctuation tokens attach
-  to the preceding word in `PrepareWords`, and remaining punctuation-only tokens compare raw text so
-  standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text
-  is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
-  prefix is force-committed so the window slides.
+- **Rolling-window preview (`0x09 Preview` / `0x89 PreviewReply`).** Reuses the loaded model and its main
+  `transcribe_session` shared with offline finals (no second preview session and no 256 MiB preview headroom;
+  `PreviewSessionHeadroomMB` remains API-compatible dead code; a dedicated session exists only for native
+  streaming). Previews carry zero-copy Int16 `Int16SegmentWriter` segments, the take
+  vocabulary, a loaded/per-run style override and `bypassVad=false`; `RunPreview` resets any active stream
+  first and falls back `TRANSCRIBE_TIMESTAMPS_WORD` → `TRANSCRIBE_TIMESTAMPS_NONE` on unsupported models.
+  The worker coalesces pending `Preview` frames (newest window only; the dropped frame gets `Cancelled`),
+  prioritizes `Transcribe`/`Diarize`/`Load`/`Unload`/`Shutdown`/stream requests, and aborts an in-flight
+  preview on `Cancel(previewId)`, those requests, or key-up cancellation. Previews call Silero VAD first when
+  loaded: VAD silence (`!vadHasSpeech` and no speech-level sound) returns an empty `Ok` without a decode and
+  reports `vadUsed`/`vadHasSpeech`/`vadTrailingSilenceMs`; VAD failure never counts as silence. Silent windows
+  are also short-circuited on the UI tick via `TakeAudioBuffer.HasSoundInRange` with `CancelLastTrigger`
+  (150 ms silence backoff). The engine's `RunPreview` is the same native call, with word timestamps re-based
+  and trimmed to guarded text.
+- **Native streaming (`0x0A–0x0D`).** When the loaded model reports `SupportsStreaming` (Parakeet Unified,
+  Nemotron Streaming, Moonshine Streaming), the take switches lazily to a dedicated stream session before any
+  rolling preview or committed text: one `StreamBegin` (style, word timestamps, vocabulary), then
+  `StreamFeedInt16` of only the new samples since the cursor (batches of ≥ 120 ms after the stream starts,
+  zero-copy segment writer).
+  Native `CommittedText`/`TentativeText` deltas (`IsDelta` reconstructed in the client) commit immediately
+  without the rolling committer. Any stream error abandons streaming for the take (rolling preview takes over);
+  if words were already live-typed, live typing is suspended so the final pass reconciles without duplicating
+  the prefix. Key-up seals the stream, waits bounded on the stream worker's completion signal (1.5 s plus
+  callback grace), feeds the trailing delta and calls `StreamFinalize`.
+- **Cadence & guardrails (`LivePreviewScheduler`).** Battery/AC state is never polled or throttled:
+  `CheckPower` always allows preview (legacy `AllowLivePreviewOnBattery` and `IPowerStateProvider` arguments
+  are accepted but unused; `WindowsPowerStateProvider` returns unknown), so preview runs identically on
+  AC/battery/Battery Saver/any charge; only meeting recordings disable it for the take. `SelectProfile`:
+  Cohere 2B on CPU is disabled; Cohere 2B on fast Vulkan (free VRAM unknown or ≥ 1536 MiB) = 3500 ms window
+  (4500 max), 360 ms stride, first at 600 ms, 1000 ms overlap, 30 ms poll, 160 ms tail margin, nominal RTF
+  0.045; Nano/Parakeet/Other on fast Vulkan = 4500 ms (5000 max), 350 ms stride, first at 650 ms, 1100 ms
+  overlap, 30 ms poll, 150 ms margin, nominal RTF 0.015; low-VRAM integrated Vulkan (0 ≤ VRAM < 1536 MiB) =
+  4500 ms (6000 max), 650 ms stride, first at 950 ms, 1100 ms overlap, 40 ms poll, 180 ms margin, nominal
+  RTF 0.035; CPU (Nano/Parakeet/Other) = 4500 ms (5000 max), 450 ms stride, first at 750 ms, 1100 ms overlap,
+  35 ms poll, 150 ms margin, nominal RTF 0.077. Window start is committed end − overlap (or total − window);
+  a decode that starts > 2 strides late doubles the window so no uncommitted speech is skipped. `MaxDuty =
+  0.45`: cooldown = ceil(runMs / 0.45), next trigger needs `max(stride, cooldown)`; pause detection triggers
+  at `max(120 ms, cooldown)`; the second decode gets a first-commit accelerator at `max(200 ms, cooldown)`.
+  Calibration uses the first two healthy updates (baseline = min, compared to
+  `max(calibratedRtf, NominalRtf)`; audio denominator floored at 5000 ms); RTF drift > 1.5× (runMs > 180 ms)
+  for 3 updates raises minimum stride ×1.5 (window shrinks ×0.75 down to 3500 ms when already at the 5000 ms
+  stride cap before disabling), and drift > 2.5× (runMs > 300 ms) for 2 consecutive updates or duty-budget
+  exhaustion disables preview for the rest of the take. A worker error disables preview for the take.
+- **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with seam
+  deduplication. The live-edge stability margin comes from the profile: 160 ms (Cohere 2B fast Vulkan),
+  150 ms (Nano/Parakeet fast Vulkan and CPU), 180 ms (low-VRAM iGPU). Words ending within the margin of the
+  live edge remain tentative. Seam tolerance 50 ms drops exact duplicates of the last committed word within
+  150 ms while preserving dot-extensions (`Next.` → `Next.js`). Standalone left-attaching punctuation tokens
+  attach to the preceding word in `PrepareWords`; remaining punctuation-only tokens compare raw text so
+  standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text is
+  everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable prefix is
+  force-committed so the window slides. Models without word timestamps distribute words across the window.
+  Native streaming commits from the worker and bypasses this committer.
+- **Activity, VAD & pause state.** `TakeAudioBuffer` tracks incremental 20 ms frame RMS while appending;
+  every tick reads an O(1) `TakeActivitySnapshot` even while a decode is in flight (speech frames, trailing
+  silence, `PreviewPauseDetected` ≥ 250 ms, `SpeculativePauseDetected` ≥ 400 ms, `PauseEpoch`). Latest Silero
+  verdict (`VadUsed && !VadHasSpeech`) wins over activity for silence; a silent VAD window backs off the
+  scheduler trigger. Speech resuming after a pause cancels any speculative pause decode and advances its
+  epoch.
+- **Speculative pause pre-finalization.** On a ≥ 400 ms trailing-silence pause of a 1.5–20 s take (not
+  streaming), one speculative full `TranscribeInt16` per pause epoch runs on a pool thread (single-flight;
+  never alongside background chunk decode). At key-up a completed successful run is adopted (0 ms); an
+  in-flight run is awaited up to `ComputeSpeculativeAdoptWaitMs` (clamp 1500–4500 ms of 3 × lastDecodeMs,
+  else 1000 + 50 ms/s) only when no sound follows the speculative sample count; otherwise it is cancelled and
+  the authoritative final runs.
+- **Background chunk cache (long rolling takes > 34.5 s / 552,000 samples).** At most one background chunk
+  decode runs between previews, single-flight and never contending with stream/preview/speculative work.
+  Chunks are planned like the worker (34 s for Cohere/≥ 34 s max audio, else 30 s; 0.25 s pad; quiet-split
+  search over the last 5 s materialized only for the small search window), streamed as Int16 segments, and
+  sealed as contiguous core ranges with guarded text (no PCM) only when neither suspect nor truncated. At
+  key-up entries must tile contiguously from 0 for the same take/style; only the tail after the last sealed
+  core (− 0.25 s pad) is decoded, joined with the worker's `TextJoin` seam join; any gap, failure, or
+  suspect/truncated tail falls back to a full decode. Key-up cancels an in-flight chunk decode.
+- **Authoritative final.** If native streaming is active: takes ≤ 15 s reset the stream and run a full offline
+  `TranscribeInt16` (bidirectional context/vocabulary); longer takes keep the fast `StreamFinalize` result
+  unless `ShouldRecoverLongStreamFinal` triggers (null/failed/empty, truncated/suspect, or voiced duration
+  ≥ 6 s with word density < 0.45 words/s), which resets the stream and decodes the full audio offline (logged).
+  Non-streaming finals use cached-chunk tail recovery when valid, else a full `TranscribeInt16` (30/34 s
+  chunking per model). Key-up logs decode/stride/commit/lag timings, aborts preview and chunk decode, freezes
+  the caption with committed + tentative text, and lets queued type words keep draining until final
+  reconciliation stops the type timer.
 - **Voice pill.** In every live-preview mode (caption only, type live only, both) the pill is exactly
   the Claude-mode recording pill: same `OverlayVisual` / `OverlayWindow` / `OverlayFramePresenter` /
   `WaveHistory` code, same 132x~42 rect and pixels. Type live only never shows a caption.
@@ -1285,62 +1542,105 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   under the pill, drawn on the same layered surface. Committed words in `Theme.Text`, the not-yet-
   confirmed tentative tail in `Theme.Muted` after them. Width hugs the text from 144 px up to 360 px
   (clamped to the work area), then wraps; at most 2 lines with the newest words visible (older
-  lines/words drop; one oversized token keeps its tail). Width/height ease (~60 ms exponential),
-  the card fades in/out over 120 ms. Word reveal: the first new word fades in immediately, further
-  words are spaced by up to 110 ms, each update fully revealed within half the decode stride or
-  360 ms, whichever is shorter. All sizes scale with the overlay HWND's per-monitor DPI.
+  lines/words drop; one oversized token keeps its grapheme-safe tail). Width/height ease (~60 ms
+  exponential), the card fades in/out over 120 ms. Word reveal: the first new word appears immediately;
+  each update is fully revealed within `min(180 ms, stride / 3)` with word spacing up to 55 ms across
+  the new words; each word fades in over 200 ms with a 3 px slide; existing and promoted words keep
+  their original appear time, up to 48 words are retained. All sizes scale with the overlay HWND's
+  per-monitor DPI.
 - **Placement.** The surface grows to reserve the 2-line card slot under the pill
   (`LiveCaptionLayout.StackSize`) and keeps it until the overlay hides, so the pill never drops back
   mid-take. Pill position "top": the pill stays put and the card hangs below. "Bottom": the surface
   grows upward so the card stays inside the work area, and the pill glides up (220 ms) instead of
   jumping. Horizontal position matches the Claude-mode pill pixel-for-pixel on any monitor (negative
   coordinates included). Click-through, no-activate and topmost styles are unchanged.
-- **Key-up and result.** At key-up the pill shows Working dots and the card keeps the committed text
-  (tentative tail dropped). A successful delivery shows the Done notice in the pill (e.g. compact
-  check) with the final transcript in the card, then both fade out together and the render timer
-  stops (zero idle cost). Notices without a caption (e.g. "Copied - press Ctrl+V to paste") and errors
-  replace the card, which fades out.
+- **Key-up and result.** At key-up `FreezeLiveCaptionForFinal(committed, tentative)` shows Working dots and
+  freezes both committed and tentative text in the card (tentative stays muted) so it does not vanish during
+  final decoding. A successful delivery shows the Done notice in the pill (e.g. compact check) with the final
+  transcript in the card, then both fade out together and the render timer stops (zero idle cost). Notices
+  without a caption (e.g. "Copied - press Ctrl+V to paste") and errors replace the card, which fades out.
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
-  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, with a
-  25–45 ms word delay shortened for larger updates. Long words use runs of up to eight UTF-16
-  code units with a 25 ms delay between runs. It types complete surrogate pairs atomically (unpaired surrogates and control
-  characters stripped), never sending Enter or Tab. Reuses every `AutoPaste` guard including COM UIA
-  password detection (fresh at take start and final reconciliation, cached 250 ms during live bursts,
-  bounded to 150 ms so a hung UIA provider stops live typing and delivers via normal paste with existing
-  guards): refuses terminals, password fields, elevated targets, and unknown-integrity targets; search
-  and omnibox boxes are allowed. Types only into the start `TakeTarget` window and focused control;
-  distinguishes held modifiers (bounded 1 s retry) from `SendInput` failure or partial insert (stops
-  live typing immediately and marks the take diverged so partial words are never duplicated). On any
-  focus change, live typing stops immediately and hands any untyped remainder to `Deliver(..., origin,
-  ..., hasLineBreakCommand)` where `TargetRestore.Choose` checks both foreground window and focused
-  control.
+  `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), never sending Enter or Tab.
+  Reuses every `AutoPaste` guard including COM UIA password detection (fresh at take start and final
+  reconciliation, cached 250 ms during live bursts, 150 ms timeout so a hung UIA provider stops live typing
+  and delivers via normal paste with existing guards): refuses terminals, password fields, elevated targets
+  and unknown-integrity targets; search/omnibox boxes are allowed. Types only into the start `TakeTarget`
+  window and focused control. Type pacing (`LiveTypingPace`): the first run sends synchronously when the
+  queue was idle; later runs use a 10 ms timer and per-word spacing `clamp(10..15 ms, min(360 ms, stride/2) /
+  (wordCount - 1))` for the batch. Long words go in runs of up to 32 UTF-16 code units (never splitting a
+  surrogate pair; complete surrogate pairs atomic; unpaired surrogates/control characters stripped). Held
+  modifiers retry at most 1 s then pause typing; `SendInput` failure or partial insert stops live typing and
+  marks the take diverged (when text was already typed) so partial words are never duplicated. Any focus
+  change, password field, or UIA timeout stops live typing and hands the remainder to `Deliver(..., origin,
+  ..., hasLineBreakCommand)` where `TargetRestore.Choose` checks both window and focused control.
+- **Three-tier speculative typing (`LiveTargetClassifier`, `LiveSpeculativePatcher`).** With
+  `LiveSpeculativeTyping` on and the hook present, targets are classified: `TierA_Verified` (Edit/RichEdit*/
+  Notepad edit classes or a UIA TextPattern is available, not IME composing, not a heuristic-denied app),
+  `TierB_Guarded` (injectable non-terminal target without verified edit/UIA behavior), `TierC_CommittedOnly`
+  (terminals, non-Inject routes, IME composing, denied apps `code`/`code - insiders`/`cursor`/`windsurf`/
+  `slack`/`discord`/`discordptb`/`discordcanary`, or RegisterHotKey fallback with no hook). The patcher keeps
+  a monotonic committed boundary plus typed text and plans minimal backspace/insert patches: Tier A may
+  backspace up to 48 chars within (provisional tail + last 24 committed chars), capped further to the exact
+  `verifiedTailChars` UIA verified; Tier B may backspace only into the provisional tail up to 16 chars and
+  holds back tentative tokens starting with anti-trigger chars `([{"'@#:`. Tier A verifies the UIA tail
+  before planning via a separate MTA tail reader (`UiaPasswordCheck.TryReadTailBeforeCaret`, 40 ms live
+  bound; strict `VerifyUiaTail`: `IdentityVerified`, no selection, non-empty tail ending with the typed
+  suffix; top-level window fallback is never identity-verified; password controls surface no text) and skips
+  the patch without backspacing when verification fails or times out. A mid-take IME composition downgrades
+  to Tier C and stops live typing. Every live send re-checks foreground window/focus immediately before
+  `SendInput` (pre-`SendInput` focus recheck) and aborts on change. `ShortcutHook.ForeignInput` +
+  `ForeignInputGeneration` are checked before every burst and inside the send abort callback: foreign input
+  before any text is typed just disables live typing (normal delivery runs); after text is typed it marks the
+  take diverged so final reconciliation preserves it. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
+  detection live through a pending final tail patch after take-end clears `takeActive`.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
-  `Anywhere` snippets, and self-corrections run only in the final `TextPipeline` pass. Live typing holds
-  back trailing tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before
-  `"that"`, or `"my sign"` before `"my sign off"`) until the next update resolves it, and pauses live
-  typing for the rest of the take as soon as a command phrase or self-correction cue appears, letting
-  the final pass reconcile cleanly.
+  `Anywhere` snippets and self-corrections run only in the final `TextPipeline` pass. Live typing pauses for
+  the rest of the take when a hard voice-command/`Anywhere` snippet phrase appears anywhere in cleaned
+  committed or tentative text, or an active self-correction cue appears in cleaned committed text (cue must
+  be followed by another word; `"actually"` only after comma/sentence punctuation). It holds back trailing
+  tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before `"that"`, `"my sign"`
+  before `"my sign off"`) and trailing standalone fillers (`um/uh/erm/uhm/er/ah/hmm` when fillers are
+  removed) until resolved; final passes reconcile cleanly.
 - **Reconciliation (`LiveTypingReconciler`).** Compares `typedText` vs post-pipeline `finalText`
   (never splitting a UTF-16 surrogate pair in `CommonPrefixLength`): exact match leaves the clipboard
-  untouched; single-line divergence with a tail ≤ 24 chars, replacement ≤ 64 chars, and no surrogates,
-  combining marks or ZWJ in the deleted suffix uses `TailPatch` (`VK_BACK` + `KEYEVENTF_UNICODE`, retried
-  on a bounded 1 s timer via `TailPatchDelivery` while stop-shortcut modifiers are held before any
-  fallback, and fallbacks route pure appends through `Deliver` or leave the clipboard untouched with a
-  clear notice when `RestoreClipboardAfterPaste` is on); pure append > 64 chars or containing line
-  breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the remainder to
-  `Deliver(..., origin, ..., hasLineBreakCommand)`; divergence > 24 chars is first
-  compared word by word ignoring case and outer punctuation (`AlignWords`): when the typed words agree
-  with the final ones, the typed punctuation stays and only the tail is finished. Otherwise, remainder > 64 chars with
-  backspaces, unsafe surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss
-  falls back to `DivergedClipboardOnly` (through `_clipboardRestore.TryWrite`). When text rules reduce a
-  live-typed take to empty text, reconciliation runs against `""`: ≤ 24 safe chars with unchanged focus
-  erases with backspaces; otherwise `EmptyLeftInPlace` shows `"Typed text left in place - press Ctrl+Z to
-  undo"` without touching the clipboard (`Plan` never produces `DivergedClipboardOnly` with `""`). Pure
-  live-typed takes (`ExactMatch`/`TailPatch`) never send Enter automatically (any trailing `pressEnter`
-  command is skipped with a log line). Every non-empty live-typed take is recorded in `UsageStats` and
-  `TranscriptHistory` / `_lastTranscript`.
-- **Both.** Types committed words live (never the tentative tail) while the caption card shows the
-  full committed + tentative preview, exactly as in `Caption pill` mode.
+  untouched; single-line divergence with a safe tail patch uses `TailPatch` (`VK_BACK` +
+  `KEYEVENTF_UNICODE`), default limits 24 backspaces / 64 appended chars, widened to 80 / 160 only when
+  strict UIA tail verification succeeded and never more backspaces than `verifiedTailChars`; no surrogates,
+  combining marks or ZWJ in the deleted suffix. Patches retry on a bounded 25 ms timer via
+  `TailPatchDelivery` (1 s deadline, 100 ms max step) while stop-shortcut modifiers are held; every attempt
+  re-checks foreign input and destructive patches re-verify the UIA tail; pure appends fall back to `Deliver`
+  on failure; destructive patch failures with `RestoreClipboardAfterPaste` on leave the clipboard untouched
+  with a notice ("copy final text from Recent" / "use Paste last to replace", plus "Focus changed" when
+  applicable), and with restore off copy via `_clipboardRestore.TryWrite`. Pure append > 64 chars or
+  containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the
+  remainder to `Deliver(..., origin, ..., hasLineBreakCommand)`. Divergence > tail limit is compared word by
+  word ignoring case and outer punctuation (`AlignWords`): when typed words agree with final ones, typed
+  punctuation stays and only the tail is finished. Otherwise remainder > 64 chars with backspaces, unsafe
+  surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss falls back to
+  `DivergedClipboardOnly` (through `_clipboardRestore.TryWrite`). When text rules reduce a live-typed take
+  to empty text, reconciliation runs against `""`: ≤ tail limit safe chars with unchanged focus erases with
+  backspaces; otherwise `EmptyLeftInPlace` shows `"Typed text left in place - press Ctrl+Z to undo"` without
+  touching the clipboard (`Plan` never produces `DivergedClipboardOnly` with `""`). Pure live-typed takes
+  (`ExactMatch`/`TailPatch`) never send Enter automatically (trailing `pressEnter` is skipped with a log
+  line). Every non-empty live-typed take is recorded in `UsageStats` and `TranscriptHistory` /
+  `_lastTranscript`.
+- **Caret, context vocabulary & correction learning.** `CaretInsertionFormatter.FormatForCaret` (setting
+  `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail
+  only when it is verified, non-password and the delivery target is still the start window/focus; code,
+  acronyms, weekdays/months, "I" and vocabulary terms are never re-cased; live typing formats only its first
+  text through the same helper so prefix and final stay aligned. `ContextVocabularyExtractor.Extract` (setting
+  `ContextVocabulary`, default on) pulls up to 48 high-signal technical terms (versions, filenames, camel/
+  snake/kebab/tag tokens, acronyms; rejects URLs/emails/secrets/hashes) from the window title and the
+  non-password UIA tail (read once at take start with a 60 ms timeout; discarded on password fields; never
+  logged/persisted) and merges them ahead of global vocabulary (1024 cap). `CorrectionLearner` (setting `AutoLearnCorrections`,
+  default on) schedules one 7 s post-delivery check in the same window/focus, aligns the identity-verified
+  UIA tail's last N words with the delivered text, and after ≥ 2 matching isolated 1–2 word substitutions
+  (bounded 64 candidates, ≤ 40-char replacements, sensitive/secret/domain/hex rejected, accepted/dismissed
+  silent for the session) offers `Learn: "heard" → "replacement"` / `Dismiss suggestion` in the tray menu;
+  accepting explicitly appends the replacement rule to `text-rules.json` and reloads rules (no automatic
+  writes; transcript text is never logged or persisted except that clicked user rule).
+- **Both.** Types committed words live while the caption card shows the full committed + tentative preview,
+  exactly as in `Caption pill` mode.
 
 ## Meetings (Phase 7, `src/App/Meetings/`, namespace `Murmur.App.Meetings`)
 

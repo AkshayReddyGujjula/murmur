@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 using Murmur.App.Ui;
 
@@ -39,6 +40,7 @@ namespace Murmur.Tests.App
                 CheckOverlayFaultHandling();
                 CheckOverlaySurfaceFailures();
                 CheckLiveCaptionLayoutAndAnimation();
+                CheckLiveCaptionTailParity();
                 CheckLiveCaptionSharesStockPill();
                 CheckCaptionLayoutMatchesClaudeMode();
                 CheckTrayMenuHelper();
@@ -998,6 +1000,92 @@ namespace Murmur.Tests.App
             Size compactStack = LiveCaptionLayout.StackSize(stock, new Size(235, 94), 1f);
             Check(compactStack.Width <= 235 && compactStack.Height <= 94
                 && (compactStack.Width - stock.Width) % 2 == 0, "narrow work areas clamp the stack and preserve whole-pixel waveform alignment");
+        }
+
+        private static List<string> ReferenceCaptionWords(string text)
+        {
+            List<string> words = new List<string>();
+            if (String.IsNullOrWhiteSpace(text)) return words;
+            string[] parts = text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++) words.Add(parts[i]);
+            return words;
+        }
+
+        private static string BuildNumberedWords(int start, int count, string separator, string prefix, string suffix)
+        {
+            StringBuilder builder = new StringBuilder();
+            builder.Append(prefix);
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0) builder.Append(separator);
+                builder.Append("word").Append(start + i);
+            }
+            builder.Append(suffix);
+            return builder.ToString();
+        }
+
+        private static void CheckCaptionTail(string committed, string tentative, string label)
+        {
+            LiveCaptionAnimator animator = new LiveCaptionAnimator();
+            animator.Update(committed, tentative, 1.0, 0);
+            List<string> committedWords = ReferenceCaptionWords(committed);
+            List<string> tentativeWords = ReferenceCaptionWords(tentative);
+            int total = committedWords.Count + tentativeWords.Count;
+            int skip = total > LiveCaptionAnimator.MaxRetainedWords ? total - LiveCaptionAnimator.MaxRetainedWords : 0;
+            Check(animator.Tokens.Count == total - skip, label + ": retained word count");
+            for (int i = skip; i < total; i++)
+            {
+                bool isTentative = i >= committedWords.Count;
+                string expected = isTentative ? tentativeWords[i - committedWords.Count] : committedWords[i];
+                LiveWordToken token = animator.Tokens[i - skip];
+                Check(token.Text == expected && token.Tentative == isTentative,
+                    label + ": retained token " + (i - skip) + " matches the reference tail");
+            }
+        }
+
+        private static void CheckLiveCaptionTailParity()
+        {
+            CheckCaptionTail("", "", "empty caption");
+            CheckCaptionTail(" \t\r\n ", "  \n", "whitespace-only caption");
+            CheckCaptionTail("  hello   world\t\n", "  next\r\nwords  ", "mixed whitespace");
+            CheckCaptionTail(BuildNumberedWords(0, 47, " ", "", ""), "", "47 words");
+            CheckCaptionTail(BuildNumberedWords(0, 48, " ", "", ""), "", "exactly 48 words");
+            CheckCaptionTail(BuildNumberedWords(0, 49, " ", "", ""), "", "49 words");
+            CheckCaptionTail(" \u2026 one two ", "  three\t", "ellipsis prefix with whitespace");
+            CheckCaptionTail("", BuildNumberedWords(0, 100, " ", "", ""), "100 tentative words");
+
+            string committed480 = BuildNumberedWords(0, 480, " ", "", "");
+            string tentative20 = BuildNumberedWords(480, 20, " ", "", "");
+            CheckCaptionTail(committed480, tentative20, "480 committed + 20 tentative");
+            LiveCaptionAnimator split = new LiveCaptionAnimator();
+            split.Update(committed480, tentative20, 1.0, 0);
+            Check(split.Tokens.Count == 48 && split.Tokens[0].Text == "word452"
+                && split.Tokens[27].Text == "word479" && !split.Tokens[27].Tentative
+                && split.Tokens[28].Text == "word480" && split.Tokens[28].Tentative
+                && split.Tokens[47].Text == "word499" && split.Tokens[47].Tentative,
+                "committed and tentative tails join in order with the exact tentative boundary");
+
+            string[] separators = new string[] { " ", "   ", "\t", "\r\n", " \t\n ", "\u00A0" };
+            string previousTail = null;
+            for (int s = 0; s < separators.Length; s++)
+            {
+                string transcript = BuildNumberedWords(0, 500, separators[s], " \r\n", "\t ");
+                CheckCaptionTail(transcript, "", "500-word transcript separator " + s);
+                LiveCaptionAnimator longAnimator = new LiveCaptionAnimator();
+                longAnimator.Update(transcript, "", 1.0, 0);
+                Check(longAnimator.Tokens.Count == 48, "long transcript keeps exactly 48 words");
+                Check(longAnimator.Tokens[0].Text == "word452" && longAnimator.Tokens[47].Text == "word499",
+                    "long transcript keeps the exact last 48 words (" + s + ")");
+                StringBuilder joined = new StringBuilder();
+                for (int i = 0; i < longAnimator.Tokens.Count; i++)
+                {
+                    if (i > 0) joined.Append(' ');
+                    joined.Append(longAnimator.Tokens[i].Text);
+                }
+                string tail = joined.ToString();
+                if (previousTail == null) previousTail = tail;
+                else Check(tail == previousTail, "whitespace variants produce identical tail tokens (" + s + ")");
+            }
         }
 
         private static void CheckLiveCaptionSharesStockPill()

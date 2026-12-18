@@ -425,7 +425,8 @@ namespace Murmur.App.Models
             DateTime timestamp;
             if (record == null || !String.Equals(record.id, id, StringComparison.OrdinalIgnoreCase)
                 || String.IsNullOrWhiteSpace(record.displayName) || String.IsNullOrWhiteSpace(record.family)
-                || (record.kind != "model" && record.kind != "runtime" && record.kind != DiarizationModelPin.Kind)
+                || (record.kind != "model" && record.kind != "runtime" && record.kind != DiarizationModelPin.Kind
+                    && record.kind != VadModelPin.Kind)
                 || (record.runtime != "transcribe-cpp" && record.runtime != "sherpa-onnx")
                 || record.catalogVersion < 0 || (record.catalogVersion == 0) != id.StartsWith("custom-", StringComparison.Ordinal)
                 || !DateTime.TryParseExact(record.installedUtc, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out timestamp)

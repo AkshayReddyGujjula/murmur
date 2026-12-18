@@ -592,6 +592,14 @@ namespace Murmur.App.Settings
         internal static readonly TranscriberMode[] TranscriberOrder = { TranscriberMode.Local, TranscriberMode.Claude, TranscriberMode.Auto };
         internal static readonly string[] TranscriberLabels = { "Local only (recommended)", "Claude only (opt-in)", "Auto: Claude first, local fallback (opt-in)" };
 
+        // The local model picker: three presets, plus Specific to pin one downloaded model.
+        internal static readonly LocalModelMode[] ModelModeOrder = { LocalModelMode.Auto, LocalModelMode.Fastest, LocalModelMode.BestQuality, LocalModelMode.Specific };
+        internal static readonly string[] ModelModeLabels = {
+            "Auto (recommended — Cohere 2B Q4 / Nano)",
+            "Fastest (instant streaming — Parakeet / Nemotron)",
+            "Best quality (highest accuracy — Cohere 2B)",
+            "Specific model…" };
+
         // Shown before Claude or Auto is first turned on, in Settings and in setup. Claude dictation
         // runs Claude Code's voice mode with the user's own Claude.ai account and never submits a
         // prompt; Anthropic's terms may not allow that, so it is never on without this yes.
@@ -615,12 +623,43 @@ namespace Murmur.App.Settings
             int index = Array.IndexOf(TranscriberOrder, mode);
             return index < 0 ? 0 : index;
         }
+
+        internal static int ModelModeIndex(LocalModelMode mode)
+        {
+            int index = Array.IndexOf(ModelModeOrder, mode);
+            return index < 0 ? 0 : index;
+        }
+
+        internal static LocalModelPreset ToLocalModelPreset(LocalModelMode mode)
+        {
+            if (mode == LocalModelMode.Fastest) return LocalModelPreset.Fastest;
+            if (mode == LocalModelMode.BestQuality) return LocalModelPreset.BestQuality;
+            if (mode == LocalModelMode.Specific) return LocalModelPreset.Specific;
+            return LocalModelPreset.Auto;
+        }
+
+        private static AsrBackend? ForcedBackend(AppSettings s)
+        {
+            if (s == null) return null;
+            if (s.LocalBackend == LocalBackendMode.Vulkan) return AsrBackend.Vulkan;
+            if (s.LocalBackend == LocalBackendMode.Cpu) return AsrBackend.Cpu;
+            return null;
+        }
+
+        internal static string DescribeResolved(LocalPlan plan)
+        {
+            if (plan == null || plan.Model == null) return "No speech model installed yet — download one in Models.";
+            return "Currently resolves to: " + LocalModels.Describe(plan.Model);
+        }
         private RadioButton _always, _sleep, _demand;
         private NumericUpDown _minutes, _localIdle;
-        private ComboBox _transcriber, _model, _backend, _style, _livePreview;
-        private Label _transcriberNote, _runtime, _runtimeProblem, _minutesInline, _testResult;
+        private ComboBox _transcriber, _modelMode, _model, _backend, _style, _livePreview;
+        private CheckBox _liveSpeculativeTyping, _adaptiveMicDsp;
+        private Label _transcriberNote, _modelResolvedNote, _modelCaption, _runtime, _runtimeProblem, _minutesInline, _testResult;
+        private FlowLayoutPanel _modelRow;
         private Button _test;
         private readonly List<string> _modelIds = new List<string>();
+        private readonly List<LocalModelInfo> _installedModels = new List<LocalModelInfo>();
         private bool _testing;
 
         public EnginePane(SettingsForm host) : base(host) { }
@@ -652,25 +691,39 @@ namespace Murmur.App.Settings
             Note("Least memory: Claude starts for each take and closes afterwards.");
 
             Section("Local engine");
-            _model = Combo("Local model", new string[0], delegate(int index)
+            _modelMode = Combo("Local model mode", ModelModeLabels, delegate(int index)
             {
-                string id = index <= 0 || index > _modelIds.Count ? null : _modelIds[index - 1];
-                Host.UpdateSettings(delegate(AppSettings s) { s.LocalModelId = id; });
+                LocalModelMode mode = ModelModeOrder[index];
+                if (!Host.UpdateSettings(delegate(AppSettings s) { s.LocalModelMode = mode; })) { Reload(); return; }
+                UpdateModelMode(mode);
             });
-            Row("Model", _model);
-            Note("Recommended picks Cohere Transcribe 2B on a GPU with 4 GB free, otherwise Nano. Add models in Models.");
+            Row("Model", _modelMode);
+            _modelResolvedNote = Note("");
+            _model = Combo("Specific local model", new string[0], delegate(int index)
+            {
+                string id = index < 0 || index >= _modelIds.Count ? null : _modelIds[index];
+                if (!Host.UpdateSettings(delegate(AppSettings s) { s.LocalModelId = id; s.LocalModelMode = LocalModelMode.Specific; })) { Reload(); return; }
+                UpdateResolvedNote();
+            });
+            _modelRow = Row("Specific model", _model);
+            _modelCaption = RowCaption(_modelRow);
             _backend = Combo("Backend", new string[] { "Auto", "GPU (Vulkan)", "CPU" },
-                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalBackend = (LocalBackendMode)index; }); });
+                delegate(int index)
+                {
+                    if (Host.UpdateSettings(delegate(AppSettings s) { s.LocalBackend = (LocalBackendMode)index; })) UpdateResolvedNote();
+                });
             Row("Backend", _backend);
             _style = Combo("Style", new string[] { "Clean (drops um, uh and false starts)", "Verbatim" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalStyle = (LocalStyleMode)index; }); });
             Row("Style", _style);
             Note("Verbatim in Text also makes the local engine verbatim.");
+            _adaptiveMicDsp = Check("Adaptive microphone cleanup (high-pass filter & auto-leveling)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AdaptiveMicDsp = on; }); });
             _livePreview = Combo("Live preview (offline mode)",
                 new string[] { "Off", "Caption pill", "Type live into the app", "Both" },
-                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); });
+                delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); SetLivePreviewEnabled((LivePreviewMode)index); });
             Row("Live preview (offline)", _livePreview);
-            Note("Offline mode only (Claude mode has no interim text). Pauses automatically on battery, Battery Saver, low battery (< 25%), or Cohere 2B on CPU.");
+            _liveSpeculativeTyping = Check("Type words as I speak and correct in place", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.LiveSpeculativeTyping = on; }); });
+            Note("Offline mode only (Claude mode has no interim text). Runs identically on AC and battery.");
             _localIdle = Number("Minutes the local engine stays loaded", 1, 240, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalIdleMinutes = value; }); });
             Row("Keep loaded for", _localIdle, Inline("minutes after the last take"));
             Note("Then the engine process exits and all its memory returns to Windows.");
@@ -748,26 +801,32 @@ namespace Murmur.App.Settings
                 Select(_backend, (int)s.LocalBackend);
                 Select(_style, (int)s.LocalStyle);
                 Select(_livePreview, (int)s.LivePreview);
+                _liveSpeculativeTyping.Checked = s.LiveSpeculativeTyping;
+                _adaptiveMicDsp.Checked = s.AdaptiveMicDsp;
+                SetLivePreviewEnabled(s.LivePreview);
                 SetNumber(_localIdle, s.LocalIdleMinutes);
 
                 string root = ModelsPane.StoreRoot(s);
+                _installedModels.Clear();
                 _modelIds.Clear();
                 _model.Items.Clear();
-                _model.Items.Add("Recommended (auto)");
-                int selected = 0;
+                int selected = -1;
                 foreach (LocalModelInfo model in LocalModels.Scan(root))
                 {
+                    _installedModels.Add(model);
                     _modelIds.Add(model.Id);
                     _model.Items.Add(LocalModels.Describe(model));
-                    if (String.Equals(model.Id, s.LocalModelId, StringComparison.OrdinalIgnoreCase)) selected = _modelIds.Count;
+                    if (String.Equals(model.Id, s.LocalModelId, StringComparison.OrdinalIgnoreCase)) selected = _modelIds.Count - 1;
                 }
-                if (!String.IsNullOrEmpty(s.LocalModelId) && selected == 0)
+                if (!String.IsNullOrEmpty(s.LocalModelId) && selected < 0)
                 {
                     _modelIds.Add(s.LocalModelId);
                     _model.Items.Add(s.LocalModelId + " (not found)");
-                    selected = _modelIds.Count;
+                    selected = _modelIds.Count - 1;
                 }
                 _model.SelectedIndex = selected;
+                Select(_modelMode, ModelModeIndex(s.LocalModelMode));
+                UpdateModelMode(s.LocalModelMode);
 
                 string resolved = LocalRuntime.Resolve(s.RuntimeDirectory, root);
                 string shown = String.IsNullOrEmpty(s.RuntimeDirectory) ? "Default (" + (resolved ?? DefaultInstallFolder(s)) + ")" : s.RuntimeDirectory;
@@ -782,6 +841,43 @@ namespace Murmur.App.Settings
                 _test.Enabled = !_testing;
             }
             finally { Host.Loading = loading; }
+        }
+
+        // The specific-model row only applies when that preset is chosen; in-place typing only
+        // applies in the modes that type into the app.
+        private void SetLivePreviewEnabled(LivePreviewMode mode)
+        {
+            _liveSpeculativeTyping.Enabled = mode == LivePreviewMode.TypeLive || mode == LivePreviewMode.Both;
+        }
+
+        private void UpdateModelMode(LocalModelMode mode)
+        {
+            bool specific = mode == LocalModelMode.Specific;
+            if (_modelRow != null) _modelRow.Visible = specific;
+            if (_model != null)
+            {
+                _model.Visible = specific;
+                _model.Enabled = specific;
+            }
+            DimCaption(_modelCaption, specific);
+            UpdateResolvedNote();
+        }
+
+        // Lightweight preview only: Unknown hardware facts (Vulkan usable, not integrated,
+        // VRAM unknown) plus system RAM, so Auto resolves to compact Cohere 2B Q4_K_M on
+        // Vulkan on a typical PC without probing hardware on the UI thread.
+        private void UpdateResolvedNote()
+        {
+            if (_modelResolvedNote == null) return;
+            AppSettings s = Host.Current;
+            if (s == null) { _modelResolvedNote.Text = DescribeResolved(null); return; }
+            ulong totalRam = 0, availRam = 0;
+            LocalMemory.TryGetSystem(out totalRam, out availRam);
+            LocalPlan plan = null;
+            if (_installedModels.Count != 0)
+                plan = LocalModelResolver.Resolve(_installedModels, s.LocalModelId, ForcedBackend(s),
+                    LocalHardwareFacts.Unknown(), null, ToLocalModelPreset(s.LocalModelMode), availRam, totalRam);
+            _modelResolvedNote.Text = DescribeResolved(plan);
         }
 
         // Where "Download recommended model" installs the runtime when no folder is configured.
@@ -820,7 +916,8 @@ namespace Murmur.App.Settings
             config.ModelsRoot = ModelsPane.StoreRoot(s);
             config.RuntimeDirectory = s.RuntimeDirectory;
             config.ModelId = s.LocalModelId;
-            config.Backend = s.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan : s.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
+            config.Preset = ToLocalModelPreset(s.LocalModelMode);
+            config.Backend = ForcedBackend(s);
             config.Style = s.LocalStyle == LocalStyleMode.Verbatim ? AsrStyle.Verbatim : AsrStyle.Clean;
             config.IdleMinutes = 1;
             string executable = Host.ExecutablePath, directory = Host.DataDirectory;

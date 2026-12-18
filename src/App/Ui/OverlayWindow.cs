@@ -195,7 +195,12 @@ namespace Murmur.App.Ui
 
         public void FreezeLiveCaptionForFinal(string committed)
         {
-            ShowModeCore(OverlayMode.Working, "", false, committed);
+            FreezeLiveCaptionForFinal(committed, null);
+        }
+
+        public void FreezeLiveCaptionForFinal(string committed, string tentative)
+        {
+            ShowModeCore(OverlayMode.Working, "", false, committed, tentative);
         }
 
         private void UpdateRecordingCaption(double seconds)
@@ -261,7 +266,7 @@ namespace Murmur.App.Ui
             if (cardSize.IsEmpty || !animate) cardSize = cardTarget;
         }
 
-        private void ShowModeCore(OverlayMode overlayMode, string text, bool compact, string captionText = null)
+        private void ShowModeCore(OverlayMode overlayMode, string text, bool compact, string captionText = null, string captionTentative = null)
         {
             if (disposed) return;
             bool wasShowing = state.IsShowing;
@@ -272,14 +277,19 @@ namespace Murmur.App.Ui
             previousCompact = compactResult;
             LiveCaptionBlock previousBlock = liveBlock;
             liveCaptionAt = liveBlock != null ? -CaptionFadeSeconds : 0.0;
-            if (String.IsNullOrWhiteSpace(captionText)) liveCaption.Reset();
+            bool hasCaption = !String.IsNullOrWhiteSpace(captionText) || !String.IsNullOrWhiteSpace(captionTentative);
+            if (!hasCaption) liveCaption.Reset();
+            else if (!String.IsNullOrWhiteSpace(captionTentative)) liveCaption.SetFrozen(captionText, captionTentative, 0.0);
             else liveCaption.SetFinal(captionText, 0.0);
             liveBlock = null;
             liveVisibleWords = 0;
             state.Enter(overlayMode, DateTime.UtcNow);
             caption = text ?? String.Empty;
-            AccessibleName = String.IsNullOrWhiteSpace(captionText) ? caption
-                : (caption.Length == 0 ? captionText : caption + ". " + captionText);
+            string combinedCaption = !hasCaption ? null
+                : String.IsNullOrWhiteSpace(captionTentative) ? captionText
+                : String.IsNullOrWhiteSpace(captionText) ? captionTentative : captionText + " " + captionTentative;
+            AccessibleName = String.IsNullOrWhiteSpace(combinedCaption) ? caption
+                : (caption.Length == 0 ? combinedCaption : caption + ". " + combinedCaption);
             compactResult = compact;
 
             if (overlayMode == OverlayMode.Hidden || !wasShowing || overlayMode == OverlayMode.Meeting)

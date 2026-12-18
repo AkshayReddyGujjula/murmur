@@ -56,9 +56,10 @@ namespace Murmur.Tests.App
             ModelCatalog defaults = store.LoadCatalog();
             string[] expected =
             {
-                "transcribe-cpp-0.6.0-win-x64-cpu-vulkan", "cohere-transcribe-2.0-Q8_0", "cohere-transcribe-2.0-nano-Q8_0",
-                "cohere-transcribe-2.0-nano-Q4_K_M", "parakeet-unified-en-0.6b-Q8_0", "parakeet-tdt-0.6b-v2-Q8_0",
-                DiarizationModelPin.Id
+                "transcribe-cpp-0.6.0-win-x64-cpu-vulkan", "cohere-transcribe-2.0-Q8_0", "cohere-transcribe-2.0-Q4_K_M",
+                "cohere-transcribe-2.0-nano-Q8_0", "cohere-transcribe-2.0-nano-Q4_K_M",
+                "nemotron-speech-streaming-en-0.6b-Q8_0", "parakeet-unified-en-0.6b-Q8_0", "parakeet-tdt-0.6b-v2-Q8_0",
+                DiarizationModelPin.Id, VadModelPin.Id
             };
             Check(defaults.Version == 2 && defaults.Entries.Select(e => e.Id).SequenceEqual(expected), "built-in runtime and GGUF IDs");
             foreach (ModelEntry entry in defaults.Entries)
@@ -71,10 +72,26 @@ namespace Murmur.Tests.App
                     Check(Path.GetFileNameWithoutExtension(file.FileName) == entry.Id && entry.Recommendation != null
                         && entry.Capabilities != null && entry.Languages.Contains("en"), "downloaded model ID matches the GGUF filename");
             }
-            Check(defaults.Entries[0].SizeBytes == 18044508 && defaults.Entries[3].SizeBytes == 334728224,
-                "runtime and Q4 published sizes");
-            Check(defaults.Entries[3].Recommendation.AccuracyRank == null && defaults.Entries[3].Recommendation.WarmCpu10SecondsMs == null,
+            ModelEntry nanoQ4 = defaults.Entries.Single(e => e.Id == "cohere-transcribe-2.0-nano-Q4_K_M");
+            ModelEntry cohere2bQ4 = defaults.Entries.Single(e => e.Id == "cohere-transcribe-2.0-Q4_K_M");
+            ModelEntry nemotronStream = defaults.Entries.Single(e => e.Id == "nemotron-speech-streaming-en-0.6b-Q8_0");
+            Check(defaults.Entries[0].SizeBytes == 18044508 && nanoQ4.SizeBytes == 334728224
+                && cohere2bQ4.SizeBytes == 1404711296 && nemotronStream.SizeBytes == 729650176
+                && nemotronStream.Capabilities.Streaming,
+                "runtime, Q4, and streaming model published sizes");
+            Check(nanoQ4.Recommendation.AccuracyRank == null && nanoQ4.Recommendation.WarmCpu10SecondsMs == null,
                 "unmeasured Q4 does not advertise benchmark results");
+            ModelEntry vad = defaults.Entries.Single(e => e.Kind == VadModelPin.Kind);
+            ModelFile vadFile = vad.Files.Single();
+            Check(vad.Id == VadModelPin.Id && vad.Kind == VadModelPin.Kind && vad.Runtime == "transcribe-cpp"
+                && vad.License == "MIT" && vad.LicenseUrl == "https://opensource.org/licenses/MIT"
+                && vad.SizeBytes == 1241056 && vadFile.FileName == "silero-vad-v6.2-F32.gguf"
+                && vadFile.Url == "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf"
+                && vadFile.SizeBytes == 1241056
+                && vadFile.Sha256 == "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+                "built-in Silero VAD pin metadata");
+            Check(VadModelPin.FilePath(store.Root) == Path.Combine(store.Root, VadModelPin.Id, VadModelPin.FileName),
+                "built-in Silero VAD pin file path");
             string json = @"{""version"":2,""entries"":[{""id"":""transcribe-runtime"",""kind"":""runtime"",
                 ""displayName"":""Runtime"",""family"":""transcribe"",""runtime"":""transcribe-cpp"",
                 ""languages"":[],""license"":""MIT"",""licenseUrl"":""https://example.org/LICENSE"",
@@ -95,6 +112,36 @@ namespace Murmur.Tests.App
                 "built-in diarization pin survives catalogue overrides");
             gguf.Sha256 = PayloadHash;
             Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(diarization, false), "diarization pin cannot be changed by a catalogue");
+            ModelEntry vadOverride = custom.Entries.Single(entry => entry.Kind == VadModelPin.Kind);
+            ModelFile vadGguf = vadOverride.Files.Single();
+            Check(vadOverride.Id == VadModelPin.Id && vadOverride.License == "MIT"
+                && vadOverride.LicenseUrl == "https://opensource.org/licenses/MIT"
+                && vadGguf.FileName == "silero-vad-v6.2-F32.gguf"
+                && vadGguf.Url == "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/" + vadGguf.FileName
+                && vadGguf.SizeBytes == 1241056
+                && vadGguf.Sha256 == "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+                "built-in VAD pin survives catalogue overrides");
+            ModelEntry vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.Files[0].Sha256 = PayloadHash;
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD pin SHA-256 cannot be changed by a catalogue");
+            vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.Files[0].Url = "https://example.org/" + VadModelPin.FileName;
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD pin URL cannot be changed by a catalogue");
+            vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.Files[0].SizeBytes = 1241057;
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD pin size cannot be changed by a catalogue");
+            vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.Files[0].FileName = "other.gguf";
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD pin file name cannot be changed by a catalogue");
+            vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.License = "Apache-2.0";
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD pin license cannot be changed by a catalogue");
+            vadTampered = EmbeddedModelCatalog.CreateVad();
+            vadTampered.Id = "silero-vad-other";
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadTampered, false), "VAD model ID is reserved");
+            ModelEntry vadImpostor = Entry("https://example.org/model.gguf");
+            vadImpostor.Id = VadModelPin.Id;
+            Throws<InvalidDataException>(() => ModelCatalog.ValidateEntry(vadImpostor, false), "VAD model ID cannot be claimed by another model");
             Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace("https://", "http://")), "insecure catalog URL");
             Throws<InvalidDataException>(() => ModelCatalog.Parse(json.Replace(PayloadHash, "xyz")), "invalid SHA-256");
             foreach (string name in new[] { "../other.dll", "sub/other.dll", @"sub\\other.dll", "bad..dll", "NUL .dll", "x.partial", "x.dll:stream" })

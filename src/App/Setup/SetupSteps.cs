@@ -477,7 +477,7 @@ namespace Murmur.App.Setup
                 try
                 {
                     suggestion = DriveAdvice.SuggestModelsRoot(root, DriveAdvice.Read());
-                    InstalledModel model = new ModelStore(root).ListInstalled().FirstOrDefault(item => item.Kind != "runtime");
+                    InstalledModel model = new ModelStore(root).ListInstalled().FirstOrDefault(item => item.Kind == "model");
                     string runtime = LocalRuntime.Resolve(runtimeSetting, root);
                     string runtimeProblem = runtime == null ? "No speech runtime yet." : ModelsPane.RuntimeFailure(runtime);
                     if (model == null) problem = "No offline model installed yet.";

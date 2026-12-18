@@ -8,6 +8,10 @@ namespace Murmur.App.Local
 {
     public enum LocalModelTier { Cohere2B = 0, CohereNano = 1, Parakeet = 2, Other = 3 }
 
+    // How the engine picks a model when no specific model is pinned. Selection never
+    // depends on battery / AC state.
+    public enum LocalModelPreset { Auto = 0, Fastest = 1, BestQuality = 2, Specific = 3 }
+
     // One .gguf model found under the models root (store-installed or imported by hand).
     public sealed class LocalModelInfo
     {
@@ -22,6 +26,23 @@ namespace Murmur.App.Local
     // the store's own work folders (.import-*, .deleting-*), never models.
     public static class LocalModels
     {
+        public const string VadModelFolderName = "silero-vad-v6.2-F32";
+        public const string VadModelFileName = "silero-vad-v6.2-F32.gguf";
+
+        // The optional Silero VAD model shipped beside the ASR models, or null when absent.
+        // It is a VAD model, never a dictation model, so Scan always skips it.
+        public static string FindVadModelPath(string modelsRoot)
+        {
+            if (String.IsNullOrEmpty(modelsRoot)) return null;
+            string path = Path.Combine(Path.Combine(modelsRoot, VadModelFolderName), VadModelFileName);
+            return File.Exists(path) ? path : null;
+        }
+
+        private static bool IsVadModelFile(string fileName)
+        {
+            return String.Equals(fileName, VadModelFileName, StringComparison.OrdinalIgnoreCase);
+        }
+
         public static IList<LocalModelInfo> Scan(string modelsRoot)
         {
             List<LocalModelInfo> found = new List<LocalModelInfo>();
@@ -32,7 +53,7 @@ namespace Murmur.App.Local
                 {
                     if (IsLink(directory) || Path.GetFileName(directory).StartsWith(".", StringComparison.Ordinal)) continue;
                     string[] files = Directory.GetFiles(directory, "*.gguf", SearchOption.TopDirectoryOnly);
-                    if (files.Length == 1 && DiarizationModelPin.IsFileName(Path.GetFileName(files[0]))) continue;
+                    if (files.Length == 1 && (DiarizationModelPin.IsFileName(Path.GetFileName(files[0])) || IsVadModelFile(Path.GetFileName(files[0])))) continue;
                     if (files.Length != 1 || IsLink(files[0])) continue;
                     LocalModelInfo model = new LocalModelInfo();
                     model.FilePath = files[0];
@@ -53,7 +74,7 @@ namespace Murmur.App.Local
         {
             string lower = (id ?? "").ToLowerInvariant();
             if (lower.Contains("cohere-transcribe")) return lower.Contains("nano") ? LocalModelTier.CohereNano : LocalModelTier.Cohere2B;
-            if (lower.Contains("parakeet")) return LocalModelTier.Parakeet;
+            if (lower.Contains("parakeet") || lower.Contains("nemotron")) return LocalModelTier.Parakeet;
             return LocalModelTier.Other;
         }
 
@@ -151,6 +172,7 @@ namespace Murmur.App.Local
     {
         public bool Known;
         public bool VulkanUsable = true;  // unknown: try Vulkan, the worker falls back to CPU
+        public bool IntegratedGpu;        // unified-memory iGPU: Vulkan weights count against system RAM
         public long FreeVramMiB = -1;     // -1 = unknown
         public string Key = "unknown";    // bench.json hardware key
 
@@ -160,6 +182,7 @@ namespace Murmur.App.Local
         {
             StringBuilder text = new StringBuilder();
             text.Append("vulkan=").Append(VulkanUsable ? "1" : "0").Append('\n');
+            text.Append("integrated=").Append(IntegratedGpu ? "1" : "0").Append('\n');
             text.Append("freeVramMiB=").Append(FreeVramMiB.ToString(CultureInfo.InvariantCulture)).Append('\n');
             text.Append("key=").Append(Clean(Key)).Append('\n');
             return text.ToString();
@@ -178,6 +201,7 @@ namespace Murmur.App.Local
                 string name = line.Substring(0, equals), value = line.Substring(equals + 1);
                 long number;
                 if (name == "vulkan" && (value == "0" || value == "1")) { facts.VulkanUsable = value == "1"; vulkan = true; }
+                else if (name == "integrated" && (value == "0" || value == "1")) { facts.IntegratedGpu = value == "1"; }
                 else if (name == "freeVramMiB" && Int64.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out number)) { facts.FreeVramMiB = Math.Max(-1, number); vram = true; }
                 else if (name == "key" && value.Length > 0) { facts.Key = Clean(value); key = true; }
             }
@@ -201,50 +225,195 @@ namespace Murmur.App.Local
         public string Reason;
     }
 
-    // Picks the model and backend. With no model chosen: the 2B model on Vulkan when Vulkan is
-    // usable, not marked bad and at least 4 GB of VRAM is free; else Nano (Vulkan when usable and
-    // VRAM is unknown or >= 1.5 GB, else CPU); else Parakeet; else whatever is installed.
+    // Picks the model and backend for a preset. Only the Specific preset pins modelId; for
+    // every other preset a stale modelId never overrides the preset's own choice. (The legacy
+    // 5-arg overload has no preset argument: a non-empty modelId there means Specific, an
+    // empty one means Auto, preserving legacy caller behavior.)
+    // - Auto: compact Cohere 2B (Q4_K_M, <= 1.6 GiB) on Vulkan when usable and projected RAM
+    //   stays within 85%; else CohereNano -> Parakeet -> Other -> compact Cohere2B. A model
+    //   over 1.6 GiB is never picked unless it is the only installed model.
+    // - Fastest: streaming-native models first (Parakeet Unified, Nemotron streaming), then
+    //   CohereNano -> Parakeet -> Other -> compact Cohere2B (same >1.6 GiB rule as Auto).
+    // - BestQuality: a >1.6 GiB Cohere 2B only on a discrete GPU with >= 4 GiB VRAM free and
+    //   projected RAM within 85%; else compact Cohere 2B, then Nano -> Parakeet -> Other.
+    // Selection never depends on battery / AC state. A candidate already resident in the
+    // worker (currentlyLoadedModelId) adds no projected RAM, so it is never double-counted.
     public static class LocalModelResolver
     {
         public const long Min2BVramMiB = 4096;
         public const long MinSmallVramMiB = 1536;
+        public const long Compact2BMaxBytes = 1717986918L;   // 1.6 GiB: fits alongside the OS in < 2 GB RAM
 
         public static LocalPlan Resolve(IList<LocalModelInfo> installed, string modelId, AsrBackend? forced,
             LocalHardwareFacts facts, Func<string, bool> vulkanBad)
         {
+            // Legacy overload (no preset supplied): a non-empty modelId pins that model
+            // (Specific); otherwise Auto with unknown RAM stats.
+            LocalModelPreset preset = String.IsNullOrWhiteSpace(modelId) ? LocalModelPreset.Auto : LocalModelPreset.Specific;
+            return Resolve(installed, modelId, forced, facts, vulkanBad, preset, 0, 0, null, 0);
+        }
+
+        public static LocalPlan Resolve(IList<LocalModelInfo> installed, string modelId, AsrBackend? forced,
+            LocalHardwareFacts facts, Func<string, bool> vulkanBad, LocalModelPreset preset,
+            ulong availableRamBytes = 0, ulong totalRamBytes = 0,
+            string currentlyLoadedModelId = null, long currentlyLoadedBytes = 0)
+        {
             if (installed == null || installed.Count == 0) return null;
             if (facts == null) facts = LocalHardwareFacts.Unknown();
             Func<LocalModelInfo, bool> vulkanOk = delegate(LocalModelInfo m) { return facts.VulkanUsable && (vulkanBad == null || !vulkanBad(m.Id)); };
-            if (!String.IsNullOrWhiteSpace(modelId))
+            string prefix = "";
+            // Only Specific pins modelId. Every other preset ignores a stale modelId entirely.
+            if (preset == LocalModelPreset.Specific)
             {
-                foreach (LocalModelInfo model in installed)
-                    if (String.Equals(model.Id, modelId.Trim(), StringComparison.OrdinalIgnoreCase))
-                        return Plan(model, forced ?? (vulkanOk(model) ? AsrBackend.Vulkan : AsrBackend.Cpu), "chosen in Settings");
+                if (!String.IsNullOrWhiteSpace(modelId))
+                {
+                    foreach (LocalModelInfo model in installed)
+                        if (String.Equals(model.Id, modelId.Trim(), StringComparison.OrdinalIgnoreCase))
+                            return Plan(model, PickBackend(model, forced, facts, vulkanOk), "chosen in Settings");
+                }
+                prefix = "chosen model not found; ";
             }
-            string prefix = String.IsNullOrWhiteSpace(modelId) ? "" : "chosen model not found; ";
 
-            LocalModelInfo big = Best(installed, LocalModelTier.Cohere2B);
-            if (big != null && forced != AsrBackend.Cpu && facts.FreeVramMiB >= Min2BVramMiB && (forced == AsrBackend.Vulkan || vulkanOk(big)))
-                return Plan(big, AsrBackend.Vulkan, prefix + "GPU with " + facts.FreeVramMiB + " MB free");
+            if (preset == LocalModelPreset.Fastest) return ResolveFastest(installed, forced, facts, vulkanOk, prefix);
+            if (preset == LocalModelPreset.BestQuality) return ResolveBestQuality(installed, forced, facts, vulkanOk, prefix, availableRamBytes, totalRamBytes, currentlyLoadedModelId);
+            return ResolveAuto(installed, forced, facts, vulkanOk, prefix, availableRamBytes, totalRamBytes, currentlyLoadedModelId);
+        }
 
+        private static LocalPlan ResolveAuto(IList<LocalModelInfo> installed, AsrBackend? forced,
+            LocalHardwareFacts facts, Func<LocalModelInfo, bool> vulkanOk, string prefix,
+            ulong availableRamBytes, ulong totalRamBytes, string currentlyLoadedModelId)
+        {
+            LocalModelInfo compact = BestCompact2B(installed);
+            if (compact != null && forced != AsrBackend.Cpu
+                && (forced == AsrBackend.Vulkan || vulkanOk(compact))
+                && RamSafe(compact, AsrBackend.Vulkan, facts.IntegratedGpu, availableRamBytes, totalRamBytes, 85, currentlyLoadedModelId))
+            {
+                return Plan(compact, AsrBackend.Vulkan, prefix + "Auto: compact Cohere 2B on Vulkan (RAM safe within 85%)");
+            }
             LocalModelTier[] order = { LocalModelTier.CohereNano, LocalModelTier.Parakeet, LocalModelTier.Other, LocalModelTier.Cohere2B };
+            foreach (LocalModelTier tier in order)
+            {
+                LocalModelInfo model = tier == LocalModelTier.Cohere2B ? Best2BAllowed(installed) : Best(installed, tier);
+                if (model == null) continue;
+                return Plan(model, PickBackend(model, forced, facts, vulkanOk), prefix + "recommended for this PC");
+            }
+            return null;
+        }
+
+        private static LocalPlan ResolveFastest(IList<LocalModelInfo> installed, AsrBackend? forced,
+            LocalHardwareFacts facts, Func<LocalModelInfo, bool> vulkanOk, string prefix)
+        {
+            LocalModelInfo streamParakeet = BestMatching(installed, delegate(LocalModelInfo m) { return IdContains(m, "parakeet-unified-en-0.6b"); });
+            if (streamParakeet != null) return Plan(streamParakeet, PickBackend(streamParakeet, forced, facts, vulkanOk), prefix + "Fastest: streaming Parakeet Unified");
+            LocalModelInfo streamNemotron = BestMatching(installed, delegate(LocalModelInfo m) { return IdContains(m, "nemotron-speech-streaming-en-0.6b"); });
+            if (streamNemotron != null) return Plan(streamNemotron, PickBackend(streamNemotron, forced, facts, vulkanOk), prefix + "Fastest: streaming Nemotron");
+            LocalModelTier[] order = { LocalModelTier.CohereNano, LocalModelTier.Parakeet, LocalModelTier.Other, LocalModelTier.Cohere2B };
+            foreach (LocalModelTier tier in order)
+            {
+                LocalModelInfo model = tier == LocalModelTier.Cohere2B ? Best2BAllowed(installed) : Best(installed, tier);
+                if (model == null) continue;
+                return Plan(model, PickBackend(model, forced, facts, vulkanOk), prefix + "Fastest: recommended for this PC");
+            }
+            return null;
+        }
+
+        private static LocalPlan ResolveBestQuality(IList<LocalModelInfo> installed, AsrBackend? forced,
+            LocalHardwareFacts facts, Func<LocalModelInfo, bool> vulkanOk, string prefix,
+            ulong availableRamBytes, ulong totalRamBytes, string currentlyLoadedModelId)
+        {
+            bool discreteGpu = facts.FreeVramMiB >= Min2BVramMiB && !facts.IntegratedGpu;
+            LocalModelInfo big = Best(installed, LocalModelTier.Cohere2B);
+            // A >1.6 GiB model (e.g. Cohere 2B Q8_0) is eligible ONLY on a discrete GPU with
+            // >= 4 GiB VRAM free and projected system RAM within 85% (resident candidate = 0).
+            if (big != null && big.SizeBytes > Compact2BMaxBytes && discreteGpu && forced != AsrBackend.Cpu
+                && (forced == AsrBackend.Vulkan || vulkanOk(big))
+                && RamSafe(big, AsrBackend.Vulkan, facts.IntegratedGpu, availableRamBytes, totalRamBytes, 85, currentlyLoadedModelId))
+            {
+                return Plan(big, AsrBackend.Vulkan, prefix + "Best quality: largest Cohere 2B on GPU with " + facts.FreeVramMiB + " MB free");
+            }
+            LocalModelInfo compact = BestCompact2B(installed);
+            if (compact != null)
+                return Plan(compact, PickBackend(compact, forced, facts, vulkanOk), prefix + "Best quality: compact Cohere 2B");
+            LocalModelTier[] order = { LocalModelTier.CohereNano, LocalModelTier.Parakeet, LocalModelTier.Other };
             foreach (LocalModelTier tier in order)
             {
                 LocalModelInfo model = Best(installed, tier);
                 if (model == null) continue;
-                bool gpu = vulkanOk(model) && (tier == LocalModelTier.Cohere2B || facts.FreeVramMiB < 0 || facts.FreeVramMiB >= MinSmallVramMiB);
-                return Plan(model, forced ?? (gpu ? AsrBackend.Vulkan : AsrBackend.Cpu), prefix + "recommended for this PC");
+                return Plan(model, PickBackend(model, forced, facts, vulkanOk), prefix + "Best quality: recommended for this PC");
             }
+            // Sole installed model: use it rather than offering no engine at all.
+            if (big != null && installed.Count == 1)
+                return Plan(big, PickBackend(big, forced, facts, vulkanOk), prefix + "Best quality: only installed Cohere 2B");
             return null;
+        }
+
+        // Auto/Fastest Cohere2B tier: the compact (<= 1.6 GiB) 2B, or the largest 2B only when
+        // it is the ONLY installed model. A >1.6 GiB 2B is never picked alongside alternatives.
+        private static LocalModelInfo Best2BAllowed(IList<LocalModelInfo> installed)
+        {
+            LocalModelInfo compact = BestCompact2B(installed);
+            if (compact != null) return compact;
+            if (installed.Count == 1) return Best(installed, LocalModelTier.Cohere2B);
+            return null;
+        }
+
+        // Vulkan when usable (and VRAM is unknown or enough for non-2B models), unless forced.
+        // A forced Vulkan ignores the bench "bad" mark, matching the legacy resolver.
+        private static AsrBackend PickBackend(LocalModelInfo model, AsrBackend? forced,
+            LocalHardwareFacts facts, Func<LocalModelInfo, bool> vulkanOk)
+        {
+            if (forced.HasValue) return forced.Value;
+            bool gpu = vulkanOk(model)
+                && (model.Tier == LocalModelTier.Cohere2B || facts.FreeVramMiB < 0 || facts.FreeVramMiB >= MinSmallVramMiB);
+            return gpu ? AsrBackend.Vulkan : AsrBackend.Cpu;
+        }
+
+        // Projected RAM within maxPercent of total. Unknown stats (zeroes) count as healthy:
+        // the worker's own memory gate still refuses an unsafe load.
+        private static bool RamSafe(LocalModelInfo model, AsrBackend backend, bool integratedGpu,
+            ulong availableRamBytes, ulong totalRamBytes, int maxPercent, string currentlyLoadedModelId)
+        {
+            if (totalRamBytes == 0 || availableRamBytes == 0) return true;
+            // Already resident in the worker: projected additional RAM is 0, not double-counted.
+            bool resident = !String.IsNullOrEmpty(currentlyLoadedModelId)
+                && String.Equals(model.Id, currentlyLoadedModelId, StringComparison.OrdinalIgnoreCase);
+            long required = resident ? 0 : MemoryGate.EstimateLoadBytes(model.SizeBytes, backend, integratedGpu);
+            return MemoryGate.Check(totalRamBytes, availableRamBytes, required, maxPercent).Allowed;
+        }
+
+        private static bool IdContains(LocalModelInfo model, string needle)
+        {
+            return model != null && model.Id != null && model.Id.ToLowerInvariant().Contains(needle);
+        }
+
+        private static bool IsCompact2B(LocalModelInfo model)
+        {
+            return model != null && model.Tier == LocalModelTier.Cohere2B && model.SizeBytes <= Compact2BMaxBytes;
+        }
+
+        // Compact Cohere 2B: the Q4_K_M file first (any <= 1.6 GiB 2B when no Q4_K_M exists),
+        // largest within that group.
+        private static LocalModelInfo BestCompact2B(IList<LocalModelInfo> installed)
+        {
+            LocalModelInfo q4 = BestMatching(installed, delegate(LocalModelInfo m) { return IsCompact2B(m) && IdContains(m, "q4_k_m"); });
+            if (q4 != null) return q4;
+            return BestMatching(installed, delegate(LocalModelInfo m) { return IsCompact2B(m); });
+        }
+
+        private delegate bool ModelFilter(LocalModelInfo model);
+
+        private static LocalModelInfo BestMatching(IList<LocalModelInfo> installed, ModelFilter filter)
+        {
+            LocalModelInfo best = null;
+            foreach (LocalModelInfo model in installed)
+                if (filter(model) && (best == null || model.SizeBytes > best.SizeBytes)) best = model;
+            return best;
         }
 
         // The largest file of a tier (Q8_0 before Q4_K_M).
         private static LocalModelInfo Best(IList<LocalModelInfo> installed, LocalModelTier tier)
         {
-            LocalModelInfo best = null;
-            foreach (LocalModelInfo model in installed)
-                if (model.Tier == tier && (best == null || model.SizeBytes > best.SizeBytes)) best = model;
-            return best;
+            return BestMatching(installed, delegate(LocalModelInfo m) { return m.Tier == tier; });
         }
 
         private static LocalPlan Plan(LocalModelInfo model, AsrBackend backend, string reason)
@@ -266,6 +435,9 @@ namespace Murmur.App.Local
     {
         public const double MinRescueSeconds = 0.3;
         public const double SoundThresholdRms = 0.0056;   // about -45 dBFS over a 100 ms window
+        public const double SpeechLevelThresholdRms = 0.0158;   // about -36 dBFS over a 100 ms window
+        public const int SpeechLevelMinMs = 200;
+        public const int SpeechLevelWindowMs = 100;
 
         public static TakeRoute RouteAtStart(bool claudeAllowed, bool localAllowed, bool claudeUsable, bool localReady)
         {
@@ -294,6 +466,30 @@ namespace Murmur.App.Local
                 if (end > start && Math.Sqrt(sum / (end - start)) >= SoundThresholdRms) return true;
             }
             return false;
+        }
+
+        // Total time in 100 ms windows at speech level (about -36 dBFS or louder). Room noise and
+        // clicks that pass HasSound (-45 dBFS) stay well below this, so they never trigger a swap.
+        public static long SpeechLevelSoundMs(float[] pcm16k)
+        {
+            if (pcm16k == null) return 0;
+            const int window = 1600;   // 100 ms at 16 kHz
+            long loudMs = 0;
+            for (int start = 0; start < pcm16k.Length; start += window)
+            {
+                int end = Math.Min(pcm16k.Length, start + window);
+                if (end - start < window) break;   // only full windows count toward the duration
+                double sum = 0;
+                for (int i = start; i < end; i++) sum += pcm16k[i] * (double)pcm16k[i];
+                if (Math.Sqrt(sum / (end - start)) >= SpeechLevelThresholdRms) loudMs += SpeechLevelWindowMs;
+            }
+            return loudMs;
+        }
+
+        // True when at least 200 ms of audio is at speech level (not subtle room noise or a click).
+        public static bool HasSpeechLevelSound(float[] pcm16k)
+        {
+            return SpeechLevelSoundMs(pcm16k) >= SpeechLevelMinMs;
         }
     }
 

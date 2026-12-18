@@ -16,6 +16,7 @@ namespace Murmur.Tests.App
             {
                 TestRankings();
                 TestMemory();
+                TestVulkanLuidLayout();
                 TestCalibrationAndBatteryWeights();
                 TestProbeFailures();
                 TestNvidiaFallback();
@@ -132,6 +133,37 @@ namespace Murmur.Tests.App
                 Check(VulkanHardware.LocalMemoryMiB(memory) == 6144, "Vulkan parser preserves 64-bit device-local heap and skips host heap");
             }
             finally { Marshal.FreeHGlobal(memory); }
+        }
+
+        private static void TestVulkanLuidLayout()
+        {
+            IntPtr ids = Marshal.AllocHGlobal(64);
+            try
+            {
+                for (int i = 0; i < 64; i++) Marshal.WriteByte(ids, i, 0xAA);
+                VulkanHardware.PrepareIdProperties(ids);
+                Check(Marshal.ReadInt32(ids, 0) == 1000071004, "Vulkan ID properties sType at offset 0");
+                Check(Marshal.ReadIntPtr(ids, 8) == IntPtr.Zero, "Vulkan ID properties pNext cleared at offset 8");
+                Check(Marshal.ReadInt32(ids, 56) == 0, "deviceNodeMask zeroed at offset 56");
+                Check(Marshal.ReadInt32(ids, 60) == 0, "deviceLUIDValid zeroed at offset 60");
+
+                long luid = 0x1122334455667788L;
+                Marshal.WriteInt64(ids, 48, luid);
+                Marshal.WriteInt32(ids, 56, 1);
+                Marshal.WriteInt32(ids, 60, 0);
+                Check(!VulkanHardware.ReadLuidFromIdProperties(ids).HasValue,
+                    "non-zero nodeMask at offset 56 is not a valid LUID when deviceLUIDValid at 60 is 0");
+
+                Marshal.WriteInt32(ids, 56, 0);
+                Marshal.WriteInt32(ids, 60, 1);
+                long? parsed = VulkanHardware.ReadLuidFromIdProperties(ids);
+                Check(parsed.HasValue && parsed.Value == luid,
+                    "deviceLUID parsed from offset 48 with deviceLUIDValid at offset 60");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ids);
+            }
         }
 
         private static void TestCalibrationAndBatteryWeights()

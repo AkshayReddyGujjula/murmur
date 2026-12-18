@@ -385,6 +385,13 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.LocalBackend = LocalBackendMode.Cpu; }, SettingsChange.Local, "local backend");
             Diff(delegate(AppSettings s) { s.LocalStyle = LocalStyleMode.Verbatim; }, SettingsChange.Local, "local style");
             Diff(delegate(AppSettings s) { s.LocalIdleMinutes = 30; }, SettingsChange.Local, "local idle minutes");
+            Diff(delegate(AppSettings s) { s.LocalModelMode = LocalModelMode.Fastest; }, SettingsChange.Local, "local model mode");
+            Diff(delegate(AppSettings s) { s.AllowLivePreviewOnBattery = true; }, SettingsChange.None, "live preview on battery no longer changes anything");
+            Diff(delegate(AppSettings s) { s.AdaptiveMicDsp = false; }, SettingsChange.None, "adaptive microphone cleanup is read live");
+            Diff(delegate(AppSettings s) { s.CaretAwareInsertion = false; }, SettingsChange.None, "caret-aware insertion is read live");
+            Diff(delegate(AppSettings s) { s.ContextVocabulary = false; }, SettingsChange.None, "context vocabulary is read live");
+            Diff(delegate(AppSettings s) { s.AutoLearnCorrections = false; }, SettingsChange.None, "auto-learn corrections is read live");
+            Diff(delegate(AppSettings s) { s.LiveSpeculativeTyping = false; }, SettingsChange.Local, "live speculative typing");
             Diff(delegate(AppSettings s) { s.RuntimeDirectory = @"D:\rt"; }, SettingsChange.Local, "runtime folder");
             Diff(delegate(AppSettings s) { s.Engine = EngineMode.AlwaysReady; s.Placement = OverlayPlacement.TopCenter; s.ShortcutMode = ShortcutMode.Hold; },
                 SettingsChange.Engine | SettingsChange.Overlay | SettingsChange.Shortcuts, "combined changes");
@@ -429,6 +436,15 @@ namespace Murmur.Tests.App
                 AppSettings high = AppSettings.Load(path);
                 Check(high.LocalIdleMinutes == 240 && high.Transcriber == TranscriberMode.Claude, "idle clamps to 240; keys and values are case-insensitive");
                 Check(EnginePane.TranscriberNotes.Length == 3, "one explanation per transcriber choice");
+                Check(EnginePane.ModelModeLabels.Length == 4 && EnginePane.ModelModeOrder.Length == 4
+                    && EnginePane.ModelModeOrder[0] == LocalModelMode.Auto && EnginePane.ModelModeOrder[3] == LocalModelMode.Specific, "three presets plus Specific");
+                Check(EnginePane.ToLocalModelPreset(LocalModelMode.Auto) == LocalModelPreset.Auto
+                    && EnginePane.ToLocalModelPreset(LocalModelMode.Fastest) == LocalModelPreset.Fastest
+                    && EnginePane.ToLocalModelPreset(LocalModelMode.BestQuality) == LocalModelPreset.BestQuality
+                    && EnginePane.ToLocalModelPreset(LocalModelMode.Specific) == LocalModelPreset.Specific, "model mode maps to the matching preset");
+                Check(!LocalHardwareFacts.Unknown().IntegratedGpu && LocalHardwareFacts.Unknown().VulkanUsable
+                    && LocalHardwareFacts.Unknown().FreeVramMiB == -1, "unknown facts resolve Auto to compact Cohere 2B on Vulkan");
+                Check(EnginePane.DescribeResolved(null).Contains("No speech model installed"), "no installed model reads as download one in Models");
             }
             finally { Directory.Delete(folder, true); }
         }

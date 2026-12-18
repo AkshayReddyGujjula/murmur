@@ -1442,6 +1442,306 @@ namespace Murmur.App.Core
             return VoiceCommandSet.NormalizeLineEndings(VoiceCommandSet.Join(parts, literal));
         }
 
+        // Deterministic, idempotent, live-safe cleanup for speculative typing: exact vocabulary
+        // casing and explicit SoundsLike aliases, replacements, technical formatting, non-trailing
+        // filler removal and stutter collapse, and punctuation tidy. Whole-take snippets, voice
+        // commands, fuzzy vocabulary, and destructive cross-sentence self-corrections never run here.
+        public string ApplyLiveSafe(string transcript)
+        {
+            if (verbatim || string.IsNullOrEmpty(transcript)) return transcript;
+            string text = transcript;
+            List<ProtectedMatch> protectedMatches;
+            try { protectedMatches = FindProtectedMatches(text); }
+            catch (RegexMatchTimeoutException) { return text; }
+
+            StringBuilder result = new StringBuilder(text.Length);
+            List<Span> literalSpans = new List<Span>(protectedMatches.Count);
+            int start = 0;
+            for (int m = 0; m < protectedMatches.Count; m++)
+            {
+                ProtectedMatch match = protectedMatches[m];
+                string part = PrepareSpeechLiveSafe(text, start, match.Index, transcript);
+                AppendLiveSafeProcessed(part, result, literalSpans);
+                string rewrite = null;
+                if (!match.IsQuoted && !HasWhiteSpace(text, match.Index, match.Length))
+                {
+                    if (!aliases.IsEmpty || !replacements.IsEmpty)
+                    {
+                        string tokenVal = text.Substring(match.Index, match.Length);
+                        string alias = MatchWholeToken(tokenVal, aliases);
+                        rewrite = MatchWholeToken(alias ?? tokenVal, replacements) ?? alias;
+                    }
+                }
+                if (rewrite != null)
+                {
+                    literalSpans.Add(new Span(result.Length, result.Length + rewrite.Length, false));
+                    result.Append(rewrite);
+                }
+                else
+                {
+                    literalSpans.Add(new Span(result.Length, result.Length + match.Length, true));
+                    result.Append(text, match.Index, match.Length);
+                }
+                start = match.Index + match.Length;
+            }
+            string tail = PrepareSpeechLiveSafe(text, start, text.Length, transcript);
+            AppendLiveSafeProcessed(tail, result, literalSpans);
+            text = Tidy(result.ToString(), literalSpans);
+            if (!formatTechnicalText) return text;
+            try { return FormatTechnical(text, literalSpans); }
+            catch (RegexMatchTimeoutException) { return text; }
+        }
+
+        public string ApplyWithContext(string transcript, string[] contextTerms, out bool pressEnter, out bool hasLineBreakCommand)
+        {
+            string result = Apply(transcript, out pressEnter, out hasLineBreakCommand);
+            if (verbatim || contextTerms == null || contextTerms.Length == 0 || String.IsNullOrEmpty(result)) return result;
+            return ApplyContextTerms(result, contextTerms);
+        }
+
+        public string ApplyWithContext(string transcript, string[] contextTerms)
+        {
+            bool pressEnter, hasLineBreakCommand;
+            return ApplyWithContext(transcript, contextTerms, out pressEnter, out hasLineBreakCommand);
+        }
+
+        public string ApplyLiveSafe(string transcript, string[] contextTerms)
+        {
+            string result = ApplyLiveSafe(transcript);
+            if (verbatim || contextTerms == null || contextTerms.Length == 0 || String.IsNullOrEmpty(result)) return result;
+            return ApplyContextTerms(result, contextTerms);
+        }
+
+        // Ephemeral context-aware vocabulary pass. Pure per call: only the immutable pipeline
+        // flags and the caller's array are read, and all lookup tables are local, so no
+        // context term is retained and concurrent calls are safe.
+        private static string ApplyContextTerms(string text, string[] contextTerms)
+        {
+            List<string> exactTerms = new List<string>();
+            Dictionary<string, string> joinMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            HashSet<string> joinPrefixes = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seenTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int maxKeyLength = 0;
+            for (int i = 0; i < contextTerms.Length; i++)
+            {
+                string raw = contextTerms[i];
+                if (raw == null) continue;
+                string term = raw.Trim();
+                if (term.Length == 0 || IsPlainCapitalizedContextWord(term) || !seenTerms.Add(term)) continue;
+                exactTerms.Add(term);
+                string key = ContextAlnumKey(term);
+                if (key.Length < 2) continue;
+                if (!joinMap.ContainsKey(key)) joinMap.Add(key, term);
+                if (key.Length > maxKeyLength) maxKeyLength = key.Length;
+                for (int p = 1; p <= key.Length; p++)
+                    joinPrefixes.Add(key.Substring(0, p));
+            }
+            if (exactTerms.Count == 0) return text;
+
+            exactTerms.Sort(delegate(string a, string b)
+            {
+                return b.Length.CompareTo(a.Length);
+            });
+
+            StringBuilder result = null;
+            int copied = 0;
+            int index = 0;
+            int len = text.Length;
+            while (index < len)
+            {
+                bool matched = false;
+                bool exactStart = index == 0 || !IsExactTermChar(text[index - 1]);
+                if (exactStart)
+                {
+                    for (int t = 0; t < exactTerms.Count; t++)
+                    {
+                        string term = exactTerms[t];
+                        int tlen = term.Length;
+                        if (index + tlen > len) continue;
+                        if (index + tlen < len && IsExactTermChar(text[index + tlen])) continue;
+                        if (string.Compare(text, index, term, 0, tlen, StringComparison.OrdinalIgnoreCase) != 0) continue;
+                        if (string.CompareOrdinal(text, index, term, 0, tlen) != 0)
+                            AppendContextReplacement(text, ref result, ref copied, index, index + tlen, term);
+                        index += tlen;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+
+                if (maxKeyLength >= 2 && IsJoinWordStart(text, index))
+                {
+                    int phraseEnd;
+                    string phraseTerm;
+                    if (TryMatchContextPhrase(text, index, joinMap, joinPrefixes, maxKeyLength, out phraseEnd, out phraseTerm))
+                    {
+                        if (!(phraseEnd - index == phraseTerm.Length &&
+                            string.CompareOrdinal(text, index, phraseTerm, 0, phraseTerm.Length) == 0))
+                            AppendContextReplacement(text, ref result, ref copied, index, phraseEnd, phraseTerm);
+                        index = phraseEnd;
+                        continue;
+                    }
+                }
+                index++;
+            }
+            if (result == null) return text;
+            if (copied < len) result.Append(text, copied, len - copied);
+            return result.ToString();
+        }
+
+        // Plain single capitalized words ("Main", "Visual", "Code") are ordinary prose, not
+        // technical context terms; never rewrite them even if a caller passes one.
+        private static bool IsPlainCapitalizedContextWord(string term)
+        {
+            if (String.IsNullOrEmpty(term) || term.Length < 2) return false;
+            if (term[0] < 'A' || term[0] > 'Z') return false;
+            bool sawLower = false;
+            for (int i = 1; i < term.Length; i++)
+            {
+                char c = term[i];
+                if (c >= 'a' && c <= 'z') { sawLower = true; continue; }
+                if (c >= 'A' && c <= 'Z') return false;
+                return false;
+            }
+            return sawLower;
+        }
+
+        private static void AppendContextReplacement(string text, ref StringBuilder result, ref int copied, int start, int end, string replacement)
+        {
+            if (result == null) result = new StringBuilder(text.Length + 16);
+            if (start > copied) result.Append(text, copied, start - copied);
+            result.Append(replacement);
+            copied = end;
+        }
+
+        private static bool IsExactTermChar(char c)
+        {
+            return char.IsLetterOrDigit(c) || c == '_';
+        }
+
+        private static bool IsJoinWordStart(string text, int index)
+        {
+            if (!char.IsLetterOrDigit(text[index])) return false;
+            if (index == 0) return true;
+            char prev = text[index - 1];
+            if (char.IsLetterOrDigit(prev) || prev == '_' || prev == '-' || prev == '.') return false;
+            return true;
+        }
+
+        private static bool IsJoinEndBoundary(string text, int index)
+        {
+            if (index >= text.Length) return true;
+            char c = text[index];
+            if (c == '_' || c == '-') return false;
+            if (c == '.' && index + 1 < text.Length)
+            {
+                char next = text[index + 1];
+                if (char.IsLetterOrDigit(next) || next == '_') return false;
+            }
+            return true;
+        }
+
+        private static bool TryMatchContextPhrase(string text, int start, Dictionary<string, string> joinMap,
+            HashSet<string> joinPrefixes, int maxKeyLength, out int phraseEnd, out string phraseTerm)
+        {
+            phraseEnd = start;
+            phraseTerm = null;
+            int bestEnd = start;
+            string bestTerm = null;
+            StringBuilder key = new StringBuilder();
+            int pos = start;
+            int words = 0;
+            int scannedTokens = 0;
+            bool first = true;
+            while (pos < text.Length && scannedTokens < 16)
+            {
+                if (!first)
+                {
+                    int gapPos = pos;
+                    bool sawSpace = false, sawDot = false;
+                    while (gapPos < text.Length)
+                    {
+                        char gc = text[gapPos];
+                        if (gc == ' ' || gc == '\t') { sawSpace = true; gapPos++; continue; }
+                        if (gc == '.' && !sawDot && !sawSpace) { sawDot = true; gapPos++; continue; }
+                        break;
+                    }
+                    if (gapPos == pos || (sawDot && sawSpace)) break;
+                    pos = gapPos;
+                }
+                if (pos >= text.Length || !char.IsLetterOrDigit(text[pos])) break;
+                int wordStart = pos;
+                while (pos < text.Length && char.IsLetterOrDigit(text[pos])) pos++;
+                int wordEnd = pos;
+                first = false;
+                scannedTokens++;
+                bool isDot = wordEnd - wordStart == 3 &&
+                    AsciiLowerChar(text[wordStart]) == 'd' &&
+                    AsciiLowerChar(text[wordStart + 1]) == 'o' &&
+                    AsciiLowerChar(text[wordStart + 2]) == 't';
+                if (isDot && words > 0 && HasJoinWordAfterGap(text, pos))
+                    continue;
+                int wordLen = wordEnd - wordStart;
+                if (key.Length + wordLen > maxKeyLength) break;
+                for (int i = wordStart; i < wordEnd; i++)
+                {
+                    char c = text[i];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    else if (c > 127) c = char.ToLowerInvariant(c);
+                    key.Append(c);
+                }
+                words++;
+                string candidate = key.ToString();
+                if (!joinPrefixes.Contains(candidate)) break;
+                if (words >= 2)
+                {
+                    string term;
+                    if (joinMap.TryGetValue(candidate, out term))
+                    {
+                        bestTerm = term;
+                        bestEnd = wordEnd;
+                    }
+                }
+            }
+            if (bestTerm == null || !IsJoinEndBoundary(text, bestEnd)) return false;
+            phraseEnd = bestEnd;
+            phraseTerm = bestTerm;
+            return true;
+        }
+
+        private static bool HasJoinWordAfterGap(string text, int pos)
+        {
+            if (pos >= text.Length) return false;
+            if (char.IsLetterOrDigit(text[pos])) return true;
+            bool sawSpace = false;
+            while (pos < text.Length)
+            {
+                char gc = text[pos];
+                if (gc == ' ' || gc == '\t') { sawSpace = true; pos++; continue; }
+                break;
+            }
+            return sawSpace && pos < text.Length && char.IsLetterOrDigit(text[pos]);
+        }
+
+        private static string ContextAlnumKey(string term)
+        {
+            StringBuilder key = new StringBuilder(term.Length);
+            for (int i = 0; i < term.Length; i++)
+            {
+                char c = term[i];
+                if (!char.IsLetterOrDigit(c)) continue;
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                else if (c > 127) c = char.ToLowerInvariant(c);
+                key.Append(c);
+            }
+            return key.ToString();
+        }
+
+        private static char AsciiLowerChar(char c)
+        {
+            return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        }
+
         // After a paragraph break, capitalise the first word unless it looks like code, a path or
         // a command (contains / \ . _ or =). Words after a plain new-line command keep the
         // engine's casing.
@@ -1546,6 +1846,23 @@ namespace Murmur.App.Core
             if (start == end) return "";
             string part = start == 0 && end == text.Length ? text : text.Substring(start, end - start);
             return removeFillers ? CleanSpeech(text, start, end, part, start == 0 ? original : null) : part;
+        }
+
+        private string PrepareSpeechLiveSafe(string text, int start, int end, string original)
+        {
+            if (start == end) return "";
+            string part = start == 0 && end == text.Length ? text : text.Substring(start, end - start);
+            if (!removeFillers) return part;
+            return CleanSpeechLiveSafe(text, start, end, part, start == 0 ? original : null, end == text.Length);
+        }
+
+        private void AppendLiveSafeProcessed(string part, StringBuilder result, List<Span> literalSpans)
+        {
+            if (part.Length == 0) return;
+            part = RewritePhrases(part, aliases, null);
+            part = RewritePhrases(part, casing, null);
+            part = RewritePhrases(part, replacements, literalSpans, result.Length);
+            result.Append(part);
         }
 
         private void AppendProcessed(string part, StringBuilder result,
@@ -2251,7 +2568,17 @@ namespace Murmur.App.Core
 
         private static string CleanSpeech(string text, int start, int end, string part, string originalStart)
         {
-            string clean = RemoveFillersFast(text, start, end, part);
+            return CleanSpeechCore(text, start, end, part, originalStart, false);
+        }
+
+        private static string CleanSpeechLiveSafe(string text, int start, int end, string part, string originalStart, bool keepTrailingFiller)
+        {
+            return CleanSpeechCore(text, start, end, part, originalStart, keepTrailingFiller);
+        }
+
+        private static string CleanSpeechCore(string text, int start, int end, string part, string originalStart, bool keepTrailingFiller)
+        {
+            string clean = RemoveFillersFast(text, start, end, part, keepTrailingFiller);
             if (clean.Length != part.Length && start == 0 && end == text.Length && IsOnlyWhitespaceOrPunctuation(clean)) return "";
             if (HasHyphenSpace(clean))
             {
@@ -2295,6 +2622,23 @@ namespace Murmur.App.Core
 
         private static string RemoveFillersFast(string text, int start, int end, string part)
         {
+            return RemoveFillersFast(text, start, end, part, false);
+        }
+
+        private static bool OnlyTrailingPunctuationOrSpace(string text, int index, int end)
+        {
+            for (int k = index; k < end; k++)
+            {
+                char c = text[k];
+                if (char.IsWhiteSpace(c)) continue;
+                if (c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':') continue;
+                return false;
+            }
+            return true;
+        }
+
+        private static string RemoveFillersFast(string text, int start, int end, string part, bool keepTrailingFiller)
+        {
             StringBuilder result = null;
             int copied = start;
             int capitalizeAt = -1;
@@ -2317,6 +2661,11 @@ namespace Murmur.App.Core
                 }
                 int next = i + matchLen;
                 if (next < end && IsSpeechBoundaryChar(text[next]))
+                {
+                    i = next;
+                    continue;
+                }
+                if (keepTrailingFiller && OnlyTrailingPunctuationOrSpace(text, next, end))
                 {
                     i = next;
                     continue;

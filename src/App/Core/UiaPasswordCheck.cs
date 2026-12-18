@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace Murmur.App.Core
@@ -12,19 +13,96 @@ namespace Murmur.App.Core
         Unknown
     }
 
+    public struct UiaTextTailResult
+    {
+        public bool Supported;
+        public bool HasSelection;
+        public string TailText;
+        public bool TimedOut;
+        public bool IsPassword;
+        public bool IdentityVerified;
+
+        public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut)
+            : this(supported, hasSelection, tailText, timedOut, false, false)
+        {
+        }
+
+        public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut,
+            bool isPassword, bool identityVerified)
+        {
+            Supported = supported;
+            HasSelection = hasSelection;
+            TailText = tailText ?? "";
+            TimedOut = timedOut;
+            IsPassword = isPassword;
+            IdentityVerified = identityVerified;
+        }
+    }
+
     // Queries UI Automation (CUIAutomation.GetFocusedElement -> CurrentIsPassword) via direct
     // COM interop on UIAutomationCore without referencing managed System.Windows.Automation.
-    // Runs on a single lazy background MTA thread bounded by a short timeout so a hung UIA
-    // provider can never freeze the tray UI thread.
+    // Password checks and caret tail reads run on separate lazy background MTA workers bounded
+    // by short timeouts so a hung UIA provider can never freeze the tray UI thread, and a slow
+    // tail read can never block or poison a password check (or vice versa).
     internal static class UiaPasswordCheck
     {
         internal const int DefaultTimeoutMilliseconds = 150;
+        internal const int DefaultTailTimeoutMilliseconds = 60;
         internal const int LiveBurstCacheMilliseconds = 250;
+        internal const int TakeBurstCacheMilliseconds = 5000;
+        internal const int UiaTextPatternId = 10014;
+        internal const int MaxTailChars = 512;
+        internal const int MaxWindowTitleChars = 256;
 
         // Test seam: when non-null, replaces the real COM call (still runs through the timeout
         // and cache logic so tests can verify caching and hung-provider timeouts deterministically).
         internal static Func<IntPtr, IntPtr, PasswordCheckResult> ProbeOverride { get; set; }
+        internal static Func<IntPtr, IntPtr, int, UiaTextTailResult> TailProbeOverride { get; set; }
         internal static Func<long> ClockOverride { get; set; }
+        internal static Func<IntPtr, string> WindowTitleOverride { get; set; }
+
+        private const uint GA_ROOT = 2;
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextLengthW", ExactSpelling = true)]
+        private static extern int GetWindowTextLengthNative(IntPtr hwnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW", ExactSpelling = true)]
+        private static extern int GetWindowTextNative(IntPtr hwnd, StringBuilder text, int maxCount);
+
+        // Bounded, never-throwing window title read for context vocabulary (ephemeral only).
+        internal static string GetWindowTitleSafe(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                Func<IntPtr, string> probe = WindowTitleOverride;
+                if (probe != null)
+                {
+                    string custom = probe(hwnd);
+                    if (String.IsNullOrEmpty(custom)) return "";
+                    return custom.Length > MaxWindowTitleChars ? custom.Substring(0, MaxWindowTitleChars) : custom;
+                }
+                int length = GetWindowTextLengthNative(hwnd);
+                if (length <= 0) return "";
+                int capacity = (length > MaxWindowTitleChars ? MaxWindowTitleChars : length) + 1;
+                StringBuilder buffer = new StringBuilder(capacity);
+                int copied = GetWindowTextNative(hwnd, buffer, capacity);
+                if (copied <= 0) return "";
+                string title = buffer.ToString();
+                if (title.Length > MaxWindowTitleChars) title = title.Substring(0, MaxWindowTitleChars);
+                return title;
+            }
+            catch
+            {
+                return "";
+            }
+        }
 
         [ComImport]
         [Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E")]
@@ -40,7 +118,10 @@ namespace Murmur.App.Core
             void _CompareElements();
             void _CompareRuntimeIds();
             void _GetRootElement();
-            void _ElementFromHandle();
+
+            [PreserveSig]
+            int ElementFromHandle(IntPtr hwnd, out IUIAutomationElement element);
+
             void _ElementFromPoint();
 
             [PreserveSig]
@@ -54,14 +135,68 @@ namespace Murmur.App.Core
         {
             void _00(); void _01(); void _02(); void _03(); void _04();
             void _05(); void _06(); void _07(); void _08(); void _09();
-            void _10(); void _11(); void _12(); void _13(); void _14();
-            void _15(); void _16();
+            void _10(); void _11(); void _12();
+
+            [PreserveSig]
+            int GetCurrentPattern(int patternId, out IUIAutomationTextPattern pattern);
+
+            void _14(); void _15(); void _16();
+
             [PreserveSig] int get_CurrentProcessId(out int retVal);
             void _18(); void _19(); void _20(); void _21(); void _22();
             void _23(); void _24(); void _25(); void _26(); void _27();
             void _28(); void _29(); void _30(); void _31();
             [PreserveSig] int get_CurrentIsPassword(out int retVal);
             [PreserveSig] int get_CurrentNativeWindowHandle(out IntPtr retVal);
+        }
+
+        [ComImport]
+        [Guid("32EBA289-3583-42C9-9C59-3B6D9A1E9B6A")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IUIAutomationTextPattern
+        {
+            void _RangeFromPoint();
+            void _RangeFromChild();
+
+            [PreserveSig]
+            int GetSelection(out IUIAutomationTextRangeArray ranges);
+        }
+
+        [ComImport]
+        [Guid("CE4AE76A-E717-4C98-81EA-47371D028EB6")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IUIAutomationTextRangeArray
+        {
+            [PreserveSig]
+            int get_Length(out int length);
+
+            [PreserveSig]
+            int GetElement(int index, out IUIAutomationTextRange element);
+        }
+
+        [ComImport]
+        [Guid("A543CC6A-F4AE-494B-8239-C814481187A8")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IUIAutomationTextRange
+        {
+            void _Clone();
+            void _Compare();
+            void _CompareEndpoints();
+            void _ExpandToEnclosingUnit();
+            void _FindAttribute();
+            void _FindText();
+            void _GetAttributeValue();
+            void _GetBoundingRectangles();
+            void _GetEnclosingElement();
+
+            [PreserveSig]
+            int GetText(int maxLength, [MarshalAs(UnmanagedType.BStr)] out string text);
+
+            [PreserveSig]
+            int Move(int unit, int count, out int moved);
+
+            [PreserveSig]
+            int MoveEndpointByUnit(int endpoint, int unit, int count, out int moved);
         }
 
         private sealed class ProbeRequest
@@ -98,13 +233,54 @@ namespace Murmur.App.Core
             }
         }
 
+        private sealed class TailRequest
+        {
+            public readonly IntPtr Window;
+            public readonly IntPtr Focus;
+            public readonly int MaxChars;
+            public readonly Func<IntPtr, IntPtr, int, UiaTextTailResult> CustomProbe;
+            public bool Completed;
+            public UiaTextTailResult Result;
+
+            public TailRequest(IntPtr window, IntPtr focus, int maxChars, Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe)
+            {
+                Window = window;
+                Focus = focus;
+                MaxChars = maxChars;
+                CustomProbe = customProbe;
+            }
+
+            public bool Wait(int timeoutMs)
+            {
+                lock (this)
+                {
+                    if (Completed) return true;
+                    return Monitor.Wait(this, timeoutMs) && Completed;
+                }
+            }
+
+            public void Signal()
+            {
+                lock (this)
+                {
+                    Completed = true;
+                    Monitor.PulseAll(this);
+                }
+            }
+        }
+
         private static readonly Stopwatch Clock = Stopwatch.StartNew();
         private static readonly object Sync = new object();
         private static readonly AutoResetEvent WakeWorker = new AutoResetEvent(false);
+        private static readonly AutoResetEvent WakeTailWorker = new AutoResetEvent(false);
 
         private static Thread workerThread;
         private static ProbeRequest activeRequest;
         private static bool workerBusy;
+
+        private static Thread tailWorkerThread;
+        private static TailRequest activeTailRequest;
+        private static bool tailWorkerBusy;
 
         private static IntPtr cachedWindow;
         private static IntPtr cachedFocus;
@@ -137,20 +313,25 @@ namespace Murmur.App.Core
 
         internal static PasswordCheckResult CheckForeground(IntPtr window, IntPtr focus, bool allowCache, int timeoutMs)
         {
-            return CheckForegroundCore(window, focus, allowCache, timeoutMs, true);
+            return CheckForeground(window, focus, allowCache, timeoutMs, LiveBurstCacheMilliseconds);
         }
 
-        private static PasswordCheckResult CheckForegroundCore(IntPtr window, IntPtr focus, bool allowCache, int timeoutMs, bool allowRetryAfterBusy)
+        internal static PasswordCheckResult CheckForeground(IntPtr window, IntPtr focus, bool allowCache, int timeoutMs, int cacheWindowMs)
+        {
+            return CheckForegroundCore(window, focus, allowCache, timeoutMs, true, cacheWindowMs);
+        }
+
+        private static PasswordCheckResult CheckForegroundCore(IntPtr window, IntPtr focus, bool allowCache, int timeoutMs, bool allowRetryAfterBusy, int cacheWindowMs)
         {
             if (window == IntPtr.Zero) return PasswordCheckResult.NotPassword;
             long now = NowMs();
-            if (allowCache)
+            if (allowCache && cacheWindowMs > 0)
             {
                 lock (Sync)
                 {
                     if (hasCache && cachedWindow == window && cachedFocus == focus
                         && cachedResult == PasswordCheckResult.NotPassword
-                        && now - cachedAtMs >= 0 && now - cachedAtMs < LiveBurstCacheMilliseconds)
+                        && now - cachedAtMs >= 0 && now - cachedAtMs < cacheWindowMs)
                     {
                         return cachedResult;
                     }
@@ -192,7 +373,7 @@ namespace Murmur.App.Core
             if (!started)
             {
                 // We waited for an earlier hung call to finish; retry at most once for our own target.
-                return allowRetryAfterBusy ? CheckForegroundCore(window, focus, false, wait, false) : PasswordCheckResult.Unknown;
+                return allowRetryAfterBusy ? CheckForegroundCore(window, focus, false, wait, false, cacheWindowMs) : PasswordCheckResult.Unknown;
             }
 
             PasswordCheckResult result = request.Result;
@@ -234,7 +415,6 @@ namespace Murmur.App.Core
                 ProbeRequest req;
                 lock (Sync) { req = activeRequest; }
                 if (req == null) continue;
-
                 try
                 {
                     if (req.CustomProbe != null)
@@ -263,9 +443,353 @@ namespace Murmur.App.Core
                     {
                         if (activeRequest == req) activeRequest = null;
                         workerBusy = false;
+                        Monitor.PulseAll(Sync);
                     }
                     req.Signal();
                 }
+            }
+        }
+
+        // Tail reads run on their own MTA worker so a hung tail provider can never make a
+        // password check look busy (or vice versa).
+        private static void EnsureTailWorkerLocked()
+        {
+            if (tailWorkerThread != null && tailWorkerThread.IsAlive) return;
+            tailWorkerThread = new Thread(TailWorkerLoop);
+            tailWorkerThread.Name = "Murmur.UiaTailRead";
+            tailWorkerThread.IsBackground = true;
+            tailWorkerThread.SetApartmentState(ApartmentState.MTA);
+            tailWorkerThread.Start();
+        }
+
+        private static void TailWorkerLoop()
+        {
+            IUIAutomation uia = null;
+            while (true)
+            {
+                WakeTailWorker.WaitOne();
+                TailRequest req;
+                lock (Sync) { req = activeTailRequest; }
+                if (req == null) continue;
+                try
+                {
+                    if (req.CustomProbe != null)
+                    {
+                        req.Result = req.CustomProbe(req.Window, req.Focus, req.MaxChars);
+                    }
+                    else
+                    {
+                        if (uia == null) uia = (IUIAutomation)new CUIAutomation();
+                        req.Result = QueryTailBeforeCaret(uia, req.Window, req.Focus, req.MaxChars);
+                    }
+                }
+                catch
+                {
+                    req.Result = UnsupportedTail();
+                    if (uia != null)
+                    {
+                        try { Marshal.ReleaseComObject(uia); }
+                        catch { }
+                        uia = null;
+                    }
+                }
+                finally
+                {
+                    lock (Sync)
+                    {
+                        if (activeTailRequest == req) activeTailRequest = null;
+                        tailWorkerBusy = false;
+                        Monitor.PulseAll(Sync);
+                    }
+                    req.Signal();
+                }
+            }
+        }
+
+        private static UiaTextTailResult UnsupportedTail()
+        {
+            return new UiaTextTailResult(false, false, "", false);
+        }
+
+        private static UiaTextTailResult TimedOutTail()
+        {
+            return new UiaTextTailResult(false, false, "", true);
+        }
+
+        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars)
+        {
+            return TryReadTailBeforeCaret(window, focus, maxChars, DefaultTailTimeoutMilliseconds);
+        }
+
+        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs)
+        {
+            if (window == IntPtr.Zero) return UnsupportedTail();
+            if (maxChars <= 0) return UnsupportedTail();
+            int boundedMax = maxChars > MaxTailChars ? MaxTailChars : maxChars;
+            int wait = timeoutMs > 0 ? timeoutMs : DefaultTailTimeoutMilliseconds;
+            Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe = TailProbeOverride;
+            Stopwatch elapsed = Stopwatch.StartNew();
+            TailRequest request = null;
+
+            while (true)
+            {
+                bool started = false;
+                lock (Sync)
+                {
+                    if (!tailWorkerBusy)
+                    {
+                        EnsureTailWorkerLocked();
+                        request = new TailRequest(window, focus, boundedMax, customProbe);
+                        activeTailRequest = request;
+                        tailWorkerBusy = true;
+                        started = true;
+                        WakeTailWorker.Set();
+                    }
+                }
+                if (started) break;
+
+                int remaining = wait - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) return TimedOutTail();
+                lock (Sync)
+                {
+                    if (!tailWorkerBusy) continue;
+                    Monitor.Wait(Sync, remaining);
+                    if (!tailWorkerBusy) continue;
+                }
+                if (elapsed.ElapsedMilliseconds >= wait) return TimedOutTail();
+            }
+
+            int requestWait = wait - (int)elapsed.ElapsedMilliseconds;
+            if (requestWait <= 0) requestWait = 1;
+            if (!request.Wait(requestWait)) return TimedOutTail();
+            UiaTextTailResult result = request.Result;
+            if (result.IsPassword)
+            {
+                // Never surface text read from a password control to callers.
+                result.Supported = false;
+                result.HasSelection = false;
+                result.TailText = "";
+                return result;
+            }
+            if (result.TailText == null) result.TailText = "";
+            if (result.TailText.Length > boundedMax) result.TailText = result.TailText.Substring(0, boundedMax);
+            return result;
+        }
+
+        internal static bool ProcessMatchesWindow(int elementPid, uint windowPid)
+        {
+            if (elementPid <= 0 || windowPid == 0) return true;
+            return (uint)elementPid == windowPid;
+        }
+
+        internal static T ResolveTailElement<T>(Func<T> getFocused, Func<IntPtr, T> fromHandle,
+            IntPtr window, IntPtr focus, Func<T, bool> matchesWindow, Action<T> release) where T : class
+        {
+            bool identityVerified;
+            return ResolveTailElement(getFocused, fromHandle, window, focus, matchesWindow, release, out identityVerified);
+        }
+
+        internal static T ResolveTailElement<T>(Func<T> getFocused, Func<IntPtr, T> fromHandle,
+            IntPtr window, IntPtr focus, Func<T, bool> matchesWindow, Action<T> release, out bool identityVerified) where T : class
+        {
+            identityVerified = false;
+            T element = null;
+            if (getFocused != null)
+            {
+                try { element = getFocused(); }
+                catch { element = null; }
+            }
+            if (element != null)
+            {
+                if (matchesWindow != null)
+                {
+                    bool matches = false;
+                    try { matches = matchesWindow(element); }
+                    catch { matches = false; }
+                    if (!matches)
+                    {
+                        if (release != null)
+                        {
+                            try { release(element); }
+                            catch { }
+                        }
+                        // A focused element from a different window is never silently replaced
+                        // by a handle-derived element.
+                        return null;
+                    }
+                    identityVerified = true;
+                }
+                return element;
+            }
+            // Fallback to the focused handle is only for a missing focused element.
+            // Only an explicit child focus HWND (focus != window) proves the logical
+            // editor identity; a top-level window handle can resolve to a frame/browser root.
+            if (focus != IntPtr.Zero && focus != window && fromHandle != null)
+            {
+                try { element = fromHandle(focus); }
+                catch { element = null; }
+                if (element != null) identityVerified = true;
+            }
+            // A bare top-level window fallback is allowed for inspection/refusal only and
+            // never counts as identity-verified logical editor access.
+            if (element == null && window != IntPtr.Zero && fromHandle != null)
+            {
+                try { element = fromHandle(window); }
+                catch { element = null; }
+            }
+            return element;
+        }
+
+        private static IUIAutomationElement ResolveTailElement(IUIAutomation uia, IntPtr window, IntPtr focus, out bool identityVerified)
+        {
+            return ResolveTailElement<IUIAutomationElement>(
+                delegate
+                {
+                    IUIAutomationElement focused = null;
+                    int hr = uia.GetFocusedElement(out focused);
+                    return hr == 0 ? focused : null;
+                },
+                delegate(IntPtr handle)
+                {
+                    IUIAutomationElement byHandle = null;
+                    int hr = uia.ElementFromHandle(handle, out byHandle);
+                    return hr == 0 ? byHandle : null;
+                },
+                window, focus,
+                delegate(IUIAutomationElement element) { return MatchesWindow(element, window); },
+                delegate(IUIAutomationElement element) { ReleaseComObject(element); },
+                out identityVerified);
+        }
+
+        private static bool MatchesWindow(IUIAutomationElement element, IntPtr window)
+        {
+            if (element == null || window == IntPtr.Zero) return false;
+            int elementPid;
+            int hrPid;
+            try { hrPid = element.get_CurrentProcessId(out elementPid); }
+            catch { return false; }
+            if (hrPid != 0 || elementPid <= 0) return false;
+            uint windowPid;
+            uint threadId;
+            try { threadId = GetWindowThreadProcessId(window, out windowPid); }
+            catch { return false; }
+            if (threadId == 0 || windowPid == 0) return false;
+            if (!ProcessMatchesWindow(elementPid, windowPid)) return false;
+            IntPtr native;
+            int hrHandle;
+            try { hrHandle = element.get_CurrentNativeWindowHandle(out native); }
+            catch { return false; }
+            if (hrHandle == 0 && native != IntPtr.Zero)
+            {
+                if (native == window) return true;
+                IntPtr elementRoot = GetAncestor(native, GA_ROOT);
+                IntPtr windowRoot = GetAncestor(window, GA_ROOT);
+                if (elementRoot != IntPtr.Zero && windowRoot != IntPtr.Zero && elementRoot != windowRoot) return false;
+            }
+            return true;
+        }
+
+        private static UiaTextTailResult PasswordTail(bool identityVerified)
+        {
+            UiaTextTailResult result = new UiaTextTailResult(false, false, "", false);
+            result.IsPassword = true;
+            result.IdentityVerified = identityVerified;
+            return result;
+        }
+
+        private static UiaTextTailResult TailResult(bool identityVerified, bool supported, bool hasSelection, string text, bool timedOut)
+        {
+            UiaTextTailResult result = new UiaTextTailResult(supported, hasSelection, text, timedOut);
+            result.IdentityVerified = identityVerified;
+            return result;
+        }
+
+        private static UiaTextTailResult QueryTailBeforeCaret(IUIAutomation uia, IntPtr window, IntPtr focus, int maxChars)
+        {
+            if (maxChars <= 0) return UnsupportedTail();
+            IUIAutomationElement element = null;
+            try
+            {
+                // Focused element first: browser, Electron and WinForms RichTextBox expose the
+                // caret's text element here even when ElementFromHandle yields the top frame.
+                bool identityVerified;
+                element = ResolveTailElement(uia, window, focus, out identityVerified);
+                if (element == null) return UnsupportedTail();
+
+                // Password state must be read from this exact logical UIA element before any
+                // text is extracted from it.
+                int isPassword;
+                int hrPassword;
+                try { hrPassword = element.get_CurrentIsPassword(out isPassword); }
+                catch { return PasswordTail(identityVerified); }
+                if (hrPassword != 0 || isPassword != 0) return PasswordTail(identityVerified);
+
+                IUIAutomationTextPattern pattern;
+                int hrPattern = element.GetCurrentPattern(UiaTextPatternId, out pattern);
+                if (hrPattern != 0 || pattern == null) return UnsupportedTail();
+                try
+                {
+                    IUIAutomationTextRangeArray ranges;
+                    int hrSelection = pattern.GetSelection(out ranges);
+                    if (hrSelection != 0 || ranges == null) return UnsupportedTail();
+                    try
+                    {
+                        int count;
+                        int hrLength = ranges.get_Length(out count);
+                        if (hrLength != 0 || count <= 0) return TailResult(identityVerified, true, false, "", false);
+                        IUIAutomationTextRange range;
+                        int hrElement = ranges.GetElement(0, out range);
+                        if (hrElement != 0 || range == null) return UnsupportedTail();
+                        try
+                        {
+                            string selected;
+                            int hrSelected = range.GetText(1, out selected);
+                            if (hrSelected == 0 && !String.IsNullOrEmpty(selected))
+                                return TailResult(identityVerified, true, true, "", false);
+
+                            int moved;
+                            // Move the start endpoint back by maxChars text units so the range covers
+                            // the text immediately before the caret; the end stays at the caret.
+                            int hrMove = range.MoveEndpointByUnit(0, 0, -maxChars, out moved);
+                            if (hrMove != 0)
+                            {
+                                int hrFallback = range.Move(0, -maxChars, out moved);
+                                if (hrFallback != 0) return TailResult(identityVerified, true, false, "", false);
+                            }
+                            string tail;
+                            int hrText = range.GetText(maxChars, out tail);
+                            if (hrText != 0) return TailResult(identityVerified, true, false, "", false);
+                            return TailResult(identityVerified, true, false, tail ?? "", false);
+                        }
+                        finally
+                        {
+                            ReleaseComObject(range);
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseComObject(ranges);
+                    }
+                }
+                finally
+                {
+                    ReleaseComObject(pattern);
+                }
+            }
+            finally
+            {
+                if (element != null) ReleaseComObject(element);
+            }
+        }
+
+        private static void ReleaseComObject(object value)
+        {
+            try
+            {
+                if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
+            }
+            catch
+            {
             }
         }
 
@@ -290,6 +814,60 @@ namespace Murmur.App.Core
             {
                 try { Marshal.ReleaseComObject(element); }
                 catch { }
+            }
+        }
+    }
+
+    // Detects an open IME composition string (e.g. a CJK candidate window) so live speculative
+    // backspace patching can back off instead of corrupting pinyin/kana composition.
+    public static class ImeState
+    {
+        private const int GCS_COMPSTR = 8;
+
+        [DllImport("imm32.dll")]
+        private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+        [DllImport("imm32.dll", CharSet = CharSet.Unicode)]
+        private static extern int ImmGetCompositionStringW(IntPtr hIMC, int dwIndex, IntPtr lpBuf, int dwBufLen);
+
+        [DllImport("imm32.dll")]
+        private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+
+        // Test seam: when non-null, replaces the imm32 query.
+        public static Func<IntPtr, bool> ProbeOverride { get; set; }
+
+        // Older seam alias kept for callers/tests using the explicit name.
+        public static Func<IntPtr, bool> IsComposingOverride
+        {
+            get { return ProbeOverride; }
+            set { ProbeOverride = value; }
+        }
+
+        public static bool IsComposing(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            Func<IntPtr, bool> probe = ProbeOverride;
+            if (probe != null)
+            {
+                try { return probe(hwnd); }
+                catch { return false; }
+            }
+            try
+            {
+                IntPtr context = ImmGetContext(hwnd);
+                if (context == IntPtr.Zero) return false;
+                try
+                {
+                    return ImmGetCompositionStringW(context, GCS_COMPSTR, IntPtr.Zero, 0) > 0;
+                }
+                finally
+                {
+                    ImmReleaseContext(hwnd, context);
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
     }

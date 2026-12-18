@@ -22,6 +22,14 @@ namespace Murmur.App.Core
         // auto-paste so Murmur never pastes another app's clipboard.
         public const string MarkerFormat = "Murmur.TranscriptId";
         private static readonly byte[] ZeroDword = new byte[4];
+        // Fast initial retries resolve brief clipboard locks quickly instead of
+        // blocking the UI thread for 60 ms on every attempt.
+        private static readonly int[] RetryDelaysMs = { 5, 10, 15, 25, 40, 50, 60, 60, 60, 60 };
+
+        internal static ReadOnlyCollection<int> RetryDelays
+        {
+            get { return Array.AsReadOnly(RetryDelaysMs); }
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern bool OpenClipboard(IntPtr owner);
@@ -101,9 +109,9 @@ namespace Murmur.App.Core
                     }
                     if (!transcript.TryAddBytes(ClipboardSnapshot.RegisterClipboardFormat(MarkerFormat), id.ToByteArray())
                         || !transcript.TryAddBytes(ClipboardSnapshot.UnicodeText, Encoding.Unicode.GetBytes(text + '\0'))) return false;
-                    for (int attempt = 0; attempt <= 10; attempt++)
+                    for (int attempt = 0; attempt <= RetryDelaysMs.Length; attempt++)
                     {
-                        if (attempt > 0) Thread.Sleep(60);
+                        if (attempt > 0) Thread.Sleep(RetryDelaysMs[attempt - 1]);
                         if (!OpenClipboard(owner)) continue;
                         ClipboardSnapshot captured = null;
                         try

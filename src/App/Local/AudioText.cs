@@ -29,40 +29,77 @@ namespace Murmur.App.Local
             if (maxChunkSeconds <= 1.0 || maxChunkSeconds > HardLimitSeconds) throw new ArgumentOutOfRangeException("maxChunkSeconds");
             if (paddingSeconds < 0 || paddingSeconds > 1.0) throw new ArgumentOutOfRangeException("paddingSeconds");
 
-            int total = pcm.Length;
-            int pad = (int)(paddingSeconds * sampleRate);
-            int maxCore = (int)(maxChunkSeconds * sampleRate) - 2 * pad;
-            int searchBack = Math.Min((int)(5.0 * sampleRate), maxCore / 2);
-            int window = Math.Max(1, sampleRate / 10);     // 100 ms energy window
-            int hop = Math.Max(1, sampleRate / 50);        // 20 ms hop
             List<AudioChunk> chunks = new List<AudioChunk>();
             int position = 0;
-            while (position < total)
+            while (position < pcm.Length)
             {
-                int end;
-                if (total - position <= maxCore) end = total;
-                else
-                {
-                    int searchStart = position + maxCore - searchBack;
-                    int searchEnd = position + maxCore - window;
-                    double best = Double.MaxValue;
-                    end = position + maxCore;
-                    for (int w = searchStart; w <= searchEnd; w += hop)
-                    {
-                        double energy = 0;
-                        for (int k = 0; k < window; k++) energy += (double)pcm[w + k] * pcm[w + k];
-                        if (energy < best) { best = energy; end = w + window / 2; }
-                    }
-                }
-                AudioChunk chunk = new AudioChunk();
-                chunk.CoreStart = position;
-                chunk.CoreEnd = end;
-                chunk.Start = Math.Max(0, position - pad);
-                chunk.Length = Math.Min(total, end + pad) - chunk.Start;
+                AudioChunk chunk = PlanCompletedChunk(pcm, position, sampleRate, maxChunkSeconds, paddingSeconds);
                 chunks.Add(chunk);
-                position = end;
+                position = chunk.CoreEnd;
             }
             return chunks;
+        }
+
+        // The centre sample of the lowest-energy 100 ms window whose start lies in
+        // [searchStart, searchEnd] (20 ms hop). Out-of-range bounds are clamped to the audio;
+        // an empty search range returns the clamped midpoint. This is the exact split search
+        // Plan uses, exposed so callers can pre-plan completed chunks with the same algorithm.
+        public static int FindQuietSplit(float[] pcm, int searchStart, int searchEnd, int sampleRate)
+        {
+            if (pcm == null) throw new ArgumentNullException("pcm");
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException("sampleRate");
+            int window = Math.Max(1, sampleRate / 10);     // 100 ms energy window
+            int hop = Math.Max(1, sampleRate / 50);        // 20 ms hop
+            int lo = Math.Max(0, Math.Min(searchStart, pcm.Length));
+            int hi = Math.Max(lo, Math.Min(searchEnd, pcm.Length - window));
+            if (pcm.Length == 0) return 0;
+            if (hi < lo) hi = lo;
+            if (lo + window > pcm.Length) return Math.Max(0, Math.Min(pcm.Length, lo + window / 2));
+            double best = Double.MaxValue;
+            int bestStart = lo;
+            for (int w = lo; w <= hi; w += hop)
+            {
+                double energy = 0;
+                for (int k = 0; k < window; k++) energy += (double)pcm[w + k] * pcm[w + k];
+                if (energy < best) { best = energy; bestStart = w; }
+            }
+            return Math.Max(0, Math.Min(pcm.Length, bestStart + window / 2));
+        }
+
+        // Plans the single chunk whose core starts at startSample: the remainder fits in one
+        // chunk (<= maxChunkSeconds including padding), or the core ends at the lowest-energy
+        // split in the search window before the maximum core length. Plan() chains these, so
+        // background long-take caching gets byte-identical boundaries to a final transcription.
+        public static AudioChunk PlanCompletedChunk(float[] pcm, int startSample, int sampleRate, double maxChunkSeconds, double paddingSeconds)
+        {
+            if (pcm == null) throw new ArgumentNullException("pcm");
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException("sampleRate");
+            if (maxChunkSeconds <= 1.0 || maxChunkSeconds > HardLimitSeconds) throw new ArgumentOutOfRangeException("maxChunkSeconds");
+            if (paddingSeconds < 0 || paddingSeconds > 1.0) throw new ArgumentOutOfRangeException("paddingSeconds");
+            if (startSample < 0 || startSample > pcm.Length) throw new ArgumentOutOfRangeException("startSample");
+
+            int total = pcm.Length;
+            int pad = (int)(paddingSeconds * sampleRate);
+            int maxCore = Math.Max(1, (int)(maxChunkSeconds * sampleRate) - 2 * pad);
+            int end;
+            if (total - startSample <= maxCore) end = total;
+            else
+            {
+                int searchBack = Math.Min((int)(5.0 * sampleRate), maxCore / 2);
+                int window = Math.Max(1, sampleRate / 10);
+                int searchStart = startSample + maxCore - searchBack;
+                int searchEnd = startSample + maxCore - window;
+                end = searchEnd >= searchStart
+                    ? FindQuietSplit(pcm, searchStart, searchEnd, sampleRate)
+                    : Math.Min(total, startSample + maxCore);
+                if (end <= startSample) end = Math.Min(total, startSample + maxCore);
+            }
+            AudioChunk chunk = new AudioChunk();
+            chunk.CoreStart = startSample;
+            chunk.CoreEnd = end;
+            chunk.Start = Math.Max(0, startSample - pad);
+            chunk.Length = Math.Min(total, end + pad) - chunk.Start;
+            return chunk;
         }
     }
 

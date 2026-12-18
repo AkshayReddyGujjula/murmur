@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Murmur.App.Local
@@ -17,42 +16,17 @@ namespace Murmur.App.Local
         PowerState Read();
     }
 
+    // Kept for existing callers (LivePreviewWiring passes Instance to the scheduler), but the
+    // scheduler no longer polls it: CheckPower always passes, so the GetSystemPowerStatus
+    // P/Invoke and runtime power reads were dead work. Read() now returns the unknown state.
     public sealed class WindowsPowerStateProvider : IPowerStateProvider
     {
         public static readonly WindowsPowerStateProvider Instance = new WindowsPowerStateProvider();
 
         public PowerState Read()
         {
-            PowerState state = new PowerState();
-            try
-            {
-                SystemPowerStatus native;
-                if (!GetSystemPowerStatus(out native)) return state;
-                if (native.AcLineStatus <= 1) state.OnAc = native.AcLineStatus == 1;
-                if ((native.BatteryFlags & 128) == 0 && native.BatteryPercent <= 100)
-                    state.BatteryPercent = native.BatteryPercent;
-                state.BatterySaver = (native.SystemStatusFlag & 1) != 0;
-            }
-            catch (Exception)
-            {
-            }
-            return state;
+            return new PowerState();
         }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SystemPowerStatus
-        {
-            public byte AcLineStatus;
-            public byte BatteryFlags;
-            public byte BatteryPercent;
-            public byte SystemStatusFlag;
-            public uint BatteryLifeTime;
-            public uint BatteryFullLifeTime;
-        }
-
-        [DllImport("kernel32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
     }
 
     public sealed class LivePreviewProfile
@@ -86,18 +60,18 @@ namespace Murmur.App.Local
         public const int DefaultFirstPreviewMs = 2500;
         public const int DefaultOverlapMs = 1000;
         public const int MinBatteryPercent = 25;
-        public const double MaxDuty = 0.30;
+        public const double MaxDuty = 0.45;
         public const int MinWindowMs = 3500;
         public const int MaxStrideMs = 5000;
 
-        private readonly IPowerStateProvider powerProvider;
-        private readonly bool allowOnBattery;
         private LivePreviewProfile profile;
         private int currentWindowMs;
         private int currentStrideMs;
         private int minimumStrideMs;
         private long dutyCooldownMs;
         private long lastTriggeredAudioMs;
+        private long previousTriggeredAudioMs;
+        private long silenceCooldownUntilAudioMs;
         private double calibratedRtf;
         private int calibrationCount;
         private int mildDriftStreak;
@@ -106,10 +80,11 @@ namespace Murmur.App.Local
         private string disabledReason = "";
         private int backoffSteps;
 
+        // powerProvider/allowOnBattery stay in the signature for existing callers but are no
+        // longer polled: CheckPower always passes, so runtime power reads (GetSystemPowerStatus)
+        // were dead work on every PlanNext/BeginTake. Preview runs identically on any power state.
         public LivePreviewScheduler(IPowerStateProvider powerProvider, bool allowOnBattery)
         {
-            this.powerProvider = powerProvider ?? WindowsPowerStateProvider.Instance;
-            this.allowOnBattery = allowOnBattery;
         }
 
         public bool DisabledForTake { get { return disabledForTake; } }
@@ -121,13 +96,17 @@ namespace Murmur.App.Local
         public int MaxWindowMs { get { return profile == null ? 10000 : profile.MaxWindowMs - (profile.WindowMs - currentWindowMs); } }
         public double CalibratedRtf { get { return calibratedRtf; } }
         public int BackoffSteps { get { return backoffSteps; } }
+        public long SilenceCooldownUntilAudioMs { get { return silenceCooldownUntilAudioMs; } }
 
-        // Pure tier selection:
+        // Pure tier selection (benchmarked on Lunar Lake / Arc 140V: short windows decode in
+        // ~200 ms and native streaming removes most commit latency, so cadences stay fast):
         // - 2B on CPU: disabled (RTF ~0.33 makes preview impossible)
-        // - Discrete GPU (Vulkan + >= 4 GiB VRAM or 2B on Vulkan): 5 s window / 550 ms stride
-        // - iGPU (Vulkan + < 4 GiB VRAM with Nano/Parakeet/Other): 6 s window / 1.5 s stride
-        // - CPU with Nano/Parakeet/Other: 5 s window / 700 ms stride
-        // Discrete GPU and CPU start at 1.1 s and retain more context to stabilize shorter updates.
+        // - 2B on fast Vulkan: 3.5 s window / 360 ms stride, first preview at 600 ms
+        // - Nano/Parakeet on fast Vulkan (discrete GPU or fast unified-memory GPU: free VRAM
+        //   unknown or >= MinSmallVramMiB): 4.5 s window / 350 ms stride, first at 650 ms
+        // - Low-VRAM iGPU (0 <= free VRAM < MinSmallVramMiB): 4.5 s / 650 ms, first at 950 ms
+        // - CPU with Nano/Parakeet/Other: 4.5 s / 450 ms, first at 750 ms; slower CPUs are held
+        //   back by the measured duty cooldown, not by a fixed slow stride.
         public static LivePreviewProfile SelectProfile(LocalModelTier tier, AsrBackend backend, long freeVramMiB)
         {
             LivePreviewProfile p = new LivePreviewProfile();
@@ -142,59 +121,64 @@ namespace Murmur.App.Local
             p.Allowed = true;
             if (backend == AsrBackend.Vulkan)
             {
-                bool discrete = tier == LocalModelTier.Cohere2B || freeVramMiB < 0 || freeVramMiB >= LocalModelResolver.Min2BVramMiB;
-                if (discrete)
+                bool fastVulkan = freeVramMiB < 0 || freeVramMiB >= LocalModelResolver.MinSmallVramMiB;
+                if (fastVulkan && tier == LocalModelTier.Cohere2B)
                 {
-                    p.WindowMs = 5000;
+                    // 2B on fast Vulkan (e.g. Arc 140V): the benchmarked (3500, 360, 600) cadence
+                    // strictly dominates (3800, 420, 700) on latency and committed WER while
+                    // staying well below the 45% duty cap.
+                    p.WindowMs = 3500;
+                    p.MaxWindowMs = 4500;
+                    p.StrideMs = 360;
+                    p.FirstPreviewMs = 600;
+                    p.OverlapMs = 1000;
+                    p.PollIntervalMs = 30;
+                    p.TailStabilityMarginMs = 160;
+                    p.NominalRtf = 0.045;
+                }
+                else if (fastVulkan)
+                {
+                    p.WindowMs = 4500;
                     p.MaxWindowMs = 5000;
-                    p.StrideMs = 550;
-                    p.FirstPreviewMs = 1100;
-                    p.OverlapMs = 1300;
-                    p.PollIntervalMs = 50;
-                    p.TailStabilityMarginMs = 180;
-                    p.NominalRtf = tier == LocalModelTier.Cohere2B ? 0.028 : 0.015;
+                    p.StrideMs = 350;
+                    p.FirstPreviewMs = 650;
+                    p.OverlapMs = 1100;
+                    p.PollIntervalMs = 30;
+                    p.TailStabilityMarginMs = 150;
+                    p.NominalRtf = 0.015;
                 }
                 else
                 {
-                    p.WindowMs = 6000;
-                    p.MaxWindowMs = 8000;
-                    p.StrideMs = 1500;
+                    p.WindowMs = 4500;
+                    p.MaxWindowMs = 6000;
+                    p.StrideMs = 650;
+                    p.FirstPreviewMs = 950;
+                    p.OverlapMs = 1100;
+                    p.PollIntervalMs = 40;
+                    p.TailStabilityMarginMs = 180;
                     p.NominalRtf = 0.035;
                 }
             }
             else
             {
-                // Nano decodes these short windows in ~0.2 s on a laptop CPU. Slower CPUs are held
-                // back by the measured duty cooldown, not by a fixed slow stride.
-                p.WindowMs = 5000;
+                p.WindowMs = 4500;
                 p.MaxWindowMs = 5000;
-                p.StrideMs = 700;
-                p.FirstPreviewMs = 1100;
-                p.OverlapMs = 1300;
-                p.PollIntervalMs = 50;
-                p.TailStabilityMarginMs = 180;
+                p.StrideMs = 450;
+                p.FirstPreviewMs = 750;
+                p.OverlapMs = 1100;
+                p.PollIntervalMs = 35;
+                p.TailStabilityMarginMs = 150;
                 p.NominalRtf = 0.077;
             }
             return p;
         }
 
+        // Zero battery throttling by design: live preview runs identically on AC or battery,
+        // at any charge level and with Battery Saver on or off. The power parameters stay in
+        // the signature so existing callers keep compiling; the duty/RTF guardrails still
+        // pace decodes so a slow machine backs off on cadence, never on power state.
         public static bool CheckPower(PowerState power, bool allowOnBattery, out string reason)
         {
-            if (power.BatterySaver)
-            {
-                reason = "Live preview paused: Windows Battery Saver is on.";
-                return false;
-            }
-            if (power.BatteryPercent.HasValue && power.BatteryPercent.Value < MinBatteryPercent)
-            {
-                reason = "Live preview paused: battery is below 25%.";
-                return false;
-            }
-            if (!allowOnBattery && power.OnAc.HasValue && !power.OnAc.Value)
-            {
-                reason = "Live preview paused while on battery.";
-                return false;
-            }
             reason = "";
             return true;
         }
@@ -215,13 +199,6 @@ namespace Murmur.App.Local
                 reason = disabledReason;
                 return false;
             }
-            string powerReason;
-            if (!CheckPower(powerProvider.Read(), allowOnBattery, out powerReason))
-            {
-                Disable(powerReason);
-                reason = disabledReason;
-                return false;
-            }
             currentWindowMs = profile.WindowMs;
             minimumStrideMs = currentStrideMs = profile.StrideMs;
             calibratedRtf = profile.NominalRtf;
@@ -229,27 +206,54 @@ namespace Murmur.App.Local
             return true;
         }
 
+        // Reverts the last trigger so a silent window does not burn the stride: the next
+        // PlanNext re-plans from the previous trigger point. No-op before the first trigger.
+        // The no-arg form uses the last trigger point as the current audio position.
+        public void CancelLastTrigger()
+        {
+            CancelLastTrigger(lastTriggeredAudioMs);
+        }
+
+        public void CancelLastTrigger(long totalAudioMs)
+        {
+            // Brief silence backoff: re-checking every ~150 ms of audio instead of re-snapshotting
+            // a whole window on every 30 ms poll while the take is silent.
+            silenceCooldownUntilAudioMs = totalAudioMs + 150;
+            lastTriggeredAudioMs = previousTriggeredAudioMs;
+            previousTriggeredAudioMs = 0;
+        }
+
         // Plans the next rolling audio window, or returns ShouldRun=false with a skip reason.
         public PreviewWindowPlan PlanNext(long totalAudioMs, long committedEndMs, bool inFlight, bool meetingActive)
+        {
+            return PlanNext(totalAudioMs, committedEndMs, inFlight, meetingActive, false);
+        }
+
+        // pauseDetected (e.g. from SpeechPauseDetector) runs the preview as soon as 120 ms and
+        // the duty cooldown have elapsed since the last trigger, instead of waiting out the stride.
+        public PreviewWindowPlan PlanNext(long totalAudioMs, long committedEndMs, bool inFlight, bool meetingActive, bool pauseDetected)
         {
             PreviewWindowPlan plan = new PreviewWindowPlan();
             if (disabledForTake) { plan.SkipReason = disabledReason; return plan; }
             if (profile == null || !profile.Allowed) { plan.SkipReason = "Not configured."; return plan; }
             if (meetingActive) { Disable("Meeting recording active."); plan.SkipReason = disabledReason; return plan; }
             if (inFlight) { plan.SkipReason = "Preview in flight."; return plan; }
-            string powerReason;
-            if (!CheckPower(powerProvider.Read(), allowOnBattery, out powerReason))
-            {
-                Disable(powerReason);
-                plan.SkipReason = disabledReason;
-                return plan;
-            }
+            if (totalAudioMs < silenceCooldownUntilAudioMs) { plan.SkipReason = "Silence backoff."; return plan; }
             if (totalAudioMs < profile.FirstPreviewMs)
             {
                 plan.SkipReason = "Waiting for initial audio.";
                 return plan;
             }
-            if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < Math.Max(currentStrideMs, dutyCooldownMs))
+            // First-commit accelerator: for the 2nd decode only (calibrationCount == 1), trigger
+            // after max(200 ms, dutyCooldown) instead of the full stride so first words commit fast.
+            long requiredStrideMs;
+            if (pauseDetected && lastTriggeredAudioMs > 0)
+                requiredStrideMs = Math.Max(120, dutyCooldownMs);
+            else if (calibrationCount == 1 && lastTriggeredAudioMs > 0)
+                requiredStrideMs = Math.Max(200, dutyCooldownMs);
+            else
+                requiredStrideMs = Math.Max(currentStrideMs, dutyCooldownMs);
+            if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < requiredStrideMs)
             {
                 plan.SkipReason = "Waiting for stride.";
                 return plan;
@@ -279,6 +283,7 @@ namespace Murmur.App.Local
                 startMs = startSample * 1000L / TranscribeRequest.SampleRate;
             }
 
+            previousTriggeredAudioMs = lastTriggeredAudioMs;
             lastTriggeredAudioMs = totalAudioMs;
             plan.ShouldRun = true;
             plan.WindowStartMs = startMs;
@@ -288,7 +293,7 @@ namespace Murmur.App.Local
             return plan;
         }
 
-        // Records a completed preview timing and enforces the <= 30% duty and RTF drift guardrails.
+        // Records a completed preview timing and enforces the <= 45% duty and RTF drift guardrails.
         public void RecordObservation(double runMs, double audioMs, bool ok, bool aborted)
         {
             if (disabledForTake || aborted || profile == null) return;
@@ -376,7 +381,7 @@ namespace Murmur.App.Local
                 currentWindowMs = Math.Max(MinWindowMs, (int)Math.Round(currentWindowMs * 0.75));
                 return;
             }
-            Disable("Live preview paused: exceeded 30% duty budget.");
+            Disable("Live preview paused: exceeded 45% duty budget.");
         }
 
         private void ResetState()
@@ -387,6 +392,8 @@ namespace Murmur.App.Local
             minimumStrideMs = 0;
             dutyCooldownMs = 0;
             lastTriggeredAudioMs = 0;
+            previousTriggeredAudioMs = 0;
+            silenceCooldownUntilAudioMs = 0;
             calibratedRtf = 0;
             calibrationCount = 0;
             mildDriftStreak = 0;
@@ -407,6 +414,7 @@ namespace Murmur.App.Local
     {
         public string CommittedText = "";
         public string TentativeText = "";
+        public string LatestHypothesisText = "";
         public string NewlyCommittedText = "";
         public long CommittedEndMs;
         public bool CommittedChanged;
@@ -437,6 +445,18 @@ namespace Murmur.App.Local
 
         public string CommittedText { get { return committedBuilder.ToString(); } }
         public string TentativeText { get { return lastTentativeText; } }
+
+        // Committed + tentative joined with the same spacing rules as commits (a leading
+        // punctuation token in the tentative span still attaches to the last committed word).
+        public string LatestHypothesisText
+        {
+            get
+            {
+                StringBuilder sb = new StringBuilder(committedBuilder.ToString());
+                if (lastTentativeText.Length > 0) AppendWord(sb, lastTentativeText);
+                return sb.ToString();
+            }
+        }
         public long CommittedEndMs { get { return committedEndMs; } }
         public int CommittedWordCount { get { return committed.Count; } }
 
@@ -508,6 +528,7 @@ namespace Murmur.App.Local
             LiveAgreementUpdate update = new LiveAgreementUpdate();
             update.CommittedText = committedBuilder.ToString();
             update.TentativeText = tentativeText;
+            update.LatestHypothesisText = LatestHypothesisText;
             update.NewlyCommittedText = newlyCommitted.ToString();
             update.CommittedEndMs = committedEndMs;
             update.CommittedChanged = common > 0;
@@ -531,6 +552,8 @@ namespace Murmur.App.Local
                 long mid = (w.StartMs + w.EndMs) / 2;
                 if (mid <= committedEndMs - SeamToleranceMs) continue;
                 if (w.EndMs <= committedEndMs + 20) continue;
+                // Exact seam duplicates only: a dot-extension ("Next." -> "Next.js") is kept intact,
+                // since dropping it would lose the ".js" suffix.
                 if (!skippedSeamDup && result.Count == 0 && lastCommittedNormalized.Length > 0
                     && w.StartMs <= committedEndMs + 150
                     && String.Equals(NormalizeWord(w.Text), lastCommittedNormalized, StringComparison.Ordinal))

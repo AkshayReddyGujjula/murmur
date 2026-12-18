@@ -623,11 +623,14 @@ namespace Murmur.Tests.App
             public readonly ManualResetEventSlim OpenRelease = new ManualResetEventSlim(true);
             public readonly ManualResetEventSlim CloseEntered = new ManualResetEventSlim(false);
             public readonly ManualResetEventSlim CloseRelease = new ManualResetEventSlim(true);
+            public readonly ManualResetEventSlim ReadEntered = new ManualResetEventSlim(false);
+            public readonly ManualResetEventSlim ReadRelease = new ManualResetEventSlim(true);
 
             public AudioFormat Format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, true);
             public int OpenResult;
             public string OpenError;
             public int StartResult;
+            public bool BlockReads;
             public int OpenCalls;
             public int StartCalls;
             public int StopCalls;
@@ -741,6 +744,11 @@ namespace Murmur.Tests.App
             public WasapiPacketStatus ReadNextPacket(ref byte[] buffer, out int byteCount, out int frameCount, out bool silent, out int hresult)
             {
                 Record("Read");
+                if (BlockReads)
+                {
+                    ReadEntered.Set();
+                    ReadRelease.Wait(5000);
+                }
                 byteCount = 0;
                 frameCount = 0;
                 silent = false;
@@ -1104,6 +1112,22 @@ namespace Murmur.Tests.App
             Check(PcmResampler.FloatToInt16(0.99999f) == short.MaxValue, "FloatToInt16 0.99999 -> MaxValue");
             Check(PcmResampler.FloatToInt16(-0.99999f) == short.MinValue, "FloatToInt16 -0.99999 -> MinValue");
 
+            Random roundRng = new Random(13579);
+            for (int i = 0; i < 20000; i++)
+            {
+                float sample = (float)(roundRng.NextDouble() * 2.0 - 1.0);
+                short actual = PcmResampler.FloatToInt16(sample);
+                double scaled = (double)sample * 32768.0;
+                short expected;
+                if (scaled >= 32767.0) expected = short.MaxValue;
+                else expected = (short)Math.Round(scaled);
+                int diff = Math.Abs((int)actual - (int)expected);
+                if (diff > 1)
+                {
+                    throw new Exception("FloatToInt16 differed by " + diff + " at " + sample);
+                }
+            }
+
             // 3. TakeAudioBuffer.SnapshotInt16 / SnapshotFloat32 match Snapshot().ToInt16/ToFloat32 across segments
             TakeAudioBuffer buf = new TakeAudioBuffer(1000, 32, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
             Check(buf.SnapshotInt16().Length == 0 && buf.SnapshotFloat32().Length == 0, "empty direct snapshots");
@@ -1124,6 +1148,154 @@ namespace Murmur.Tests.App
             }
             snap.Clear();
             buf.Discard();
+        }
+
+        private static void TestFourChannelFloat32AndCombinedRms()
+        {
+            Random rng = new Random(67890);
+            const int frames = 300;
+            AudioFormat f4 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            byte[] raw = new byte[frames * 16];
+            float[] expected = new float[frames];
+            for (int f = 0; f < frames; f++)
+            {
+                float[] ch = new float[4];
+                for (int c = 0; c < 4; c++)
+                {
+                    if (f == 0 && c == 0) ch[c] = float.NaN;
+                    else if (f == 0 && c == 1) ch[c] = float.PositiveInfinity;
+                    else if (f == 1 && c == 2) ch[c] = float.NegativeInfinity;
+                    else ch[c] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                    Buffer.BlockCopy(BitConverter.GetBytes(ch[c]), 0, raw, f * 16 + c * 4, 4);
+                }
+                double sum = 0.0;
+                for (int c = 0; c < 4; c++)
+                {
+                    if (!float.IsNaN(ch[c]) && !float.IsInfinity(ch[c])) sum += ch[c];
+                }
+                expected[f] = (float)(sum * 0.25);
+            }
+
+            float[] mono = new float[frames];
+            double sumSquares;
+            int n = PcmConverter.DecodeAndDownmixToMono(f4, raw, raw.Length, mono, frames, out sumSquares);
+            Check(n == frames, "4ch float32 fast path frame count");
+            double expectedSumSquares = 0.0;
+            for (int f = 0; f < frames; f++)
+            {
+                Check(mono[f] == expected[f], "4ch float32 fast path exact match at " + f);
+                double v = (double)mono[f];
+                expectedSumSquares += v * v;
+            }
+            Check(sumSquares == expectedSumSquares, "4ch float32 combined sum of squares matches second pass");
+
+            // Fast path scratch growth beyond its initial 2048 floats.
+            const int largeFrames = 1200;
+            AudioFormat f4Large = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            byte[] largeRaw = new byte[largeFrames * 16];
+            float[] largeMono = new float[largeFrames];
+            double largeSumSquares;
+            int largeN = PcmConverter.DecodeAndDownmixToMono(f4Large, largeRaw, largeRaw.Length, largeMono, largeFrames, out largeSumSquares);
+            Check(largeN == largeFrames && largeSumSquares == 0.0, "4ch float32 zero packet decodes after scratch growth");
+
+            // Fallback path when a packet exceeds MaxScratchFloats (16384 floats = 4096 frames).
+            const int hugeFrames = 5000;
+            AudioFormat f4Huge = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            byte[] hugeRaw = new byte[hugeFrames * 16];
+            float[] hugeMono = new float[hugeFrames];
+            for (int f = 0; f < hugeFrames; f++)
+            {
+                float sample = (float)((f % 7 - 3) * 0.1);
+                byte[] bytes = BitConverter.GetBytes(sample);
+                for (int c = 0; c < 4; c++)
+                {
+                    Buffer.BlockCopy(bytes, 0, hugeRaw, f * 16 + c * 4, 4);
+                }
+            }
+            double hugeSumSquares;
+            int hugeN = PcmConverter.DecodeAndDownmixToMono(f4Huge, hugeRaw, hugeRaw.Length, hugeMono, hugeFrames, out hugeSumSquares);
+            double expectedHugeSum = 0.0;
+            for (int f = 0; f < hugeFrames; f++)
+            {
+                float expectedSample = (float)((f % 7 - 3) * 0.1);
+                Check(hugeMono[f] == expectedSample, "4ch float32 fallback exact match at " + f);
+                double v = (double)hugeMono[f];
+                expectedHugeSum += v * v;
+            }
+            Check(hugeN == hugeFrames && hugeSumSquares == expectedHugeSum, "4ch float32 fallback combined sum of squares");
+
+            // Combined sum-of-squares matches a second pass for the other decode paths.
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, false), 64, 8);
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false), 64, 4);
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.Pcm, 48000, 2, 16, 16, 4, false), 64, 4);
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.Pcm, 48000, 1, 24, 24, 3, false), 64, 3);
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.Pcm, 48000, 2, 32, 32, 8, false), 64, 8);
+            CheckCombinedSumSquares(new AudioFormat(AudioSampleEncoding.Pcm, 48000, 2, 8, 8, 2, false), 64, 2);
+        }
+
+        private static void CheckCombinedSumSquares(AudioFormat format, int frames, int blockAlign)
+        {
+            Random rng = new Random(24680 + frames + blockAlign);
+            byte[] raw = new byte[frames * blockAlign];
+            for (int i = 0; i < raw.Length; i++) raw[i] = (byte)rng.Next(256);
+            float[] mono = new float[frames];
+            double sumSquares;
+            int n = PcmConverter.DecodeAndDownmixToMono(format, raw, raw.Length, mono, frames, out sumSquares);
+            double expected = 0.0;
+            for (int f = 0; f < n; f++)
+            {
+                double v = (double)mono[f];
+                expected += v * v;
+            }
+            Check(n == frames, "combined decode frame count for " + format.ToString());
+            Check(sumSquares == expected, "combined sum of squares matches second pass for " + format.ToString());
+        }
+
+        private static void TestWasapiFourChannelCapture()
+        {
+            FakeWasapiCapture fake = new FakeWasapiCapture("wasapi-4ch", null);
+            fake.Format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(11);
+
+            int frames = 4800;
+            byte[] packet = new byte[frames * 16];
+            for (int i = 0; i < frames; i++)
+            {
+                float s = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                byte[] bytes = BitConverter.GetBytes(s);
+                for (int c = 0; c < 4; c++)
+                {
+                    Buffer.BlockCopy(bytes, 0, packet, i * 16 + c * 4, 4);
+                }
+            }
+            fake.EnqueuePacket(packet, frames, false);
+
+            List<float> levels = new List<float>();
+            int tick = 1000;
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return fake; },
+                null,
+                takeBuf,
+                delegate { return tick; });
+            meter.Level += delegate(float v) { lock (levels) { levels.Add(v); } };
+
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return takeBuf.SampleCount >= 1500 && levels.Count >= 1; }, "4ch WASAPI captures sine and emits level");
+                Check(levels[0] > 0.5f, "4ch WASAPI sine level emitted, got " + levels[0]);
+                short[] captured = takeBuf.SnapshotInt16();
+                double sineRms = MeasureRmsSteadyState(captured, 200);
+                Check(sineRms > 0.25, "4ch WASAPI captured audio has expected sine energy, got " + sineRms);
+                meter.Stop();
+                WaitUntil(delegate { return fake.CloseCalls == 1; }, "4ch WASAPI device closed after Stop");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
         }
 
         private static void TestTakeAudioBuffer()
@@ -1473,6 +1645,1095 @@ namespace Murmur.Tests.App
             }
         }
 
+        private static double MeasureFloatRms(float[] samples, int start, int count)
+        {
+            double sum = 0.0;
+            for (int i = start; i < start + count; i++)
+            {
+                double v = (double)samples[i];
+                sum += v * v;
+            }
+            return Math.Sqrt(sum / (double)count);
+        }
+
+        private static void WriteFloat(byte[] raw, int offset, float value)
+        {
+            byte[] bytes = BitConverter.GetBytes(value);
+            Buffer.BlockCopy(bytes, 0, raw, offset, 4);
+        }
+
+        private static void TestMicAudioProcessorHighPass()
+        {
+            int rate = 48000;
+            int frames = rate * 2;
+            int measureCount = rate / 2;
+            int measureStart = frames - measureCount;
+
+            // 30 Hz rumble (-0.5 dB at full-scale 0.9 amplitude) must be cut > 12 dB by 75 Hz HPF.
+            float[] rumble = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                rumble[i] = (float)(0.9 * Math.Sin(2.0 * Math.PI * 30.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor rumbleProc = new MicAudioProcessor(rate);
+            rumbleProc.ProcessInPlace(rumble, frames);
+            double rumbleInRms = 0.9 / Math.Sqrt(2.0);
+            double rumbleOutRms = MeasureFloatRms(rumble, measureStart, measureCount);
+            double attenuationDb = 20.0 * Math.Log10(rumbleInRms / Math.Max(rumbleOutRms, 1e-12));
+            Check(attenuationDb > 12.0, "75 Hz HPF attenuates 30 Hz rumble > 12 dB, got " + attenuationDb + " dB");
+            Check(Near(rumbleProc.Gain, 1f, 0.02f), "30 Hz rumble condition leaves AGC near unity, got " + rumbleProc.Gain);
+
+            // Even a mid-level 30 Hz rumble (whose HPF residue is above the RMS gate) must not
+            // engage the speech-gated AGC and reduce the measured high-pass attenuation.
+            float[] quietRumble = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                quietRumble[i] = (float)(0.3 * Math.Sin(2.0 * Math.PI * 30.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor quietRumbleProc = new MicAudioProcessor(rate);
+            quietRumbleProc.ProcessInPlace(quietRumble, frames);
+            double quietRumbleInRms = 0.3 / Math.Sqrt(2.0);
+            double quietRumbleOutRms = MeasureFloatRms(quietRumble, measureStart, measureCount);
+            double quietAttenuationDb = 20.0 * Math.Log10(quietRumbleInRms / Math.Max(quietRumbleOutRms, 1e-12));
+            Check(quietAttenuationDb > 12.0, "75 Hz HPF attenuates 30 Hz rumble > 12 dB at mid amplitude, got " + quietAttenuationDb + " dB");
+            Check(quietRumbleProc.Gain == 1.0f, "30 Hz rumble does not trigger speech-gated AGC boost, got " + quietRumbleProc.Gain);
+
+            // 1 kHz speech passes with < 1 dB loss.
+            float[] speech = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                speech[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor speechProc = new MicAudioProcessor(rate);
+            speechProc.ProcessInPlace(speech, frames);
+            double speechInRms = 0.5 / Math.Sqrt(2.0);
+            double speechOutRms = MeasureFloatRms(speech, measureStart, measureCount);
+            double lossDb = 20.0 * Math.Log10(speechInRms / Math.Max(speechOutRms, 1e-12));
+            Check(Math.Abs(lossDb) < 1.0, "75 Hz HPF passes 1 kHz speech with < 1 dB loss, got " + lossDb + " dB");
+
+            // The cutoff is parameterized from the capture sample rate: 16 kHz also passes 1 kHz cleanly.
+            int rate16 = 16000;
+            int frames16 = rate16 * 2;
+            float[] speech16 = new float[frames16];
+            for (int i = 0; i < frames16; i++)
+            {
+                speech16[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate16));
+            }
+            MicAudioProcessor proc16 = new MicAudioProcessor(rate16);
+            proc16.ProcessInPlace(speech16, frames16);
+            double speech16OutRms = MeasureFloatRms(speech16, frames16 - rate16 / 2, rate16 / 2);
+            double loss16Db = 20.0 * Math.Log10(speechInRms / Math.Max(speech16OutRms, 1e-12));
+            Check(Math.Abs(loss16Db) < 1.0, "16 kHz processor passes 1 kHz speech with < 1 dB loss, got " + loss16Db + " dB");
+
+            // Reset clears the recursive filter tail so a new take starts from exact silence.
+            speechProc.Reset();
+            float[] zeros = new float[512];
+            speechProc.ProcessInPlace(zeros, zeros.Length);
+            for (int i = 0; i < zeros.Length; i++)
+            {
+                Check(zeros[i] == 0f, "Reset clears biquad filter state at " + i + ", got " + zeros[i]);
+            }
+        }
+
+        private static void TestMicAudioProcessorAgc()
+        {
+            int rate = 48000;
+            int frames = rate * 2;
+
+            // Quiet floor (-52 dBFS) establishes the adaptive noise floor before speech.
+            double floorRms = MicAudioProcessor.MinNoiseFloor;
+            double floorAmp = floorRms * Math.Sqrt(2.0);
+            int floorFrames = rate / 4; // 250 ms
+            float[] quietFloor = new float[floorFrames];
+            for (int i = 0; i < floorFrames; i++)
+            {
+                quietFloor[i] = (float)(floorAmp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+
+            // Whisper-quiet -43 dBFS speech (0.007 RMS) above the quiet floor is lifted
+            // smoothly toward the 0.014 (-37 dBFS) target, bounded by the 2.5x (+8 dB) cap.
+            double rmsWhisper = 0.007;
+            double ampWhisper = rmsWhisper * Math.Sqrt(2.0);
+            float[] whisper = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                whisper[i] = (float)(ampWhisper * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor agcProc = new MicAudioProcessor(rate);
+            agcProc.ProcessInPlace(quietFloor, floorFrames);
+            Check(agcProc.Gain == 1.0f, "quiet floor leaves AGC at unity, got " + agcProc.Gain);
+            agcProc.ProcessInPlace(whisper, frames);
+            double whisperOutRms = MeasureFloatRms(whisper, frames - rate, rate);
+            Check(whisperOutRms > 0.011 && whisperOutRms < 0.0155, "AGC lifts whisper speech toward ~0.014 target, got rms " + whisperOutRms);
+            Check(agcProc.Gain > 1.5f && agcProc.Gain <= MicAudioProcessor.MaxGain + 0.0001f, "AGC whisper gain bounded after quiet speech, got " + agcProc.Gain);
+            Check(agcProc.Gain <= MicAudioProcessor.MaxGain, "AGC never exceeds max gain");
+            Check(Near((float)rmsWhisper, agcProc.LastPreGainRms, 0.002f), "LastPreGainRms reflects pre-gain block RMS, got " + agcProc.LastPreGainRms);
+            Check(agcProc.PeakPreGainRms >= (float)rmsWhisper - 0.001f, "PeakPreGainRms tracks peak pre-gain RMS, got " + agcProc.PeakPreGainRms);
+
+            // Very quiet speech above the 0.004 RMS gate clamps at the 2.5x cap.
+            double rmsTiny = 0.0053;
+            double ampTiny = rmsTiny * Math.Sqrt(2.0);
+            float[] tinyFloor = new float[rate / 5];
+            double tinyFloorAmp = 0.0008 * Math.Sqrt(2.0);
+            for (int i = 0; i < tinyFloor.Length; i++)
+            {
+                tinyFloor[i] = (float)(tinyFloorAmp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            float[] tiny = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                tiny[i] = (float)(ampTiny * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor tinyProc = new MicAudioProcessor(rate);
+            tinyProc.ProcessInPlace(tinyFloor, tinyFloor.Length);
+            tinyProc.ProcessInPlace(tiny, frames);
+            Check(tinyProc.Gain > 2.3f && tinyProc.Gain <= MicAudioProcessor.MaxGain + 0.0001f, "AGC clamps at 2.5x max gain, got " + tinyProc.Gain);
+            Check(tinyProc.Gain <= MicAudioProcessor.MaxGain, "AGC never exceeds max gain");
+
+            // A 120 ms digital-zero gap (driver padding) must never collapse NoiseFloorRms
+            // below MinNoiseFloor and let the AGC pump normal speech mid-utterance.
+            double gapFloorRms = 0.00489;
+            double gapFloorAmp = gapFloorRms * Math.Sqrt(2.0);
+            int gapFloorFrames = rate / 2;
+            float[] gapFloor = new float[gapFloorFrames];
+            for (int i = 0; i < gapFloorFrames; i++)
+            {
+                gapFloor[i] = (float)(gapFloorAmp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor gapProc = new MicAudioProcessor(rate);
+            gapProc.ProcessInPlace(gapFloor, gapFloorFrames);
+            Check(gapProc.NoiseFloorRms > MicAudioProcessor.MinNoiseFloor, "pre-gap noise floor tracks room level above MinNoiseFloor, got " + gapProc.NoiseFloorRms);
+            float[] digitalGap = new float[(rate * 120) / 1000];
+            gapProc.ProcessInPlace(digitalGap, digitalGap.Length);
+            Check(gapProc.NoiseFloorRms >= MicAudioProcessor.MinNoiseFloor - 0.000001f, "120 ms digital-zero gap does not collapse NoiseFloorRms below MinNoiseFloor, got " + gapProc.NoiseFloorRms);
+            Check(Near(gapProc.NoiseFloorRms, MicAudioProcessor.MinNoiseFloor, 0.0002f), "digital-zero gap noise floor rests at MinNoiseFloor, got " + gapProc.NoiseFloorRms);
+
+            // Digital silence at initialization and after reset also rests at MinNoiseFloor.
+            MicAudioProcessor zeroProc = new MicAudioProcessor(rate);
+            float[] zeros = new float[rate];
+            zeroProc.ProcessInPlace(zeros, zeros.Length);
+            Check(zeroProc.NoiseFloorRms >= MicAudioProcessor.MinNoiseFloor - 0.000001f, "digital silence initializes noise floor at MinNoiseFloor, got " + zeroProc.NoiseFloorRms);
+            zeroProc.Reset();
+            Check(zeroProc.NoiseFloorRms >= MicAudioProcessor.MinNoiseFloor - 0.000001f, "Reset keeps noise floor initialization at MinNoiseFloor, got " + zeroProc.NoiseFloorRms);
+            zeroProc.ResetSignalState();
+            Check(zeroProc.NoiseFloorRms >= MicAudioProcessor.MinNoiseFloor - 0.000001f, "ResetSignalState keeps noise floor at MinNoiseFloor, got " + zeroProc.NoiseFloorRms);
+
+            // Normal-level speech (0.05 RMS, above the 0.032 target) stays completely
+            // transparent: AGC gain remains 1.0, including across a mid-utterance zero gap.
+            double rmsNormal = 0.05;
+            double ampNormal = rmsNormal * Math.Sqrt(2.0);
+            int normalFrames = rate;
+            float[] normal = new float[normalFrames];
+            for (int i = 0; i < normalFrames; i++)
+            {
+                normal[i] = (float)(ampNormal * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor normalProc = new MicAudioProcessor(rate);
+            normalProc.ProcessInPlace(quietFloor, floorFrames);
+            normalProc.ProcessInPlace(normal, normalFrames);
+            Check(Near(normalProc.Gain, 1.0f, 0.001f), "normal-level speech keeps AGC transparent at unity, got " + normalProc.Gain);
+            double normalOutRms = MeasureFloatRms(normal, normalFrames - rate / 2, rate / 2);
+            Check(Math.Abs(normalOutRms - rmsNormal) / rmsNormal < 0.02, "normal-level speech passes unchanged, rms " + normalOutRms);
+            float[] normalGap = new float[(rate * 120) / 1000];
+            normalProc.ProcessInPlace(normalGap, normalGap.Length);
+            float[] normalAfter = new float[normalFrames];
+            for (int i = 0; i < normalFrames; i++)
+            {
+                normalAfter[i] = (float)(ampNormal * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            normalProc.ProcessInPlace(normalAfter, normalFrames);
+            Check(Near(normalProc.Gain, 1.0f, 0.001f), "normal-level speech after zero gap is not pumped, got " + normalProc.Gain);
+            double normalAfterOutRms = MeasureFloatRms(normalAfter, normalFrames - rate / 2, rate / 2);
+            Check(Math.Abs(normalAfterOutRms - rmsNormal) / rmsNormal < 0.02, "normal-level speech after zero gap preserves level, rms " + normalAfterOutRms);
+
+            // Steady fan noise above the 0.006 RMS speech gate must not be pumped by the AGC.
+            Random rng = new Random(97531);
+            double fanRms = 0.018;
+            double fanScale = fanRms * Math.Sqrt(3.0); // uniform [-1,1] scaled to fanRms
+            float[] fan = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                fan[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * fanScale);
+            }
+            double fanInRms = MeasureFloatRms(fan, 0, frames);
+            MicAudioProcessor fanProc = new MicAudioProcessor(rate);
+            fanProc.ProcessInPlace(fan, frames);
+            double fanOutRms = MeasureFloatRms(fan, frames - rate, rate);
+            Check(fanProc.Gain <= 1.02f, "steady fan noise above 0.006 RMS keeps AGC near unity, got " + fanProc.Gain);
+            Check(Math.Abs(fanOutRms - fanInRms) / fanInRms < 0.15, "steady fan noise is not amplified, got " + fanOutRms + " vs " + fanInRms);
+
+            // Steady sine "fan" from the very first block is also never pumped.
+            double sineFanRms = 0.02;
+            double sineFanAmp = sineFanRms * Math.Sqrt(2.0);
+            float[] sineFan = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                sineFan[i] = (float)(sineFanAmp * Math.Sin(2.0 * Math.PI * 200.0 * (double)i / (double)rate));
+            }
+            double sineFanInRms = MeasureFloatRms(sineFan, 0, frames);
+            MicAudioProcessor sineFanProc = new MicAudioProcessor(rate);
+            sineFanProc.ProcessInPlace(sineFan, frames);
+            double sineFanOutRms = MeasureFloatRms(sineFan, frames - rate, rate);
+            Check(sineFanProc.Gain <= 1.01f, "steady sine fan noise keeps AGC at unity, got " + sineFanProc.Gain);
+            Check(Math.Abs(sineFanOutRms - sineFanInRms) / sineFanInRms < 0.05, "steady sine fan noise keeps its level, got " + sineFanOutRms + " vs " + sineFanInRms);
+
+            // Normal-loud speech (-6 dBFS) is not crushed or reduced below unity gain.
+            double rmsLoud = Math.Pow(10.0, -6.0 / 20.0);
+            double ampLoud = rmsLoud * Math.Sqrt(2.0);
+            float[] loud = new float[rate];
+            for (int i = 0; i < rate; i++)
+            {
+                loud[i] = (float)(ampLoud * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor loudProc = new MicAudioProcessor(rate);
+            loudProc.ProcessInPlace(loud, rate);
+            double loudOutRms = MeasureFloatRms(loud, rate / 2, rate / 2);
+            Check(loudProc.Gain == 1.0f, "normal-loud speech keeps unity AGC gain, got " + loudProc.Gain);
+            Check(Math.Abs(loudOutRms - rmsLoud) / rmsLoud < 0.02, "normal-loud speech passes without being crushed, rms " + loudOutRms);
+
+            // -55 dBFS silence/noise is below the speech gate and must never be amplified.
+            double rms55 = Math.Pow(10.0, -55.0 / 20.0);
+            float[] noise = new float[rate];
+            double noiseScale = rms55 * Math.Sqrt(3.0); // uniform [-1,1] scaled to rms55
+            for (int i = 0; i < rate; i++)
+            {
+                noise[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * noiseScale);
+            }
+            double noiseInRms = MeasureFloatRms(noise, 0, rate);
+            MicAudioProcessor noiseProc = new MicAudioProcessor(rate);
+            noiseProc.ProcessInPlace(noise, rate);
+            double noiseOutRms = MeasureFloatRms(noise, rate / 2, rate / 2);
+            Check(noiseProc.Gain == 1.0f, "sub-threshold noise leaves AGC at unity, got " + noiseProc.Gain);
+            Check(noiseOutRms < 0.004, "sub-threshold noise is not lifted toward speech level, got rms " + noiseOutRms);
+            Check(Math.Abs(noiseOutRms - noiseInRms) / noiseInRms < 0.2, "sub-threshold noise keeps its level, got " + noiseOutRms + " vs " + noiseInRms);
+
+            // After a quiet speech phrase boosts the AGC, sub-threshold noise decays promptly
+            // back to unity and is not amplified for the rest of the take.
+            float boostedGain = agcProc.Gain;
+            Check(boostedGain > 1.5f, "quiet speech boosts gain before noise follows, got " + boostedGain);
+            float[] tailNoise = new float[rate];
+            for (int i = 0; i < rate; i++)
+            {
+                tailNoise[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * noiseScale);
+            }
+            double tailInRms = MeasureFloatRms(tailNoise, 0, rate);
+            agcProc.ProcessInPlace(tailNoise, rate);
+            double tailOutRms = MeasureFloatRms(tailNoise, rate / 2, rate / 2);
+            Check(agcProc.Gain < 1.1f, "AGC gain decays back toward unity on sub-threshold noise, got " + agcProc.Gain);
+            Check(tailOutRms / tailInRms < 1.15, "sub-threshold noise after speech is not meaningfully amplified, ratio " + (tailOutRms / tailInRms));
+
+            // ProcessInPlace must not allocate on the heap once warm.
+            float[] allocChunk = new float[480];
+            for (int i = 0; i < allocChunk.Length; i++)
+            {
+                allocChunk[i] = (float)(ampWhisper * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            MicAudioProcessor allocProc = new MicAudioProcessor(rate);
+            for (int i = 0; i < 10; i++)
+            {
+                allocProc.ProcessInPlace(allocChunk, allocChunk.Length);
+            }
+            long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 200; i++)
+            {
+                allocProc.ProcessInPlace(allocChunk, allocChunk.Length);
+            }
+            long afterBytes = GC.GetAllocatedBytesForCurrentThread();
+            Check(afterBytes == beforeBytes, "MicAudioProcessor.ProcessInPlace allocates 0 heap bytes once warm, got " + (afterBytes - beforeBytes));
+        }
+
+        private static void TestMicAudioProcessorLimiterAndClipping()
+        {
+            int rate = 48000;
+            int frames = rate;
+            float[] fullScale = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                fullScale[i] = (float)Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate);
+            }
+            MicAudioProcessor limiterProc = new MicAudioProcessor(rate);
+            limiterProc.ProcessInPlace(fullScale, frames);
+            float maxPeak = 0f;
+            for (int i = 0; i < frames; i++)
+            {
+                float v = fullScale[i];
+                Check(!float.IsNaN(v) && !float.IsInfinity(v), "limiter output stays finite at " + i);
+                float a = v < 0f ? -v : v;
+                if (a > maxPeak) maxPeak = a;
+            }
+            Check(maxPeak < 0.99f, "soft limiter keeps peaks < 0.99, got " + maxPeak);
+            Check(maxPeak < 0.98f, "soft limiter asymptotes below 0.98, got " + maxPeak);
+            Check(maxPeak > 0.9f, "soft limiter does not crush full-scale speech, peak " + maxPeak);
+
+            // Boosted speech followed by a full-scale burst still stays bounded through the limiter.
+            MicAudioProcessor burstProc = new MicAudioProcessor(rate);
+            float[] burstFloor = new float[rate / 5];
+            double burstFloorAmp = MicAudioProcessor.MinNoiseFloor * Math.Sqrt(2.0);
+            for (int i = 0; i < burstFloor.Length; i++)
+            {
+                burstFloor[i] = (float)(burstFloorAmp * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            burstProc.ProcessInPlace(burstFloor, burstFloor.Length);
+            int quietFrames = rate; // 1 s of -45 dBFS whisper speech to raise gain near 2.5x
+            float[] quiet = new float[quietFrames];
+            double ampWhisper = 0.0053 * Math.Sqrt(2.0);
+            for (int i = 0; i < quietFrames; i++)
+            {
+                quiet[i] = (float)(ampWhisper * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate));
+            }
+            burstProc.ProcessInPlace(quiet, quietFrames);
+            Check(burstProc.Gain > 2.3f, "AGC boosted before loud burst, got " + burstProc.Gain);
+            float[] burst = new float[4800];
+            for (int i = 0; i < burst.Length; i++)
+            {
+                burst[i] = (float)Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate);
+            }
+            burstProc.ProcessInPlace(burst, burst.Length);
+            for (int i = 0; i < burst.Length; i++)
+            {
+                float v = burst[i];
+                Check(!float.IsNaN(v) && !float.IsInfinity(v), "boosted burst stays finite at " + i);
+                Check(Math.Abs(v) < 0.99f, "boosted burst limited below 0.99 at " + i + ", got " + v);
+            }
+
+            // Non-finite input samples are rejected without poisoning filter state.
+            MicAudioProcessor nanProc = new MicAudioProcessor(rate);
+            float[] bad = new float[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0.5f, -0.25f };
+            nanProc.ProcessInPlace(bad, bad.Length);
+            for (int i = 0; i < bad.Length; i++)
+            {
+                Check(!float.IsNaN(bad[i]) && !float.IsInfinity(bad[i]), "non-finite input sanitized at " + i);
+                Check(Math.Abs(bad[i]) < 0.99f, "sanitized input bounded at " + i);
+            }
+            float[] afterBad = new float[] { 0.2f, -0.2f, 0.1f, -0.1f };
+            nanProc.ProcessInPlace(afterBad, afterBad.Length);
+            for (int i = 0; i < afterBad.Length; i++)
+            {
+                Check(!float.IsNaN(afterBad[i]) && !float.IsInfinity(afterBad[i]), "processor recovers after non-finite input at " + i);
+            }
+
+            // Clipping detector counts raw samples >= 0.99 before AGC and warns once per take.
+            MicAudioProcessor clipProc = new MicAudioProcessor(rate);
+            int warnings = 0;
+            clipProc.ClippingWarning += delegate { warnings++; };
+
+            float[] calm = new float[960];
+            for (int i = 0; i < calm.Length; i++)
+            {
+                calm[i] = 0.5f * (float)Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)rate);
+            }
+            clipProc.ProcessInPlace(calm, calm.Length);
+            Check(!clipProc.ClippingDetected && clipProc.ClippingSampleCount == 0 && warnings == 0, "no false clipping for 0.5 amplitude speech");
+
+            float[] below = new float[480];
+            for (int i = 0; i < below.Length; i++) below[i] = 0.989f;
+            clipProc.ProcessInPlace(below, below.Length);
+            Check(!clipProc.ClippingDetected && clipProc.ClippingSampleCount == 0 && warnings == 0, "samples below 0.99 do not trigger clipping");
+
+            float[] clipped = new float[960];
+            for (int i = 0; i < clipped.Length; i++) clipped[i] = (i % 2 == 0) ? 0.99f : -0.99f;
+            clipProc.ProcessInPlace(clipped, clipped.Length);
+            Check(clipProc.ClippingDetected, "clipping detected on |sample| >= 0.99");
+            Check(clipProc.ClippingSampleCount == 960, "clipping sample count exact, got " + clipProc.ClippingSampleCount);
+            Check(warnings == 1, "ClippingWarning raised once, got " + warnings);
+
+            float[] moreClip = new float[480];
+            for (int i = 0; i < moreClip.Length; i++) moreClip[i] = 1.0f;
+            clipProc.ProcessInPlace(moreClip, moreClip.Length);
+            Check(clipProc.ClippingSampleCount == 1440, "clipping sample count accumulates, got " + clipProc.ClippingSampleCount);
+            Check(warnings == 1, "ClippingWarning throttled at most once per take, got " + warnings);
+
+            clipProc.Reset();
+            Check(!clipProc.ClippingDetected && clipProc.ClippingSampleCount == 0 && clipProc.Gain == 1.0f, "Reset clears clipping and AGC state");
+            float[] nextTakeClip = new float[240];
+            for (int i = 0; i < nextTakeClip.Length; i++) nextTakeClip[i] = -1.0f;
+            clipProc.ProcessInPlace(nextTakeClip, nextTakeClip.Length);
+            Check(clipProc.ClippingDetected && clipProc.ClippingSampleCount == 240 && warnings == 2, "Reset re-arms ClippingWarning for the next take");
+
+            clipProc.ResetSignalState();
+            Check(clipProc.ClippingDetected && clipProc.ClippingSampleCount == 240, "ResetSignalState preserves clipping latch");
+
+            // Enabled toggle bypasses processing without reallocating.
+            MicAudioProcessor offProc = new MicAudioProcessor(rate);
+            offProc.Enabled = false;
+            float[] bypass = new float[] { 1.0f, -1.0f, 0.5f };
+            offProc.ProcessInPlace(bypass, bypass.Length);
+            Check(bypass[0] == 1.0f && bypass[1] == -1.0f && bypass[2] == 0.5f, "disabled processor leaves samples unchanged");
+            Check(!offProc.ClippingDetected && offProc.ClippingSampleCount == 0, "disabled processor does not detect clipping");
+            offProc.Enabled = true;
+            float[] reenabled = new float[] { 1.0f, -1.0f };
+            offProc.ProcessInPlace(reenabled, reenabled.Length);
+            Check(offProc.ClippingDetected && offProc.ClippingSampleCount == 2, "re-enabled processor detects clipping again");
+        }
+
+        private static void TestPcmConverterSmartDownmix()
+        {
+            const int frames = 960;
+            AudioFormat f4 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            AudioFormat f2 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, false);
+            float[] left = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                left[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+            }
+
+            // 1. 4ch mono-on-channel-0 with three dead channels: keep full amplitude (no -12 dB loss).
+            byte[] monoCh0 = new byte[frames * 16];
+            for (int f = 0; f < frames; f++) WriteFloat(monoCh0, f * 16, left[f]);
+            float[] mono = new float[frames];
+            double sumSq;
+            int n = PcmConverter.DecodeAndDownmixSmart(f4, monoCh0, monoCh0.Length, mono, frames, out sumSq);
+            Check(n == frames, "smart 4ch frame count");
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(mono[f], left[f], 0.00001f), "smart 4ch rescues mono-on-channel-0 at frame " + f + ", got " + mono[f] + " expected " + left[f]);
+            }
+            double expectedSq = 0.0;
+            for (int f = 0; f < frames; f++)
+            {
+                double v = (double)mono[f];
+                expectedSq += v * v;
+            }
+            Check(sumSq == expectedSq, "smart downmix combined sum of squares matches output");
+            float[] legacy = new float[frames];
+            PcmConverter.DecodeAndDownmixToMono(f4, monoCh0, monoCh0.Length, legacy, frames);
+            Check(Near(legacy[12], 0.125f, 0.0001f), "existing 4ch downmix still averages to 0.25x, got " + legacy[12]);
+
+            // 2. 4ch inverted pair on ch0/ch1: align polarity instead of cancelling.
+            byte[] inverted4 = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                WriteFloat(inverted4, f * 16, left[f]);
+                WriteFloat(inverted4, f * 16 + 4, -left[f]);
+            }
+            float[] monoInv = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, inverted4, inverted4.Length, monoInv, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(monoInv[f], left[f], 0.00001f), "smart 4ch aligns inverted pair instead of cancelling at frame " + f + ", got " + monoInv[f]);
+            }
+            float[] legacyInv = new float[frames];
+            PcmConverter.DecodeAndDownmixToMono(f4, inverted4, inverted4.Length, legacyInv, frames);
+            Check(Near(legacyInv[12], 0.0f, 0.00001f), "existing 4ch downmix cancels inverted pair as before, got " + legacyInv[12]);
+
+            // 3. 4ch mix: two in-phase channels, one inverted, one dead -> preserves full amplitude.
+            byte[] mixed4 = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                WriteFloat(mixed4, f * 16, left[f]);
+                WriteFloat(mixed4, f * 16 + 4, -left[f]);
+                WriteFloat(mixed4, f * 16 + 8, left[f]);
+            }
+            float[] monoMixed = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, mixed4, mixed4.Length, monoMixed, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(monoMixed[f], left[f], 0.00001f), "smart 4ch combines aligned active channels at frame " + f + ", got " + monoMixed[f]);
+            }
+
+            // 4. 4ch channel below 1% of loudest energy is dead and does not attenuate speech.
+            byte[] tinyChannel = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                WriteFloat(tinyChannel, f * 16, left[f]);
+                WriteFloat(tinyChannel, f * 16 + 4, left[f] * 0.04f); // 0.16% energy
+            }
+            float[] monoTiny = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, tinyChannel, tinyChannel.Length, monoTiny, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(monoTiny[f], left[f], 0.00001f), "smart 4ch ignores <1% dead channel at frame " + f + ", got " + monoTiny[f]);
+            }
+
+            // 5. 2ch mono-left with dead right channel preserves full amplitude.
+            byte[] monoLeft2 = new byte[frames * 8];
+            for (int f = 0; f < frames; f++) WriteFloat(monoLeft2, f * 8, left[f]);
+            float[] mono2 = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f2, monoLeft2, monoLeft2.Length, mono2, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(mono2[f], left[f], 0.00001f), "smart 2ch rescues mono-left without -6 dB loss at frame " + f);
+            }
+            float[] legacy2 = new float[frames];
+            PcmConverter.DecodeAndDownmixToMono(f2, monoLeft2, monoLeft2.Length, legacy2, frames);
+            Check(Near(legacy2[12], 0.25f, 0.0001f), "existing 2ch downmix still averages at 0.5x, got " + legacy2[12]);
+
+            // 6. 2ch inverted stereo aligns instead of cancelling.
+            byte[] inverted2 = new byte[frames * 8];
+            for (int f = 0; f < frames; f++)
+            {
+                WriteFloat(inverted2, f * 8, left[f]);
+                WriteFloat(inverted2, f * 8 + 4, -left[f]);
+            }
+            float[] monoInv2 = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f2, inverted2, inverted2.Length, monoInv2, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(monoInv2[f], left[f], 0.00001f), "smart 2ch aligns inverted stereo at frame " + f + ", got " + monoInv2[f]);
+            }
+
+            // 7. Normal identical channels keep exact amplitude with no boost or loss.
+            byte[] identical4 = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                for (int c = 0; c < 4; c++) WriteFloat(identical4, f * 16 + c * 4, left[f]);
+            }
+            float[] monoIdentical = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, identical4, identical4.Length, monoIdentical, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(Near(monoIdentical[f], left[f], 0.00001f), "smart 4ch preserves identical-channel amplitude at frame " + f);
+            }
+
+            // 8. All-zero and non-finite inputs stay finite; invalid channels are ignored.
+            byte[] zeros4 = new byte[frames * 16];
+            float[] monoZero = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, zeros4, zeros4.Length, monoZero, frames, out sumSq);
+            Check(sumSq == 0.0, "smart downmix of silence has zero sum of squares");
+            for (int f = 0; f < frames; f++) Check(monoZero[f] == 0f, "smart downmix of silence is zero at " + f);
+
+            byte[] badExtra = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                WriteFloat(badExtra, f * 16, left[f]);
+                WriteFloat(badExtra, f * 16 + 4, float.NaN);
+                WriteFloat(badExtra, f * 16 + 8, float.PositiveInfinity);
+                WriteFloat(badExtra, f * 16 + 12, float.NegativeInfinity);
+            }
+            float[] monoBad = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(f4, badExtra, badExtra.Length, monoBad, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(!float.IsNaN(monoBad[f]) && !float.IsInfinity(monoBad[f]), "smart downmix output finite at " + f);
+                Check(Near(monoBad[f], left[f], 0.00001f), "smart downmix ignores non-finite channels at " + f);
+            }
+
+            // 9. Non-float32 formats fall back to the existing average downmix unchanged.
+            AudioFormat pcm2 = new AudioFormat(AudioSampleEncoding.Pcm, 48000, 2, 16, 16, 4, false);
+            byte[] pcmRaw = new byte[frames * 4];
+            for (int f = 0; f < frames; f++)
+            {
+                short s0 = (short)(16384 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0));
+                short s1 = 0;
+                WriteUInt16(pcmRaw, f * 4, unchecked((ushort)s0));
+                WriteUInt16(pcmRaw, f * 4 + 2, unchecked((ushort)s1));
+            }
+            float[] smartPcm = new float[frames];
+            float[] legacyPcm = new float[frames];
+            PcmConverter.DecodeAndDownmixSmart(pcm2, pcmRaw, pcmRaw.Length, smartPcm, frames);
+            PcmConverter.DecodeAndDownmixToMono(pcm2, pcmRaw, pcmRaw.Length, legacyPcm, frames);
+            for (int f = 0; f < frames; f++)
+            {
+                Check(smartPcm[f] == legacyPcm[f], "smart fallback matches standard downmix at " + f);
+            }
+
+            // 10. Smart downmix allocates 0 bytes once its thread-local scratch is warm.
+            for (int i = 0; i < 5; i++)
+            {
+                PcmConverter.DecodeAndDownmixSmart(f4, monoCh0, monoCh0.Length, mono, frames, out sumSq);
+            }
+            long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 20; i++)
+            {
+                PcmConverter.DecodeAndDownmixSmart(f4, monoCh0, monoCh0.Length, mono, frames, out sumSq);
+            }
+            long afterBytes = GC.GetAllocatedBytesForCurrentThread();
+            Check(afterBytes == beforeBytes, "smart downmix allocates 0 heap bytes once warm, got " + (afterBytes - beforeBytes));
+        }
+
+        private static void TestWasapiSmartDownmixAndDspWiring()
+        {
+            AudioFormat format4 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            int frames = 4800;
+            byte[] packet = new byte[frames * 16];
+            for (int i = 0; i < frames; i++)
+            {
+                float s = (float)(0.25 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                Buffer.BlockCopy(BitConverter.GetBytes(s), 0, packet, i * 16, 4);
+            }
+
+            // Default meter (EnableDsp=true): mono-on-channel-0 keeps ~0.177 RMS instead of ~0.044.
+            FakeWasapiCapture fakeOn = new FakeWasapiCapture("wasapi-smart-on", null);
+            fakeOn.Format = format4;
+            fakeOn.EnqueuePacket(packet, frames, false);
+            TakeAudioBuffer takeOn = new TakeAudioBuffer();
+            takeOn.Begin(1);
+            MicLevelMeter meterOn = new MicLevelMeter(
+                delegate { return fakeOn; },
+                null,
+                takeOn,
+                delegate { return 1000; });
+            try
+            {
+                Check(meterOn.EnableDsp, "MicLevelMeter.EnableDsp defaults to true");
+                meterOn.Start();
+                WaitUntil(delegate { return takeOn.SampleCount >= 1500; }, "smart WASAPI capture produces samples");
+                short[] captured = takeOn.SnapshotInt16();
+                double smartRms = MeasureRmsSteadyState(captured, 200);
+                Check(smartRms > 0.12, "MicLevelMeter smart downmix preserves mono-on-ch0 (~0.177 rms), got " + smartRms);
+                meterOn.Stop();
+                WaitUntil(delegate { return fakeOn.CloseCalls == 1; }, "smart WASAPI device closed");
+            }
+            finally
+            {
+                meterOn.Dispose();
+                takeOn.Discard();
+            }
+
+            // EnableDsp=false keeps the legacy 4-channel average (~0.044 RMS).
+            FakeWasapiCapture fakeOff = new FakeWasapiCapture("wasapi-smart-off", null);
+            fakeOff.Format = format4;
+            fakeOff.EnqueuePacket(packet, frames, false);
+            TakeAudioBuffer takeOff = new TakeAudioBuffer();
+            takeOff.Begin(2);
+            MicLevelMeter meterOff = new MicLevelMeter(
+                delegate { return fakeOff; },
+                null,
+                takeOff,
+                delegate { return 2000; });
+            try
+            {
+                meterOff.EnableDsp = false;
+                Check(!meterOff.EnableDsp, "EnableDsp toggle reads back false");
+                meterOff.Start();
+                WaitUntil(delegate { return takeOff.SampleCount >= 1500; }, "non-DSP WASAPI capture produces samples");
+                short[] captured = takeOff.SnapshotInt16();
+                double legacyRms = MeasureRmsSteadyState(captured, 200);
+                Check(legacyRms > 0.02 && legacyRms < 0.08, "EnableDsp=false keeps legacy 4ch average (~0.044 rms), got " + legacyRms);
+                meterOff.Stop();
+                WaitUntil(delegate { return fakeOff.CloseCalls == 1; }, "non-DSP WASAPI device closed");
+            }
+            finally
+            {
+                meterOff.Dispose();
+                takeOff.Discard();
+            }
+
+            // ClippingDetected is forwarded once per take and re-arms on the next Start().
+            FakeWasapiCapture clipA = new FakeWasapiCapture("wasapi-clip-a", null);
+            FakeWasapiCapture clipB = new FakeWasapiCapture("wasapi-clip-b", null);
+            int clipFrames = 4800;
+            byte[] clipPacket = new byte[clipFrames * 8];
+            for (int i = 0; i < clipFrames; i++)
+            {
+                float s = 1.0f;
+                Buffer.BlockCopy(BitConverter.GetBytes(s), 0, clipPacket, i * 8, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(s), 0, clipPacket, i * 8 + 4, 4);
+            }
+            clipA.EnqueuePacket(clipPacket, clipFrames, false);
+            clipA.EnqueuePacket(clipPacket, clipFrames, false);
+            clipB.EnqueuePacket(clipPacket, clipFrames, false);
+            Queue<IWasapiCapture> clipQueue = new Queue<IWasapiCapture>();
+            clipQueue.Enqueue(clipA);
+            clipQueue.Enqueue(clipB);
+            TakeAudioBuffer takeClip = new TakeAudioBuffer();
+            takeClip.Begin(3);
+            int clipEvents = 0;
+            MicLevelMeter clipMeter = new MicLevelMeter(
+                delegate { return clipQueue.Dequeue(); },
+                null,
+                takeClip,
+                delegate { return Environment.TickCount; });
+            clipMeter.ClippingDetected += delegate { Interlocked.Increment(ref clipEvents); };
+            try
+            {
+                clipMeter.Start();
+                WaitUntil(delegate { return clipEvents >= 1 && takeClip.SampleCount >= 3000; }, "first clipping take processed");
+                Thread.Sleep(60);
+                Check(clipEvents == 1, "MicLevelMeter.ClippingDetected fires once per take, got " + clipEvents);
+                clipMeter.Stop();
+                WaitUntil(delegate { return clipA.CloseCalls == 1; }, "first clipping device closed");
+
+                clipMeter.Start();
+                WaitUntil(delegate { return clipB.StartCalls == 1 && clipEvents >= 2; }, "second clipping take processed");
+                Thread.Sleep(60);
+                Check(clipEvents == 2, "ClippingDetected re-arms on next Start(), got " + clipEvents);
+                clipMeter.Stop();
+                WaitUntil(delegate { return clipB.CloseCalls == 1; }, "second clipping device closed");
+            }
+            finally
+            {
+                clipMeter.Dispose();
+                takeClip.Discard();
+            }
+        }
+
+        private static double MeasureToneRatio(short[] pcm, int start, int count, int rate, double freq)
+        {
+            double sumI = 0.0;
+            double sumQ = 0.0;
+            double sumSq = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                double x = (double)pcm[start + i] / 32768.0;
+                double angle = 2.0 * Math.PI * freq * (double)i / (double)rate;
+                sumI += x * Math.Cos(angle);
+                sumQ += x * Math.Sin(angle);
+                sumSq += x * x;
+            }
+            double rms = Math.Sqrt(sumSq / (double)count);
+            if (rms <= 1e-12)
+            {
+                return 0.0;
+            }
+            double amplitude = 2.0 * Math.Sqrt(sumI * sumI + sumQ * sumQ) / (double)count;
+            return (amplitude / Math.Sqrt(2.0)) / rms;
+        }
+
+        private static void TestGracefulStopDrainsAndFlushesTail()
+        {
+            AudioFormat format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false);
+            int frames = 4800; // 100 ms per packet
+            int totalFrames = frames * 2;
+            float[] input = new float[totalFrames];
+            for (int i = 0; i < totalFrames; i++)
+            {
+                input[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+            }
+            byte[] packet1 = new byte[frames * 4];
+            byte[] packet2 = new byte[frames * 4];
+            for (int i = 0; i < frames; i++)
+            {
+                WriteFloat(packet1, i * 4, input[i]);
+                WriteFloat(packet2, i * 4, input[frames + i]);
+            }
+
+            PcmResampler reference = new PcmResampler(48000, 16000);
+            short[] expected = new short[8000];
+            int expectedCount = reference.Process(input, 0, frames, expected, 0);
+            expectedCount += reference.Process(input, frames, frames, expected, expectedCount);
+            int tailCount = reference.Flush(expected, expectedCount);
+            expectedCount += tailCount;
+            Check(tailCount > 0, "offline resampler flush produces trailing samples, got " + tailCount);
+            Check(expectedCount == 3200, "offline 200 ms 48k->16k reference has 3200 samples, got " + expectedCount);
+
+            FakeWasapiCapture fake = new FakeWasapiCapture("graceful-stop", null);
+            fake.Format = format;
+            fake.CloseRelease.Reset();
+            fake.EnqueuePacket(packet1, frames, false);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            int tick = 1000;
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return fake; },
+                null,
+                takeBuf,
+                delegate { return tick; });
+            meter.EnableDsp = false;
+            using (ManualResetEvent entered = new ManualResetEvent(false))
+            using (ManualResetEvent release = new ManualResetEvent(false))
+            {
+                meter.Level += delegate { entered.Set(); release.WaitOne(3000); };
+                Thread stopper = new Thread(delegate() { meter.Stop(); });
+                stopper.IsBackground = true;
+                try
+                {
+                    meter.Start();
+                    Check(entered.WaitOne(2000), "first WASAPI packet reached publish callback");
+                    // Queue the final packet while the worker is blocked in the level callback.
+                    fake.EnqueuePacket(packet2, frames, false);
+                    stopper.Start();
+                    WaitUntil(delegate { return !meter.IsRunning; }, "Stop sets logical stop state");
+                    Thread.Sleep(20);
+                    Check(stopper.IsAlive, "Stop waits for in-flight callback and drain");
+                    release.Set();
+                    Check(stopper.Join(1000), "Stop returns promptly after drain while device Close is blocked");
+                    Check(fake.StopCalls >= 1, "graceful stop pauses the WASAPI capture client before the final drain");
+                    Check(fake.CloseEntered.Wait(2000), "device Close is reached after drain");
+                    Check(fake.CloseCalls == 1, "device close was invoked");
+
+                    short[] captured = takeBuf.SnapshotInt16();
+                    Check(captured.Length == expectedCount, "graceful stop keeps final queued packet and resampler tail (" + captured.Length + " vs " + expectedCount + ")");
+                    for (int i = 0; i < expectedCount; i++)
+                    {
+                        if (captured[i] != expected[i])
+                        {
+                            throw new Exception("graceful stop audio differs from offline reference at " + i + " (" + captured[i] + " vs " + expected[i] + ")");
+                        }
+                    }
+                }
+                finally
+                {
+                    release.Set();
+                    fake.CloseRelease.Set();
+                    if (stopper.IsAlive) stopper.Join(2000);
+                    meter.Dispose();
+                    takeBuf.Discard();
+                }
+            }
+        }
+
+        private static void TestSmartDownmixPrefersSpeechOverFan()
+        {
+            AudioFormat stereo = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 2, 32, 32, 8, false);
+            int packetFrames = 480; // 10 ms
+            byte[] packet = new byte[packetFrames * 8];
+            float[] mono = new float[packetFrames];
+
+            // Stateful session downmixer: ch0 is a loud steady 200 Hz fan, ch1 is a
+            // lower-level intermittent 1 kHz speech burst. Speech must win.
+            MultiChannelDownmixer mixer = new MultiChannelDownmixer();
+            double burstOutSq = 0.0;
+            double burstSpeechSq = 0.0;
+            double burstDot = 0.0;
+            double gapOutSq = 0.0;
+            long burstSamples = 0;
+            long gapSamples = 0;
+            for (int pi = 0; pi < 120; pi++)
+            {
+                bool speechActive = (pi >= 10 && pi < 45) || (pi >= 60 && pi < 95);
+                for (int f = 0; f < packetFrames; f++)
+                {
+                    long g = (long)pi * (long)packetFrames + (long)f;
+                    float fan = (float)(0.25 * Math.Sin(2.0 * Math.PI * 200.0 * (double)g / 48000.0));
+                    float speechSample = speechActive
+                        ? (float)(0.08 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)g / 48000.0))
+                        : 0f;
+                    WriteFloat(packet, f * 8, fan);
+                    WriteFloat(packet, f * 8 + 4, speechSample);
+                }
+                double sumSq;
+                int n = mixer.Process(stereo, packet, packet.Length, mono, packetFrames, out sumSq);
+                Check(n == packetFrames, "stateful fan/speech packet frames");
+
+                if (pi == 10)
+                {
+                    float wSpeech = mixer.GetSmoothedWeight(1);
+                    Check(wSpeech > 0.02f && wSpeech < 0.8f, "channel weights smooth instead of instantly flipping, got " + wSpeech);
+                }
+                if (pi >= 65 && pi < 90)
+                {
+                    for (int f = 0; f < packetFrames; f++)
+                    {
+                        long g = (long)pi * (long)packetFrames + (long)f;
+                        double speechSample = 0.08 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)g / 48000.0);
+                        double v = (double)mono[f];
+                        burstOutSq += v * v;
+                        burstSpeechSq += speechSample * speechSample;
+                        burstDot += v * speechSample;
+                        burstSamples++;
+                    }
+                }
+                if (pi >= 100)
+                {
+                    for (int f = 0; f < packetFrames; f++)
+                    {
+                        double v = (double)mono[f];
+                        gapOutSq += v * v;
+                        gapSamples++;
+                    }
+                }
+            }
+            Check(mixer.GetSmoothedWeight(1) > 0.95f, "stateful downmixer settles on speech channel, got " + mixer.GetSmoothedWeight(1));
+            Check(mixer.GetSmoothedWeight(0) < 0.05f, "stateful downmixer suppresses fan channel, got " + mixer.GetSmoothedWeight(0));
+            double burstOutRms = Math.Sqrt(burstOutSq / (double)burstSamples);
+            double burstSpeechRms = Math.Sqrt(burstSpeechSq / (double)burstSamples);
+            double burstCorr = burstDot / Math.Sqrt(Math.Max(burstOutSq * burstSpeechSq, 1e-18));
+            double gapOutRms = Math.Sqrt(gapOutSq / (double)gapSamples);
+            Check(burstCorr > 0.95, "stateful downmixer output matches speech channel, corr " + burstCorr);
+            Check(burstOutRms > burstSpeechRms * 0.85 && burstOutRms < burstSpeechRms * 1.15,
+                "stateful downmixer preserves speech level instead of fan energy, got " + burstOutRms + " vs " + burstSpeechRms);
+            Check(gapOutRms < 0.005, "stateful downmixer does not leak fan noise in speech gaps, got rms " + gapOutRms);
+
+            // Weight smoothing and reference hysteresis when speech moves to another channel.
+            MultiChannelDownmixer smooth = new MultiChannelDownmixer();
+            byte[] ch0Burst = new byte[packetFrames * 8];
+            byte[] ch1Burst = new byte[packetFrames * 8];
+            for (int f = 0; f < packetFrames; f++)
+            {
+                float s = (float)(0.08 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0));
+                WriteFloat(ch0Burst, f * 8, s);
+                WriteFloat(ch0Burst, f * 8 + 4, 0f);
+                WriteFloat(ch1Burst, f * 8, 0f);
+                WriteFloat(ch1Burst, f * 8 + 4, s);
+            }
+            double dummySq;
+            smooth.Process(stereo, ch0Burst, ch0Burst.Length, mono, packetFrames, out dummySq);
+            Check(smooth.GetSmoothedWeight(0) > 0.99f, "initial burst selects channel 0, got " + smooth.GetSmoothedWeight(0));
+            int originalRef = smooth.ReferenceChannel;
+            smooth.Process(stereo, ch1Burst, ch1Burst.Length, mono, packetFrames, out dummySq);
+            float afterOne = smooth.GetSmoothedWeight(1);
+            Check(afterOne > 0.05f && afterOne < 0.5f, "EMA weight moves gradually toward new speech channel, got " + afterOne);
+            Check(smooth.ReferenceChannel == originalRef, "reference channel hysteresis keeps prior reference initially");
+            for (int i = 0; i < 20; i++)
+            {
+                smooth.Process(stereo, ch1Burst, ch1Burst.Length, mono, packetFrames, out dummySq);
+            }
+            Check(smooth.GetSmoothedWeight(1) > 0.9f, "weights eventually follow speech channel, got " + smooth.GetSmoothedWeight(1));
+            Check(smooth.ReferenceChannel == 1, "reference switches after sustained weight dominance, got " + smooth.ReferenceChannel);
+
+            // Stateless smart downmix on one 100 ms packet with steady fan on ch0 and
+            // intermittent speech on ch1 must also prefer the speech channel.
+            int frames = 4800;
+            byte[] single = new byte[frames * 8];
+            float[] expectedSpeech = new float[frames];
+            for (int f = 0; f < frames; f++)
+            {
+                float fan = (float)(0.25 * Math.Sin(2.0 * Math.PI * 200.0 * (double)f / 48000.0));
+                float speechSample = f < 1440
+                    ? (float)(0.08 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0))
+                    : 0f;
+                expectedSpeech[f] = speechSample;
+                WriteFloat(single, f * 8, fan);
+                WriteFloat(single, f * 8 + 4, speechSample);
+            }
+            float[] monoStateless = new float[frames];
+            double statelessSq;
+            int statelessN = PcmConverter.DecodeAndDownmixSmart(stereo, single, single.Length, monoStateless, frames, out statelessSq);
+            Check(statelessN == frames, "stateless fan/speech frame count");
+            double sOutSq = 0.0;
+            double sSpeechSq = 0.0;
+            double sDot = 0.0;
+            double sQuietSq = 0.0;
+            for (int f = 0; f < frames; f++)
+            {
+                double v = (double)monoStateless[f];
+                double sp = (double)expectedSpeech[f];
+                sOutSq += v * v;
+                sSpeechSq += sp * sp;
+                sDot += v * sp;
+                if (f >= 1440) sQuietSq += v * v;
+            }
+            double sCorr = sDot / Math.Sqrt(Math.Max(sOutSq * sSpeechSq, 1e-18));
+            Check(sCorr > 0.95, "stateless smart downmix output matches speech channel over fan, corr " + sCorr);
+            Check(sQuietSq / (double)(frames - 1440) < 1e-6, "stateless smart downmix rejects steady fan channel, quiet sq " + sQuietSq);
+        }
+
+        private static void TestSmartDownmixFixtureWithDspOnOff()
+        {
+            AudioFormat format4 = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 4, 32, 32, 16, true);
+            int frames = 4800;
+            byte[] packet = new byte[frames * 16];
+            for (int f = 0; f < frames; f++)
+            {
+                double angle = 2.0 * Math.PI * 1000.0 * (double)f / 48000.0;
+                float clean = (float)(0.3 * Math.Sin(angle));
+                float clipped = Math.Sin(2.0 * Math.PI * 250.0 * (double)f / 48000.0) >= 0.0 ? 1.0f : -1.0f;
+                WriteFloat(packet, f * 16, -clean);        // inverted phase
+                WriteFloat(packet, f * 16 + 4, 0f);        // dead
+                WriteFloat(packet, f * 16 + 8, clipped);   // clipped
+                WriteFloat(packet, f * 16 + 12, clean);    // clean speech
+            }
+
+            float[] monoSmart = new float[frames];
+            double sumSq;
+            int n = PcmConverter.DecodeAndDownmixSmart(format4, packet, packet.Length, monoSmart, frames, out sumSq);
+            Check(n == frames, "fixture stateless smart frame count");
+            double outSq = 0.0;
+            double dot = 0.0;
+            double cleanSq = 0.0;
+            for (int f = 0; f < frames; f++)
+            {
+                double expected = 0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0);
+                double v = (double)monoSmart[f];
+                outSq += v * v;
+                dot += v * expected;
+                cleanSq += expected * expected;
+            }
+            double corr = Math.Abs(dot) / Math.Sqrt(Math.Max(outSq * cleanSq, 1e-18));
+            double smartRms = Math.Sqrt(outSq / (double)frames);
+            Check(corr > 0.98, "stateless smart downmix aligns inverted and rejects dead/clipped channels, corr " + corr);
+            Check(smartRms > 0.18 && smartRms < 0.24, "stateless smart downmix preserves clean speech level, rms " + smartRms);
+
+            MultiChannelDownmixer mixer = new MultiChannelDownmixer();
+            float[] monoStateful = new float[frames];
+            int ns = mixer.Process(format4, packet, packet.Length, monoStateful, frames, out sumSq);
+            Check(ns == frames, "fixture stateful smart frame count");
+            double sOutSq = 0.0;
+            double sDot = 0.0;
+            for (int f = 0; f < frames; f++)
+            {
+                double expected = 0.3 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)f / 48000.0);
+                double v = (double)monoStateful[f];
+                sOutSq += v * v;
+                sDot += v * expected;
+            }
+            double sCorr = Math.Abs(sDot) / Math.Sqrt(Math.Max(sOutSq * cleanSq, 1e-18));
+            double statefulRms = Math.Sqrt(sOutSq / (double)frames);
+            Check(sCorr > 0.98, "stateful downmixer aligns inverted and rejects dead/clipped channels, corr " + sCorr);
+            Check(statefulRms > 0.18 && statefulRms < 0.24, "stateful downmixer preserves clean speech level, rms " + statefulRms);
+            Check(mixer.LastRejectedClippedSamples > 0, "clipped channel samples reported for pre-gain clipping warning");
+            Check(mixer.GetSmoothedWeight(1) <= 0.0001f && mixer.GetSmoothedWeight(2) <= 0.0001f, "stateful downmixer zeroes dead and clipped channels");
+            Check(mixer.GetSmoothedWeight(0) + mixer.GetSmoothedWeight(3) > 0.99f, "stateful downmixer weights clean/inverted channels");
+
+            // Allocations: zero heap bytes once stateful downmixer is warm.
+            for (int i = 0; i < 5; i++)
+            {
+                mixer.Process(format4, packet, packet.Length, monoStateful, frames, out sumSq);
+            }
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 20; i++)
+            {
+                mixer.Process(format4, packet, packet.Length, monoStateful, frames, out sumSq);
+            }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Check(allocAfter == allocBefore, "MultiChannelDownmixer allocates 0 heap bytes once warm, got " + (allocAfter - allocBefore));
+
+            // DSP on: smart downmix + MicAudioProcessor yields clean 1 kHz speech and still warns once about the clipped channel.
+            FakeWasapiCapture fakeOn = new FakeWasapiCapture("fixture-on", null);
+            fakeOn.Format = format4;
+            fakeOn.EnqueuePacket(packet, frames, false);
+            TakeAudioBuffer takeOn = new TakeAudioBuffer();
+            takeOn.Begin(1);
+            int clipEvents = 0;
+            MicLevelMeter meterOn = new MicLevelMeter(
+                delegate { return fakeOn; },
+                null,
+                takeOn,
+                delegate { return 1000; });
+            meterOn.ClippingDetected += delegate { Interlocked.Increment(ref clipEvents); };
+            try
+            {
+                meterOn.Start();
+                WaitUntil(delegate { return takeOn.SampleCount >= 1500; }, "fixture DSP-on capture produces samples");
+                meterOn.Stop();
+                WaitUntil(delegate { return fakeOn.CloseCalls == 1; }, "fixture DSP-on device closed");
+                short[] captured = takeOn.SnapshotInt16();
+                double toneRatio = MeasureToneRatio(captured, 100, 960, 16000, 1000.0);
+                double rms = MeasureRmsSteadyState(captured, 100);
+                Check(toneRatio > 0.85, "DSP-on fixture keeps clean 1 kHz speech, tone ratio " + toneRatio);
+                Check(rms > 0.15 && rms < 0.26, "DSP-on fixture preserves speech level, rms " + rms);
+                Check(clipEvents == 1, "rejected clipped channel still raises ClippingDetected once per take, got " + clipEvents);
+            }
+            finally
+            {
+                meterOn.Dispose();
+                takeOn.Discard();
+            }
+
+            // DSP off: legacy average cancels clean/inverted speech and leaves the clipped square / 4.
+            FakeWasapiCapture fakeOff = new FakeWasapiCapture("fixture-off", null);
+            fakeOff.Format = format4;
+            fakeOff.EnqueuePacket(packet, frames, false);
+            TakeAudioBuffer takeOff = new TakeAudioBuffer();
+            takeOff.Begin(2);
+            MicLevelMeter meterOff = new MicLevelMeter(
+                delegate { return fakeOff; },
+                null,
+                takeOff,
+                delegate { return 1000; });
+            try
+            {
+                meterOff.EnableDsp = false;
+                meterOff.Start();
+                WaitUntil(delegate { return takeOff.SampleCount >= 1500; }, "fixture DSP-off capture produces samples");
+                meterOff.Stop();
+                WaitUntil(delegate { return fakeOff.CloseCalls == 1; }, "fixture DSP-off device closed");
+                short[] captured = takeOff.SnapshotInt16();
+                double ratio1k = MeasureToneRatio(captured, 100, 960, 16000, 1000.0);
+                double ratio250 = MeasureToneRatio(captured, 100, 960, 16000, 250.0);
+                double rms = MeasureRmsSteadyState(captured, 100);
+                Check(ratio1k < 0.25, "DSP-off legacy average cancels clean/inverted speech, 1 kHz ratio " + ratio1k);
+                Check(ratio250 > 0.6, "DSP-off legacy average keeps averaged clipped square, 250 Hz ratio " + ratio250);
+                Check(rms > 0.18 && rms < 0.32, "DSP-off legacy average level reflects clipped channel / 4, rms " + rms);
+            }
+            finally
+            {
+                meterOff.Dispose();
+                takeOff.Discard();
+            }
+        }
+
         public static int Main()
         {
             try
@@ -1600,14 +2861,29 @@ namespace Murmur.Tests.App
                 TestFormatParsingAndDecoding();
                 TestResamplerCorrectness();
                 TestAudioFastPathEquivalence();
+                TestFourChannelFloat32AndCombinedRms();
+                TestWasapiFourChannelCapture();
                 TestTakeAudioBuffer();
                 TestTakeAudioBufferRangedSnapshot();
+                TestTakeAudioBufferInt16Range();
+                TestForEachInt16SegmentTakeIdValidation();
+                TestTakeAudioBufferActivityTracking();
                 TestWasapiCaptureAndSilentFlag();
                 TestWasapiDeviceInvalidated();
                 TestWasapiFallbackToWaveIn();
                 TestWasapiNonBlockingAndRestartOrdering();
 
-                Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle.");
+                TestMicAudioProcessorHighPass();
+                TestMicAudioProcessorAgc();
+                TestMicAudioProcessorLimiterAndClipping();
+                TestPcmConverterSmartDownmix();
+                TestWasapiSmartDownmixAndDspWiring();
+                TestGracefulStopDrainsAndFlushesTail();
+                TestBoundedGracefulStopDrain();
+                TestSmartDownmixPrefersSpeechOverFan();
+                TestSmartDownmixFixtureWithDspOnOff();
+
+                Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle (graceful stop drain + resampler tail flush), MicAudioProcessor DSP (75 Hz HPF/noise-floor-gated AGC/limiter/clipping) and smart multi-channel downmix (SNR-weighted, smoothed, clipped/dead/inverted-safe).");
                 return 0;
             }
             catch (Exception error)
@@ -1642,6 +2918,431 @@ namespace Murmur.Tests.App
             // Out-of-bounds or zero count -> empty.
             Check(buffer.SnapshotFloat32(50, 10).Length == 0, "ranged snapshot past end is empty");
             Check(buffer.SnapshotFloat32(0, 0).Length == 0, "ranged snapshot zero count is empty");
+        }
+
+        private static void TestTakeAudioBufferInt16Range()
+        {
+            TakeAudioBuffer buf = new TakeAudioBuffer(1000, 32, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            Check(buf.CopyInt16Range(0, new short[10], 0, 10) == 0, "empty copy range returns 0");
+            Check(buf.SnapshotInt16(0, 10).Length == 0, "empty snapshot range is empty");
+            buf.Begin(1);
+            short[] src = new short[137];
+            for (int i = 0; i < src.Length; i++) src[i] = (short)(((i * 997) % 60000) - 30000);
+            buf.Append(src, 0, src.Length);
+
+            // CopyInt16Range crosses multiple segment boundaries (segment size 32).
+            short[] dst = new short[60];
+            for (int i = 0; i < dst.Length; i++) dst[i] = -12345;
+            int copied = buf.CopyInt16Range(10, dst, 5, 40);
+            Check(copied == 40, "CopyInt16Range returns exact count across segments, got " + copied);
+            for (int i = 0; i < 5; i++) Check(dst[i] == -12345, "CopyInt16Range leaves prefix untouched");
+            for (int i = 0; i < 40; i++) Check(dst[5 + i] == src[10 + i], "CopyInt16Range parity at " + i);
+
+            // Clamping past end, negative start, zero/negative max, null/capacity.
+            short[] tail = new short[20];
+            Check(buf.CopyInt16Range(130, tail, 0, 20) == 7, "CopyInt16Range clamps past end");
+            Check(tail[0] == src[130] && tail[6] == src[136], "CopyInt16Range tail values");
+            short[] neg = new short[5];
+            Check(buf.CopyInt16Range(-7, neg, 0, 5) == 5 && neg[0] == src[0] && neg[4] == src[4], "CopyInt16Range clamps negative start");
+            Check(buf.CopyInt16Range(0, new short[5], 0, 0) == 0, "CopyInt16Range zero max returns 0");
+            Check(buf.CopyInt16Range(0, new short[5], 0, -3) == 0, "CopyInt16Range negative max returns 0");
+            Check(buf.CopyInt16Range(137, new short[5], 0, 5) == 0, "CopyInt16Range start at end returns 0");
+            Check(buf.CopyInt16Range(0, null, 0, 5) == 0, "CopyInt16Range null destination returns 0");
+            short[] tiny = new short[7];
+            Check(buf.CopyInt16Range(0, tiny, 2, 50) == 5 && tiny[2] == src[0] && tiny[6] == src[4], "CopyInt16Range clamps destination capacity");
+            Check(buf.CopyInt16Range(0, new short[5], 5, 5) == 0, "CopyInt16Range invalid destination offset returns 0");
+            Check(buf.CopyInt16Range(0, new short[5], -1, 5) == 0, "CopyInt16Range negative destination offset returns 0");
+
+            // SnapshotInt16 range matches full data and ranged float32 parity.
+            short[] slice = buf.SnapshotInt16(10, 40);
+            float[] floatSlice = buf.SnapshotFloat32(10, 40);
+            Check(slice.Length == 40 && floatSlice.Length == 40, "SnapshotInt16 range length");
+            const float inv32768 = 1.0f / 32768.0f;
+            for (int i = 0; i < 40; i++)
+            {
+                Check(slice[i] == src[10 + i], "SnapshotInt16 range value at " + i);
+                Check(slice[i] * inv32768 == floatSlice[i], "SnapshotInt16 matches SnapshotFloat32 parity at " + i);
+            }
+            short[] clampedTail = buf.SnapshotInt16(130, 20);
+            Check(clampedTail.Length == 7 && clampedTail[6] == src[136], "SnapshotInt16 clamps past end");
+            short[] negSlice = buf.SnapshotInt16(-5, 3);
+            Check(negSlice.Length == 3 && negSlice[0] == src[0] && negSlice[2] == src[2], "SnapshotInt16 clamps negative start");
+            Check(buf.SnapshotInt16(0, 0).Length == 0 && buf.SnapshotInt16(137, 5).Length == 0 && buf.SnapshotInt16(0, -1).Length == 0, "SnapshotInt16 empty ranges");
+
+            // ForEachInt16Segment walks the range across multiple segment callbacks.
+            List<int> callbackLengths = new List<int>();
+            short[] walked = new short[40];
+            int walkedOffset = 0;
+            int visited = buf.ForEachInt16Segment(10, 40, delegate(short[] segment, int offset, int count)
+            {
+                callbackLengths.Add(count);
+                Array.Copy(segment, offset, walked, walkedOffset, count);
+                walkedOffset += count;
+            });
+            Check(visited == 40 && walkedOffset == 40, "ForEachInt16Segment visits full range");
+            Check(callbackLengths.Count >= 2, "ForEachInt16Segment spans multiple segments");
+            for (int i = 0; i < 40; i++) Check(walked[i] == src[10 + i], "ForEachInt16Segment parity at " + i);
+
+            int noCalls = 0;
+            Check(buf.ForEachInt16Segment(0, 0, delegate(short[] segment, int offset, int count) { noCalls++; }) == 0 && noCalls == 0, "ForEachInt16Segment zero max visits nothing");
+            Check(buf.ForEachInt16Segment(200, 10, delegate(short[] segment, int offset, int count) { noCalls++; }) == 0 && noCalls == 0, "ForEachInt16Segment past end visits nothing");
+            short[] walkedTail = new short[7];
+            int tailOffset = 0;
+            int tailVisited = buf.ForEachInt16Segment(130, 20, delegate(short[] segment, int offset, int count)
+            {
+                Array.Copy(segment, offset, walkedTail, tailOffset, count);
+                tailOffset += count;
+            });
+            Check(tailVisited == 7 && tailOffset == 7 && walkedTail[6] == src[136], "ForEachInt16Segment clamps past end");
+            short[] walkedNeg = new short[5];
+            int negOffset = 0;
+            int negVisited = buf.ForEachInt16Segment(-4, 5, delegate(short[] segment, int offset, int count)
+            {
+                Array.Copy(segment, offset, walkedNeg, negOffset, count);
+                negOffset += count;
+            });
+            Check(negVisited == 5 && negOffset == 5 && walkedNeg[0] == src[0] && walkedNeg[4] == src[4], "ForEachInt16Segment clamps negative start");
+
+            // Visitor runs outside gate so concurrent readers (or blocking pipe consumers) do not stall.
+            ManualResetEvent visitorEntered = new ManualResetEvent(false);
+            ManualResetEvent releaseVisitor = new ManualResetEvent(false);
+            Exception workerError = null;
+            Thread worker = new Thread(delegate()
+            {
+                try
+                {
+                    buf.ForEachInt16Segment(0, 40, delegate(short[] segment, int offset, int count)
+                    {
+                        visitorEntered.Set();
+                        releaseVisitor.WaitOne(3000);
+                    });
+                }
+                catch (Exception ex) { workerError = ex; }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            bool entered = visitorEntered.WaitOne(2000);
+            int observedCount = -1;
+            bool probeDone = false;
+            Thread probe = new Thread(delegate() { observedCount = buf.SampleCount; });
+            probe.IsBackground = true;
+            if (entered)
+            {
+                probe.Start();
+                probeDone = probe.Join(1000);
+            }
+            releaseVisitor.Set();
+            worker.Join(3000);
+            if (probe.ThreadState != System.Threading.ThreadState.Unstarted) probe.Join(3000);
+            Check(entered, "ForEachInt16Segment enters visitor");
+            Check(probeDone && observedCount == 137, "ForEachInt16Segment does not hold gate during visitor");
+            Check(workerError == null, "ForEachInt16Segment worker completed without error");
+
+            // A visitor calling Begin/Discard mid-walk still sees the original snapshot, and
+            // previously snapshotted segment arrays are zeroed only after the walk returns.
+            short[][] oldSegments = buf.PeekSegmentsForTest();
+            short[] walkedDuringReset = new short[40];
+            int resetWalkedOffset = 0;
+            bool resetCalled = false;
+            int resetVisited = buf.ForEachInt16Segment(10, 40, delegate(short[] segment, int offset, int count)
+            {
+                if (!resetCalled)
+                {
+                    resetCalled = true;
+                    buf.Begin(2);
+                }
+                Array.Copy(segment, offset, walkedDuringReset, resetWalkedOffset, count);
+                resetWalkedOffset += count;
+            });
+            Check(resetVisited == 40 && resetWalkedOffset == 40, "ForEachInt16Segment keeps snapshot across Begin");
+            for (int i = 0; i < 40; i++) Check(walkedDuringReset[i] == src[10 + i], "ForEachInt16Segment snapshot intact after Begin at " + i);
+            Check(buf.TakeId == 2 && buf.SampleCount == 0, "Begin inside visitor still resets buffer state");
+            for (int s = 0; s < oldSegments.Length; s++)
+            {
+                for (int i = 0; i < oldSegments[s].Length; i++)
+                {
+                    if (oldSegments[s][i] != 0) throw new Exception("deferred segment zeroing did not complete after ForEachInt16Segment Begin");
+                }
+            }
+
+            buf.Begin(3);
+            buf.Append(src, 0, 50);
+            short[][] discardSegments = buf.PeekSegmentsForTest();
+            short[] walkedDiscard = new short[50];
+            int discardOffset = 0;
+            bool discardCalled = false;
+            int discardVisited = buf.ForEachInt16Segment(0, 50, delegate(short[] segment, int offset, int count)
+            {
+                if (!discardCalled)
+                {
+                    discardCalled = true;
+                    buf.Discard();
+                }
+                Array.Copy(segment, offset, walkedDiscard, discardOffset, count);
+                discardOffset += count;
+            });
+            Check(discardVisited == 50 && discardOffset == 50, "ForEachInt16Segment keeps snapshot across Discard");
+            for (int i = 0; i < 50; i++) Check(walkedDiscard[i] == src[i], "ForEachInt16Segment snapshot intact after Discard at " + i);
+            Check(buf.SampleCount == 0 && buf.TakeId == 0, "Discard inside visitor still resets buffer");
+            for (int s = 0; s < discardSegments.Length; s++)
+            {
+                for (int i = 0; i < discardSegments[s].Length; i++)
+                {
+                    if (discardSegments[s][i] != 0) throw new Exception("deferred segment zeroing did not complete after ForEachInt16Segment Discard");
+                }
+            }
+        }
+
+        private static void TestForEachInt16SegmentTakeIdValidation()
+        {
+            TakeAudioBuffer buf = new TakeAudioBuffer(1000, 32, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            buf.Begin(1);
+            short[] src = new short[137];
+            for (int i = 0; i < src.Length; i++) src[i] = (short)(((i * 997) % 60000) - 30000);
+            buf.Append(src, 0, src.Length);
+
+            short[] walked = new short[40];
+            int walkedOffset = 0;
+            int visits = 0;
+            int visited = buf.ForEachInt16Segment(1, 10, 40, delegate(short[] segment, int offset, int count)
+            {
+                visits++;
+                Array.Copy(segment, offset, walked, walkedOffset, count);
+                walkedOffset += count;
+            });
+            Check(visited == 40 && walkedOffset == 40 && visits >= 1, "validated ForEachInt16Segment matching take returns copied count, got " + visited);
+            for (int i = 0; i < 40; i++)
+            {
+                Check(walked[i] == src[10 + i], "validated ForEachInt16Segment matching take sample at " + i);
+            }
+
+            int legacyVisits = 0;
+            int legacyVisited = buf.ForEachInt16Segment(0, 5, 10, delegate(short[] segment, int offset, int count)
+            {
+                legacyVisits++;
+            });
+            Check(legacyVisited == 10 && legacyVisits >= 1, "validated ForEachInt16Segment nonpositive take id behaves unvalidated");
+
+            buf.Begin(2);
+            short[] fresh = new short[30];
+            for (int i = 0; i < fresh.Length; i++) fresh[i] = (short)(1000 + i);
+            buf.Append(fresh, 0, fresh.Length);
+
+            int staleVisits = 0;
+            int staleResult = buf.ForEachInt16Segment(1, 0, 30, delegate(short[] segment, int offset, int count)
+            {
+                staleVisits++;
+            });
+            Check(staleResult == -1, "validated ForEachInt16Segment stale take id returns -1, got " + staleResult);
+            Check(staleVisits == 0, "validated ForEachInt16Segment stale take id never invokes visitor");
+
+            int discardedVisits = 0;
+            buf.Discard();
+            int discardedResult = buf.ForEachInt16Segment(2, 0, 30, delegate(short[] segment, int offset, int count)
+            {
+                discardedVisits++;
+            });
+            Check(discardedResult == -1, "validated ForEachInt16Segment discarded take returns -1, got " + discardedResult);
+            Check(discardedVisits == 0, "validated ForEachInt16Segment discarded take never invokes visitor");
+
+            int emptyVisits = 0;
+            buf.Begin(3);
+            int emptyResult = buf.ForEachInt16Segment(3, 0, 10, delegate(short[] segment, int offset, int count)
+            {
+                emptyVisits++;
+            });
+            Check(emptyResult == 0, "validated ForEachInt16Segment matching empty take returns 0, got " + emptyResult);
+            Check(emptyVisits == 0, "validated ForEachInt16Segment matching empty take never invokes visitor");
+        }
+
+        private static void TestBoundedGracefulStopDrain()
+        {
+            AudioFormat format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false);
+            int frames = 480;
+            byte[] packet = new byte[frames * 4];
+            for (int i = 0; i < frames; i++)
+            {
+                WriteFloat(packet, i * 4, (float)(0.5 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0)));
+            }
+
+            FakeWasapiCapture fake = new FakeWasapiCapture("bounded-stop", null);
+            fake.Format = format;
+            fake.BlockReads = true;
+            fake.ReadRelease.Reset();
+            fake.EnqueuePacket(packet, frames, false);
+
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return fake; },
+                null,
+                takeBuf,
+                delegate { return 1000; });
+            meter.EnableDsp = false;
+            try
+            {
+                meter.Start();
+                Check(fake.ReadEntered.Wait(2000), "blocked capture reaches ReadNextPacket");
+
+                DateTime stopping = DateTime.UtcNow;
+                meter.Stop();
+                double stopMs = (DateTime.UtcNow - stopping).TotalMilliseconds;
+                Check(stopMs < 150.0, "Stop returns within bounded drain deadline while capture loop stalls (took " + stopMs + " ms)");
+                Check(fake.CloseCalls == 0, "stalled capture does not block Stop on device close");
+
+                // Start the next take before the stalled driver read returns; the late
+                // packet from the sealed session must not enter the new take.
+                takeBuf.Begin(2);
+                fake.ReadRelease.Set();
+                WaitUntil(delegate { return fake.CloseCalls == 1; }, "stalled capture releases after late read");
+                Check(takeBuf.TakeId == 2 && takeBuf.SampleCount == 0, "late packet after bounded Stop is dropped before the next take, got " + takeBuf.SampleCount);
+            }
+            finally
+            {
+                fake.ReadRelease.Set();
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static short[] MakeActivityTone(int count, double amplitude)
+        {
+            short[] samples = new short[count];
+            for (int i = 0; i < count; i++)
+            {
+                double v = amplitude * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)TakeAudioBuffer.SampleRate);
+                samples[i] = (short)Math.Round(v * 32768.0);
+            }
+            return samples;
+        }
+
+        private static short[] MakeActivityClickFrame()
+        {
+            short[] samples = new short[320];
+            for (int i = 0; i < 128; i++)
+            {
+                double v = 0.25 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / (double)TakeAudioBuffer.SampleRate);
+                samples[i] = (short)Math.Round(v * 32768.0);
+            }
+            return samples;
+        }
+
+        private static void TestTakeAudioBufferActivityTracking()
+        {
+            TakeAudioBuffer buf = new TakeAudioBuffer(100000, 320, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            TakeActivitySnapshot initial = buf.GetActivitySnapshot();
+            Check(initial.TotalSamples == 0 && initial.TotalFrames == 0 && initial.SpeechFrames == 0, "fresh activity snapshot counters");
+            Check(initial.FirstSpeechFrame == -1 && initial.LastSpeechFrame == -1 && initial.TrailingSilenceMs == 0 && initial.LeadingSilenceMs == 0, "fresh activity snapshot frame bounds");
+            Check(!initial.HasSpeechLevelSound && !initial.PreviewPauseDetected && !initial.SpeculativePauseDetected && initial.PauseEpoch == 0, "fresh activity snapshot flags");
+
+            // Silence only: 1000 samples = 3 complete 20 ms frames.
+            buf.Begin(1);
+            short[] silence = new short[1000];
+            buf.Append(silence, 0, silence.Length);
+            TakeActivitySnapshot quiet = buf.GetActivitySnapshot();
+            Check(quiet.TotalSamples == 1000 && quiet.TotalFrames == 3 && quiet.SpeechFrames == 0, "silence activity counts 3 complete frames");
+            Check(quiet.FirstSpeechFrame == -1 && quiet.LastSpeechFrame == -1, "silence has no speech frames");
+            Check(quiet.TrailingSilenceMs == 0 && quiet.LeadingSilenceMs == 60, "silence leading/trailing ms");
+            Check(!quiet.HasSpeechLevelSound && !quiet.PreviewPauseDetected && !quiet.SpeculativePauseDetected && quiet.PauseEpoch == 0, "silence flags false");
+            Check(!buf.HasSoundInRange(0, 1000), "silence has no sound in range");
+            Check(!buf.HasSpeechAtMargins(), "silence has no speech at margins");
+
+            // Single 8 ms keyboard click impulse: one loud frame, rejected by 2-frame onset debounce.
+            buf.Begin(2);
+            short[] click = MakeActivityClickFrame();
+            buf.Append(click, 0, click.Length);
+            TakeActivitySnapshot clicked = buf.GetActivitySnapshot();
+            Check(clicked.TotalFrames == 1 && clicked.SpeechFrames == 1, "click frame reaches speech RMS threshold");
+            Check(!clicked.HasSpeechLevelSound, "single 8 ms click rejected by onset debounce");
+            Check(clicked.FirstSpeechFrame == -1 && clicked.LastSpeechFrame == -1, "click is not confirmed as speech");
+            Check(clicked.TrailingSilenceMs == 0 && clicked.LeadingSilenceMs == 20, "click leading/trailing silence");
+            Check(!clicked.PreviewPauseDetected && !clicked.SpeculativePauseDetected && clicked.PauseEpoch == 0, "click does not detect pause");
+
+            // 500 ms real speech burst.
+            buf.Begin(3);
+            short[] speech = MakeActivityTone(8000, 0.2);
+            buf.Append(speech, 0, speech.Length);
+            TakeActivitySnapshot s1 = buf.GetActivitySnapshot();
+            Check(s1.TotalSamples == 8000 && s1.TotalFrames == 25 && s1.SpeechFrames == 25, "500 ms speech counts 25 loud frames");
+            Check(s1.FirstSpeechFrame == 0 && s1.LastSpeechFrame == 24, "speech frame bounds");
+            Check(s1.TrailingSilenceMs == 0 && s1.LeadingSilenceMs == 0, "speech has no silence");
+            Check(s1.HasSpeechLevelSound && !s1.PreviewPauseDetected && !s1.SpeculativePauseDetected && s1.PauseEpoch == 0, "speech flags before pause");
+            Check(buf.HasSoundInRange(0, 8000), "voiced span has sound in range");
+            Check(buf.HasSoundInRange(0, 8000, 0.1f), "voiced span above 0.1 RMS reports sound");
+            Check(!buf.HasSoundInRange(0, 8000, 0.2f), "voiced span below 0.2 RMS threshold reports false");
+
+            // 260 ms silence -> preview pause (>= 250 ms) but not speculative (>= 400 ms).
+            short[] wait260 = new short[4160];
+            buf.Append(wait260, 0, wait260.Length);
+            TakeActivitySnapshot s2 = buf.GetActivitySnapshot();
+            Check(s2.TotalFrames == 38 && s2.SpeechFrames == 25 && s2.LastSpeechFrame == 24, "260 ms silence after speech frame counts");
+            Check(s2.TrailingSilenceMs == 260 && s2.PreviewPauseDetected && !s2.SpeculativePauseDetected, "260 ms silence triggers preview pause only");
+            Check(s2.HasSpeechLevelSound && s2.PauseEpoch == 0, "preview pause keeps sound latch and epoch");
+            Check(!buf.HasSoundInRange(8000, 4160), "silent span has no sound in range");
+            Check(!buf.HasSoundInRange(8000, 4160, 0.004f), "silent span below noise floor");
+            Check(buf.HasSoundInRange(7800, 400), "range overlapping speech and silence has sound");
+
+            // 160 ms more silence (420 ms total) -> speculative pause.
+            short[] wait160 = new short[2560];
+            buf.Append(wait160, 0, wait160.Length);
+            TakeActivitySnapshot s3 = buf.GetActivitySnapshot();
+            Check(s3.TotalFrames == 46 && s3.TrailingSilenceMs == 420 && s3.PreviewPauseDetected && s3.SpeculativePauseDetected, "420 ms silence triggers speculative pause");
+            Check(s3.PauseEpoch == 0, "pause epoch does not increment while silent");
+
+            // Speech resumes -> PauseEpoch increments and pause flags clear after 2-frame onset confirm.
+            short[] resumed = MakeActivityTone(1600, 0.2);
+            buf.Append(resumed, 0, resumed.Length);
+            TakeActivitySnapshot s4 = buf.GetActivitySnapshot();
+            Check(s4.TotalFrames == 51 && s4.SpeechFrames == 30 && s4.LastSpeechFrame == 50, "resumed speech frame counts");
+            Check(s4.PauseEpoch == 1 && !s4.PreviewPauseDetected && !s4.SpeculativePauseDetected && s4.TrailingSilenceMs == 0, "speech resume increments pause epoch and clears pause flags");
+            Check(s4.FirstSpeechFrame == 0 && s4.LeadingSilenceMs == 0, "first speech frame stays initial onset");
+
+            // A second pause/resume increments the epoch again.
+            buf.Append(wait260, 0, wait260.Length);
+            TakeActivitySnapshot s5 = buf.GetActivitySnapshot();
+            Check(s5.TotalFrames == 64 && s5.TrailingSilenceMs == 260 && s5.PreviewPauseDetected && s5.PauseEpoch == 1, "second pause detected without epoch bump");
+            short[] resumedPair = MakeActivityTone(640, 0.2);
+            buf.Append(resumedPair, 0, resumedPair.Length);
+            TakeActivitySnapshot s6 = buf.GetActivitySnapshot();
+            Check(s6.TotalFrames == 66 && s6.PauseEpoch == 2 && !s6.PreviewPauseDetected && s6.TrailingSilenceMs == 0, "second speech resume bumps pause epoch to 2");
+
+            // HasSpeechAtMargins: BOTH first and last margin must contain speech frames.
+            TakeAudioBuffer margins = new TakeAudioBuffer(100000, 320, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            margins.Begin(1);
+            short[] fiveFrames = MakeActivityTone(1600, 0.2);
+            short[] gapSilence = new short[9600];
+            margins.Append(fiveFrames, 0, fiveFrames.Length);
+            margins.Append(gapSilence, 0, gapSilence.Length);
+            margins.Append(fiveFrames, 0, fiveFrames.Length);
+            Check(margins.HasSpeechAtMargins(), "speech at both margins detected with defaults");
+            Check(margins.HasSpeechAtMargins(450, 5), "speech at both margins exact min frames");
+            Check(!margins.HasSpeechAtMargins(450, 6), "speech at margins rejects higher min frames");
+            Check(!margins.HasSpeechAtMargins(60, 4), "speech at margins rejects too-short margin");
+            Check(!margins.HasSpeechAtMargins(0, 4) && !margins.HasSpeechAtMargins(450, 0), "speech at margins rejects invalid args");
+
+            TakeAudioBuffer middleOnly = new TakeAudioBuffer(100000, 320, TimeSpan.FromMinutes(1), delegate { return DateTime.UtcNow; });
+            middleOnly.Begin(1);
+            short[] longSilence = new short[9600];
+            short[] middleSpeech = MakeActivityTone(3200, 0.2);
+            middleOnly.Append(longSilence, 0, longSilence.Length);
+            middleOnly.Append(middleSpeech, 0, middleSpeech.Length);
+            middleOnly.Append(longSilence, 0, longSilence.Length);
+            Check(!middleOnly.HasSpeechAtMargins(), "speech only in middle is not at margins");
+
+            // Begin/Discard reset all activity state cleanly.
+            buf.Begin(4);
+            TakeActivitySnapshot afterBegin = buf.GetActivitySnapshot();
+            Check(afterBegin.TotalSamples == 0 && afterBegin.TotalFrames == 0 && afterBegin.SpeechFrames == 0, "Begin resets activity counters");
+            Check(afterBegin.FirstSpeechFrame == -1 && afterBegin.LastSpeechFrame == -1 && afterBegin.TrailingSilenceMs == 0 && afterBegin.LeadingSilenceMs == 0, "Begin resets activity frame bounds");
+            Check(!afterBegin.HasSpeechLevelSound && !afterBegin.PreviewPauseDetected && !afterBegin.SpeculativePauseDetected && afterBegin.PauseEpoch == 0, "Begin resets activity flags");
+            Check(!buf.HasSoundInRange(0, 8000) && !buf.HasSpeechAtMargins(), "Begin clears range queries");
+            short[] fresh = MakeActivityTone(8000, 0.2);
+            buf.Append(fresh, 0, fresh.Length);
+            Check(buf.GetActivitySnapshot().HasSpeechLevelSound, "new take tracks fresh activity");
+            buf.Discard();
+            TakeActivitySnapshot afterDiscard = buf.GetActivitySnapshot();
+            Check(afterDiscard.TotalSamples == 0 && afterDiscard.TotalFrames == 0 && afterDiscard.SpeechFrames == 0 && afterDiscard.FirstSpeechFrame == -1 && afterDiscard.LastSpeechFrame == -1, "Discard resets activity counters");
+            Check(!afterDiscard.HasSpeechLevelSound && !afterDiscard.PreviewPauseDetected && !afterDiscard.SpeculativePauseDetected && afterDiscard.PauseEpoch == 0 && afterDiscard.LeadingSilenceMs == 0 && afterDiscard.TrailingSilenceMs == 0, "Discard resets activity flags");
         }
     }
 }

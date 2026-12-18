@@ -51,10 +51,19 @@ namespace Murmur.Tests.App
                 TestLiveTypingGuardsAndFocusStop();
                 TestLiveTypingReconciliation();
                 TestLiveTypingCommandGuardAndUnicode();
+                TestLiveTypingCommandGuardNarrowing();
                 TestLiveTypingPacing();
                 TestTailPatchDelivery();
                 TestUiaPasswordCheck();
-                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, tail-patch retry and UIA password checks.");
+                TestLiveTargetClassification();
+                TestLiveSpeculativePatcher();
+                TestLiveTypingTailVerifiedUia();
+                TestUiaTailCacheAndIme();
+                TestUiaSeparateWorkersAndTailResolution();
+                TestWindowTitleAndExtendedTail();
+                TestLiveTypingReviewFindings();
+                TestLiveSendTargetRecheck();
+                Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, narrowing, tiers, patcher, tail-patch retry, UIA password/tail and IME checks.");
                 if (Environment.GetEnvironmentVariable("MURMUR_TEST_LIVE_CLIPBOARD") == "1")
                 {
                     TestLiveClipboard(baseDir);
@@ -317,6 +326,19 @@ namespace Murmur.Tests.App
             Check(ClipboardWriter.PrivacyFormats.Contains("CanIncludeInClipboardHistory"), "history exclusion format");
             Check(ClipboardWriter.PrivacyFormats.Contains("CanUploadToCloudClipboard"), "cloud exclusion format");
             Check(((ICollection<string>)ClipboardWriter.PrivacyFormats).IsReadOnly, "privacy formats are read-only");
+
+            IList<int> retryDelays = ClipboardWriter.RetryDelays;
+            Check(retryDelays.Count == 10, "clipboard writes keep all ten retries");
+            Check(retryDelays[0] > 0 && retryDelays[0] <= 5
+                && retryDelays[1] <= 10 && retryDelays[2] <= 15,
+                "clipboard retries ramp fast for brief clipboard locks");
+            int totalRetryDelay = 0;
+            for (int i = 0; i < retryDelays.Count; i++)
+            {
+                Check(retryDelays[i] > 0 && retryDelays[i] <= 60, "clipboard retry delay stays bounded");
+                totalRetryDelay += retryDelays[i];
+            }
+            Check(totalRetryDelay == 385, "clipboard retry schedule keeps its full resilience window");
 
             DataObject privateData = ClipboardWriter.BuildDataObject("hello transcript", true);
             Check((string)privateData.GetData(DataFormats.UnicodeText) == "hello transcript", "private copy keeps unicode text");
@@ -1118,11 +1140,14 @@ namespace Murmur.Tests.App
 
         private static void TestLiveTypingPacing()
         {
-            Check(LiveTypingPace.WordDelayMs(2, 650) == 45, "small updates get a visible pause between words");
+            Check(LiveTypingPace.RunDelayMs == 10 && LiveTypingPace.MaxWordDelayMs == 15 && LiveTypingPace.MaxRunChars == 32,
+                "faster live typing pace constants");
+            Check(LiveTypingPace.WordDelayMs(2, 650) == 15, "small updates get a visible pause between words");
             Check(LiveTypingPace.WordDelayMs(8, 650) * 7 <= 325, "larger updates drain within half a decode interval");
-            Check(LiveTypingPace.RunLength("abcdefghijk", 0) == 8, "long words send short input runs");
-            string withPair = "abcdefg\U0001F600h";
-            Check(LiveTypingPace.RunLength(withPair, 0) == 7 && LiveTypingPace.RunLength(withPair, 7) == 3,
+            Check(LiveTypingPace.RunLength("abcdefghijk", 0) == 11, "short words send one input run");
+            Check(LiveTypingPace.RunLength(new string('a', 40), 0) == 32, "long words send 32-char input runs");
+            string withPair = new string('a', 31) + "\U0001F600b";
+            Check(LiveTypingPace.RunLength(withPair, 0) == 31 && LiveTypingPace.RunLength(withPair, 31) == 3,
                 "a UTF-16 surrogate pair stays in one input run");
         }
 
@@ -1168,6 +1193,459 @@ namespace Murmur.Tests.App
             Check(!events[1].Unicode && events[1].VirtualKey == 0x08 && events[1].KeyUp && events[1].ExtraInfo == AutoPaste.InjectedTag, "backspace up tagged MRMR");
             Check(events[4].Unicode && events[4].ScanCode == 'a' && !events[4].KeyUp && events[4].ExtraInfo == AutoPaste.InjectedTag, "unicode down tagged MRMR");
             Check(events[5].Unicode && events[5].ScanCode == 'a' && events[5].KeyUp && events[5].ExtraInfo == AutoPaste.InjectedTag, "unicode up tagged MRMR");
+        }
+
+        private static void TestLiveTypingCommandGuardNarrowing()
+        {
+            TextRules rules = new TextRules();
+            rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
+            LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
+
+            Check(guard.ContainsCommandOrCorrection("hello, sorry, hi"), "full guard keeps self-correction pauses");
+            Check(guard.ContainsHardCommand("thanks my sign off") && guard.ContainsHardCommand("please scratch that")
+                && guard.ContainsHardCommand("first sentence new line"), "hard commands detect commands and anywhere snippets");
+            Check(!guard.ContainsHardCommand("hello, sorry, hi") && !guard.ContainsHardCommand("this is actually great")
+                && !guard.ContainsHardCommand("I mean it") && !guard.ContainsHardCommand("no wait maybe")
+                && !guard.ContainsHardCommand("wait no"), "hard commands ignore correction cues");
+
+            Check(guard.ContainsActiveCorrection("ship it on Tuesday, sorry, Wednesday"), "active correction with following word");
+            Check(guard.ContainsActiveCorrection("choose Alice, no wait, Bob")
+                && guard.ContainsActiveCorrection("hello, i mean, Bob")
+                && guard.ContainsActiveCorrection("it is this, actually, that"), "active correction cue variants");
+            Check(!guard.ContainsActiveCorrection("ship it on Tuesday, sorry")
+                && !guard.ContainsActiveCorrection("hello, i mean")
+                && !guard.ContainsActiveCorrection("hello, actually"), "trailing correction cue is not active yet");
+            Check(!guard.ContainsActiveCorrection("this is actually good")
+                && !guard.ContainsActiveCorrection("I actually think so"), "casual actually in tentative text never fires");
+            Check(!guard.ContainsActiveCorrection("please scratch that") && !guard.ContainsActiveCorrection("best hiking trails"),
+                "hard commands and ordinary speech are not corrections");
+
+            rules.FixSelfCorrections = false;
+            LiveTypingCommandGuard noCorrections = new LiveTypingCommandGuard(rules);
+            Check(!noCorrections.ContainsActiveCorrection("Tuesday, sorry, Wednesday"), "disabled self-corrections never trigger active correction");
+            rules.Verbatim = true;
+            LiveTypingCommandGuard verbatim = new LiveTypingCommandGuard(rules);
+            Check(!verbatim.ContainsHardCommand("scratch that") && !verbatim.ContainsActiveCorrection("Tuesday, sorry, Wednesday"),
+                "verbatim disables hard and active guards");
+        }
+
+        private static void TestLiveTargetClassification()
+        {
+            PasteDecision inject = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "chrome.exe", ClassName = "Chrome_WidgetWin_1",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            Check(LiveTargetClassifier.Classify(inject, "notepad.exe", "Notepad", false, false) == LiveTargetTier.TierA_Verified,
+                "notepad is verified");
+            Check(LiveTargetClassifier.Classify("notepad.exe", "Edit", false, false) == LiveTargetTier.TierA_Verified
+                && LiveTargetClassifier.Classify("app.exe", "RichEdit20W", false, false) == LiveTargetTier.TierA_Verified
+                && LiveTargetClassifier.Classify("app.exe", "RICHEDIT50W", false, false) == LiveTargetTier.TierA_Verified,
+                "classic edit and richedit are verified");
+            Check(LiveTargetClassifier.Classify("chrome.exe", "Chrome_WidgetWin_1", false, true) == LiveTargetTier.TierA_Verified,
+                "UIA TextPattern readback upgrades a safe window to verified");
+            Check(LiveTargetClassifier.Classify("chrome.exe", "Chrome_WidgetWin_1", false, false) == LiveTargetTier.TierB_Guarded,
+                "general safe browser is guarded");
+
+            PasteDecision terminal = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "WindowsTerminal.exe", ClassName = "CASCADIA_HOSTING_WINDOW_CLASS",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            Check(LiveTargetClassifier.Classify(terminal, "WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                "terminals are committed-only");
+            Check(LiveTargetClassifier.Classify("WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                "terminal process/class alone is committed-only");
+            PasteDecision password = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000, PasswordField = true
+            });
+            Check(LiveTargetClassifier.Classify(password, "notepad.exe", "Notepad", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                "password field is committed-only");
+            PasteDecision elevated = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = 0x3000, OwnIntegrity = 0x2000
+            });
+            Check(LiveTargetClassifier.Classify(elevated, "notepad.exe", "Notepad", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                "elevated target is committed-only");
+            PasteDecision unknown = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = -1, OwnIntegrity = 0x2000
+            });
+            Check(LiveTargetClassifier.Classify(unknown, "notepad.exe", "Notepad", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                "unknown integrity target is committed-only");
+            Check(LiveTargetClassifier.Classify(inject, "notepad.exe", "Edit", true, true) == LiveTargetTier.TierC_CommittedOnly,
+                "IME composing overrides verified tier");
+
+            string[] denied = { "Code.exe", "code", "Cursor.exe", "Windsurf.exe", "Slack.exe", "Discord.exe", "discordptb.exe" };
+            foreach (string process in denied)
+                Check(LiveTargetClassifier.Classify(inject, process, "Chrome_WidgetWin_1", false, true) == LiveTargetTier.TierC_CommittedOnly,
+                    "heuristic auto-pair app is committed-only: " + process);
+
+            IntPtr window = new IntPtr(0x5101), focus = new IntPtr(0x5102);
+            try
+            {
+                LiveTargetClassifier.TextPatternProbeOverride = delegate { return false; };
+                LiveTypingTarget chrome = new LiveTypingTarget(window, focus, inject, "chrome.exe", "Chrome_WidgetWin_1");
+                Check(LiveTargetClassifier.Classify(chrome) == LiveTargetTier.TierB_Guarded, "target overload probes UIA and returns guarded");
+                LiveTypingTarget slack = new LiveTypingTarget(window, focus, inject, "Slack.exe", "Chrome_WidgetWin_1");
+                Check(LiveTargetClassifier.Classify(slack) == LiveTargetTier.TierC_CommittedOnly, "target overload denies heuristic picker apps");
+
+                LiveTargetClassifier.TextPatternProbeOverride = delegate { return true; };
+                Check(LiveTargetClassifier.Classify(chrome) == LiveTargetTier.TierA_Verified, "target overload upgrades with UIA probe");
+                LiveTargetClassifier.TextPatternProbeOverride = delegate { return false; };
+                ImeState.ProbeOverride = delegate { return true; };
+                Check(LiveTargetClassifier.Classify(chrome) == LiveTargetTier.TierC_CommittedOnly, "target overload backs off during IME composition");
+                ImeState.ProbeOverride = delegate { return false; };
+                LiveTypingTarget notepad = new LiveTypingTarget(window, focus, inject, "notepad.exe", "Notepad");
+                Check(LiveTargetClassifier.Classify(notepad) == LiveTargetTier.TierA_Verified, "notepad target verified without UIA");
+            }
+            finally
+            {
+                LiveTargetClassifier.TextPatternProbeOverride = null;
+                ImeState.ProbeOverride = null;
+            }
+        }
+
+        private static void TestLiveSpeculativePatcher()
+        {
+            LivePatchPlan plan;
+            bool diverged;
+
+            LiveSpeculativePatcher p = new LiveSpeculativePatcher();
+            plan = p.PlanUpdate("hello", "world", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == "hello world",
+                "initial speculative plan types committed plus tentative");
+            Check(p.TypedText == "" && p.CommittedText == "", "planning does not mutate state before SendInput");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello world" && p.CommittedText == "hello",
+                "record applied splits committed and provisional tail");
+
+            plan = p.PlanUpdate("hello world", "today", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " today",
+                "committed catch-up appends the next tentative word");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello world today" && p.CommittedText == "hello world",
+                "state advances after applied append");
+
+            p = new LiveSpeculativePatcher("hello", "hello world");
+            plan = p.PlanUpdate("hello", "word", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 2 && plan.InsertText == "d",
+                "tentative tail is refined in place with minimal backspaces");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello word" && p.CommittedText == "hello", "in-place tail fix updates both zones");
+
+            p = new LiveSpeculativePatcher("hello", "hello");
+            plan = p.PlanUpdate("hello", "!", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == "!", "trailing punctuation attaches left");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello!" && p.CommittedText == "hello", "attached punctuation joins typed text");
+            char[] attach = { ',', '.', '!', '?', ';', ':', ')', ']', '}', '\u2026' };
+            for (int i = 0; i < attach.Length; i++)
+                Check(UnicodeTextInjector.AttachesLeftForTyping(attach[i]), "attaches-left helper covers " + attach[i]);
+            Check(!UnicodeTextInjector.AttachesLeftForTyping('(') && !UnicodeTextInjector.AttachesLeftForTyping('a'),
+                "opening bracket and letters do not attach left");
+
+            char[] triggers = { '(', '[', '{', '"', '\'', '@', '#', ':' };
+            for (int i = 0; i < triggers.Length; i++)
+            {
+                char trigger = triggers[i];
+                p = new LiveSpeculativePatcher("hello", "hello");
+                plan = p.PlanUpdate("hello", trigger + "x", LiveTargetTier.TierB_Guarded, true, out diverged);
+                Check(!diverged && plan.IsNoOp, "Tier B holds back trailing anti-trigger token " + trigger);
+                plan = p.PlanUpdate("hello", "ok " + trigger + "x", LiveTargetTier.TierB_Guarded, true, out diverged);
+                Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " ok",
+                    "Tier B types the prefix before an anti-trigger token " + trigger);
+                p = new LiveSpeculativePatcher("hello", "hello");
+                plan = p.PlanUpdate("hello", trigger + "x", LiveTargetTier.TierA_Verified, true, out diverged);
+                string expectedTierA = UnicodeTextInjector.AttachesLeftForTyping(trigger) ? trigger + "x" : " " + trigger + "x";
+                Check(!diverged && plan.Backspaces == 0 && plan.InsertText == expectedTierA,
+                    "Tier A allows trailing token " + trigger);
+            }
+
+            p = new LiveSpeculativePatcher();
+            plan = p.PlanUpdate("hello", " world", LiveTargetTier.TierC_CommittedOnly, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == "hello", "Tier C types committed text only");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello" && p.CommittedText == "hello", "Tier C record applied");
+            plan = p.PlanUpdate("hello world", "today", LiveTargetTier.TierC_CommittedOnly, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " world", "Tier C appends committed words and ignores tentative");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.TypedText == "hello world" && p.CommittedText == "hello world", "Tier C state after append");
+            plan = p.PlanUpdate("hello", "", LiveTargetTier.TierC_CommittedOnly, true, out diverged);
+            Check(diverged && plan.IsNoOp, "Tier C refuses non-append committed revision");
+            plan = p.PlanUpdate("hello world now", "more", LiveTargetTier.TierA_Verified, false, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == " now", "allowSpeculative=false stays committed-only append");
+
+            p = new LiveSpeculativePatcher("hello", "hello");
+            plan = p.PlanUpdate("hello", "a\nb", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "live patch never inserts a line break");
+            plan = p.PlanUpdate("hello\tworld", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "live patch never inserts a tab");
+            plan = p.PlanUpdate("hello", "a\rb", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "live patch never inserts a carriage return");
+
+            string grin = "\uD83D\uDE00";
+            p = new LiveSpeculativePatcher("hi " + grin, "hi " + grin + " ab");
+            plan = p.PlanUpdate("hi " + grin + " cd", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 2 && plan.InsertText == "cd",
+                "safe tail after emoji can be patched");
+            p = new LiveSpeculativePatcher("", "hi " + grin);
+            plan = p.PlanUpdate("hi ", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "surrogate pair is never backspaced");
+            p = new LiveSpeculativePatcher("", "cafe\u0301");
+            plan = p.PlanUpdate("cafe", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "combining mark is never backspaced");
+            p = new LiveSpeculativePatcher("", "a\u200Db");
+            plan = p.PlanUpdate("a", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "ZWJ is never backspaced");
+
+            p = new LiveSpeculativePatcher("", new string('a', 48));
+            plan = p.PlanUpdate(new string('b', 48), "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 48 && plan.InsertText == new string('b', 48),
+                "Tier A allows 48 backspaces");
+            p = new LiveSpeculativePatcher("", new string('a', 49));
+            plan = p.PlanUpdate(new string('b', 49), "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(diverged && plan.IsNoOp, "Tier A refuses 49 backspaces");
+            p = new LiveSpeculativePatcher("", new string('a', 16));
+            plan = p.PlanUpdate(new string('b', 16), "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(!diverged && plan.Backspaces == 16 && plan.InsertText == new string('b', 16),
+                "Tier B allows 16 backspaces");
+            p = new LiveSpeculativePatcher("", new string('a', 17));
+            plan = p.PlanUpdate(new string('b', 17), "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(diverged && plan.IsNoOp, "Tier B refuses 17 backspaces");
+
+            // Tier B never backspaces into CommittedText: only the provisional tail can change.
+            p = new LiveSpeculativePatcher("hello", "hello world");
+            plan = p.PlanUpdate("hello", "there", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(!diverged && plan.Backspaces == 5 && plan.InsertText == "there",
+                "Tier B patches within the provisional tail only");
+            p = new LiveSpeculativePatcher("hello", "hello world");
+            plan = p.PlanUpdate("hellx", "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(diverged && plan.IsNoOp, "Tier B refuses backspaces into committed text");
+
+            p = new LiveSpeculativePatcher(new string('a', 20), new string('a', 22));
+            plan = p.PlanUpdate(new string('a', 7) + new string('z', 15), "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(diverged && plan.IsNoOp, "Tier B backspaces stay within provisional tail plus 0 committed chars");
+            p = new LiveSpeculativePatcher(new string('a', 20), new string('a', 22));
+            plan = p.PlanUpdate(new string('a', 6) + new string('z', 16), "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.Backspaces == 16 && plan.InsertText == new string('z', 16),
+                "Tier A may refine recent committed tail");
+
+            p = new LiveSpeculativePatcher("hello", "hello world");
+            plan = p.PlanUpdate("hello world", "", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.IsNoOp, "catching committed up to the typed tail needs no SendInput");
+            Check(p.CommittedText == "hello world", "no-op plan advances committed immediately");
+            p.RecordApplied(0, "");
+            Check(p.CommittedText == "hello world" && p.TypedText == "hello world",
+                "RecordApplied keeps committed on a no-op send");
+
+            // Q1: Tier B provisional text promoted to committed on a no-op, then revised.
+            p = new LiveSpeculativePatcher();
+            plan = p.PlanUpdate("hello", "world", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(!diverged && plan.Backspaces == 0 && plan.InsertText == "hello world",
+                "Tier B initial provisional typing starts empty");
+            p.RecordApplied(plan.Backspaces, plan.InsertText);
+            Check(p.CommittedText == "hello" && p.TypedText == "hello world",
+                "Tier B initial split has committed hello and provisional world");
+            plan = p.PlanUpdate("hello world", "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(!diverged && plan.IsNoOp && p.CommittedText == "hello world",
+                "Tier B no-op commitment promotion advances CommittedText immediately");
+            // No RecordApplied call: callers skip no-op plans.
+            plan = p.PlanUpdate("hello work", "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(diverged && plan.IsNoOp && plan.Backspaces == 0,
+                "Tier B never backspaces committed text after no-op promotion");
+            Check(p.CommittedText == "hello world" && p.TypedText == "hello world",
+                "Tier B committed boundary stays monotonic and intact");
+            plan = p.PlanUpdate("hello", "", LiveTargetTier.TierB_Guarded, true, out diverged);
+            Check(plan.IsNoOp && p.CommittedText == "hello world",
+                "Tier B committed boundary never shrinks on later revisions");
+        }
+
+        private static void TestLiveTypingTailVerifiedUia()
+        {
+            Check(LiveTypingReconciler.MaxTailFixChars == 24 && LiveTypingReconciler.MaxDirectAppendChars == 64,
+                "default reconciler caps stay backward compatible");
+            string prefix = "prefix ";
+            string old25 = new string('a', 25);
+            string new25 = new string('b', 25);
+            ReconcilePlan normal25 = LiveTypingReconciler.Plan(prefix + old25, prefix + new25, false, true, false, false);
+            Check(normal25.Action == ReconcileAction.DivergedClipboardOnly, "25 char fix falls back without UIA verification");
+            ReconcilePlan verified25 = LiveTypingReconciler.Plan(prefix + old25, prefix + new25, false, true, false, false, true);
+            Check(verified25.Action == ReconcileAction.TailPatch && verified25.Backspaces == 25 && verified25.TypeText == new25,
+                "UIA verification widens tail patch to 25 chars");
+
+            string old80 = new string('a', 80), new80 = new string('b', 80);
+            ReconcilePlan verified80 = LiveTypingReconciler.Plan(prefix + old80, prefix + new80, false, true, false, false, true);
+            Check(verified80.Action == ReconcileAction.TailPatch && verified80.Backspaces == 80 && verified80.TypeText == new80,
+                "UIA verification allows 80 backspaces");
+            ReconcilePlan verified81 = LiveTypingReconciler.Plan(prefix + new string('a', 81), prefix + new string('b', 81), false, true, false, false, true);
+            Check(verified81.Action == ReconcileAction.DivergedClipboardOnly, "81 backspaces still fall back");
+
+            string rem100 = new string('x', 100);
+            ReconcilePlan normalLongRem = LiveTypingReconciler.Plan("hello abc", "hello " + rem100, false, true, false, false);
+            Check(normalLongRem.Action == ReconcileAction.DivergedClipboardOnly, "long remainder with backspaces falls back without UIA");
+            ReconcilePlan verifiedLongRem = LiveTypingReconciler.Plan("hello abc", "hello " + rem100, false, true, false, false, true);
+            Check(verifiedLongRem.Action == ReconcileAction.TailPatch && verifiedLongRem.Backspaces == 3 && verifiedLongRem.TypeText == rem100,
+                "UIA verification allows a 100-char replacement remainder");
+            ReconcilePlan verified161 = LiveTypingReconciler.Plan("hello abc", "hello " + new string('x', 161), false, true, false, false, true);
+            Check(verified161.Action == ReconcileAction.DivergedClipboardOnly, "161-char replacement remainder still falls back");
+
+            // Q2: verifiedTailChars caps destructive backspaces to exactly what UIA verified.
+            bool verified;
+            bool tailDiverged;
+            bool capDiverged;
+            int verifiedChars;
+            string typed60 = new string('a', 60);
+            UiaTextTailResult tail16 = new UiaTextTailResult(true, false, typed60.Substring(44), false, false, true);
+            LiveTypingReconciler.VerifyUiaTail(typed60, tail16, out verified, out tailDiverged, out verifiedChars);
+            Check(verified && !tailDiverged && verifiedChars == 16, "VerifyUiaTail returns the 16 verified chars");
+            LiveTypingReconciler.VerifyUiaTail(tail16, typed60, out tailDiverged, out verifiedChars);
+            Check(!tailDiverged && verifiedChars == 16, "tail-first VerifyUiaTail overload returns verified count");
+            ReconcilePlan capped24 = LiveTypingReconciler.Plan(typed60,
+                typed60.Substring(0, 36) + new string('b', 24), false, true, false, false, true, 16);
+            Check(capped24.Action == ReconcileAction.DivergedClipboardOnly,
+                "16 verified chars refuse a 24-char backspace");
+            ReconcilePlan capped48 = LiveTypingReconciler.Plan(typed60,
+                typed60.Substring(0, 12) + new string('b', 48), false, true, false, false, true, 16);
+            Check(capped48.Action == ReconcileAction.DivergedClipboardOnly,
+                "16 verified chars refuse a 48-char backspace");
+            ReconcilePlan allowed16 = LiveTypingReconciler.Plan(typed60,
+                typed60.Substring(0, 44) + new string('b', 16), false, true, false, false, true, 16);
+            Check(allowed16.Action == ReconcileAction.TailPatch && allowed16.Backspaces == 16,
+                "16 verified chars allow at most a 16-char backspace");
+            ReconcilePlan cappedZero = LiveTypingReconciler.Plan(typed60,
+                typed60.Substring(0, 44) + new string('b', 16), false, true, false, false, true, 0);
+            Check(cappedZero.Action == ReconcileAction.DivergedClipboardOnly,
+                "zero verified chars refuse any backspace");
+            LiveSpeculativePatcher cappedPatcher = new LiveSpeculativePatcher("", typed60);
+            LivePatchPlan capPlan = cappedPatcher.PlanUpdate(typed60.Substring(0, 36) + new string('b', 24), "",
+                LiveTargetTier.TierA_Verified, true, out capDiverged, 16);
+            Check(capDiverged && capPlan.IsNoOp, "verifiedTailChars refuses a 24-char Tier A backspace");
+            capPlan = cappedPatcher.PlanUpdate(typed60.Substring(0, 12) + new string('b', 48), "",
+                LiveTargetTier.TierA_Verified, true, out capDiverged, 16);
+            Check(capDiverged && capPlan.IsNoOp, "verifiedTailChars refuses a 48-char Tier A backspace");
+            capPlan = cappedPatcher.PlanUpdate(typed60.Substring(0, 44) + new string('b', 16), "",
+                LiveTargetTier.TierA_Verified, true, out capDiverged, 16);
+            Check(!capDiverged && capPlan.Backspaces == 16 && capPlan.InsertText == new string('b', 16),
+                "verifiedTailChars allows a matching 16-char Tier A backspace");
+
+            string append100 = " " + rem100;
+            ReconcilePlan normalAppend = LiveTypingReconciler.Plan("hello", "hello" + append100, false, true, false, false);
+            Check(normalAppend.Action == ReconcileAction.PasteRemainder, "long pure append uses paste path without UIA");
+            ReconcilePlan verifiedAppend = LiveTypingReconciler.Plan("hello", "hello" + append100, false, true, false, false, true);
+            Check(verifiedAppend.Action == ReconcileAction.TailPatch && verifiedAppend.Backspaces == 0 && verifiedAppend.TypeText == append100,
+                "UIA verification allows 101-char direct append");
+            string append160 = " " + new string('x', 159);
+            ReconcilePlan verifiedAppend160 = LiveTypingReconciler.Plan("hello", "hello" + append160, false, true, false, false, true);
+            Check(verifiedAppend160.Action == ReconcileAction.TailPatch && verifiedAppend160.Backspaces == 0 && verifiedAppend160.TypeText == append160,
+                "160-char append boundary is a tail patch");
+            ReconcilePlan verifiedAppend161 = LiveTypingReconciler.Plan("hello", "hello " + new string('x', 160), false, true, false, false, true);
+            Check(verifiedAppend161.Action == ReconcileAction.PasteRemainder, "161-char pure append uses paste path");
+        }
+
+        private static void TestUiaTailCacheAndIme()
+        {
+            long fakeNow = 1000;
+            int probes = 0;
+            UiaPasswordCheck.ResetCacheForTests();
+            UiaPasswordCheck.ClockOverride = delegate { return fakeNow; };
+            UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { probes++; return PasswordCheckResult.NotPassword; };
+            IntPtr pw = new IntPtr(0x3101), pf = new IntPtr(0x4101);
+            try
+            {
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, false, UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds) == PasswordCheckResult.NotPassword && probes == 1,
+                    "fresh 5-arg password check runs the probe");
+                fakeNow += 1000;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, true, UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds) == PasswordCheckResult.NotPassword && probes == 1,
+                    "take burst cache holds for 5 s");
+                fakeNow += 3999;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, true, UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds) == PasswordCheckResult.NotPassword && probes == 1,
+                    "take burst cache still valid at 4.999 s");
+                fakeNow += 2;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, true, UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds) == PasswordCheckResult.NotPassword && probes == 2,
+                    "take burst cache expires after 5 s");
+                UiaPasswordCheck.ResetCacheForTests();
+                probes = 0;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, false) == PasswordCheckResult.NotPassword && probes == 1, "fresh 4-arg check");
+                fakeNow += 200;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, true) == PasswordCheckResult.NotPassword && probes == 1,
+                    "4-arg default cache still uses 250 ms");
+                fakeNow += 100;
+                Check(UiaPasswordCheck.CheckForeground(pw, pf, true) == PasswordCheckResult.NotPassword && probes == 2,
+                    "4-arg default cache expires after 250 ms");
+            }
+            finally
+            {
+                UiaPasswordCheck.ProbeOverride = null;
+                UiaPasswordCheck.ClockOverride = null;
+                UiaPasswordCheck.ResetCacheForTests();
+            }
+
+            int lastMax = 0;
+            try
+            {
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr tw, IntPtr tf, int maxChars)
+                {
+                    lastMax = maxChars;
+                    return new UiaTextTailResult(true, false, "tail", false);
+                };
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x5001), new IntPtr(0x5002), 12, 100);
+                Check(tail.Supported && !tail.HasSelection && tail.TailText == "tail" && !tail.TimedOut && lastMax == 12,
+                    "tail probe returns caret tail through seam");
+
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, true, "", false); };
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x5001), new IntPtr(0x5002), 8, 100);
+                Check(tail.Supported && tail.HasSelection && !tail.TimedOut && tail.TailText == "", "selection flag is surfaced");
+
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(false, false, "", false); };
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x5001), new IntPtr(0x5002), 8, 100);
+                Check(!tail.Supported && !tail.TimedOut, "unsupported TextPattern is surfaced");
+
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, false, "x", false); };
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(IntPtr.Zero, IntPtr.Zero, 8, 100);
+                Check(!tail.Supported && !tail.TimedOut, "zero window returns unsupported without probing");
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x5001), IntPtr.Zero, 0, 100);
+                Check(!tail.Supported, "non-positive maxChars returns unsupported");
+
+                ManualResetEvent release = new ManualResetEvent(false);
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr tw, IntPtr tf, int maxChars)
+                {
+                    release.WaitOne(2000);
+                    return new UiaTextTailResult(true, false, "late", false);
+                };
+                Stopwatch sw = Stopwatch.StartNew();
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x5001), new IntPtr(0x5002), 16, 60);
+                sw.Stop();
+                Check(tail.TimedOut && !tail.Supported && tail.TailText == "", "hung tail probe returns TimedOut");
+                Check(sw.ElapsedMilliseconds >= 40 && sw.ElapsedMilliseconds < 800,
+                    "tail probe is bounded by timeout (" + sw.ElapsedMilliseconds + " ms)");
+                release.Set();
+                Thread.Sleep(30);
+                release.Dispose();
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+                UiaPasswordCheck.ClockOverride = null;
+                UiaPasswordCheck.ResetCacheForTests();
+            }
+
+            try
+            {
+                ImeState.ProbeOverride = delegate(IntPtr hwnd) { return hwnd == new IntPtr(0x7001); };
+                Check(ImeState.IsComposing(new IntPtr(0x7001)) && !ImeState.IsComposing(new IntPtr(0x7002)),
+                    "IME composing seam reports per-window state");
+                Check(!ImeState.IsComposing(IntPtr.Zero), "zero hwnd is never composing");
+                ImeState.IsComposingOverride = delegate { return true; };
+                Check(ImeState.IsComposing(new IntPtr(0x7003)), "IME alias seam works");
+                ImeState.ProbeOverride = null;
+                Check(!ImeState.IsComposing(new IntPtr(0x7003)), "IME reset defaults cleanly");
+            }
+            finally
+            {
+                ImeState.ProbeOverride = null;
+            }
         }
 
         private static void TestTailPatchDelivery()
@@ -1273,6 +1751,388 @@ namespace Murmur.Tests.App
                 UiaPasswordCheck.ProbeOverride = null;
                 UiaPasswordCheck.ClockOverride = null;
                 UiaPasswordCheck.ResetCacheForTests();
+            }
+        }
+
+        private static void TestUiaSeparateWorkersAndTailResolution()
+        {
+            IntPtr w1 = new IntPtr(0x5101), f1 = new IntPtr(0x5102);
+            IntPtr w2 = new IntPtr(0x5201), f2 = new IntPtr(0x5202);
+
+            // Finding #8: a hung tail probe does not block or poison password checks.
+            ManualResetEvent tailStarted = new ManualResetEvent(false);
+            ManualResetEvent releaseTail = new ManualResetEvent(false);
+            UiaTextTailResult tailResult = new UiaTextTailResult();
+            UiaPasswordCheck.ResetCacheForTests();
+            try
+            {
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr w, IntPtr f, int maxChars)
+                {
+                    tailStarted.Set();
+                    releaseTail.WaitOne(3000);
+                    return new UiaTextTailResult(true, false, "tail", false);
+                };
+                Thread tailCaller = new Thread(delegate()
+                {
+                    tailResult = UiaPasswordCheck.TryReadTailBeforeCaret(w1, f1, 12, 1500);
+                });
+                tailCaller.IsBackground = true;
+                tailCaller.Start();
+                Check(tailStarted.WaitOne(1500), "tail worker entered its hung probe");
+
+                int probes = 0;
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { probes++; return PasswordCheckResult.NotPassword; };
+                Stopwatch sw = Stopwatch.StartNew();
+                PasswordCheckResult pwd = UiaPasswordCheck.CheckForeground(w2, f2, false, 500, UiaPasswordCheck.TakeBurstCacheMilliseconds);
+                sw.Stop();
+                Check(pwd == PasswordCheckResult.NotPassword && probes == 1 && sw.ElapsedMilliseconds < 400,
+                    "hung tail probe does not make password check Unknown or slow");
+                pwd = UiaPasswordCheck.CheckForeground(w2, f2, true, 500, UiaPasswordCheck.TakeBurstCacheMilliseconds);
+                Check(pwd == PasswordCheckResult.NotPassword && probes == 1,
+                    "password cache works normally while tail worker is busy");
+
+                releaseTail.Set();
+                Check(tailCaller.Join(1500), "tail caller finishes after release");
+                Check(tailResult.Supported && !tailResult.TimedOut && tailResult.TailText == "tail",
+                    "tail result returned independently");
+            }
+            finally
+            {
+                releaseTail.Set();
+                UiaPasswordCheck.TailProbeOverride = null;
+                UiaPasswordCheck.ProbeOverride = null;
+                UiaPasswordCheck.ResetCacheForTests();
+            }
+
+            // Finding #8 reverse: a hung password probe does not block a tail read.
+            ManualResetEvent pwdStarted = new ManualResetEvent(false);
+            ManualResetEvent releasePwd = new ManualResetEvent(false);
+            PasswordCheckResult hungPwd = PasswordCheckResult.NotPassword;
+            try
+            {
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f)
+                {
+                    pwdStarted.Set();
+                    releasePwd.WaitOne(3000);
+                    return PasswordCheckResult.NotPassword;
+                };
+                UiaPasswordCheck.ResetCacheForTests();
+                Thread pwdCaller = new Thread(delegate()
+                {
+                    hungPwd = UiaPasswordCheck.CheckForeground(w1, f1, false, 1500, UiaPasswordCheck.LiveBurstCacheMilliseconds);
+                });
+                pwdCaller.IsBackground = true;
+                pwdCaller.Start();
+                Check(pwdStarted.WaitOne(1500), "password worker entered its hung probe");
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr w, IntPtr f, int maxChars)
+                {
+                    return new UiaTextTailResult(true, false, "ok tail", false);
+                };
+                Stopwatch sw = Stopwatch.StartNew();
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(w2, f2, 8, 500);
+                sw.Stop();
+                Check(tail.Supported && tail.TailText == "ok tail" && sw.ElapsedMilliseconds < 400,
+                    "hung password probe does not block a tail read");
+                releasePwd.Set();
+                Check(pwdCaller.Join(1500), "password caller finishes after release");
+                Check(hungPwd == PasswordCheckResult.NotPassword, "password result returned independently");
+            }
+            finally
+            {
+                releasePwd.Set();
+                UiaPasswordCheck.ProbeOverride = null;
+                UiaPasswordCheck.TailProbeOverride = null;
+                UiaPasswordCheck.ResetCacheForTests();
+            }
+
+            // Finding #9: focused element lookup runs first and must match the target window.
+            List<string> calls = new List<string>();
+            bool released = false;
+            string element = UiaPasswordCheck.ResolveTailElement<string>(
+                delegate { calls.Add("focused"); return "focused-element"; },
+                delegate(IntPtr h) { calls.Add(h == f1 ? "focus-handle" : "window-handle"); return "handle-element"; },
+                w1, f1,
+                delegate(string e) { return e == "focused-element"; },
+                delegate(string e) { released = true; });
+            Check(element == "focused-element" && !released && calls.Count == 1 && calls[0] == "focused",
+                "tail lookup uses the matching focused element first without handle fallback");
+
+            calls.Clear();
+            released = false;
+            bool identityVerified = false;
+            element = UiaPasswordCheck.ResolveTailElement<string>(
+                delegate { calls.Add("focused"); return "other-window"; },
+                delegate(IntPtr h) { calls.Add(h == f1 ? "focus-handle" : "window-handle"); return h == w1 ? "window-element" : null; },
+                w1, f1,
+                delegate(string e) { return false; },
+                delegate(string e) { released = true; },
+                out identityVerified);
+            Check(released && element == null && calls.Count == 1 && calls[0] == "focused" && !identityVerified,
+                "mismatched focused element is rejected without handle fallback");
+
+            calls.Clear();
+            released = false;
+            identityVerified = false;
+            element = UiaPasswordCheck.ResolveTailElement<string>(
+                delegate { calls.Add("focused"); return "focused-element"; },
+                delegate(IntPtr h) { calls.Add("handle-fallback"); return "handle-element"; },
+                w1, f1,
+                delegate(string e) { throw new InvalidOperationException("identity check failed"); },
+                delegate(string e) { released = true; },
+                out identityVerified);
+            Check(released && element == null && calls.Count == 1 && !identityVerified,
+                "identity-check exception is rejected, not accepted as a match");
+
+            calls.Clear();
+            released = false;
+            identityVerified = false;
+            element = UiaPasswordCheck.ResolveTailElement<string>(
+                delegate { calls.Add("focused"); return null; },
+                delegate(IntPtr h) { calls.Add(h == f1 ? "focus-handle" : "window-handle"); return h == f1 ? "focus-element" : null; },
+                w1, f1,
+                delegate(string e) { return true; },
+                delegate(string e) { released = true; },
+                out identityVerified);
+            Check(element == "focus-element" && !released && identityVerified
+                && calls.Count == 2 && calls[0] == "focused" && calls[1] == "focus-handle",
+                "null focused element falls back to ElementFromHandle(focus) and verifies child focus identity");
+
+            calls.Clear();
+            released = false;
+            identityVerified = true;
+            element = UiaPasswordCheck.ResolveTailElement<string>(
+                delegate { calls.Add("focused"); return null; },
+                delegate(IntPtr h) { calls.Add(h == f1 ? "focus-handle" : "window-handle"); return h == w1 ? "window-element" : null; },
+                w1, w1,
+                delegate(string e) { return true; },
+                delegate(string e) { released = true; },
+                out identityVerified);
+            Check(element == "window-element" && !released && !identityVerified
+                && calls.Count == 2 && calls[0] == "focused" && calls[1] == "window-handle",
+                "top-level window handle fallback never verifies logical editor identity");
+
+            Check(UiaPasswordCheck.ProcessMatchesWindow(123, 123), "matching process ids are accepted");
+            Check(!UiaPasswordCheck.ProcessMatchesWindow(123, 124), "different process ids are rejected");
+            Check(UiaPasswordCheck.ProcessMatchesWindow(0, 124) && UiaPasswordCheck.ProcessMatchesWindow(123, 0),
+                "unavailable process ids are not treated as a mismatch");
+
+            // Q4: password flag blocks extraction and verification.
+            UiaTextTailResult plainTail = new UiaTextTailResult(true, false, "tail", false);
+            Check(!plainTail.IsPassword && !plainTail.IdentityVerified, "tail result flags default false");
+            UiaTextTailResult passwordTail = new UiaTextTailResult(true, false, "secret text", false, true, true);
+            bool passwordVerified, passwordDiverged;
+            LiveTypingReconciler.VerifyUiaTail("secret text", passwordTail, out passwordVerified, out passwordDiverged);
+            Check(!passwordVerified && !passwordDiverged, "password-flagged tail is refused without authorizing verification");
+            try
+            {
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr w, IntPtr f, int maxChars)
+                {
+                    return new UiaTextTailResult(true, false, "secret text", false, true, true);
+                };
+                UiaTextTailResult blocked = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x6301), new IntPtr(0x6302), 16, 200);
+                Check(blocked.IsPassword && !blocked.Supported && blocked.TailText == "",
+                    "password-flagged tail never exposes text to callers");
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+            }
+        }
+
+        private static void TestWindowTitleAndExtendedTail()
+        {
+            try
+            {
+                UiaPasswordCheck.WindowTitleOverride = null;
+                Check(UiaPasswordCheck.GetWindowTitleSafe(IntPtr.Zero) == "", "zero window title is empty");
+                UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { return "  Project - Editor  "; };
+                Check(UiaPasswordCheck.GetWindowTitleSafe(new IntPtr(0x6001)) == "  Project - Editor  ",
+                    "window title seam returns the title");
+                UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { return new string('T', 400); };
+                string boundedTitle = UiaPasswordCheck.GetWindowTitleSafe(new IntPtr(0x6001));
+                Check(boundedTitle.Length == 256 && boundedTitle[0] == 'T', "window title is bounded to 256 chars");
+                UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { throw new InvalidOperationException("boom"); };
+                Check(UiaPasswordCheck.GetWindowTitleSafe(new IntPtr(0x6001)) == "", "window title read never throws");
+            }
+            finally
+            {
+                UiaPasswordCheck.WindowTitleOverride = null;
+            }
+
+            using (Form form = new Form())
+            {
+                form.Text = "MicLevelMeter.cs - Test";
+                IntPtr handle = form.Handle;
+                Check(UiaPasswordCheck.GetWindowTitleSafe(handle) == "MicLevelMeter.cs - Test",
+                    "window title reads a real window handle");
+            }
+
+            int lastMax = 0;
+            try
+            {
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr w, IntPtr f, int maxChars)
+                {
+                    lastMax = maxChars;
+                    return new UiaTextTailResult(true, false, new string('x', maxChars), false);
+                };
+                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x6101), new IntPtr(0x6102), 512, 500);
+                Check(tail.Supported && !tail.TimedOut && tail.TailText.Length == 512 && lastMax == 512,
+                    "tail read supports 512 chars");
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x6101), new IntPtr(0x6102), 2000, 500);
+                Check(lastMax == 512 && tail.TailText.Length == 512, "tail max is clamped to 512 chars");
+
+                UiaPasswordCheck.TailProbeOverride = delegate(IntPtr w, IntPtr f, int maxChars)
+                {
+                    return new UiaTextTailResult(true, false, new string('y', 20), false);
+                };
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x6101), new IntPtr(0x6102), 8, 500);
+                Check(tail.TailText.Length == 8, "tail result is truncated to the requested max");
+                tail = UiaPasswordCheck.TryReadTailBeforeCaret(new IntPtr(0x6101), new IntPtr(0x6102), 0, 500);
+                Check(!tail.Supported && !tail.TimedOut, "non-positive tail max stays unsupported");
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+            }
+        }
+
+        private static void TestLiveSendTargetRecheck()
+        {
+            IntPtr win = new IntPtr(0x8101), focus = new IntPtr(0x8102);
+            PasteDecision inject = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            LiveTypingTarget target = new LiveTypingTarget(win, focus, inject, "notepad.exe", "Notepad");
+            int sendCalls = 0;
+            try
+            {
+                UnicodeTextInjector.SendInputOverride = delegate(int count)
+                {
+                    sendCalls++;
+                    return (uint)count;
+                };
+                string error;
+                bool partialInsert;
+
+                // Focus changes between CheckTargetLive and the pre-SendInput re-check.
+                int focusCalls = 0;
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return win; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window)
+                {
+                    focusCalls++;
+                    return focusCalls <= 1 ? focus : new IntPtr(0x8103);
+                };
+                LiveSendResult result = UnicodeTextInjector.TrySendGuarded(target, 2, "hi", false, out partialInsert, out error);
+                Check(result == LiveSendResult.TargetChanged && !partialInsert && !String.IsNullOrEmpty(error) && sendCalls == 0,
+                    "focus change right after UIA check aborts before SendInput");
+
+                // Foreground window changes between CheckTargetLive and the pre-SendInput re-check.
+                int foregroundCalls = 0;
+                UnicodeTextInjector.ForegroundWindowOverride = delegate
+                {
+                    foregroundCalls++;
+                    return foregroundCalls <= 1 ? win : new IntPtr(0x8104);
+                };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return focus; };
+                result = UnicodeTextInjector.TrySendGuarded(target, 2, "hi", false, out partialInsert, out error);
+                Check(result == LiveSendResult.TargetChanged && !partialInsert && !String.IsNullOrEmpty(error) && sendCalls == 0,
+                    "foreground change right after UIA check aborts before SendInput");
+
+                // Focus changes at the last abort check immediately before native SendInput.
+                focusCalls = 0;
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return win; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window)
+                {
+                    focusCalls++;
+                    return focusCalls <= 2 ? focus : new IntPtr(0x8103);
+                };
+                result = UnicodeTextInjector.TrySendGuarded(target, 2, "hi", false, out partialInsert, out error);
+                Check(result == LiveSendResult.TargetChanged && !partialInsert && !String.IsNullOrEmpty(error) && sendCalls == 0,
+                    "focus change inside pre-SendInput abort check returns TargetChanged");
+
+                // Matching target still proceeds through the guarded send.
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return win; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return focus; };
+                result = UnicodeTextInjector.TrySendGuarded(target, 1, "ok", false, out partialInsert, out error);
+                Check(result == LiveSendResult.Sent && !partialInsert && error == null && sendCalls == 1,
+                    "unchanged target sends once through the guarded path");
+            }
+            finally
+            {
+                UnicodeTextInjector.ForegroundWindowOverride = null;
+                UnicodeTextInjector.FocusOfOverride = null;
+                UnicodeTextInjector.SendInputOverride = null;
+            }
+        }
+
+        private static void TestLiveTypingReviewFindings()
+        {
+            // Findings #4/#10: strict UIA tail verification.
+            bool verified, diverged;
+            LiveTypingReconciler.VerifyUiaTail(null, new UiaTextTailResult(true, false, "", false), out verified, out diverged);
+            Check(!verified && !diverged, "empty typed text cannot be verified or diverged");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "hello", false), out verified, out diverged);
+            Check(!verified && !diverged, "unverified-identity tail is refused without diverging");
+            int unverifiedChars;
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "hello", false), out verified, out diverged, out unverifiedChars);
+            Check(!verified && !diverged && unverifiedChars == 0, "unverified-identity tail reports zero verified chars");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(false, false, "", false), out verified, out diverged);
+            Check(!verified && !diverged, "unsupported tail is unknown, not diverged");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "", true), out verified, out diverged);
+            Check(!verified && !diverged, "timed-out tail is unknown, not diverged");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, true, "", false, false, true), out verified, out diverged);
+            Check(!verified && diverged, "selection tail diverged");
+            LiveTypingReconciler.VerifyUiaTail("hello", new UiaTextTailResult(true, false, "", false, false, true), out verified, out diverged);
+            Check(!verified && diverged, "empty tail text diverged");
+
+            string typed50 = new string('a', 50);
+            LiveTypingReconciler.VerifyUiaTail(typed50, new UiaTextTailResult(true, false, "a", false, false, true), out verified, out diverged);
+            Check(!verified && diverged, "1-char tail cannot verify 50 typed chars");
+            string suffix16 = typed50.Substring(typed50.Length - 16);
+            LiveTypingReconciler.VerifyUiaTail(typed50, new UiaTextTailResult(true, false, suffix16, false, false, true), out verified, out diverged);
+            Check(verified && !diverged, "16-char matching tail verifies a long take");
+            LiveTypingReconciler.VerifyUiaTail(typed50, new UiaTextTailResult(true, false, new string('b', 16), false, false, true), out verified, out diverged);
+            Check(!verified && diverged, "mismatched tail diverged");
+            LiveTypingReconciler.VerifyUiaTail("abc", new UiaTextTailResult(true, false, "abc", false, false, true), out verified, out diverged);
+            Check(verified && !diverged, "short typed text verifies with a full matching tail");
+            LiveTypingReconciler.VerifyUiaTail("world", new UiaTextTailResult(true, false, "hello world", false, false, true), out verified, out diverged);
+            Check(verified && !diverged, "longer matching tail suffix verifies");
+            LiveTypingReconciler.VerifyUiaTail("hello world", new UiaTextTailResult(true, false, "world", false, false, true), out verified, out diverged);
+            Check(!verified && diverged, "5-char tail cannot verify 11 typed chars");
+
+            // Finding #12: trailing filler holdback for committed-only typing.
+            TextRules fillerRules = new TextRules();
+            LiveTypingCommandGuard fillerGuard = new LiveTypingCommandGuard(fillerRules);
+            Check(fillerGuard.TrailingFillerWordCount(new[] { "hello", "um", "uh," }) == 2,
+                "trailing fillers are counted ignoring outer punctuation/case");
+            Check(fillerGuard.TrailingFillerWordCount(new[] { "hello", "UM...", "(Er)", "'Ah'", "\"hmm!\"" }) == 4,
+                "all standalone trailing fillers are counted");
+            Check(fillerGuard.TrailingFillerWordCount(new[] { "umbrella", "um" }) == 1,
+                "only whole filler words count");
+            Check(fillerGuard.TrailingFillerWordCount(new[] { "um", "hello" }) == 0,
+                "non-trailing fillers are not held back");
+            Check(fillerGuard.TrailingFillerWordCount(new[] { "uh-huh", "um's" }) == 0,
+                "filler-like words with inner punctuation are not held");
+            Check(LiveTypingReconciler.TrailingFillerWordCount(new[] { "x", "erm" }) == 1,
+                "static trailing filler helper is exposed");
+            fillerRules.RemoveFillers = false;
+            Check(new LiveTypingCommandGuard(fillerRules).TrailingFillerWordCount(new[] { "hello", "um" }) == 0,
+                "RemoveFillers=false disables trailing filler holdback");
+            fillerRules.RemoveFillers = true;
+            fillerRules.Verbatim = true;
+            Check(new LiveTypingCommandGuard(fillerRules).TrailingFillerWordCount(new[] { "hello", "um" }) == 0,
+                "Verbatim disables trailing filler holdback");
+
+            // P2: JoinParts agrees with AttachesLeftForTyping for all attachment chars.
+            string[] attachSamples = { "hello", "world", ",", ".", "!", "?", ";", ":", ")", "]", "}", "\u2026", "(", "[" };
+            for (int i = 0; i < attachSamples.Length; i++)
+            {
+                string part = attachSamples[i];
+                string joined = LiveSpeculativePatcher.JoinParts("hello", part);
+                string expected = UnicodeTextInjector.AttachesLeftForTyping(part[0]) ? "hello" + part : "hello " + part;
+                Check(joined == expected, "JoinParts matches AttachesLeftForTyping for " + part);
             }
         }
     }

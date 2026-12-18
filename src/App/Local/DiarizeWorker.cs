@@ -18,7 +18,6 @@ namespace Murmur.App.Local
             engine.Unload();
             loaded = null;
             limitBytes = 0;
-            previewHeadroomAdded = false;
             memoryTripped = false;
             int ceiling = request.MaxSystemRamPercent == 0 ? MemoryGate.DefaultMaxSystemPercent
                 : Math.Min((int)request.MaxSystemRamPercent, MemoryGate.DefaultMaxSystemPercent);

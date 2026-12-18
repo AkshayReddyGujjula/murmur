@@ -321,6 +321,16 @@ namespace Murmur.App.Settings
                     }, "Download cancelled. Start it again to resume.");
                 return;
             }
+            if (requested != null && requested.Kind == VadModelPin.Kind)
+            {
+                RunOperation("Downloading Silero VAD…", "Silero VAD v6.2 verified and installed.", true,
+                    delegate(CancellationToken token)
+                    {
+                        new ModelDownloader(new ModelStore(root)).Download(requested, catalog.Version, token);
+                        return null;
+                    }, "Download cancelled. Start it again to resume.");
+                return;
+            }
             string modelsDirectory = settings.ModelsDirectory;
             string configuredRuntime = settings.RuntimeDirectory;
             string executable = Host.ExecutablePath;
@@ -395,6 +405,7 @@ namespace Murmur.App.Settings
                 if (!SamePath(StoreRoot(s), selected.Root) || !SamePath(s.RuntimeDirectory, selected.ConfiguredRuntime))
                     throw new InvalidOperationException("The models or runtime folder changed. Select the model again using the current folders.");
                 s.LocalModelId = selected.Id;
+                s.LocalModelMode = LocalModelMode.Specific;
                 if (selected.RuntimeOverride != null) s.RuntimeDirectory = selected.RuntimeOverride;
             });
             if (!saved) return;
@@ -493,7 +504,7 @@ namespace Murmur.App.Settings
             foreach (ModelEntry entry in catalog.Entries)
             {
                 ModelRecommendationMetadata meta = entry.Recommendation;
-                if (!IsDownloadable(entry) || entry.Kind == DiarizationModelPin.Kind || meta == null) continue;
+                if (!IsDownloadable(entry) || entry.Kind == DiarizationModelPin.Kind || entry.Kind == VadModelPin.Kind || meta == null) continue;
                 entries.Add(entry.Id, entry);
                 if (meta.Tier == "quality" && vram >= LocalModelResolver.Min2BVramMiB)
                     candidates.Add(Candidate(entry, SpeechBackend.Vulkan));

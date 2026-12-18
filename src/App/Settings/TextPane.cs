@@ -15,6 +15,7 @@ namespace Murmur.App.Settings
     internal sealed class TextPane : SettingsPane
     {
         private CheckBox _verbatim, _fillers, _corrections, _fuzzy, _technical;
+        private CheckBox _caretAware, _contextVocab, _autoLearn;
         private TextRules _loaded = new TextRules();   // keeps settings this pane doesn't show
         private DataGridView _replacements, _vocabulary, _snippets, _commands;
         private TabControl _tabs;
@@ -35,6 +36,11 @@ namespace Murmur.App.Settings
             _corrections = Check("Fix self-corrections (\"on Tuesday, no, Wednesday\" becomes \"on Wednesday\")", delegate { Save(); });
             _fuzzy = Check("Match vocabulary terms that sound alike", delegate { Save(); });
             _technical = Check("Format technical text (\"localhost 3000\" becomes \"localhost:3000\", spoken email addresses)", delegate { Save(); });
+
+            Section("Smart dictation");
+            _caretAware = Check("Smart spacing & capitalization at the cursor", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.CaretAwareInsertion = on; }); });
+            _contextVocab = Check("Use active window & surrounding text for technical terms (stays on this PC)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.ContextVocabulary = on; }); });
+            _autoLearn = Check("Suggest saving words I manually correct after dictating", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AutoLearnCorrections = on; }); });
 
             Section("Word rules");
             TabControl tabs = _tabs = new TabControl { Height = Host.Px(334), Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top, AccessibleName = "Word rules" };
@@ -200,6 +206,10 @@ namespace Murmur.App.Settings
                 _corrections.Checked = rules.FixSelfCorrections;
                 _fuzzy.Checked = rules.FuzzyVocabulary;
                 _technical.Checked = rules.FormatTechnicalText;
+                AppSettings current = Host.Current;
+                _caretAware.Checked = current != null && current.CaretAwareInsertion;
+                _contextVocab.Checked = current != null && current.ContextVocabulary;
+                _autoLearn.Checked = current != null && current.AutoLearnCorrections;
                 _replacements.Rows.Clear();
                 foreach (ReplacementRule rule in rules.Replacements) _replacements.Rows.Add(rule.From, rule.To, rule.Enabled);
                 _vocabulary.Rows.Clear();
@@ -217,6 +227,7 @@ namespace Murmur.App.Settings
 
         public override void OnExternalChange(bool settingsChanged)
         {
+            if (settingsChanged) { Reload(); return; }
             if (!_invalid && SettingsForm.Stamp(Host.TextRulesPath) != _stamp) Reload();
         }
 

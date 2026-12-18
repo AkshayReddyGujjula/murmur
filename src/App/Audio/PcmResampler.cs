@@ -212,9 +212,9 @@ namespace Murmur.App.Audio
         {
             if (sample > -1.0f && sample < 1.0f)
             {
-                double scaled = (double)sample * 32768.0;
-                if (scaled >= 32767.0) return short.MaxValue;
-                return (short)Math.Round(scaled);
+                float scaled = sample * 32768.0f;
+                if (scaled >= 32767.0f) return short.MaxValue;
+                return (short)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
             }
             if (float.IsNaN(sample) || float.IsInfinity(sample)) return 0;
             return sample >= 1.0f ? short.MaxValue : short.MinValue;

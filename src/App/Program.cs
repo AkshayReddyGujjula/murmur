@@ -278,6 +278,7 @@ namespace Murmur.App
                 return facts;
             }
             long budget = Murmur.App.Hardware.ModelRecommender.GpuMemoryBudgetMiB(profile.Ram, best);
+            facts.IntegratedGpu = best.Integrated;
             facts.FreeVramMiB = best.Integrated ? Math.Min(budget, LocalModelResolver.Min2BVramMiB - 1) : budget;
             facts.Key = (best.Name ?? "gpu").Trim() + "|" + best.VendorId.ToString("x4") + ":" + best.DeviceId.ToString("x4");
             return facts;
@@ -346,10 +347,30 @@ namespace Murmur.App
         private readonly object _factsLock = new object();
         private LocalHardwareFacts _facts;
         private DateTime _factsAtUtc;
+        private int _factsRefreshInFlight;
         private int _nextLocalTakeId = LocalTakeIdBase;
         private bool _takeLocal, _takeRescued, _rescueNoticeShown;
         private string _rescueReason;
         private string _resultNote;     // appended to "Copied"/"Pasted" for a rescued take
+        // Per-take immutable snapshots (Wave-2): vocabulary/context/caret are captured once at
+        // take start and never logged or persisted. _takeVocabulary is the merged snapshot
+        // (context terms ahead of global terms) used by every preview/final for this take.
+        private string[] _takeVocabulary;
+        private string[] _takeGlobalVocabulary;
+        private string[] _takeContextTerms;
+        private string _takeTextBeforeCaret;
+        private IntPtr _takeContextWindow;
+        private IntPtr _takeContextFocus;
+        private bool _takeClippingNotified;
+        private int _prewarmAfterProbePending;
+        // Post-dictation correction learning: in-memory only, candidates never logged.
+        private readonly CorrectionLearner _correctionLearner = new CorrectionLearner();
+        private object _correctionLock = new object();
+        private CorrectionSuggestion _pendingLearnSuggestion;
+        private System.Windows.Forms.Timer _correctionTimer;
+        private IntPtr _correctionExpectedWindow;
+        private IntPtr _correctionExpectedFocus;
+        private string _correctionDeliveredText;
         private MeetingSession _meeting;
         private bool _meetingLabelsSpeakers;            // this meeting runs a speaker-labelling pass while Finishing
         private System.Windows.Forms.Timer _meetingUiTimer;
@@ -389,6 +410,19 @@ namespace Murmur.App
             _takeAudio = new TakeAudioBuffer();
             _takeAudio.Diagnostic += delegate(string message) { _log.Info(message); };
             _mic = new MicLevelMeter(_takeAudio);
+            _mic.EnableDsp = _settings.AdaptiveMicDsp;
+            _mic.ClippingDetected += delegate
+            {
+                int clippedTake = Volatile.Read(ref _takeId);
+                Post(delegate
+                {
+                    if (_disposed || clippedTake == 0 || clippedTake != _takeId || _takeClippingNotified) return;
+                    _takeClippingNotified = true;
+                    _log.Info("Microphone input clipped during capture.");
+                    if (_resultNote == null || _resultNote.IndexOf("input clipped", StringComparison.Ordinal) < 0)
+                        _resultNote = (_resultNote ?? "") + " · input clipped";
+                });
+            };
             _mic.Diagnostic += delegate(string message) { _log.Info(message); };
             _mic.Level += delegate(float level) { _overlay.PushLevel(level); };
             _mic.Error += delegate(string message)
@@ -464,6 +498,11 @@ namespace Murmur.App
                 _signalWait = _reveal.Register(delegate { Post(CheckReveal); });
             }
             if (ClaudeAllowed) CreateEngine(); // Local-only mode never spawns the Claude engine thread
+            // Pre-warm hardware facts off the UI thread so the first local take never blocks on
+            // the hardware-facts child probe (15 s timeout) at key-down. After the probe
+            // publishes real facts, MaybePrewarmLocalAfterStartupProbe warms the model and
+            // Vulkan shaders before take #1 (Astra E2: never with Unknown facts).
+            if (LocalAllowed) KickHardwareFactsRefresh(true);
             _tray = new TrayIcon(BuildMenu);
             _tray.SetState(false, "Murmur");
             _trayRetry = new System.Windows.Forms.Timer();
@@ -548,6 +587,7 @@ namespace Murmur.App
             if (hook.Start(ShortcutConfig.From(_settings), 2000))
             {
                 _input = hook;
+                _input.ForeignInput += OnForeignInputDuringTake;
                 _hotkeyReady = true;
                 _log.Info("Keyboard hook installed (" + _settings.ShortcutMode + ", " + _settings.DictationShortcut + ").");
                 RegisterHotKeysBesideHook();
@@ -750,11 +790,13 @@ namespace Murmur.App
             if (change == Murmur.App.Settings.SettingsChange.None)
             {
                 _settings = fresh;
+                ApplyMicDspSetting();
                 ScheduleIdleCheck();
                 return;
             }
             bool transcriberChanged = _settings.Transcriber != fresh.Transcriber || _settings.ClaudeOptIn != fresh.ClaudeOptIn;
             _settings = fresh;
+            ApplyMicDspSetting();
             _log.Info("Settings changed in the settings window (" + change + ").");
             if ((change & Murmur.App.Settings.SettingsChange.Meetings) != 0) { SyncClaudeSkillFile(); ApplyMeetingDetection(); }
             if ((change & Murmur.App.Settings.SettingsChange.Paste) != 0) CancelPendingPasteFromSettings();
@@ -984,10 +1026,19 @@ namespace Murmur.App
                 _overlay.ShowMode(_takeLocal ? OverlayMode.Recording : OverlayMode.Starting, "");
                 if (_overlayFailed) return;
                 SetCancelKey(true);
+                StopCorrectionCheck();
+                _takeClippingNotified = false;
+                bool audioStarted = false;
                 if (_takeLocal)
                 {
                     _takeId = ++_nextLocalTakeId;
                     _takeRecording = true;
+                    // Faster key-down: capture starts BEFORE ConfigureLocal/Prewarm so audio
+                    // capture is immediate and the first phoneme is never dropped while the
+                    // local engine (re)configures or warms.
+                    _takeAudio.Begin(_takeId);
+                    _mic.Start();
+                    audioStarted = true;
                     LocalTranscriber local = EnsureLocal();
                     ConfigureLocal();
                     local.Prewarm();
@@ -1000,12 +1051,16 @@ namespace Murmur.App
                     _takeId = eng.BeginTake();
                     _log.Info("Take " + _takeId + " requested (engine " + eng.State + ").");
                 }
+                BeginTakeContextSnapshot(_takeId);
                 // Murmur's own capture runs from the press, so a rescue copy has the whole take.
                 _rescueExpiresUtc = null;
                 _takeSpokenMs = 0;
                 _takeWatch = Stopwatch.StartNew();
-                _takeAudio.Begin(_takeId);
-                _mic.Start();
+                if (!audioStarted)
+                {
+                    _takeAudio.Begin(_takeId);
+                    _mic.Start();
+                }
                 if (_takeLocal) StartLocalLivePreview(_takeId);
                 ScheduleIdleCheck();
                 return;
@@ -1056,6 +1111,12 @@ namespace Murmur.App
         {
             CancelPendingPaste();
             ResetLocalLivePreviewUi();
+            _takeVocabulary = null;
+            _takeGlobalVocabulary = null;
+            _takeContextTerms = null;
+            _takeTextBeforeCaret = null;
+            _takeContextWindow = IntPtr.Zero;
+            _takeContextFocus = IntPtr.Zero;
             _takeTarget = null;
             _takeId = 0;
             _takeRecording = false;
@@ -1159,9 +1220,17 @@ namespace Murmur.App
             try
             {
                 ReloadTextRules(true);
-                text = _textPipeline.Apply(text, out pressEnter, out hasLineBreakCommand);
+                string[] contextTerms = _settings != null && _settings.ContextVocabulary
+                    && _takeContextTerms != null && _takeContextTerms.Length > 0 ? _takeContextTerms : null;
+                if (contextTerms != null)
+                    text = _textPipeline.ApplyWithContext(text, contextTerms, out pressEnter, out hasLineBreakCommand);
+                else
+                    text = _textPipeline.Apply(text, out pressEnter, out hasLineBreakCommand);
             }
             catch (Exception error) { LogTextRulesError("Could not process transcript", error); }
+            // Caret-aware formatting (Astra Q10): the same formatting live typing applied to
+            // its first text, so the live prefix and this final text stay aligned.
+            text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
             // A bare line-break command is delivered to normal targets, but terminals flatten
             // newlines, so there it is "No text" rather than an Enter.
             string deliveryText = text;
@@ -1197,7 +1266,9 @@ namespace Murmur.App
             if (TryDeliverLiveTypedTake(id, text, origin, rescued, pressEnter, hasLineBreakCommand)) return;
             string finalCaption = HasLiveCaptionForTake(id) ? text : null;
             EndTakeUi(false);
-            _resultNote = rescued ? " · transcribed locally" : null;
+            string priorResultNote = _resultNote;
+            _resultNote = (rescued ? " · transcribed locally" : "") + (priorResultNote ?? "");
+            if (_resultNote.Length == 0) _resultNote = null;
             if (rescued) NoteRescue();
             // Keep the in-memory recovery text immediately. Persist encrypted
             // history only after copying and the initial auto-paste attempt.
@@ -1300,7 +1371,11 @@ namespace Murmur.App
                 // The sequence baseline is read after the write; the marker proves the
                 // clipboard still holds this write when the paste is sent.
                 if (decision != null)
-                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption);
+                {
+                    bool takeDelivery = what != null && what.StartsWith("take ", StringComparison.Ordinal);
+                    BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption,
+                        takeDelivery ? clipboardText : null);
+                }
                 else if (switchedCopy)
                 {
                     _lastResultNotice = "Copied - press Ctrl+V to paste";
@@ -1369,7 +1444,7 @@ namespace Murmur.App
             if (pending && !_overlayFailed) _overlay.ShowResult(true, "Copied");
         }
 
-        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption)
+        private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption, string deliveredText = null)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -1415,6 +1490,8 @@ namespace Murmur.App
                 if (progress == PasteProgress.Sent)
                 {
                     _overlay.ShowResult(true, "Pasted" + _resultNote, finalCaption);
+                    if (!decision.IsTerminal && !String.IsNullOrEmpty(deliveredText))
+                        ScheduleCorrectionCheck(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle), deliveredText);
                     // Never into terminals: Enter there runs the pasted text as a command.
                     if (DeliveryRules.ShouldSendEnter(_settings.AutoPaste, explicitPaste, _settings.SendEnterAfterPaste, voiceEnter, decision.IsTerminal))
                         BeginEnterAfterPaste(target, AutoPaste.FocusOf(target.WindowHandle), explicitPaste, voiceEnter, decision.IsTerminal, previous);
@@ -1663,6 +1740,16 @@ namespace Murmur.App
                 ? Murmur.App.Models.ModelPaths.DefaultRoot(AppDataLocation.Root) : _settings.ModelsDirectory;
         }
 
+        // Adaptive mic DSP is read live: applied at startup and on every settings reload.
+        private void ApplyMicDspSetting()
+        {
+            try
+            {
+                if (_mic != null && _settings != null) _mic.EnableDsp = _settings.AdaptiveMicDsp;
+            }
+            catch (Exception) { }
+        }
+
         private void ConfigureLocal()
         {
             try { ReloadTextRules(false); }
@@ -1690,6 +1777,7 @@ namespace Murmur.App
                 ? Murmur.App.Models.ModelPaths.DefaultRoot(AppDataLocation.Root) : settings.ModelsDirectory;
             config.RuntimeDirectory = settings.RuntimeDirectory;
             config.ModelId = settings.LocalModelId;
+            config.Preset = Murmur.App.Settings.EnginePane.ToLocalModelPreset(settings.LocalModelMode);
             config.Backend = settings.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan
                 : settings.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
             config.Style = settings.LocalStyle == LocalStyleMode.Verbatim || (rules != null && rules.Verbatim) ? AsrStyle.Verbatim : AsrStyle.Clean;
@@ -1697,16 +1785,77 @@ namespace Murmur.App
             return config;
         }
 
-        // Runs on a background thread (inside LocalTranscriber); cached for 30 minutes.
+        // Never blocks the caller (UI thread included): fresh cache returns immediately, and a
+        // stale/missing cache kicks a single-flight background probe and returns the stale
+        // value (or Unknown while the first probe is still running).
         private LocalHardwareFacts HardwareFacts()
         {
+            LocalHardwareFacts cached;
+            bool fresh;
             lock (_factsLock)
             {
-                if (_facts != null && DateTime.UtcNow - _factsAtUtc < TimeSpan.FromMinutes(30)) return _facts;
-                _facts = ProbeHardwareFacts();
-                _factsAtUtc = DateTime.UtcNow;
-                return _facts;
+                cached = _facts;
+                fresh = cached != null && DateTime.UtcNow - _factsAtUtc < TimeSpan.FromMinutes(30);
             }
+            if (fresh) return cached;
+            KickHardwareFactsRefresh();
+            return cached ?? LocalHardwareFacts.Unknown();
+        }
+
+        private void KickHardwareFactsRefresh()
+        {
+            KickHardwareFactsRefresh(false);
+        }
+
+        private void KickHardwareFactsRefresh(bool prewarmAfterProbe)
+        {
+            if (Interlocked.CompareExchange(ref _factsRefreshInFlight, 1, 0) != 0)
+            {
+                // A probe is already running: remember the prewarm request so its completion
+                // callback still warms the engine with the facts it publishes.
+                if (prewarmAfterProbe) Interlocked.Exchange(ref _prewarmAfterProbePending, 1);
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    LocalHardwareFacts probed = ProbeHardwareFacts();
+                    lock (_factsLock)
+                    {
+                        _facts = probed;
+                        _factsAtUtc = DateTime.UtcNow;
+                    }
+                    bool wantPrewarm = prewarmAfterProbe
+                        || Interlocked.Exchange(ref _prewarmAfterProbePending, 0) == 1;
+                    if (wantPrewarm) MaybePrewarmLocalAfterStartupProbe();
+                }
+                catch (Exception) { }
+                finally { Interlocked.Exchange(ref _factsRefreshInFlight, 0); }
+            });
+        }
+
+        // Astra E2: runs only from the probe completion callback, after ProbeHardwareFacts
+        // has published real _facts. Never warms with Unknown facts, never during a take,
+        // and never in OnDemand engine mode (the user asked for on-demand startup).
+        private void MaybePrewarmLocalAfterStartupProbe()
+        {
+            try
+            {
+                if (_disposed || _takeId != 0) return;
+                if (_settings == null || !LocalAllowed) return;
+                if (_settings.Engine == EngineMode.OnDemand) return;
+                LocalHardwareFacts facts = null;
+                object factsLock = _factsLock;
+                if (factsLock != null)
+                {
+                    lock (factsLock) facts = _facts;
+                }
+                if (facts == null || !facts.Known) return;
+                EnsureLocal().Prewarm();
+                _log.Info("Local engine pre-warmed after startup hardware probe.");
+            }
+            catch (Exception) { }
         }
 
         private LocalHardwareFacts ProbeHardwareFacts()
@@ -1727,49 +1876,479 @@ namespace Murmur.App
             return terms.ToArray();
         }
 
+        private bool IsVerbatimTake()
+        {
+            try
+            {
+                if (_settings != null && _settings.LocalStyle == LocalStyleMode.Verbatim) return true;
+                if (_textRules != null && _textRules.Verbatim) return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        // The per-take vocabulary snapshot: captured once at take start (plus ephemeral
+        // context terms when the probe lands), so previews never rebuild the list per tick.
+        private string[] TakeVocabularyTerms()
+        {
+            string[] snapshot = _takeVocabulary;
+            if (snapshot != null) return snapshot;
+            return VocabularyTerms();
+        }
+
+        // Context terms merge ahead of global vocabulary, de-duplicated case-insensitively
+        // and capped at the same 1024 terms the global list uses.
+        private static string[] MergeTakeVocabulary(string[] contextTerms, string[] globalTerms)
+        {
+            List<string> merged = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (contextTerms != null)
+                foreach (string term in contextTerms)
+                {
+                    if (String.IsNullOrWhiteSpace(term)) continue;
+                    string trimmed = term.Trim();
+                    if (seen.Add(trimmed)) merged.Add(trimmed);
+                    if (merged.Count >= 1024) return merged.ToArray();
+                }
+            if (globalTerms != null)
+                foreach (string term in globalTerms)
+                {
+                    if (String.IsNullOrWhiteSpace(term)) continue;
+                    string trimmed = term.Trim();
+                    if (seen.Add(trimmed)) merged.Add(trimmed);
+                    if (merged.Count >= 1024) break;
+                }
+            return merged.ToArray();
+        }
+
+        // Per-take snapshot + bounded non-blocking context/caret probe (pool thread, 60 ms
+        // UIA timeout). The UI thread never waits: whatever has landed by the first preview
+        // (at least ~400 ms after key-down) is used, and the probe is long done by then.
+        // Privacy: tail/title stay in memory for this take only and are never logged.
+        private void BeginTakeContextSnapshot(int takeId)
+        {
+            try { ReloadTextRules(false); }
+            catch (Exception) { }
+            _takeGlobalVocabulary = VocabularyTerms();
+            _takeVocabulary = _takeGlobalVocabulary;
+            _takeContextTerms = null;
+            _takeTextBeforeCaret = null;
+            _takeContextWindow = _takeTarget != null ? _takeTarget.Window : IntPtr.Zero;
+            _takeContextFocus = _takeTarget != null ? _takeTarget.Focus : IntPtr.Zero;
+            if (_settings == null || takeId == 0) return;
+            bool verbatim = IsVerbatimTake();
+            bool caretAware = _settings.CaretAwareInsertion;
+            bool contextVocabulary = _settings.ContextVocabulary;
+            if (verbatim && !caretAware && !contextVocabulary) return;
+            IntPtr window = _takeContextWindow;
+            IntPtr focus = _takeContextFocus;
+            string[] globalSnapshot = _takeGlobalVocabulary;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (window == IntPtr.Zero) return;
+                    // Definitive non-password only (Astra Q4): Unknown (no foreground
+                    // window, UIA timeout, exception) discards ALL context, exactly
+                    // like a password field. Checked BEFORE the window title or any
+                    // surrounding document text is extracted.
+                    PasswordCheckResult passwordCheck = PasswordCheckResult.Unknown;
+                    try
+                    {
+                        passwordCheck = AutoPaste.CheckFocusPassword(window, focus, false, 60,
+                            UiaPasswordCheck.LiveBurstCacheMilliseconds);
+                    }
+                    catch (Exception) { passwordCheck = PasswordCheckResult.Unknown; }
+                    if (Volatile.Read(ref _takeId) != takeId) return;
+                    if (passwordCheck != PasswordCheckResult.NotPassword)
+                    {
+                        Post(delegate
+                        {
+                            if (takeId == _takeId && !_stopping)
+                            {
+                                _takeTextBeforeCaret = null;
+                                _takeContextTerms = null;
+                            }
+                        });
+                        return;
+                    }
+                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
+                        window, focus, UiaPasswordCheck.MaxTailChars, 60);
+                    if (Volatile.Read(ref _takeId) != takeId) return;
+                    if (tail.IsPassword)
+                    {
+                        Post(delegate
+                        {
+                            if (takeId == _takeId && !_stopping)
+                            {
+                                _takeTextBeforeCaret = null;
+                                _takeContextTerms = null;
+                            }
+                        });
+                        return;
+                    }
+                    string title = UiaPasswordCheck.GetWindowTitleSafe(window);
+                    if (Volatile.Read(ref _takeId) != takeId) return;
+                    // The tail text may be used (caret formatting or context
+                    // vocabulary) only when it is supported, non-password and
+                    // identity-verified for the captured focus element.
+                    bool tailUsable = tail.Supported && !tail.IsPassword && tail.IdentityVerified;
+                    string textBeforeCaret = caretAware && tailUsable && !tail.HasSelection
+                        ? (tail.TailText ?? "") : null;
+                    string[] contextTerms = null;
+                    string[] mergedVocabulary = globalSnapshot;
+                    if (contextVocabulary)
+                    {
+                        ContextTermList extracted = ContextVocabularyExtractor.Extract(title,
+                            tailUsable ? tail.TailText : null, 48);
+                        contextTerms = extracted == null ? null : extracted.ToArray();
+                        mergedVocabulary = MergeTakeVocabulary(contextTerms, globalSnapshot);
+                    }
+                    if (Volatile.Read(ref _takeId) != takeId) return;
+                    // Publish the immutable snapshot atomically on the UI thread;
+                    // the pool worker never writes the shared take fields.
+                    Post(delegate
+                    {
+                        if (takeId == _takeId && !_stopping)
+                        {
+                            _takeTextBeforeCaret = textBeforeCaret;
+                            _takeContextTerms = contextTerms;
+                            _takeVocabulary = mergedVocabulary;
+                        }
+                    });
+                }
+                catch (Exception) { }
+            });
+        }
+
+        // Caret formatting for the authoritative final text (Astra Q10): applied only when
+        // caret-aware insertion is on, a verified caret tail was captured this take, the
+        // take is not verbatim, the text is not a bare line-break command, and delivery
+        // still targets the original window (no switch away). Live typing formats its
+        // first text through the same helper so prefix and final stay aligned.
+        private string FormatDeliveryTextForCaret(string text, bool hasLineBreakCommand)
+        {
+            if (String.IsNullOrEmpty(text) || String.IsNullOrWhiteSpace(text)) return text;
+            if (_settings == null || !_settings.CaretAwareInsertion) return text;
+            string beforeCaret = _takeTextBeforeCaret;
+            if (beforeCaret == null) return text;
+            if (IsVerbatimTake()) return text;
+            TakeTarget origin = _takeTarget;
+            if (origin != null && origin.Window != IntPtr.Zero)
+            {
+                IntPtr foreground = AutoPaste.CaptureTarget().WindowHandle;
+                if (foreground != origin.Window)
+                {
+                    _takeTextBeforeCaret = null;
+                    return text;
+                }
+                if (origin.Focus != IntPtr.Zero)
+                {
+                    IntPtr focus = AutoPaste.FocusOf(foreground);
+                    if (focus != IntPtr.Zero && focus != origin.Focus)
+                    {
+                        _takeTextBeforeCaret = null;
+                        return text;
+                    }
+                }
+            }
+            return CaretInsertionFormatter.FormatForCaret(text, beforeCaret, false, _textRules);
+        }
+
         // Stop pressed on a local take (or a take that moved to the local engine).
         private void FinishLocalTake(float[] pcm)
         {
             int id = _takeId;
             _stopping = true;
-            string frozenCaption = StopLocalLivePreviewForFinal();
+            string frozenCommitted;
+            string frozenTentative;
+            StopLocalLivePreviewForFinal(out frozenCommitted, out frozenTentative);
             _mic.Stop();
             _takeAudio.End();
             StopTakeClock();
-            _overlay.FreezeLiveCaptionForFinal(frozenCaption);
+            _overlay.FreezeLiveCaptionForFinal(frozenCommitted, frozenTentative);
             if (_overlayFailed) return;
-            if (pcm == null)
-            {
-                TakeAudioSnapshot snapshot = _takeAudio.Snapshot();
-                if (snapshot != null) { pcm = snapshot.ToFloat32(); snapshot.Clear(); }
-            }
             _log.Info("Take " + id + " stopped by shortcut (local engine).");
-            StartLocalTranscription(id, pcm);
+            if (pcm != null)
+            {
+                // Explicit float32 caller (rescue paths/tests): keep the float32 final.
+                StartLocalTranscription(id, pcm);
+                return;
+            }
+            // Normal path: one isolated Int16 snapshot (half the bytes of float32, no
+            // conversion in the tray) that later Discard/Begin calls cannot mutate.
+            short[] pcm16 = _takeAudio.SnapshotInt16();
+            StartLocalTranscriptionInt16(id, pcm16);
+        }
+
+        // Evidence-based recovery for long streaming finals: a healthy >15 s stream costs
+        // 0 ms extra, but a null/failed/empty, truncated or suspect result, or output far
+        // sparser than the voiced duration, falls back to the authoritative offline decode.
+        internal static bool ShouldRecoverLongStreamFinal(LocalOutcome streamed, int sampleCount, int speechFrames)
+        {
+            if (streamed == null || !streamed.Ok || String.IsNullOrWhiteSpace(streamed.Text)) return true;
+            if (streamed.Truncated || streamed.Suspect) return true;
+            // Quiet dictation: activity measured zero speech frames, so word-rate
+            // sparsity is expected and must not trigger a redundant offline decode.
+            if (speechFrames == 0) return false;
+            // speechFrames < 0 means evidence is unavailable (explicit float[]
+            // rescue PCM without TakeAudioBuffer activity): fall back to duration.
+            double voicedSec = speechFrames > 0 ? speechFrames * 0.02 : (sampleCount / (double)TranscribeRequest.SampleRate);
+            if (voicedSec >= 6.0 && UsageStats.CountWords(streamed.Text) / voicedSec < 0.45) return true;
+            return false;
+        }
+
+        // Dynamic speculative-adoption deadline: scale from the last decode when known,
+        // otherwise gently from the take length (~50 ms/s over a 1000 ms floor), clamped
+        // to [1500, 4500] ms so a stuck speculative decode never stalls key-up.
+        internal static int ComputeSpeculativeAdoptWaitMs(int sampleCount, double lastDecodeMs)
+        {
+            int estimatedMs;
+            if (lastDecodeMs > 0) estimatedMs = (int)Math.Ceiling(lastDecodeMs * 3.0);
+            else
+            {
+                double seconds = sampleCount > 0 ? sampleCount / (double)TranscribeRequest.SampleRate : 0;
+                estimatedMs = (int)Math.Ceiling(1000.0 + seconds * 50.0);
+            }
+            return Math.Max(1500, Math.Min(4500, estimatedMs));
+        }
+
+        // HasSound over Int16 samples in 100 ms windows, mirroring
+        // TranscriberPolicy.HasSound(float[]) without a float32 copy.
+        internal static bool HasSoundInt16(short[] pcm16)
+        {
+            return HasSoundInt16Range(pcm16, 0, pcm16 == null ? 0 : pcm16.Length);
+        }
+
+        private static bool HasSoundInt16Range(short[] pcm16, int offset, int count)
+        {
+            if (pcm16 == null || count <= 0 || offset < 0 || offset >= pcm16.Length) return false;
+            const int window = 1600;
+            int end = Math.Min(pcm16.Length, offset + count);
+            for (int start = offset; start < end; start += window)
+            {
+                int windowEnd = Math.Min(end, start + window);
+                double sum = 0;
+                for (int i = start; i < windowEnd; i++)
+                {
+                    double value = pcm16[i] / 32768.0;
+                    sum += value * value;
+                }
+                if (windowEnd > start && Math.Sqrt(sum / (windowEnd - start)) >= TranscriberPolicy.SoundThresholdRms) return true;
+            }
+            return false;
+        }
+
+        private static LocalOutcome TranscribeSafe(LocalTranscriber local, float[] pcm, string[] vocabulary)
+        {
+            try { return local.Transcribe(pcm, vocabulary); }
+            catch (Exception error)
+            {
+                LocalOutcome outcome = new LocalOutcome();
+                outcome.Error = AsrError.RunFailed;
+                outcome.Message = error.GetType().Name;
+                return outcome;
+            }
+        }
+
+        private static LocalOutcome TranscribeSafeInt16(LocalTranscriber local, short[] pcm16, int offset, int count, string[] vocabulary)
+        {
+            try { return local.TranscribeInt16(pcm16, offset, count, vocabulary); }
+            catch (Exception error)
+            {
+                LocalOutcome outcome = new LocalOutcome();
+                outcome.Error = AsrError.RunFailed;
+                outcome.Message = error.GetType().Name;
+                return outcome;
+            }
+        }
+
+        private static LocalOutcome CancelledOutcome()
+        {
+            LocalOutcome outcome = new LocalOutcome();
+            outcome.Error = AsrError.Cancelled;
+            outcome.Message = "Cancelled.";
+            return outcome;
+        }
+
+        private static LocalOutcome TranscribeSafeInt16Segments(LocalTranscriber local, Int16SegmentWriter segments, int sampleCount, string[] vocabulary, AsrStyle? styleOverride = null)
+        {
+            try { return local.TranscribeInt16(segments, sampleCount, vocabulary, styleOverride: styleOverride); }
+            catch (Exception error)
+            {
+                LocalOutcome outcome = new LocalOutcome();
+                outcome.Error = AsrError.RunFailed;
+                outcome.Message = error.GetType().Name;
+                return outcome;
+            }
+        }
+
+        // Authoritative final on a pool thread: short streaming takes (<= 15 s) prefer a full
+        // offline Transcribe (bidirectional context + vocabulary) after StreamReset; long
+        // takes keep the fast StreamFinalize (already RepetitionGuard-checked) and only fall
+        // back to a full decode on stream failure or suspiciously sparse streaming output.
+        // The take id and stream state are captured immutably on the UI thread (never read
+        // mutable _liveStreamState here), and every stream/transcribe call is preceded by a
+        // superseded-take check that returns a Cancelled outcome immediately.
+        private LocalOutcome RunAuthoritativeFinalCore(int id, LiveStreamTakeState capturedStream, float[] pcm, short[] pcm16, string[] vocabulary, LocalTranscriber local, int speechFrames)
+        {
+            int totalSamples = pcm16 != null ? pcm16.Length : (pcm == null ? 0 : pcm.Length);
+            if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+            if (local == null) return CancelledOutcome();
+            if (capturedStream != null)
+            {
+                if (totalSamples <= 15 * TranscribeRequest.SampleRate)
+                {
+                    if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                    try { local.StreamReset(); }
+                    catch (Exception) { }
+                    if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                    return pcm16 != null
+                        ? TranscribeSafeInt16(local, pcm16, 0, pcm16.Length, vocabulary)
+                        : TranscribeSafe(local, pcm, vocabulary);
+                }
+                if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                LocalOutcome streamed = pcm16 != null
+                    ? FinishStreamingTakeInt16(id, capturedStream, pcm16, local)
+                    : FinishStreamingTake(id, capturedStream, pcm, local);
+                if (streamed != null && streamed.Error == AsrError.Cancelled) return streamed;
+                if (streamed != null && !ShouldRecoverLongStreamFinal(streamed, totalSamples, speechFrames)) return streamed;
+                if (streamed != null) _log.Info("Long streaming final triggered offline recovery.");
+                if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                try { local.StreamReset(); }
+                catch (Exception) { }
+                if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+                return pcm16 != null
+                    ? TranscribeSafeInt16(local, pcm16, 0, pcm16.Length, vocabulary)
+                    : TranscribeSafe(local, pcm, vocabulary);
+            }
+            if (id != Volatile.Read(ref _takeId)) return CancelledOutcome();
+            return pcm16 != null
+                ? TranscribeSafeInt16(local, pcm16, 0, pcm16.Length, vocabulary)
+                : TranscribeSafe(local, pcm, vocabulary);
         }
 
         // All AsrClient work happens on a pool thread; the result is posted back to the UI thread.
         private void StartLocalTranscription(int id, float[] pcm)
         {
-            if (pcm == null || pcm.Length == 0)
+            StartLocalTranscriptionCore(id, pcm, null);
+        }
+
+        private void StartLocalTranscriptionInt16(int id, short[] pcm16)
+        {
+            StartLocalTranscriptionCore(id, null, pcm16);
+        }
+
+        private void StartLocalTranscriptionCore(int id, float[] pcm, short[] pcm16)
+        {
+            int totalSamples = pcm16 != null ? pcm16.Length : (pcm == null ? 0 : pcm.Length);
+            if (totalSamples <= 0)
             {
-                FailLocalTake(id, _takeAudio.IsAvailable ? "No audio was captured" : "Microphone capture unavailable");
+                FailLocalTake(id, _takeAudio != null && _takeAudio.IsAvailable ? "No audio was captured" : "Microphone capture unavailable");
                 return;
             }
-            if (!TranscriberPolicy.HasSound(pcm)) { FailLocalTake(id, "No speech heard"); return; }
-            if (pcm.Length > 120 * TranscribeRequest.SampleRate && _tray != null) _tray.SetState(false, "Murmur - Transcribing locally...");
+            bool hasSound = pcm16 != null ? HasSoundInt16(pcm16) : TranscriberPolicy.HasSound(pcm);
+            if (!hasSound) { FailLocalTake(id, "No speech heard"); return; }
+            // Immutable per-take snapshots captured here on the UI thread, before any
+            // ThreadPool work is queued: pool workers must never read the mutable
+            // _liveStreamState field. speechFrames is the buffer activity count
+            // (>= 0) when it matches this take's audio, else -1 (evidence
+            // unavailable, e.g. explicit float[] rescue PCM with no buffer activity).
+            LiveStreamTakeState capturedStream = null;
+            if (_liveStreamState != null && _liveStreamState.TakeId == id && _liveStreamingBegun && !_liveStreamingFailed)
+                capturedStream = _liveStreamState;
+            int speechFrames = -1;
+            try
+            {
+                if (_takeAudio != null)
+                {
+                    TakeActivitySnapshot activity = _takeAudio.GetActivitySnapshot();
+                    if (activity != null && activity.TotalSamples == totalSamples) speechFrames = activity.SpeechFrames;
+                }
+            }
+            catch (Exception) { speechFrames = -1; }
+            // Speculative pause pre-finalization, atomically taken: reuse a finished decode
+            // (0 ms at key-up) or adopt a still-running one on a pool thread when only silence
+            // followed it. Anything else is cancelled so the authoritative decode runs at once.
+            SpeculativeFinalRun run = TakeSpeculativeFinalRun();
+            bool eligible = pcm16 != null
+                ? IsSpeculativeRunEligibleInt16(run, id, pcm16)
+                : IsSpeculativeRunEligible(run, id, pcm);
             ConfigureLocal();
             LocalTranscriber local = EnsureLocal();
-            string[] vocabulary = VocabularyTerms();
+            string[] vocabulary = TakeVocabularyTerms();
+            if (eligible && run.Completed)
+            {
+                LocalOutcome adopted;
+                if (TryAdoptSpeculativeFinal(run, out adopted))
+                {
+                    _log.Info("Take " + id + " reuses the speculative pause decode (0 ms at key-up).");
+                    OnLocalResult(id, adopted);
+                    return;
+                }
+                // Completed but failed/cancelled: fall through to the authoritative final below.
+            }
+            else if (eligible)
+            {
+                double lastDecodeMs = _liveLastDecodeMs;
+                if (lastDecodeMs <= 0 && _liveRunCount > 0 && _liveRunMsTotal > 0)
+                    lastDecodeMs = _liveRunMsTotal / _liveRunCount;
+                int adoptWaitMs = ComputeSpeculativeAdoptWaitMs(totalSamples, lastDecodeMs);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    LocalOutcome outcome = null;
+                    bool signalled = run.Done.Wait(adoptWaitMs);
+                    if (!signalled)
+                    {
+                        run.Cancelled = true;
+                        try { local.Cancel(); }
+                        catch (Exception) { }
+                    }
+                    else if (TryAdoptSpeculativeFinal(run, out outcome))
+                    {
+                        Post(delegate { OnLocalResult(id, outcome); });
+                        return;
+                    }
+                    outcome = RunAuthoritativeFinalCore(id, capturedStream, pcm, pcm16, vocabulary, local, speechFrames);
+                    Post(delegate { OnLocalResult(id, outcome); });
+                });
+                return;
+            }
+            else if (run != null)
+            {
+                run.Cancelled = true;
+                if (!run.Completed)
+                {
+                    try { local.Cancel(); }
+                    catch (Exception) { }
+                }
+            }
+            // Background chunk cache (long rolling takes): sealed chunks tile contiguously
+            // from 0, so only the tail after the last sealed core is decoded here and the
+            // texts join with the same TextJoin seam join as the worker's chunked decode.
+            // Any gap, suspect/truncated entry or tail failure falls back to a full decode.
+            List<CachedChunkEntry> cachedChunks = SnapshotCachedChunks(id);
+            AsrStyle chunkStyle = StreamStyleForTake();
+            string plannedModelId;
+            string plannedBackend;
+            GetPlannedModelBackend(local, out plannedModelId, out plannedBackend);
+            int cachedEnd = ValidatedCachedChunkEnd(cachedChunks, id, chunkStyle, plannedModelId, plannedBackend);
+            if (cachedEnd >= 0 && totalSamples > cachedEnd)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    LocalOutcome outcome = pcm16 != null
+                        ? TryTranscribeWithCachedChunksInt16(id, pcm16, cachedChunks, local, vocabulary, chunkStyle)
+                        : TryTranscribeWithCachedChunks(id, pcm, cachedChunks, local, vocabulary, chunkStyle);
+                    if (outcome == null) outcome = RunAuthoritativeFinalCore(id, capturedStream, pcm, pcm16, vocabulary, local, speechFrames);
+                    Post(delegate { OnLocalResult(id, outcome); });
+                });
+                return;
+            }
+            if (totalSamples > 120 * TranscribeRequest.SampleRate && _tray != null) _tray.SetState(false, "Murmur - Transcribing locally...");
             ThreadPool.QueueUserWorkItem(delegate
             {
-                LocalOutcome outcome;
-                try { outcome = local.Transcribe(pcm, vocabulary); }
-                catch (Exception error)
-                {
-                    outcome = new LocalOutcome();
-                    outcome.Error = AsrError.RunFailed;
-                    outcome.Message = error.GetType().Name;
-                }
+                LocalOutcome outcome = RunAuthoritativeFinalCore(id, capturedStream, pcm, pcm16, vocabulary, local, speechFrames);
                 Post(delegate { OnLocalResult(id, outcome); });
             });
         }
@@ -1779,9 +2358,10 @@ namespace Murmur.App
             // Never log transcript text.
             _log.Info("Local take " + id + ": " + outcome.Error + " model=" + outcome.ModelId + " backend=" + outcome.Backend
                 + " load=" + Math.Round(outcome.LoadMs) + " ms run=" + Math.Round(outcome.RunMs) + " ms audio=" + Math.Round(outcome.AudioSeconds, 1) + " s"
-                + (outcome.Suspect ? " (repetition guard)" : "") + (outcome.RetriedOnCpu ? " (retried on CPU)" : "")
+                + (outcome.Suspect ? " (repetition guard)" : "") + (outcome.Truncated ? " (truncated)" : "") + (outcome.RetriedOnCpu ? " (retried on CPU)" : "")
                 + (outcome.Ok ? "" : " - " + outcome.Message));
             if (id != _takeId || !_takeLocal) return; // cancelled or superseded
+            if (outcome.Truncated) _resultNote = " · partial (audio loop trimmed)";
             if (outcome.Ok && !String.IsNullOrWhiteSpace(outcome.Text)) { DeliverTake(id, outcome.Text); return; }
             if (outcome.Error == AsrError.Cancelled) return;
             FailLocalTake(id, outcome.Ok ? "No speech heard" : "Local transcription failed: " + Shorten(outcome.Message));
@@ -1806,10 +2386,8 @@ namespace Murmur.App
         {
             string why;
             if (!LocalAllowed || !EnsureLocal().IsReady(out why)) return false;
-            TakeAudioSnapshot snapshot = _takeAudio.Snapshot();
-            if (snapshot == null) return false;
-            float[] pcm = snapshot.ToFloat32();
-            snapshot.Clear();
+            float[] pcm = _takeAudio.SnapshotFloat32();
+            if (pcm == null || pcm.Length == 0) return false;
             if (!TranscriberPolicy.ShouldRescue(true, true, false, pcm.Length / (double)TranscribeRequest.SampleRate, TranscriberPolicy.HasSound(pcm))) return false;
             int id = _takeId;
             if (_engine != null) _engine.CancelTake(id);
@@ -1846,10 +2424,9 @@ namespace Murmur.App
                 return true;
             }
             _takeAudio.KeepForRescue(id);
-            TakeAudioSnapshot snapshot;
-            if (!TryGetRescueAudio(out snapshot)) return false;
-            float[] pcm = snapshot.ToFloat32();
-            snapshot.Clear();
+            if (!_takeAudio.HasRescueAudio) return false;
+            float[] pcm = _takeAudio.SnapshotFloat32();
+            if (pcm == null || pcm.Length == 0) return false;
             if (!TranscriberPolicy.ShouldRescue(true, true, false, pcm.Length / (double)TranscribeRequest.SampleRate, TranscriberPolicy.HasSound(pcm))) return false;
             _takeLocal = true;
             _takeRescued = true;
@@ -2229,6 +2806,165 @@ namespace Murmur.App
             return elapsed.Minutes.ToString("00") + ":" + elapsed.Seconds.ToString("00");
         }
 
+        // ---- Post-dictation correction learning (AutoLearnCorrections) ----
+        // One single-shot 7 s check per delivered take. Delivered text and the observed tail
+        // suffix live only in memory for the check; neither is ever logged or persisted.
+
+        private object CorrectionLock()
+        {
+            object existing = _correctionLock;
+            if (existing != null) return existing;
+            _correctionLock = new object();
+            return _correctionLock;
+        }
+
+        private void ScheduleCorrectionCheck(IntPtr window, IntPtr focus, string deliveredText)
+        {
+            try
+            {
+                if (_disposed || _settings == null || !_settings.AutoLearnCorrections) return;
+                if (window == IntPtr.Zero || String.IsNullOrEmpty(deliveredText)) return;
+                if (_correctionTimer == null)
+                {
+                    _correctionTimer = new System.Windows.Forms.Timer();
+                    _correctionTimer.Tick += OnCorrectionTimerTick;
+                }
+                _correctionTimer.Stop();
+                _correctionExpectedWindow = window;
+                _correctionExpectedFocus = focus;
+                _correctionDeliveredText = deliveredText;
+                _correctionTimer.Interval = 7000;
+                _correctionTimer.Start();
+            }
+            catch (Exception) { }
+        }
+
+        private void StopCorrectionCheck()
+        {
+            try
+            {
+                if (_correctionTimer != null) _correctionTimer.Stop();
+                _correctionExpectedWindow = IntPtr.Zero;
+                _correctionExpectedFocus = IntPtr.Zero;
+                _correctionDeliveredText = null;
+            }
+            catch (Exception) { }
+        }
+
+        private void OnCorrectionTimerTick(object sender, EventArgs e)
+        {
+            if (_correctionTimer != null) _correctionTimer.Stop();
+            if (_disposed || _takeId != 0) return;
+            IntPtr window = _correctionExpectedWindow;
+            IntPtr focus = _correctionExpectedFocus;
+            string delivered = _correctionDeliveredText;
+            _correctionExpectedWindow = IntPtr.Zero;
+            _correctionExpectedFocus = IntPtr.Zero;
+            _correctionDeliveredText = null;
+            if (window == IntPtr.Zero || String.IsNullOrEmpty(delivered)) return;
+            // The user must still be in the delivery window/focus; any switch ignores the check.
+            if (AutoPaste.CaptureTarget().WindowHandle != window) return;
+            if (focus != IntPtr.Zero && AutoPaste.FocusOf(window) != focus) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus,
+                        Math.Min(UiaPasswordCheck.MaxTailChars, delivered.Length + 64), 60);
+                    if (!tail.Supported || tail.IsPassword || tail.HasSelection || !tail.IdentityVerified) return;
+                    string observed = CorrectionObservedSuffix(delivered, tail.TailText);
+                    if (String.IsNullOrEmpty(observed)) return;
+                    List<CorrectionSuggestion> ready = null;
+                    CorrectionLearner learner = _correctionLearner;
+                    if (learner != null)
+                    {
+                        lock (CorrectionLock()) ready = learner.ObserveEdit(delivered, observed);
+                    }
+                    if (ready == null || ready.Count == 0) return;
+                    CorrectionSuggestion suggestion = ready[ready.Count - 1];
+                    Post(delegate
+                    {
+                        if (!_disposed && _takeId == 0) _pendingLearnSuggestion = suggestion;
+                    });
+                }
+                catch (Exception) { }
+            });
+        }
+
+        // The observed suffix corresponding to the delivered region: the last N words of the
+        // caret tail, where N is the delivered word count. Word-count alignment survives a
+        // replacement of a different length; appending extra words after delivery simply
+        // yields no anchored correction (a safe false negative, never a wrong one).
+        private static string CorrectionObservedSuffix(string deliveredText, string tailText)
+        {
+            if (String.IsNullOrEmpty(deliveredText) || String.IsNullOrEmpty(tailText)) return "";
+            string[] deliveredWords = deliveredText.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (deliveredWords.Length == 0) return "";
+            string[] tailWords = tailText.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (tailWords.Length == 0) return "";
+            if (tailWords.Length <= deliveredWords.Length) return tailText.Trim();
+            int start = tailWords.Length - deliveredWords.Length;
+            return String.Join(" ", tailWords, start, deliveredWords.Length);
+        }
+
+        private void AcceptLearnedCorrection(CorrectionSuggestion suggestion)
+        {
+            if (suggestion == null) return;
+            bool saved = false;
+            try
+            {
+                TextRules rules;
+                if (TextRules.TryLoad(_textRulesPath, _log, out rules) && rules != null)
+                {
+                    bool exists = false;
+                    foreach (ReplacementRule existing in rules.Replacements)
+                    {
+                        if (existing != null && String.Equals(existing.From, suggestion.Heard, StringComparison.OrdinalIgnoreCase)
+                            && String.Equals(existing.To, suggestion.Replacement, StringComparison.Ordinal))
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists)
+                    {
+                        ReplacementRule rule = new ReplacementRule();
+                        rule.From = suggestion.Heard;
+                        rule.To = suggestion.Replacement;
+                        rule.Enabled = true;
+                        rules.Replacements.Add(rule);
+                    }
+                    rules.Save(_textRulesPath);
+                    saved = true;
+                }
+            }
+            catch (Exception) { saved = false; }
+            CorrectionLearner learner = _correctionLearner;
+            if (learner != null)
+            {
+                lock (CorrectionLock()) learner.MarkAccepted(suggestion.Heard, suggestion.Replacement);
+            }
+            if (Object.ReferenceEquals(_pendingLearnSuggestion, suggestion)) _pendingLearnSuggestion = null;
+            if (saved)
+            {
+                try { ReloadTextRules(true); }
+                catch (Exception) { }
+                if (_tray != null) _tray.Notify("Murmur", "Learned replacement");
+            }
+            else if (_tray != null) _tray.Notify("Murmur", "Couldn't save the learned replacement - see Text rules");
+        }
+
+        private void DismissLearnedCorrection(CorrectionSuggestion suggestion)
+        {
+            if (suggestion == null) return;
+            CorrectionLearner learner = _correctionLearner;
+            if (learner != null)
+            {
+                lock (CorrectionLock()) learner.MarkDismissed(suggestion.Heard, suggestion.Replacement);
+            }
+            if (Object.ReferenceEquals(_pendingLearnSuggestion, suggestion)) _pendingLearnSuggestion = null;
+        }
+
         // ---- Tray menu ----
 
         private List<TrayItem> BuildMenu()
@@ -2240,6 +2976,18 @@ namespace Murmur.App
             if (IsMeetingRecording) menu.Add(Header("Meeting recording · " + FormatMeetingClock(_meeting.Elapsed)));
             else if (IsMeetingFinishing) menu.Add(Header("Finishing meeting transcript…"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
+            if (_pendingLearnSuggestion != null)
+            {
+                CorrectionSuggestion suggestion = _pendingLearnSuggestion;
+                // Explicit acceptance only: unaccepted correction candidates stay
+                // strictly in-memory (never logged or written to disk). Saving to
+                // text-rules.json happens ONLY when the user clicks this item
+                // (AcceptLearnedCorrection), matching "Teach a word...".
+                menu.Add(Item(TrayMenuHelper.EscapeAmpersands("Learn: \"" + suggestion.Heard + "\" → \"" + suggestion.Replacement + "\""),
+                    delegate { AcceptLearnedCorrection(suggestion); }));
+                menu.Add(Item("Dismiss suggestion", delegate { DismissLearnedCorrection(suggestion); }));
+                menu.Add(Separator());
+            }
             menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
@@ -2551,6 +3299,8 @@ namespace Murmur.App
             if (_disposed) return;
             _disposed = true;
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
+            StopCorrectionCheck();
+            if (_correctionTimer != null) { _correctionTimer.Dispose(); _correctionTimer = null; }
             CancelPendingPaste();
             DisposeLocalLivePreview();
             _clipboardRestore.Dispose();

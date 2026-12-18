@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -60,6 +62,25 @@ namespace Murmur.Tests.App
                 TestLocalAgreementCommitter();
                 TestLivePreviewSchedulerAndGuardrails();
                 TestPreviewAbortAtKeyUp();
+                TestVulkanEmptyRetryAndBenchRecovery();
+                TestStreamClientWithFake();
+                TestSpeechPauseDetector();
+                TestStreamResetGuard();
+                TestIntegratedGpuWiring();
+                TestVulkanVerifiedWorkingGate();
+                TestPreviewDropRepliesCancelled();
+                TestStreamBeginMintsFreshId();
+                TestPrewarmSkipsWarmupOnFakeWorker();
+                TestModelPresets();
+                TestAutoRecoverAndTruncatedPropagation();
+                TestVadHelpersAndLiveSmoke();
+                TestInt16DirectTransport();
+                TestIncrementalStreamDeltas();
+                TestVadFastSkipMargins();
+                TestHardeningBucketA();
+                TestSegmentWriterFailureRetiresWorker();
+                TestStreamDeltaInvalidation();
+                TestSystemPressurePolicy();
                 Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process, client policies and live preview.");
             }
             catch (Exception error)
@@ -173,7 +194,17 @@ namespace Murmur.Tests.App
             AsrLoadRequest load = new AsrLoadRequest();
             load.ModelPath = @"D:\m\cohere.gguf"; load.Backend = AsrBackend.Vulkan; load.Threads = 6; load.Style = AsrStyle.Verbatim;
             load.Timestamps = AsrTimestamps.Word; load.MemoryLimitMB = 3584; load.MaxSystemRamPercent = 88; load.AllowCpuFallback = false;
+            load.IntegratedGpu = true;
+            load.VadModelPath = @"D:\m\silero-vad-v6.2-F32\silero-vad-v6.2-F32.gguf";
             Check(AsrLoadRequest.Decode(RoundTrip(load.Encode())).SameAs(load), "load round trip");
+            Check(AsrLoadRequest.Decode(RoundTrip(load.Encode())).VadModelPath == load.VadModelPath, "load round trip carries the VAD model path");
+            Check(load.Clone().IntegratedGpu && load.Clone().VadModelPath == load.VadModelPath && !load.Clone().SameAs(new AsrLoadRequest { ModelPath = load.ModelPath, Backend = load.Backend, Threads = load.Threads, Style = load.Style, Timestamps = load.Timestamps, MemoryLimitMB = load.MemoryLimitMB, MaxSystemRamPercent = load.MaxSystemRamPercent, AllowCpuFallback = false }), "load clone copies integrated/VAD fields and SameAs compares them");
+            // Legacy payloads end after AllowCpuFallback (4 bytes of empty VAD string + the bool go missing).
+            AsrLoadRequest noVad = load.Clone(); noVad.VadModelPath = null;
+            byte[] legacyPayload = new byte[noVad.Encode().Payload.Length - 5];
+            Buffer.BlockCopy(noVad.Encode().Payload, 0, legacyPayload, 0, legacyPayload.Length);
+            AsrLoadRequest legacy = AsrLoadRequest.Decode(new Frame(MessageType.Load, legacyPayload));
+            Check(!legacy.IntegratedGpu && legacy.AllowCpuFallback == load.AllowCpuFallback && String.IsNullOrEmpty(legacy.VadModelPath), "legacy load payload without trailing fields defaults to false/no VAD");
 
             float[] pcm = { 0f, 0.5f, -0.25f, 1f, -1f };
             TranscribeRequest t = new TranscribeRequest();
@@ -183,6 +214,9 @@ namespace Murmur.Tests.App
             t.WireFormat = AsrPcmFormat.Int16;
             TranscribeRequest t3 = TranscribeRequest.Decode(RoundTrip(t.Encode()));
             Check(Math.Abs(t3.Pcm[1] - 0.5f) < 0.0001 && Math.Abs(t3.Pcm[3] - 1f) < 0.0001 && t3.Pcm[4] == -1f, "s16 transcribe round trip");
+            t.HasOverrides = true; t.Style = AsrStyle.Verbatim; t.Timestamps = AsrTimestamps.Word;
+            TranscribeRequest t4 = TranscribeRequest.Decode(RoundTrip(t.Encode()));
+            Check(t4.HasOverrides && t4.Style == AsrStyle.Verbatim && t4.Timestamps == AsrTimestamps.Word, "per-run style/timestamps round trip");
 
             // Streamed WriteTo must be byte-for-byte identical to FrameIo.Write(Encode()) across chunk boundaries (> 64 KB).
             float[] bigPcm = new float[50000];
@@ -211,7 +245,9 @@ namespace Murmur.Tests.App
             Check(r2.Id == 9 && r2.Text == r.Text && r2.Suspect && r2.Chunks == 3 && r2.Words[0].EndMs == 300 && r2.Words[0].Text == "héllo", "reply round trip");
 
             AsrLoadResult lr = AsrLoadResult.Failure(AsrError.InsufficientMemory, "nope");
-            Check(AsrLoadResult.Decode(RoundTrip(lr.Encode())).Error == AsrError.InsufficientMemory, "load reply round trip");
+            lr.SupportsStreaming = true; lr.MaxAudioMs = 34000;
+            AsrLoadResult lr2 = AsrLoadResult.Decode(RoundTrip(lr.Encode()));
+            Check(lr2.Error == AsrError.InsufficientMemory && lr2.SupportsStreaming && lr2.MaxAudioMs == 34000, "load reply round trip with streaming caps");
             AsrStatus s = new AsrStatus(); s.Message = s.ModelPath = s.BackendUsed = ""; s.State = AsrWorkerState.Busy; s.PrivateBytes = 123;
             Check(AsrStatus.Decode(RoundTrip(s.Encode())).State == AsrWorkerState.Busy, "status round trip");
             string message;
@@ -243,7 +279,7 @@ namespace Murmur.Tests.App
 
             AsrLoadRequest load = new AsrLoadRequest { ModelPath = "m" };
             byte[] bad = load.Encode().Payload;
-            bad[bad.Length - 1] = 2;   // AllowCpuFallback must be 0 or 1
+            bad[17] = 2;   // AllowCpuFallback (after path string, backend, threads, style, timestamps, limit, RAM%): must be 0 or 1
             ExpectProtocolError(delegate { AsrLoadRequest.Decode(new Frame(MessageType.Load, bad)); }, "bool out of range");
             bad = load.Encode().Payload;
             bad[5] = 7;                // backend enum
@@ -308,6 +344,18 @@ namespace Murmur.Tests.App
             Check(AudioChunker.Plan(new float[0], 16000, 30.0, 0.25).Count == 0, "empty audio has no chunks");
             try { AudioChunker.Plan(pcm, 16000, 36.0, 0.25); throw new Exception("36 s chunks must be refused"); }
             catch (ArgumentOutOfRangeException) { }
+
+            // FindQuietSplit: the centre of the quietest 100 ms window in the search range.
+            int split = AudioChunker.FindQuietSplit(pcm, 25 * 16000, 28 * 16000, 16000);
+            Check(split >= 26 * 16000 && split <= 27 * 16000, "FindQuietSplit lands in the 26.0-26.4 s silence, got " + split / 16000.0 + " s");
+
+            // PlanCompletedChunk chains exactly like Plan (same energy-split algorithm).
+            AudioChunk first = AudioChunker.PlanCompletedChunk(pcm, 0, 16000, 30.0, 0.25);
+            Check(first.CoreStart == chunks[0].CoreStart && first.CoreEnd == chunks[0].CoreEnd && first.Start == chunks[0].Start && first.Length == chunks[0].Length, "PlanCompletedChunk first chunk matches Plan");
+            AudioChunk second = AudioChunker.PlanCompletedChunk(pcm, first.CoreEnd, 16000, 30.0, 0.25);
+            Check(second.CoreStart == chunks[1].CoreStart && second.CoreEnd == chunks[1].CoreEnd && second.Start == chunks[1].Start && second.Length == chunks[1].Length, "PlanCompletedChunk second chunk matches Plan");
+            AudioChunk tail = AudioChunker.PlanCompletedChunk(pcm, chunks[2].CoreStart, 16000, 30.0, 0.25);
+            Check(tail.CoreEnd == pcm.Length && tail.Length == chunks[2].Length, "PlanCompletedChunk tail runs to the end");
         }
 
         private static void TestJoin()
@@ -349,7 +397,23 @@ namespace Murmur.Tests.App
             Check(MemoryGate.Check(16 * GB, 2 * GB, 0, 0).ProjectedPercent < 90 == MemoryGate.Check(16 * GB, 2 * GB, 0, 0).Allowed, "default limit 90%");
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L) == 3584 && MemoryGate.DefaultPrivateLimitMB(527797280L) == 1536, "private limits");
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L, "cpu") == 3584 && MemoryGate.DefaultPrivateLimitMB(2352361856L, "vulkan") == 3584 + 2243 + 1024, "vulkan limit covers the WDDM mirror");
+            // Strict budget: models <= 1.6 GiB (Cohere 2B Q4_K_M ~1.31 GiB) cap at 2304 MiB on CPU
+            // and 3328 MiB on Vulkan (covers measured 2780 MiB WDDM private commit / 2092 MiB WS),
+            // not the ~5.9 GiB the uncapped Vulkan mirror formula would allow.
+            long q4Bytes = 1400000000L;
+            Check(MemoryGate.MaxPrivateBytes(q4Bytes, AsrBackend.Vulkan, false) == 3328L * 1024 * 1024, "compact model Vulkan private cap is 3328 MiB");
+            Check(MemoryGate.MaxPrivateBytes(q4Bytes, AsrBackend.Cpu, false) == 2304L * 1024 * 1024, "compact model CPU private cap is 2304 MiB");
+            Check(MemoryGate.DefaultPrivateLimitMB(q4Bytes, "vulkan") == 3328, "default Vulkan limit is capped for compact models");
+            Check(MemoryGate.MaxPrivateBytes(2352361856L, AsrBackend.Vulkan, false) == (3584L + 2243 + 1024) * 1024 * 1024, "large model keeps the mirror-aware limit");
+            Check(MemoryGate.MaxPrivateBytes(527797280L, AsrBackend.Cpu, false) == 1536L * 1024 * 1024, "small model limit unchanged under the cap");
+            Check(MemoryGate.IsCriticalSystemLoad(93) && MemoryGate.IsCriticalSystemLoad(100) && !MemoryGate.IsCriticalSystemLoad(92), "system RAM guard trips at >= 93%");
+            int loadPercent = LocalMemory.SystemMemoryLoadPercent();
+            Check(loadPercent >= 0 && loadPercent <= 100, "system memory load percent is readable: " + loadPercent);
+            Check(MemoryGate.SystemMemoryLoadPercent() >= 0 && MemoryGate.SystemMemoryLoadPercent() <= 100, "MemoryGate.SystemMemoryLoadPercent forwards to GlobalMemoryStatusEx");
             Check(MemoryGate.EstimateLoadBytes(2352361856L, AsrBackend.Cpu) > MemoryGate.EstimateLoadBytes(2352361856L, AsrBackend.Vulkan), "CPU costs more RAM");
+            Check(MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Vulkan, true) == 1073741824L + 384L * 1024 * 1024, "integrated Vulkan counts full weights against RAM");
+            Check(MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Vulkan, false) == MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Vulkan), "discrete Vulkan estimate unchanged");
+            Check(MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Cpu, true) == MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Cpu), "integrated flag does not change CPU estimate");
             ulong total, available;
             Check(LocalMemory.TryGetSystem(out total, out available) && total > available && available > 0, "system memory readable");
             Check(LocalMemory.PrivateBytes() > 0, "private bytes readable");
@@ -404,6 +468,17 @@ namespace Murmur.Tests.App
                     && new BenchStore(root).Get("k", "m2", AsrBackend.Cpu).Status == "ok", "Put over null bench.json values");
                 File.WriteAllText(Path.Combine(root, BenchStore.FileName), "{not json");
                 Check(new BenchStore(root).Get("gtx1660ti|32.0.15", "cohere-transcribe-2.0-Q8_0", AsrBackend.Cpu) == null, "corrupt bench.json is ignored");
+
+                DateTime now = DateTime.UtcNow;
+                string eightDaysAgo = now.AddDays(-8).ToString("o", CultureInfo.InvariantCulture);
+                string twoDaysAgo = now.AddDays(-2).ToString("o", CultureInfo.InvariantCulture);
+                Check(BenchStore.IsBadExpired(new BenchRecord { Status = "bad", CheckedUtc = eightDaysAgo }, now), "bad record older than 7 days expires");
+                Check(!BenchStore.IsBadExpired(new BenchRecord { Status = "bad", CheckedUtc = twoDaysAgo }, now), "recent bad record does not expire");
+                Check(!BenchStore.IsBadExpired(new BenchRecord { Status = "bad" }, now), "missing CheckedUtc never expires");
+                Check(!BenchStore.IsBadExpired(new BenchRecord { Status = "bad", CheckedUtc = "not-a-date" }, now), "unparseable CheckedUtc never expires");
+                Check(!BenchStore.IsBadExpired(new BenchRecord { Status = "ok", CheckedUtc = eightDaysAgo }, now), "only bad records expire");
+                Check(BenchStore.IsBadUnexpired(new BenchRecord { Status = "bad", CheckedUtc = twoDaysAgo }, now)
+                    && !BenchStore.IsBadUnexpired(new BenchRecord { Status = "bad", CheckedUtc = eightDaysAgo }, now), "IsBadUnexpired mirrors expiry");
             }
             finally { Directory.Delete(root, true); }
         }
@@ -433,6 +508,20 @@ namespace Murmur.Tests.App
             Check(!TranscriberPolicy.HasSound(null) && !TranscriberPolicy.HasSound(new float[0]), "no audio is silence");
             quiet[8000] = 0.9f; quiet[8001] = -0.9f; quiet[8002] = 0.9f;
             Check(TranscriberPolicy.HasSound(quiet), "a loud 100 ms window counts");
+            // Speech-level gate (-36 dBFS): room noise passes HasSound but must not count as speech.
+            float[] roomNoise = new float[16000];
+            for (int i = 0; i < roomNoise.Length; i++) roomNoise[i] = (float)(0.011 * Math.Sin(i * 0.05));
+            Check(TranscriberPolicy.HasSound(roomNoise) && !TranscriberPolicy.HasSpeechLevelSound(roomNoise)
+                && TranscriberPolicy.SpeechLevelSoundMs(roomNoise) == 0, "-45 dBFS room noise is sound but not speech-level");
+            float[] loud = LoudSpeech(16000);
+            Check(TranscriberPolicy.HasSpeechLevelSound(loud) && TranscriberPolicy.SpeechLevelSoundMs(loud) == 1000, "1 s at speech level counts 1000 ms");
+            float[] burst100 = new float[16000];
+            Array.Copy(LoudSpeech(1600), burst100, 1600);
+            Check(!TranscriberPolicy.HasSpeechLevelSound(burst100) && TranscriberPolicy.SpeechLevelSoundMs(burst100) == 100, "a single 100 ms burst is below the 200 ms speech-level minimum");
+            float[] clickOnly = new float[16000];
+            clickOnly[0] = 0.9f; clickOnly[1] = -0.9f; clickOnly[2] = 0.9f;
+            Check(!TranscriberPolicy.HasSpeechLevelSound(clickOnly), "a click alone is not speech-level");
+            Check(!TranscriberPolicy.HasSpeechLevelSound(null) && TranscriberPolicy.SpeechLevelSoundMs(new float[0]) == 0, "no audio has no speech-level sound");
         }
 
         private static void TestClaudeHealth()
@@ -474,6 +563,7 @@ namespace Murmur.Tests.App
                 Touch(Path.Combine(models, "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf"), 300);
                 Touch(Path.Combine(models, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf"), 200);
                 Touch(Path.Combine(models, "parakeet-unified-en-0.6b", "parakeet-unified-en-0.6b-Q8_0.gguf"), 100);
+                Touch(Path.Combine(models, "silero-vad-v6.2-F32", "silero-vad-v6.2-F32.gguf"), 42);
                 Touch(Path.Combine(models, "two", "a.gguf"), 10);
                 Touch(Path.Combine(models, "two", "b.gguf"), 10);
                 Touch(Path.Combine(models, "nested", "deeper", "c.gguf"), 10);
@@ -481,7 +571,9 @@ namespace Murmur.Tests.App
                 Touch(Path.Combine(models, ".deleting-0123", "parakeet-unified-en-0.6b-Q4_K_M.gguf"), 10);
                 Touch(Path.Combine(models, ".import-0123", "whisper.gguf"), 10);
                 IList<LocalModelInfo> found = LocalModels.Scan(models);
-                Check(found.Count == 3, "one-gguf folders are models (imported, no .complete marker); others and store work folders are skipped");
+                Check(found.Count == 3, "one-gguf folders are models (imported, no .complete marker); others, store work folders and the Silero VAD model are skipped");
+                Check(LocalModels.FindVadModelPath(models) == Path.Combine(models, "silero-vad-v6.2-F32", "silero-vad-v6.2-F32.gguf"), "Silero VAD path is found for the worker without being listed as an ASR model");
+                Check(LocalModels.FindVadModelPath(Path.Combine(root, "missing")) == null && LocalModels.FindVadModelPath(null) == null, "no VAD model beside a missing/empty root");
                 Check(found[0].Id == "cohere-transcribe-2.0-nano-Q8_0" && found[0].Tier == LocalModelTier.CohereNano && found[0].SizeBytes == 200, "nano id, tier, size");
                 Check(found[1].Tier == LocalModelTier.Cohere2B && found[2].Tier == LocalModelTier.Parakeet, "2B and Parakeet tiers");
                 Check(LocalModels.TierOf("whisper-small") == LocalModelTier.Other, "unknown family");
@@ -823,29 +915,85 @@ namespace Murmur.Tests.App
 
         private static void TestModelResolver()
         {
-            LocalModelInfo big = Model("cohere-transcribe-2.0-Q8_0", 2400), nano = Model("cohere-transcribe-2.0-nano-Q8_0", 530),
-                nanoQ4 = Model("cohere-transcribe-2.0-nano-Q4_K_M", 335), para = Model("parakeet-unified-en-0.6b-Q8_0", 730);
-            List<LocalModelInfo> all = new List<LocalModelInfo> { para, nanoQ4, big, nano };
+            const long MiB = 1024L * 1024L;
+            LocalModelInfo big = Model("cohere-transcribe-2.0-Q8_0", 2400 * MiB), bigQ4 = Model("cohere-transcribe-2.0-Q4_K_M", 1450 * MiB),
+                nano = Model("cohere-transcribe-2.0-nano-Q8_0", 990 * MiB),
+                nanoQ4 = Model("cohere-transcribe-2.0-nano-Q4_K_M", 610 * MiB), para = Model("parakeet-unified-en-0.6b-Q8_0", 730 * MiB);
+            List<LocalModelInfo> all = new List<LocalModelInfo> { para, nanoQ4, big, nano, bigQ4 };
             Func<LocalPlan, string, AsrBackend, bool> is_ = delegate(LocalPlan p, string id, AsrBackend b) { return p != null && p.Model.Id == id && p.Backend == b; };
-            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), null), big.Id, AsrBackend.Vulkan), "dGPU >= 4 GB free -> 2B on Vulkan");
-            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 3000), null), nano.Id, AsrBackend.Vulkan), "1.5-3.9 GB -> Nano on Vulkan (Q8_0 before Q4)");
-            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 1000), null), nano.Id, AsrBackend.Cpu), "< 1.5 GB -> Nano on CPU");
+            // The legacy 5-arg overload delegates to Auto with unknown RAM stats: the compact
+            // 2B Q4_K_M wins on Vulkan whenever Vulkan is usable.
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), null), bigQ4.Id, AsrBackend.Vulkan), "Auto: dGPU -> compact 2B Q4_K_M on Vulkan");
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 3000), null), bigQ4.Id, AsrBackend.Vulkan), "Auto: compact 2B needs no 4 GB VRAM gate (RAM gate applies)");
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 1000), null), bigQ4.Id, AsrBackend.Vulkan), "Auto: Vulkan usable -> compact 2B Q4_K_M");
             Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(false, -1), null), nano.Id, AsrBackend.Cpu), "CPU only -> Nano on CPU");
-            Check(is_(LocalModelResolver.Resolve(all, "", null, null, null), nano.Id, AsrBackend.Vulkan), "unknown hardware -> Nano, try Vulkan (worker falls back)");
-            Func<string, bool> bigBad = delegate(string id) { return id == big.Id; };
-            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), bigBad), nano.Id, AsrBackend.Vulkan), "2B Vulkan marked bad -> Nano");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, null, null), bigQ4.Id, AsrBackend.Vulkan), "unknown hardware -> compact 2B, try Vulkan (worker falls back)");
+            Func<string, bool> bigQ4Bad = delegate(string id) { return id == bigQ4.Id; };
+            Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), bigQ4Bad), nano.Id, AsrBackend.Vulkan), "compact 2B Vulkan marked bad -> Nano");
             Func<string, bool> allBad = delegate(string id) { return true; };
             Check(is_(LocalModelResolver.Resolve(all, null, null, Gpu(true, 6000), allBad), nano.Id, AsrBackend.Cpu), "Vulkan bad everywhere -> CPU");
-            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Cpu, Gpu(true, 6000), null), nano.Id, AsrBackend.Cpu), "forced CPU never picks 2B");
-            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Vulkan, Gpu(true, 6000), allBad), big.Id, AsrBackend.Vulkan), "forced Vulkan ignores bench");
+            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Cpu, Gpu(true, 6000), null), nano.Id, AsrBackend.Cpu), "forced CPU never picks 2B in Auto");
+            Check(is_(LocalModelResolver.Resolve(all, null, AsrBackend.Vulkan, Gpu(true, 6000), allBad), bigQ4.Id, AsrBackend.Vulkan), "forced Vulkan ignores bench");
             Check(is_(LocalModelResolver.Resolve(new List<LocalModelInfo> { para }, null, null, Gpu(true, 6000), null), para.Id, AsrBackend.Vulkan), "only Parakeet installed");
-            Check(is_(LocalModelResolver.Resolve(new List<LocalModelInfo> { big }, null, null, Gpu(false, -1), null), big.Id, AsrBackend.Cpu), "only 2B, no GPU -> 2B on CPU");
+            Check(is_(LocalModelResolver.Resolve(new List<LocalModelInfo> { big }, null, null, Gpu(false, -1), null), big.Id, AsrBackend.Cpu), "only 2B Q8_0, no GPU -> 2B on CPU");
             LocalPlan chosen = LocalModelResolver.Resolve(all, "PARAKEET-unified-en-0.6b-Q8_0", null, Gpu(false, -1), null);
             Check(is_(chosen, para.Id, AsrBackend.Cpu) && chosen.Reason == "chosen in Settings", "chosen model wins (case-insensitive)");
             Check(is_(LocalModelResolver.Resolve(all, big.Id, AsrBackend.Cpu, Gpu(true, 6000), null), big.Id, AsrBackend.Cpu), "chosen model + forced backend");
             LocalPlan missing = LocalModelResolver.Resolve(all, "deleted-model", null, Gpu(true, 6000), null);
-            Check(is_(missing, big.Id, AsrBackend.Vulkan) && missing.Reason.StartsWith("chosen model not found"), "missing chosen model falls back to the recommendation");
+            Check(is_(missing, bigQ4.Id, AsrBackend.Vulkan) && missing.Reason.StartsWith("chosen model not found"), "missing chosen model falls back to the recommendation");
             Check(LocalModelResolver.Resolve(new List<LocalModelInfo>(), null, null, null, null) == null && LocalModelResolver.Resolve(null, null, null, null, null) == null, "nothing installed");
+        }
+
+        private static void TestModelPresets()
+        {
+            const long MiB = 1024L * 1024L;
+            const ulong GiB = 1024UL * 1024 * 1024;
+            LocalModelInfo bigQ8 = Model("cohere-transcribe-2.0-Q8_0", 2400 * MiB), bigQ4 = Model("cohere-transcribe-2.0-Q4_K_M", 1450 * MiB),
+                nanoQ8 = Model("cohere-transcribe-2.0-nano-Q8_0", 990 * MiB), nanoQ4 = Model("cohere-transcribe-2.0-nano-Q4_K_M", 610 * MiB),
+                paraStream = Model("parakeet-unified-en-0.6b-Q8_0", 730 * MiB), nemoStream = Model("nemotron-speech-streaming-en-0.6b-Q4_K_M", 650 * MiB),
+                other = Model("whisper-large-v3-turbo", 500 * MiB);
+            List<LocalModelInfo> all = new List<LocalModelInfo> { other, nanoQ4, bigQ8, nemoStream, nanoQ8, paraStream, bigQ4 };
+            List<LocalModelInfo> noBigQ4 = new List<LocalModelInfo> { bigQ8, nanoQ8, paraStream };
+            List<LocalModelInfo> noStreamers = new List<LocalModelInfo> { bigQ8, bigQ4, nanoQ8, other };
+            LocalHardwareFacts integrated = new LocalHardwareFacts { Known = true, VulkanUsable = true, IntegratedGpu = true, FreeVramMiB = 8192, Key = "test" };
+            ulong healthyAvail = 24 * GiB, healthyTotal = 32 * GiB, tightAvail = 1 * GiB, tightTotal = 16 * GiB;
+            Func<LocalPlan, string, AsrBackend, bool> is_ = delegate(LocalPlan p, string id, AsrBackend b) { return p != null && p.Model.Id == id && p.Backend == b; };
+
+            Check(new LocalEngineConfig().Preset == LocalModelPreset.Auto, "Preset defaults to Auto");
+
+            // Auto: compact 2B Q4_K_M on Vulkan when RAM allows (discrete and integrated alike).
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "Auto + healthy RAM -> 2B Q4_K_M");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, integrated, null, LocalModelPreset.Auto, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "Auto + integrated GPU + healthy RAM -> 2B Q4_K_M");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + tight RAM (>85% projected) -> Nano Q8_0");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, integrated, null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + integrated + tight RAM -> Nano Q8_0");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(false, -1), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Cpu), "Auto + no Vulkan -> Nano on CPU");
+            Check(is_(LocalModelResolver.Resolve(noBigQ4, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + no compact 2B installed -> Nano before 2B Q8_0");
+            Check(is_(LocalModelResolver.Resolve(all, "", AsrBackend.Cpu, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Cpu), "Auto + forced CPU -> Nano on CPU");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto), bigQ4.Id, AsrBackend.Vulkan), "Auto + unknown RAM stats -> compact 2B (worker gate still applies)");
+
+            // Fastest: streaming-native first, then Nano -> Parakeet -> Other -> 2B.
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Fastest), paraStream.Id, AsrBackend.Vulkan), "Fastest -> Parakeet Unified streaming");
+            List<LocalModelInfo> noParaStream = new List<LocalModelInfo> { bigQ8, bigQ4, nanoQ8, nemoStream, other };
+            Check(is_(LocalModelResolver.Resolve(noParaStream, "", null, Gpu(true, 6000), null, LocalModelPreset.Fastest), nemoStream.Id, AsrBackend.Vulkan), "Fastest without Parakeet Unified -> Nemotron streaming");
+            Check(is_(LocalModelResolver.Resolve(noStreamers, "", null, Gpu(true, 6000), null, LocalModelPreset.Fastest), nanoQ8.Id, AsrBackend.Vulkan), "Fastest without streamers -> Nano");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(false, -1), null, LocalModelPreset.Fastest), paraStream.Id, AsrBackend.Cpu), "Fastest on CPU -> Parakeet Unified");
+
+            // BestQuality: largest 2B on discrete >= 4 GB; compact 2B on integrated/CPU.
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.BestQuality, healthyAvail, healthyTotal), bigQ8.Id, AsrBackend.Vulkan), "BestQuality + discrete >= 4 GB -> largest 2B Q8_0");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 3000), null, LocalModelPreset.BestQuality, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "BestQuality + discrete < 4 GB -> compact 2B Q4_K_M");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, integrated, null, LocalModelPreset.BestQuality, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "BestQuality + integrated -> compact 2B Q4_K_M");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(false, -1), null, LocalModelPreset.BestQuality, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Cpu), "BestQuality + CPU only -> compact 2B on CPU");
+            Check(is_(LocalModelResolver.Resolve(noBigQ4, "", null, integrated, null, LocalModelPreset.BestQuality, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Vulkan), "BestQuality + integrated + no compact -> Nano (never Q8_0 on an iGPU when alternatives exist)");
+            Check(is_(LocalModelResolver.Resolve(noBigQ4, "", null, integrated, null, LocalModelPreset.BestQuality, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "BestQuality + integrated + no compact + tight RAM -> Nano");
+
+            // Specific pins the chosen model; other presets ignore a stale modelId entirely.
+            // (Only the legacy 5-arg overload, which carries no preset, treats a non-empty
+            // modelId as Specific.)
+            LocalPlan specific = LocalModelResolver.Resolve(all, nanoQ4.Id, null, Gpu(true, 6000), null, LocalModelPreset.Specific);
+            Check(is_(specific, nanoQ4.Id, AsrBackend.Vulkan) && specific.Reason == "chosen in Settings", "Specific pins the chosen model");
+            Check(is_(LocalModelResolver.Resolve(all, paraStream.Id, AsrBackend.Cpu, Gpu(true, 6000), null, LocalModelPreset.Specific), paraStream.Id, AsrBackend.Cpu), "Specific + forced CPU pins model and backend");
+            Check(is_(LocalModelResolver.Resolve(all, paraStream.Id, null, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "Auto ignores a stale modelId and follows the preset");
+            Check(is_(LocalModelResolver.Resolve(all, paraStream.Id, null, Gpu(false, -1), null), paraStream.Id, AsrBackend.Cpu), "legacy 5-arg non-empty modelId still pins (Specific)");
         }
 
         private static void TestHardwareFacts()
@@ -858,6 +1006,12 @@ namespace Murmur.Tests.App
             Check(!unknown.Known && unknown.VulkanUsable && unknown.FreeVramMiB == -1 && unknown.Key == "unknown", "unknown defaults");
             Check(LocalHardwareFacts.Parse("vulkan=0\r\nfreeVramMiB=-1\r\nkey=cpu|x\r\n").Known, "CRLF output parses");
             Check(LocalHardwareFacts.Parse(new LocalHardwareFacts { Key = "a\nb" }.Format()).Key == "a b", "key stays one line");
+            LocalHardwareFacts integrated = new LocalHardwareFacts { Known = true, VulkanUsable = true, IntegratedGpu = true, FreeVramMiB = 8192, Key = "Arc 140V|8086:7d51" };
+            LocalHardwareFacts integratedParsed = LocalHardwareFacts.Parse(integrated.Format());
+            Check(integratedParsed.Known && integratedParsed.IntegratedGpu, "integrated flag round-trips through Format/Parse");
+            Check(integrated.Format().Contains("integrated=1"), "integrated=1 is serialized");
+            LocalHardwareFacts legacyFacts = LocalHardwareFacts.Parse("vulkan=1\nfreeVramMiB=5021\nkey=test\n");
+            Check(legacyFacts.Known && !legacyFacts.IntegratedGpu, "legacy facts without integrated line parse as discrete (optional field)");
         }
 
         private static void TestLocalTranscriber()
@@ -1309,7 +1463,8 @@ namespace Murmur.Tests.App
         private sealed class FakePowerProvider : IPowerStateProvider
         {
             public PowerState Current;
-            public PowerState Read() { return Current; }
+            public int ReadCount;
+            public PowerState Read() { ReadCount++; return Current; }
         }
 
         private static AsrWord Word(long startMs, long endMs, string text)
@@ -1344,6 +1499,9 @@ namespace Murmur.Tests.App
             rep.RunMs = 142.5;
             rep.EncodeMs = 88.2;
             rep.AudioMs = 5000.0;
+            rep.VadUsed = true;
+            rep.VadHasSpeech = true;
+            rep.VadTrailingSilenceMs = 1234;
             rep.Words = new[] { Word(3200, 3500, "hello"), Word(3550, 3900, "world") };
             Frame repFrame = RoundTrip(rep.Encode());
             Check(repFrame.Type == MessageType.PreviewReply && (byte)repFrame.Type == 0x89 && repFrame.Type != MessageType.DiarizeReply, "preview reply opcode is 0x89 (distinct from diarize reply)");
@@ -1352,6 +1510,12 @@ namespace Murmur.Tests.App
                 && decRep.Text == "hello world" && !decRep.Aborted && Math.Abs(decRep.RunMs - 142.5) < 1e-6
                 && Math.Abs(decRep.EncodeMs - 88.2) < 1e-6 && decRep.Words.Length == 2
                 && decRep.Words[1].StartMs == 3550 && decRep.Words[1].EndMs == 3900 && decRep.Words[1].Text == "world", "preview reply round trip");
+            Check(decRep.VadUsed && decRep.VadHasSpeech && decRep.VadTrailingSilenceMs == 1234, "preview reply carries VAD fields");
+            // Legacy preview replies end after DecodeMs (bool+bool+i64 of VAD fields missing): defaults apply.
+            byte[] legacyRepPayload = new byte[rep.Encode().Payload.Length - 10];
+            Buffer.BlockCopy(rep.Encode().Payload, 0, legacyRepPayload, 0, legacyRepPayload.Length);
+            AsrPreviewResult legacyRep = AsrPreviewResult.Decode(new Frame(MessageType.PreviewReply, legacyRepPayload));
+            Check(!legacyRep.VadUsed && !legacyRep.VadHasSpeech && legacyRep.VadTrailingSilenceMs == 0 && legacyRep.Text == "hello world", "legacy preview reply defaults VAD fields to false/false/0");
 
             // Malformed preview payloads.
             PreviewRequest bad = new PreviewRequest { Id = 1, Revision = 1, WindowStartMs = -10, Pcm = new float[] { 0.1f }, WireFormat = AsrPcmFormat.Float32 };
@@ -1359,6 +1523,54 @@ namespace Murmur.Tests.App
             bad.WindowStartMs = 0;
             bad.Pcm = new float[] { Single.NaN };
             ExpectProtocolError(delegate { PreviewRequest.Decode(bad.Encode()); }, "preview NaN rejected");
+
+            // Streamed Preview WriteTo must be byte-for-byte identical to FrameIo.Write(Encode()).
+            float[] bigPcm = new float[40000];
+            for (int i = 0; i < bigPcm.Length; i++) bigPcm[i] = (float)Math.Sin(i * 0.01);
+            foreach (AsrPcmFormat fmt in new[] { AsrPcmFormat.Float32, AsrPcmFormat.Int16 })
+            {
+                PreviewRequest big = new PreviewRequest { Id = 55, Revision = 3, WindowStartMs = 1200, Pcm = bigPcm, WireFormat = fmt, Vocabulary = new[] { "Murmur", "héllo" } };
+                MemoryStream a = new MemoryStream();
+                FrameIo.Write(a, big.Encode());
+                MemoryStream b = new MemoryStream();
+                big.WriteTo(b);
+                byte[] ab = a.ToArray();
+                byte[] bb = b.ToArray();
+                Check(ab.Length == bb.Length, "preview WriteTo wire length matches Encode (" + fmt + ")");
+                for (int i = 0; i < ab.Length; i++) Check(ab[i] == bb[i], "preview WriteTo byte " + i + " matches Encode (" + fmt + ")");
+                b.Position = 0;
+                PreviewRequest decodedBig = PreviewRequest.Decode(FrameIo.Read(b));
+                Check(decodedBig.Id == 55 && decodedBig.Pcm.Length == bigPcm.Length && decodedBig.Vocabulary[1] == "héllo", "preview WriteTo decodes cleanly (" + fmt + ")");
+            }
+
+            // Native streaming protocol round trips.
+            StreamBeginRequest begin = new StreamBeginRequest();
+            begin.Id = 77; begin.Style = AsrStyle.Clean; begin.Timestamps = AsrTimestamps.Word; begin.Vocabulary = new[] { "Murmur" };
+            Frame beginFrame = RoundTrip(begin.Encode());
+            StreamBeginRequest beginBack = StreamBeginRequest.Decode(beginFrame);
+            Check(beginFrame.Type == MessageType.StreamBegin && (byte)beginFrame.Type == 0x0A
+                && beginBack.Id == 77 && beginBack.HasOverrides && beginBack.Timestamps == AsrTimestamps.Word
+                && beginBack.AttContextRight == 6 && beginBack.BufferedLeftMs == 5600 && beginBack.BufferedChunkMs == 320
+                && beginBack.BufferedRightMs == 320 && beginBack.MoonshineMinDecodeIntervalMs == 120
+                && beginBack.Vocabulary[0] == "Murmur", "stream begin round trip with optimal ext defaults");
+
+            StreamFeedRequest feed = new StreamFeedRequest { Id = 78, Pcm = new float[] { 0f, 0.5f, -1f }, WireFormat = AsrPcmFormat.Int16 };
+            Frame feedFrame = RoundTrip(feed.Encode());
+            StreamFeedRequest feedBack = StreamFeedRequest.Decode(feedFrame);
+            Check(feedFrame.Type == MessageType.StreamFeed && feedBack.Id == 78 && feedBack.Pcm.Length == 3 && Math.Abs(feedBack.Pcm[1] - 0.5f) < 0.0001, "stream feed s16 round trip");
+
+            StreamUpdateResult upd = new StreamUpdateResult();
+            upd.Id = 78; upd.CommittedText = "hello"; upd.TentativeText = "wor"; upd.FullText = "hello wor";
+            upd.Revision = 4; upd.RunMs = 12.5; upd.IsFinal = true;
+            foreach (byte replyType in new byte[] { MessageType.StreamBeginReply, MessageType.StreamFeedReply, MessageType.StreamFinalizeReply, MessageType.StreamResetReply })
+            {
+                Frame updFrame = RoundTrip(upd.Encode(replyType));
+                StreamUpdateResult updBack = StreamUpdateResult.Decode(updFrame);
+                Check(updFrame.Type == replyType && updBack.Id == 78 && updBack.CommittedText == "hello"
+                    && updBack.TentativeText == "wor" && updBack.FullText == "hello wor" && updBack.Revision == 4
+                    && updBack.IsFinal && Math.Abs(updBack.RunMs - 12.5) < 1e-6, "stream update round trip type 0x" + replyType.ToString("X2", CultureInfo.InvariantCulture));
+            }
+            Check((byte)MessageType.StreamFeedReply == 0x8B && (byte)MessageType.StreamFinalizeReply == 0x8C, "stream reply opcodes");
         }
 
         private static void TestLocalAgreementCommitter()
@@ -1379,6 +1591,8 @@ namespace Murmur.Tests.App
             Check(u2.CommittedChanged && u2.CommittedText == "Best hiking trails near"
                 && u2.NewlyCommittedText == "Best hiking trails near" && u2.CommittedEndMs == 2350
                 && u2.TentativeText == "Lake Tahoe", "update 2 commits agreed prefix: " + u2.CommittedText + " | " + u2.TentativeText);
+            Check(u2.LatestHypothesisText == "Best hiking trails near Lake Tahoe"
+                && committer.LatestHypothesisText == "Best hiking trails near Lake Tahoe", "latest hypothesis joins committed + tentative");
 
             // Update 3 at 4.9 s: rolling window starts at 1350 (1 s overlap) and repeats "trails near" before "Lake Tahoe in".
             // Overlap words and punctuation/case differences on agreement are handled cleanly; committed is append-only.
@@ -1425,6 +1639,475 @@ namespace Murmur.Tests.App
             LiveAgreementUpdate dashU2 = dash.Update(new[] { Word(100, 400, "alpha"), Word(450, 550, "—"), Word(600, 900, "beta"), Word(1000, 2400, "gamma") }, null, 0, 2600, 10000);
             Check(dashU2.CommittedChanged && dashU2.CommittedText == "alpha — beta" && !dashU2.ForcedCommit,
                 "standalone non-attaching punctuation token agrees via raw text without stalling: " + dashU2.CommittedText);
+
+            // Seam dotted-prefix: committed "Next." must not swallow a later "Next.js" at the seam
+            // (only exact normalised duplicates are dropped), or the ".js" suffix would be lost.
+            LocalAgreementCommitter seam = new LocalAgreementCommitter();
+            seam.Update(new[] { Word(100, 400, "Use"), Word(500, 900, "Next.") }, null, 0, 2500, 10000);
+            LiveAgreementUpdate seamU2 = seam.Update(new[] { Word(100, 400, "Use"), Word(500, 900, "Next."), Word(1000, 1400, "runtime") }, null, 0, 2600, 10000);
+            Check(seamU2.CommittedText == "Use Next.", "seam fixture commits the dotted word: " + seamU2.CommittedText);
+            LiveAgreementUpdate seamU3 = seam.Update(new[] { Word(950, 1350, "Next.js"), Word(1400, 1800, "runtime") }, null, 0, 2700, 10000);
+            Check(seamU3.TentativeText.Contains("Next.js") && seamU3.LatestHypothesisText.Contains("Next.js"),
+                "dot-extension at the seam is kept intact, not dropped as a duplicate: " + seamU3.LatestHypothesisText);
+        }
+
+        private static float[] SpeechWithGap(int samples, int gapStart, int gapEnd)
+        {
+            float[] pcm = new float[samples];
+            for (int i = 0; i < pcm.Length; i++)
+                pcm[i] = i >= gapStart && i < gapEnd ? 0.001f : (float)(0.3 * Math.Sin(i * 0.05));
+            return pcm;
+        }
+
+        private static void TestAutoRecoverAndTruncatedPropagation()
+        {
+            // A >= 6 s chunk whose decode truncates/loops is split at its quietest middle-40%
+            // point, both halves decode cleanly, and the recovered text clears both flags.
+            float[] tenSeconds = SpeechWithGap(10 * 16000, 76800, 83200);   // silence at 4.8-5.2 s (middle 40%)
+            using (AsrClient client = Fake("auto-recover"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "auto-recover load");
+                AsrTranscription res = client.Transcribe(tenSeconds, null);
+                Check(res.Ok && res.Text == "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima",
+                    "auto-recovery joins both halves: " + res.Text);
+                Check(!res.Truncated && !res.Suspect && res.Chunks == 1, "accepted recovery clears Truncated/Suspect for the chunk");
+            }
+
+            // Recovery rejected (halves also truncated): original text and flags are preserved.
+            using (AsrClient client = Fake("truncated"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "truncated load");
+                AsrTranscription res = client.Transcribe(tenSeconds, null);
+                Check(res.Ok && res.Truncated && !res.Suspect && res.Text.StartsWith("chunk", StringComparison.Ordinal),
+                    "rejected recovery keeps the original truncated chunk");
+            }
+
+            // LocalOutcome.Truncated propagates through LocalTranscriber, and the 4-arg
+            // TryGetPlanInfo reports the resolved model for the preset.
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(false, -1); }))
+                {
+                    local.Configure(FakeLocalConfig("truncated", models));
+                    LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                    Check(outcome.Ok && outcome.Truncated && !outcome.Suspect, "LocalOutcome.Truncated propagates from the worker");
+                    LocalModelTier tier; AsrBackend backend; long freeVramMiB; string modelId;
+                    Check(local.TryGetPlanInfo(out tier, out backend, out freeVramMiB, out modelId)
+                        && tier == LocalModelTier.Other && backend == AsrBackend.Cpu && freeVramMiB == -1 && modelId == "fake-model",
+                        "TryGetPlanInfo 4-arg reports tier/backend/VRAM/model: " + tier + "/" + backend + "/" + freeVramMiB + "/" + modelId);
+                    LocalModelTier tier3; AsrBackend backend3; long free3;
+                    Check(local.TryGetPlanInfo(out tier3, out backend3, out free3) && tier3 == tier && backend3 == backend && free3 == freeVramMiB,
+                        "TryGetPlanInfo 3-arg still works");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        private static void TestVadHelpersAndLiveSmoke()
+        {
+            // Trim range: [first speech - 250 ms, last speech end + 250 ms], clamped.
+            int trimStart, trimEnd;
+            VadSegmentInfo[] segments = { new VadSegmentInfo { StartSample = 32000, EndSample = 48000, StartMs = 2000, EndMs = 3000 } };
+            Check(AsrWorker.TryComputeVadTrim(segments, 80000, 16000, out trimStart, out trimEnd) && trimStart == 28000 && trimEnd == 52000,
+                "VAD trim pads speech by 250 ms each side: " + trimStart + "-" + trimEnd);
+            Check(!AsrWorker.TryComputeVadTrim(new VadSegmentInfo[0], 80000, 16000, out trimStart, out trimEnd) && trimStart == 0 && trimEnd == 80000,
+                "no VAD segments -> no trim");
+            VadSegmentInfo[] edge = { new VadSegmentInfo { StartSample = 0, EndSample = 1600, StartMs = 0, EndMs = 100 } };
+            Check(AsrWorker.TryComputeVadTrim(edge, 80000, 16000, out trimStart, out trimEnd) && trimStart == 0 && trimEnd == 5600,
+                "VAD trim clamps to the audio start");
+
+            // Trailing silence from the last VAD segment end.
+            Check(AsrWorker.VadTrailingSilenceMs(segments, 5000) == 2000, "trailing silence = window end - last speech end");
+            Check(AsrWorker.VadTrailingSilenceMs(new VadSegmentInfo[0], 5000) == 5000, "no VAD speech -> whole window is trailing silence");
+            Check(AsrWorker.VadTrailingSilenceMs(null, 5000) == 5000, "null VAD segments -> whole window is trailing silence");
+
+            // Peak energy gate for the no-speech fast path (-44 dBFS ~= 0.0063 peak).
+            float[] quiet = new float[16000];
+            for (int i = 0; i < quiet.Length; i++) quiet[i] = 0.002f;
+            Check(AsrWorker.PeakDbfs(quiet, 0, quiet.Length) < -44.0, "0.002 peak is below -44 dBFS");
+            float[] soft = new float[16000];
+            for (int i = 0; i < soft.Length; i++) soft[i] = 0.01f;
+            Check(AsrWorker.PeakDbfs(soft, 0, soft.Length) > -44.0 && AsrWorker.PeakDbfs(soft, 0, soft.Length) < -32.0, "0.01 peak (-40 dBFS) now survives the -44 dBFS gate (quiet one-word takes are not dropped)");
+            float[] loudPcm = LoudSpeech(16000);
+            Check(AsrWorker.PeakDbfs(loudPcm, 0, loudPcm.Length) > -44.0, "speech-level audio is above -44 dBFS");
+            Check(AsrWorker.PeakDbfs(new float[16000], 0, 16000) == Double.NegativeInfinity, "silence peaks at -infinity dBFS");
+
+            // Live smoke only when a real Silero VAD model + runtime + ASR model are present.
+            string modelsRoot = Environment.GetEnvironmentVariable("MURMUR_ASR_MODELS") ?? @"D:\murmur-dev\models";
+            string vadPath = Environment.GetEnvironmentVariable("MURMUR_VAD_MODEL");
+            if (String.IsNullOrEmpty(vadPath)) vadPath = LocalModels.FindVadModelPath(modelsRoot);
+            string runtime = Environment.GetEnvironmentVariable("MURMUR_ASR_RUNTIME")
+                ?? @"D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan";
+            string asrModel = Environment.GetEnvironmentVariable("MURMUR_ASR_MODEL")
+                ?? Path.Combine(modelsRoot, "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf");
+            if (String.IsNullOrEmpty(vadPath) || !File.Exists(vadPath) || !File.Exists(asrModel) || !Directory.Exists(runtime))
+            {
+                Console.WriteLine("SKIP silero live smoke: VAD/ASR model or runtime not present on this machine.");
+                return;
+            }
+            using (AsrClient client = new AsrClient(new AsrClientOptions { WorkerPath = self, RuntimeDirectory = runtime, ConnectTimeoutMs = 10000 }))
+            {
+                AsrLoadRequest load = new AsrLoadRequest { ModelPath = asrModel, Backend = AsrBackend.Cpu, VadModelPath = vadPath, MaxSystemRamPercent = 90 };
+                AsrLoadResult loaded = client.Load(load);
+                Check(loaded.Ok, "live VAD load: " + loaded.Message);
+                AsrPreviewResult silent = client.Preview(new float[32000], 0, 1, null, 30000);
+                Check(silent.Ok && silent.VadUsed && !silent.VadHasSpeech && silent.VadTrailingSilenceMs == 2000 && silent.Text == "",
+                    "live VAD preview on silence: used=" + silent.VadUsed + " speech=" + silent.VadHasSpeech + " trailing=" + silent.VadTrailingSilenceMs);
+                float[] speech = new float[48000];
+                Array.Copy(LoudSpeech(32000), speech, 32000);
+                AsrPreviewResult loudPreview = client.Preview(speech, 0, 2, null, 30000);
+                Check(loudPreview.Ok && loudPreview.VadUsed, "live VAD preview reports VadUsed on every window");
+                AsrTranscription trimmed = client.Transcribe(speech, null);
+                Check(trimmed.Ok, "live VAD-trimmed final transcribe succeeds: " + trimmed.Message);
+            }
+        }
+
+        // ---- Wave 3: direct Int16 transport, incremental stream replies, VAD fast-skip ---------
+
+        private static short[] FloatsToInt16(float[] pcm)
+        {
+            short[] result = new short[pcm.Length];
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                float v = pcm[i] * 32768f;
+                result[i] = v >= 32767f ? (short)32767 : v <= -32768f ? (short)-32768 : (short)Math.Round(v);
+            }
+            return result;
+        }
+
+        private static Int16SegmentWriter SegmentWriterOf(short[] data, int offset, int count, int[] pieceSizes)
+        {
+            short[] capturedData = data;
+            int capturedOffset = offset;
+            int capturedCount = count;
+            int[] capturedPieces = pieceSizes;
+            return delegate(Action<short[], int, int> emit)
+            {
+                int done = 0;
+                int pieceIndex = 0;
+                while (done < capturedCount)
+                {
+                    int piece = capturedPieces[pieceIndex % capturedPieces.Length];
+                    pieceIndex++;
+                    if (piece <= 0) piece = 1;
+                    int batch = Math.Min(piece, capturedCount - done);
+                    emit(capturedData, capturedOffset + done, batch);
+                    done += batch;
+                }
+            };
+        }
+
+        private static void CheckBytesEqual(byte[] a, byte[] b, string what)
+        {
+            Check(a.Length == b.Length, what + " length: " + a.Length + " vs " + b.Length);
+            for (int i = 0; i < a.Length; i++) Check(a[i] == b[i], what + " byte " + i);
+        }
+
+        private static void CheckPcmWithinLsb(float[] decoded, float[] source, string what)
+        {
+            Check(decoded.Length == source.Length, what + " sample count");
+            for (int i = 0; i < source.Length; i++)
+                Check(Math.Abs(decoded[i] - source[i]) <= 0.00004f, what + " sample " + i + " within 1 LSB");
+        }
+
+        private static byte[] StreamedBytes(Action<Stream> write)
+        {
+            MemoryStream stream = new MemoryStream();
+            write(stream);
+            return stream.ToArray();
+        }
+
+        private static void TestInt16DirectTransport()
+        {
+            float[] pcm = new float[5000];
+            for (int i = 0; i < pcm.Length; i++) pcm[i] = (float)(0.8 * Math.Sin(i * 0.013));
+            pcm[0] = 1f; pcm[1] = -1f; pcm[4999] = 0.123456f;
+            short[] pcm16 = FloatsToInt16(pcm);
+            int[] pieces = { 1, 7, 333, 1024, 65 };
+
+            // Transcribe: float Int16 wire, direct short[] slice, and segment writer are byte-identical.
+            TranscribeRequest floatReq = new TranscribeRequest { Id = 501, Pcm = pcm, WireFormat = AsrPcmFormat.Int16, Vocabulary = new[] { "Murmur", "héllo" } };
+            TranscribeRequest arrayReq = new TranscribeRequest { Id = 501, Pcm16 = pcm16, Pcm16Offset = 0, Pcm16Count = pcm16.Length, Vocabulary = new[] { "Murmur", "héllo" } };
+            TranscribeRequest segmentReq = new TranscribeRequest { Id = 501, Pcm16Segments = SegmentWriterOf(pcm16, 0, pcm16.Length, pieces), Pcm16SegmentSampleCount = pcm16.Length, Vocabulary = new[] { "Murmur", "héllo" } };
+            Frame floatFrame = floatReq.Encode();
+            CheckBytesEqual(arrayReq.Encode().Payload, floatFrame.Payload, "transcribe Int16 array Encode parity");
+            CheckBytesEqual(segmentReq.Encode().Payload, floatFrame.Payload, "transcribe Int16 segment Encode parity");
+            float[] floatDecoded = TranscribeRequest.Decode(RoundTrip(floatFrame)).Pcm;
+            TranscribeRequest arrayDecoded = TranscribeRequest.Decode(RoundTrip(arrayReq.Encode()));
+            TranscribeRequest segmentDecoded = TranscribeRequest.Decode(RoundTrip(segmentReq.Encode()));
+            Check(arrayDecoded.WireFormat == AsrPcmFormat.Int16 && segmentDecoded.WireFormat == AsrPcmFormat.Int16, "direct Int16 sources force the Int16 wire format");
+            CheckPcmWithinLsb(arrayDecoded.Pcm, pcm, "transcribe array round trip");
+            CheckPcmWithinLsb(segmentDecoded.Pcm, pcm, "transcribe segment round trip");
+            CheckPcmWithinLsb(floatDecoded, arrayDecoded.Pcm, "transcribe float vs array decode");
+            CheckBytesEqual(arrayReq.Encode().Payload, segmentReq.Encode().Payload, "transcribe array vs segment Encode");
+            MemoryStream framed = new MemoryStream();
+            FrameIo.Write(framed, floatFrame);
+            CheckBytesEqual(StreamedBytes(delegate(Stream s) { arrayReq.WriteTo(s); }), framed.ToArray(), "transcribe array WriteTo parity");
+            CheckBytesEqual(StreamedBytes(delegate(Stream s) { segmentReq.WriteTo(s); }), framed.ToArray(), "transcribe segment WriteTo parity");
+            // Offset slice into a padded array encodes only the slice.
+            short[] padded = new short[pcm16.Length + 10];
+            for (int i = 0; i < padded.Length; i++) padded[i] = 12345;
+            Array.Copy(pcm16, 0, padded, 5, pcm16.Length);
+            TranscribeRequest sliceReq = new TranscribeRequest { Id = 501, Pcm16 = padded, Pcm16Offset = 5, Pcm16Count = pcm16.Length, Vocabulary = new[] { "Murmur", "héllo" } };
+            CheckBytesEqual(sliceReq.Encode().Payload, floatFrame.Payload, "transcribe offset slice parity");
+
+            // Preview: same three-way parity.
+            PreviewRequest previewFloat = new PreviewRequest { Id = 502, Revision = 9, WindowStartMs = 1200, Pcm = pcm, WireFormat = AsrPcmFormat.Int16, Vocabulary = new[] { "Murmur" } };
+            PreviewRequest previewArray = new PreviewRequest { Id = 502, Revision = 9, WindowStartMs = 1200, Pcm16 = pcm16, Pcm16Offset = 0, Pcm16Count = pcm16.Length, Vocabulary = new[] { "Murmur" } };
+            PreviewRequest previewSegment = new PreviewRequest { Id = 502, Revision = 9, WindowStartMs = 1200, Pcm16Segments = SegmentWriterOf(pcm16, 0, pcm16.Length, pieces), Pcm16SegmentSampleCount = pcm16.Length, Vocabulary = new[] { "Murmur" } };
+            CheckBytesEqual(previewArray.Encode().Payload, previewFloat.Encode().Payload, "preview Int16 array Encode parity");
+            CheckBytesEqual(previewSegment.Encode().Payload, previewFloat.Encode().Payload, "preview Int16 segment Encode parity");
+            CheckBytesEqual(StreamedBytes(delegate(Stream s) { previewSegment.WriteTo(s); }),
+                StreamedBytes(delegate(Stream s) { FrameIo.Write(s, previewFloat.Encode()); }), "preview segment WriteTo parity");
+            PreviewRequest previewDecoded = PreviewRequest.Decode(RoundTrip(previewSegment.Encode()));
+            Check(previewDecoded.Id == 502 && previewDecoded.Revision == 9 && previewDecoded.WindowStartMs == 1200, "preview segment round trip fields");
+            CheckPcmWithinLsb(previewDecoded.Pcm, pcm, "preview segment round trip");
+
+            // StreamFeed: existing format byte carries Int16 cleanly; float32 legacy still decodes.
+            StreamFeedRequest feedFloat = new StreamFeedRequest { Id = 503, Pcm = pcm, WireFormat = AsrPcmFormat.Int16 };
+            StreamFeedRequest feedArray = new StreamFeedRequest { Id = 503, Pcm16 = pcm16, Pcm16Offset = 0, Pcm16Count = pcm16.Length };
+            StreamFeedRequest feedSegment = new StreamFeedRequest { Id = 503, Pcm16Segments = SegmentWriterOf(pcm16, 0, pcm16.Length, pieces), Pcm16SegmentSampleCount = pcm16.Length };
+            CheckBytesEqual(feedArray.Encode().Payload, feedFloat.Encode().Payload, "stream feed Int16 array Encode parity");
+            CheckBytesEqual(feedSegment.Encode().Payload, feedFloat.Encode().Payload, "stream feed Int16 segment Encode parity");
+            CheckBytesEqual(StreamedBytes(delegate(Stream s) { feedSegment.WriteTo(s); }),
+                StreamedBytes(delegate(Stream s) { FrameIo.Write(s, feedFloat.Encode()); }), "stream feed segment WriteTo parity");
+            StreamFeedRequest feedDecoded = StreamFeedRequest.Decode(RoundTrip(feedSegment.Encode()));
+            Check(feedDecoded.Id == 503 && feedDecoded.WireFormat == AsrPcmFormat.Int16, "stream feed segment round trip fields");
+            CheckPcmWithinLsb(feedDecoded.Pcm, pcm, "stream feed segment round trip");
+            StreamFeedRequest legacyFeed = new StreamFeedRequest { Id = 504, Pcm = new float[] { 0f, 0.25f, -1f }, WireFormat = AsrPcmFormat.Float32 };
+            StreamFeedRequest legacyBack = StreamFeedRequest.Decode(RoundTrip(legacyFeed.Encode()));
+            Check(legacyBack.Pcm.Length == 3 && legacyBack.Pcm[1] == 0.25f && legacyBack.Pcm[2] == -1f, "legacy float32 stream feed still decodes");
+
+            // Broken segment writers and out-of-range slices fail as protocol errors, never silently.
+            TranscribeRequest shortWriter = new TranscribeRequest { Id = 505, Pcm16Segments = SegmentWriterOf(pcm16, 0, 100, pieces), Pcm16SegmentSampleCount = pcm16.Length };
+            ExpectProtocolError(delegate { shortWriter.Encode(); }, "segment writer short count rejected on Encode");
+            ExpectProtocolError(delegate { shortWriter.WriteTo(new MemoryStream()); }, "segment writer short count rejected on WriteTo");
+            TranscribeRequest badSlice = new TranscribeRequest { Id = 506, Pcm16 = pcm16, Pcm16Offset = pcm16.Length, Pcm16Count = 10 };
+            ExpectProtocolError(delegate { badSlice.Encode(); }, "Int16 slice past the array rejected");
+
+            // Round trip through the real client/worker process boundary (fake engine).
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "int16 transport load");
+                float[] speech = LoudSpeech(16000);
+                short[] speech16 = FloatsToInt16(speech);
+                AsrTranscription byArray = client.Transcribe(speech16, 0, speech16.Length, null);
+                Check(byArray.Ok && byArray.Text.StartsWith("chunk0", StringComparison.Ordinal), "client Transcribe Int16 array: " + byArray.Error + " " + byArray.Message);
+                AsrTranscription bySegment = client.Transcribe(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length, null);
+                Check(bySegment.Ok && bySegment.Text.StartsWith("chunk", StringComparison.Ordinal), "client Transcribe Int16 segments: " + bySegment.Error + " " + bySegment.Message);
+                TranscribeRequest requestObject = new TranscribeRequest();
+                requestObject.Pcm16 = speech16;
+                requestObject.Pcm16Count = speech16.Length;
+                Check(client.Transcribe(requestObject).Ok, "client Transcribe request-object Int16");
+                AsrPreviewResult previewBySegment = client.Preview(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length, 0, 3, null, 8000);
+                Check(previewBySegment.Ok && previewBySegment.Text == "preview hello world", "client Preview Int16 segments: " + previewBySegment.Error + " " + previewBySegment.Message);
+                AsrPreviewResult previewByArray = client.PreviewInt16(speech16, 0, speech16.Length, 0, 4, null, 8000);
+                Check(previewByArray.Ok && previewByArray.Text == "preview hello world", "client PreviewInt16 array");
+                PreviewRequest previewObject = new PreviewRequest();
+                previewObject.Revision = 5;
+                previewObject.Pcm16 = speech16;
+                previewObject.Pcm16Count = speech16.Length;
+                Check(client.Preview(previewObject, 8000).Ok, "client Preview request-object Int16");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "int16 transport stream begin");
+                StreamUpdateResult clientFeedArray = client.StreamFeedInt16(speech16, 0, speech16.Length);
+                Check(clientFeedArray.Ok && clientFeedArray.CommittedText == "fake" && clientFeedArray.FullText == "fake stream", "client StreamFeedInt16 array: " + clientFeedArray.Error + " " + clientFeedArray.Message);
+                StreamUpdateResult clientFeedSegment = client.StreamFeed(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length);
+                Check(clientFeedSegment.Ok && clientFeedSegment.IsDelta && clientFeedSegment.CommittedText == "fake" && clientFeedSegment.FullText == "fake stream",
+                    "client StreamFeed segments reconstructs the repeated committed text as a delta");
+                Check(client.StreamFinalize().Ok, "int16 transport stream finalize");
+                Check(client.StreamReset().Ok, "int16 transport stream reset");
+            }
+
+            // LocalTranscriber Int16 entry points over the fake worker.
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(false, -1); }))
+                {
+                    local.Configure(FakeLocalConfig("ok", models));
+                    float[] speech = LoudSpeech(16000);
+                    short[] speech16 = FloatsToInt16(speech);
+                    LocalOutcome bySegment = local.TranscribeInt16(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length, null);
+                    Check(bySegment.Ok && bySegment.Text.StartsWith("chunk0", StringComparison.Ordinal), "LocalTranscriber.TranscribeInt16 segments: " + bySegment.Error + " " + bySegment.Message);
+                    LocalOutcome byArray = local.TranscribeInt16(speech16, 0, speech16.Length, null);
+                    Check(byArray.Ok && byArray.Text.StartsWith("chunk", StringComparison.Ordinal), "LocalTranscriber.TranscribeInt16 array");
+                    // Over 10 minutes: chunked through range writers; the odd piece size makes
+                    // source segments straddle the 10-minute boundary.
+                    float[] longSpeech = LoudSpeech(601 * 16000);
+                    short[] long16 = FloatsToInt16(longSpeech);
+                    LocalOutcome longOutcome = local.TranscribeInt16(SegmentWriterOf(long16, 0, long16.Length, new[] { 999983, 17, 12345 }), long16.Length, null);
+                    Check(longOutcome.Ok && longOutcome.Text.Contains("chunk") && longOutcome.AudioSeconds == 601.0,
+                        "LocalTranscriber.TranscribeInt16 over 10 minutes chunks cleanly: " + longOutcome.Error + " " + longOutcome.Message);
+                    AsrPreviewResult preview = local.PreviewInt16(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length, 0, 7, null, 8000);
+                    Check(preview.Ok && preview.Text == "preview hello world", "LocalTranscriber.PreviewInt16 segments: " + preview.Error + " " + preview.Message);
+                    AsrPreviewResult previewShort = local.PreviewInt16(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length, 8, null);
+                    Check(previewShort.Ok && previewShort.Text == "preview hello world", "LocalTranscriber.PreviewInt16 convenience shape");
+                    Check(local.StreamBegin(new StreamBeginRequest()).Ok, "LocalTranscriber Int16 stream begin");
+                    Check(local.StreamFeedInt16(SegmentWriterOf(speech16, 0, speech16.Length, pieces), speech16.Length).Ok, "LocalTranscriber.StreamFeedInt16 segments");
+                    Check(local.StreamFeedInt16(speech16, 0, speech16.Length).Ok, "LocalTranscriber.StreamFeedInt16 array");
+                    Check(local.StreamFinalize().Ok, "LocalTranscriber Int16 stream finalize");
+                    Check(local.StreamReset().Ok, "LocalTranscriber Int16 stream reset");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        private static void TestIncrementalStreamDeltas()
+        {
+            // Wire level: a delta payload carries only the extension and round-trips its fields.
+            StreamUpdateResult full = new StreamUpdateResult();
+            full.Id = 78; full.CommittedText = "alpha bravo"; full.TentativeText = "tent2"; full.FullText = "alpha bravo tent2";
+            full.Revision = 2; full.RunMs = 1.0;
+            StreamUpdateResult delta = new StreamUpdateResult();
+            delta.Id = 78; delta.CommittedText = ""; delta.TentativeText = "tent2"; delta.FullText = "";
+            delta.IsDelta = true; delta.CommittedBaseLength = 5; delta.CommittedDelta = " bravo";
+            delta.Revision = 2; delta.RunMs = 1.0;
+            Check(delta.Encode().Payload.Length < full.Encode().Payload.Length, "delta payload is smaller than the full snapshot");
+            StreamUpdateResult deltaBack = StreamUpdateResult.Decode(RoundTrip(delta.Encode()));
+            Check(deltaBack.IsDelta && deltaBack.CommittedBaseLength == 5 && deltaBack.CommittedDelta == " bravo"
+                && deltaBack.CommittedText == "" && deltaBack.TentativeText == "tent2", "delta wire round trip");
+            // Legacy payloads end after IsFinal (bool + i32 + empty string = 9 trailing bytes missing).
+            byte[] legacyPayload = new byte[full.Encode().Payload.Length - 9];
+            Buffer.BlockCopy(full.Encode().Payload, 0, legacyPayload, 0, legacyPayload.Length);
+            StreamUpdateResult legacy = StreamUpdateResult.Decode(new Frame(MessageType.StreamFeedReply, legacyPayload));
+            Check(!legacy.IsDelta && legacy.CommittedBaseLength == 0 && legacy.CommittedDelta == "" && legacy.CommittedText == "alpha bravo",
+                "legacy stream payload defaults delta fields to false/0/empty");
+
+            // Evolving feeds: first is full, later ones are deltas the client reconstructs exactly.
+            using (AsrClient client = Fake("stream-evolve"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "delta evolve load");
+                StreamUpdateResult begin = client.StreamBegin(new StreamBeginRequest());
+                Check(begin.Ok && !begin.IsDelta, "stream begin is a full snapshot");
+                StreamUpdateResult feed1 = client.StreamFeed(new float[16000]);
+                Check(feed1.Ok && !feed1.IsDelta && feed1.CommittedText == "alpha" && feed1.FullText == "alpha tent1", "first feed is full: " + feed1.CommittedText);
+                StreamUpdateResult feed2 = client.StreamFeed(new float[16000]);
+                Check(feed2.Ok && feed2.IsDelta && feed2.CommittedBaseLength == 5 && feed2.CommittedDelta == " bravo"
+                    && feed2.CommittedText == "alpha bravo" && feed2.FullText == "alpha bravo tent2",
+                    "second feed is a reconstructed delta: base=" + feed2.CommittedBaseLength + " delta=" + feed2.CommittedDelta + " committed=" + feed2.CommittedText);
+                StreamUpdateResult feed3 = client.StreamFeed(new float[16000]);
+                Check(feed3.Ok && feed3.IsDelta && feed3.CommittedDelta == " charlie" && feed3.CommittedText == "alpha bravo charlie"
+                    && feed3.FullText == "alpha bravo charlie tent3", "third feed extends the delta chain");
+                StreamUpdateResult final = client.StreamFinalize();
+                Check(final.Ok && !final.IsDelta && final.IsFinal && final.CommittedText == "alpha bravo charlie"
+                    && final.TentativeText == "" && final.FullText == "alpha bravo charlie", "finalize always sends a full snapshot");
+                Check(client.StreamReset().Ok, "delta evolve reset");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "delta evolve re-begin");
+                StreamUpdateResult afterReset = client.StreamFeed(new float[16000]);
+                Check(afterReset.Ok && !afterReset.IsDelta && afterReset.CommittedText == "alpha", "feed after reset falls back to a full snapshot");
+            }
+
+            // Diverging committed text cannot delta: full snapshot, then extension deltas resume.
+            using (AsrClient client = Fake("stream-diverge"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "delta diverge load");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "delta diverge begin");
+                StreamUpdateResult feed1 = client.StreamFeed(new float[16000]);
+                Check(feed1.Ok && !feed1.IsDelta && feed1.CommittedText == "alpha bravo", "diverge first feed full");
+                StreamUpdateResult feed2 = client.StreamFeed(new float[16000]);
+                Check(feed2.Ok && !feed2.IsDelta && feed2.CommittedDelta == "" && feed2.CommittedText == "gamma delta"
+                    && feed2.FullText == "gamma delta tent2", "diverged feed falls back to a full snapshot: " + feed2.CommittedText);
+                StreamUpdateResult feed3 = client.StreamFeed(new float[16000]);
+                Check(feed3.Ok && feed3.IsDelta && feed3.CommittedBaseLength == 11 && feed3.CommittedDelta == " echo"
+                    && feed3.CommittedText == "gamma delta echo", "extension after divergence deltas again");
+                Check(client.StreamFinalize().Ok && client.StreamReset().Ok, "delta diverge finalize/reset");
+            }
+
+            // LocalTranscriber streaming passthrough with Int16 feeds reconstructs harness-side too.
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("stream-evolve", models));
+                    float[] speech = LoudSpeech(16000);
+                    short[] speech16 = FloatsToInt16(speech);
+                    Check(local.StreamBegin(new StreamBeginRequest()).Ok, "local delta begin");
+                    StreamUpdateResult first = local.StreamFeedInt16(SegmentWriterOf(speech16, 0, speech16.Length, new[] { 4096, 17 }), speech16.Length);
+                    Check(first.Ok && !first.IsDelta && first.CommittedText == "alpha", "local Int16 first feed full");
+                    StreamUpdateResult second = local.StreamFeedInt16(speech16, 0, speech16.Length);
+                    Check(second.Ok && second.IsDelta && second.CommittedText == "alpha bravo" && second.FullText == "alpha bravo tent2",
+                        "local Int16 second feed reconstructed delta: " + second.CommittedText);
+                    StreamUpdateResult final = local.StreamFinalize();
+                    Check(final.Ok && !final.IsDelta && final.CommittedText == "alpha bravo", "local finalize is a full snapshot");
+                    Check(local.StreamReset().Ok, "local delta reset");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        private static void TestVadFastSkipMargins()
+        {
+            // Tight speech everywhere: both margins are fully voiced, so the skip fires.
+            // (Modulated speech: frame RMS fluctuates like real syllables, unlike a steady tone.)
+            Check(AsrWorker.HasSpeechAtBothMargins(ModulatedSpeech(3 * 16000), 16000), "tight 3 s speech skips VAD");
+            Check(AsrWorker.HasSpeechAtBothMargins(ModulatedSpeech(34 * 16000), 16000), "34 s boundary still skips");
+            Check(!AsrWorker.HasSpeechAtBothMargins(LoudSpeech(35 * 16000), 16000), "over 34 s never skips");
+            Check(!AsrWorker.HasSpeechAtBothMargins(LoudSpeech(16000), 16000), "under 2 s never skips");
+            Check(!AsrWorker.HasSpeechAtBothMargins(null, 16000) && !AsrWorker.HasSpeechAtBothMargins(new float[0], 16000), "no audio never skips");
+
+            // Hum guard: a constant 60 Hz sine at -28 dBFS peak has speech-level RMS in every
+            // margin frame but a flat frame-RMS envelope (max/min ~1.1), so it must NOT skip
+            // the VAD, while modulated speech at both margins still skips.
+            double humAmplitude = Math.Pow(10.0, -28.0 / 20.0);
+            float[] hum = new float[3 * 16000];
+            for (int i = 0; i < hum.Length; i++) hum[i] = (float)(humAmplitude * Math.Sin(2.0 * Math.PI * 60.0 * i / 16000.0));
+            Check(!AsrWorker.HasSpeechAtBothMargins(hum, 16000), "constant 60 Hz hum at -28 dBFS does not skip VAD");
+            Check(AsrWorker.HasSpeechAtBothMargins(ModulatedSpeech(3 * 16000), 16000), "modulated speech at both margins skips VAD");
+
+            // Click-padded take: 2.5 s of quiet noise, one 8 ms click at 0.40 s inside the head
+            // margin (a single speech frame), then speech. Must run the full VAD.
+            float[] padded = new float[5 * 16000];
+            for (int i = 0; i < padded.Length; i++) padded[i] = (float)(0.0008 * Math.Sin(i * 0.11));
+            for (int i = 6400; i < 6400 + 128; i++) padded[i] = (i % 2 == 0) ? 0.9f : -0.9f;
+            Array.Copy(LoudSpeech(40000), 0, padded, 40000, 40000);
+            Check(!AsrWorker.HasSpeechAtBothMargins(padded, 16000), "single click in the head margin does not skip");
+
+            // Quiet leading / trailing edges never skip.
+            float[] quietLead = new float[4 * 16000];
+            Array.Copy(LoudSpeech(3 * 16000), 0, quietLead, 16000, 3 * 16000);
+            Check(!AsrWorker.HasSpeechAtBothMargins(quietLead, 16000), "1 s quiet lead-in does not skip");
+            float[] quietTrail = new float[4 * 16000];
+            Array.Copy(LoudSpeech(3 * 16000), 0, quietTrail, 0, 3 * 16000);
+            Check(!AsrWorker.HasSpeechAtBothMargins(quietTrail, 16000), "1 s quiet tail does not skip");
+
+            // Exactly four speech frames in each margin is the threshold (four 20 ms frames = 80 ms).
+            float[] exactFour = new float[3 * 16000];
+            FillLoud(exactFour, 0, 1280);
+            FillLoud(exactFour, 16000, 16000);
+            FillLoud(exactFour, exactFour.Length - 1280, 1280);
+            Check(AsrWorker.HasSpeechAtBothMargins(exactFour, 16000), "four speech frames per margin skips");
+            float[] onlyThree = new float[3 * 16000];
+            FillLoud(onlyThree, 0, 960);
+            FillLoud(onlyThree, 16000, 16000);
+            FillLoud(onlyThree, onlyThree.Length - 1280, 1280);
+            Check(!AsrWorker.HasSpeechAtBothMargins(onlyThree, 16000), "three head-margin speech frames does not skip");
+        }
+
+        private static void FillLoud(float[] pcm, int start, int count)
+        {
+            for (int i = 0; i < count; i++) pcm[start + i] = (float)(0.2 * Math.Sin((start + i) * 0.05));
+        }
+
+        // Speech-like stand-in at 16 kHz: the amplitude alternates every 20 ms frame between
+        // 0.25 and 0.07, so frame RMS fluctuates (max/min ~3.6) like real syllable energy
+        // instead of staying flat like a steady tone.
+        private static float[] ModulatedSpeech(int samples)
+        {
+            float[] speech = new float[samples];
+            for (int i = 0; i < speech.Length; i++)
+            {
+                double amplitude = ((i / 320) % 2 == 0) ? 0.25 : 0.07;
+                speech[i] = (float)(amplitude * Math.Sin(i * 0.05));
+            }
+            return speech;
         }
 
         private static void TestLivePreviewSchedulerAndGuardrails()
@@ -1434,74 +2117,88 @@ namespace Murmur.Tests.App
             Check(!cpu2B.Allowed, "2B on CPU is disabled");
 
             LivePreviewProfile gpu2B = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000);
-            Check(gpu2B.Allowed && gpu2B.WindowMs == 5000 && gpu2B.StrideMs == 550 && gpu2B.FirstPreviewMs == 1100
-                && gpu2B.PollIntervalMs == 50 && gpu2B.TailStabilityMarginMs == 180, "discrete GPU uses faster preview cadence");
+            Check(gpu2B.Allowed && gpu2B.WindowMs == 3500 && gpu2B.MaxWindowMs == 4500 && gpu2B.StrideMs == 360 && gpu2B.FirstPreviewMs == 600
+                && gpu2B.OverlapMs == 1000 && gpu2B.PollIntervalMs == 30 && gpu2B.TailStabilityMarginMs == 160 && Math.Abs(gpu2B.NominalRtf - 0.045) < 1e-9, "2B on fast Vulkan uses 3.5s/360ms cadence (benchmarked profile)");
+            LivePreviewProfile gpu2BUnknown = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, -1);
+            Check(gpu2BUnknown.Allowed && gpu2BUnknown.WindowMs == 3500 && gpu2BUnknown.MaxWindowMs == 4500 && gpu2BUnknown.StrideMs == 360 && gpu2BUnknown.FirstPreviewMs == 600, "2B on Vulkan with unknown VRAM uses the 3.5s/360ms cadence");
+            Check(LivePreviewScheduler.MaxDuty == 0.45, "duty cap is 45%");
 
             LivePreviewProfile igpuNano = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Vulkan, 2048);
-            Check(igpuNano.Allowed && igpuNano.WindowMs == 6000 && igpuNano.StrideMs == 1500 && igpuNano.FirstPreviewMs == 2500, "iGPU Nano: 6s/1.5s");
+            Check(igpuNano.Allowed && igpuNano.WindowMs == 4500 && igpuNano.StrideMs == 350 && igpuNano.FirstPreviewMs == 650, "fast unified-memory GPU (>= MinSmallVramMiB): 4.5s/350ms");
+
+            LivePreviewProfile lowVram = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Vulkan, 1024);
+            Check(lowVram.Allowed && lowVram.WindowMs == 4500 && lowVram.MaxWindowMs == 6000 && lowVram.StrideMs == 650 && lowVram.FirstPreviewMs == 950
+                && lowVram.PollIntervalMs == 40 && lowVram.TailStabilityMarginMs == 180, "low-VRAM iGPU: 4.5s/650ms, first at 950 ms");
 
             LivePreviewProfile cpuNano = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Cpu, -1);
-            Check(cpuNano.Allowed && cpuNano.WindowMs == 5000 && cpuNano.StrideMs == 700 && cpuNano.FirstPreviewMs == 1100
-                && cpuNano.PollIntervalMs == 50 && cpuNano.TailStabilityMarginMs == 180, "CPU Nano: 5s/700ms, starts at 1.1 s");
+            Check(cpuNano.Allowed && cpuNano.WindowMs == 4500 && cpuNano.MaxWindowMs == 5000 && cpuNano.StrideMs == 450 && cpuNano.FirstPreviewMs == 750
+                && cpuNano.OverlapMs == 1100 && cpuNano.PollIntervalMs == 35 && cpuNano.TailStabilityMarginMs == 150, "CPU Nano: 4.5s/450ms, starts at 750 ms");
 
             // Power guardrails with injectable IPowerStateProvider.
             FakePowerProvider power = new FakePowerProvider();
             LivePreviewScheduler sched = new LivePreviewScheduler(power, false);
             string reason;
 
+            // Zero battery throttling: power state never pauses live preview, at any charge
+            // level, on battery or with Battery Saver on.
+            string powerReason;
+            Check(LivePreviewScheduler.CheckPower(new PowerState { OnAc = false, BatteryPercent = 5, BatterySaver = true }, false, out powerReason) && powerReason == "", "CheckPower always passes (battery, <25%, Battery Saver)");
+            Check(LivePreviewScheduler.CheckPower(new PowerState { OnAc = false, BatteryPercent = null, BatterySaver = true }, true, out powerReason) && powerReason == "", "CheckPower always passes with allowOnBattery too");
+            Check(LivePreviewScheduler.CheckPower(new PowerState(), false, out powerReason) && powerReason == "", "CheckPower always passes with unknown power");
+
             power.Current = new PowerState { OnAc = false, BatteryPercent = 80, BatterySaver = false };
-            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("battery"), "disabled on battery");
+            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason == "", "allowed on battery");
 
             power.Current = new PowerState { OnAc = true, BatteryPercent = 90, BatterySaver = true };
-            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("Battery Saver"), "disabled on Battery Saver");
+            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "allowed with Battery Saver on");
 
             power.Current = new PowerState { OnAc = true, BatteryPercent = 24, BatterySaver = false };
-            Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason) && reason.Contains("25%"), "disabled below 25% battery");
+            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "allowed below 25% battery");
 
             power.Current = new PowerState { OnAc = true, BatteryPercent = 50, BatterySaver = false };
             Check(!sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, true, out reason), "disabled during meeting");
-            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "allowed on AC with >= 25% battery");
+            Check(sched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "allowed on AC");
 
-            Check(!sched.PlanNext(1099, 0, false, false).ShouldRun, "no GPU preview before 1.1 s");
-            PreviewWindowPlan p1 = sched.PlanNext(1100, 0, false, false);
-            Check(p1.ShouldRun && p1.WindowStartMs == 0 && p1.WindowEndMs == 1100 && p1.SampleCount == 17600, "first GPU preview at 1.1 s");
-            Check(!sched.PlanNext(1649, 0, false, false).ShouldRun, "waits for the 550 ms stride");
-            Check(!sched.PlanNext(1650, 0, true, false).ShouldRun, "skips while preview in flight");
-            Check(sched.PlanNext(1650, 0, false, false).ShouldRun, "next GPU preview at the 550 ms stride");
+            Check(!sched.PlanNext(599, 0, false, false).ShouldRun, "no GPU preview before 600 ms (2B)");
+            PreviewWindowPlan p1 = sched.PlanNext(600, 0, false, false);
+            Check(p1.ShouldRun && p1.WindowStartMs == 0 && p1.WindowEndMs == 600 && p1.SampleCount == 9600, "first 2B GPU preview at 600 ms");
+            Check(!sched.PlanNext(959, 0, false, false).ShouldRun, "waits for the 360 ms stride");
+            Check(!sched.PlanNext(960, 0, true, false).ShouldRun, "skips while preview in flight");
+            Check(sched.PlanNext(960, 0, false, false).ShouldRun, "next GPU preview at the 360 ms stride");
             PreviewWindowPlan p2 = sched.PlanNext(4200, 3000, false, false);
-            Check(p2.ShouldRun && p2.WindowStartMs == 1700 && p2.WindowEndMs == 4200, "retains 1.3 s of committed audio and trims the rest");
+            Check(p2.ShouldRun && p2.WindowStartMs == 2000 && p2.WindowEndMs == 4200, "retains 1.0 s of committed audio and trims the rest");
 
-            // Mid-take unplugging pauses preview immediately.
-            power.Current = new PowerState { OnAc = false, BatteryPercent = 50, BatterySaver = false };
-            Check(!sched.PlanNext(5500, 2000, false, false).ShouldRun && sched.DisabledForTake, "unplugging mid-take disables preview");
+            // Mid-take unplugging / Battery Saver / low battery never pause preview.
+            power.Current = new PowerState { OnAc = false, BatteryPercent = 10, BatterySaver = true };
+            Check(sched.PlanNext(5500, 2000, false, false).ShouldRun && !sched.DisabledForTake, "unplugging mid-take (with Battery Saver, low battery) never pauses preview");
 
-            // Duty > 30% backoff: increases stride, then shrinks window, then disables.
+            // Duty > 45% backoff: increases stride, then shrinks window, then disables.
             power.Current = new PowerState { OnAc = true, BatteryPercent = 100, BatterySaver = false };
             LivePreviewScheduler dutySched = new LivePreviewScheduler(power, false);
             Check(dutySched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "duty test start");
             int initialStride = dutySched.CurrentStrideMs;
             Check(dutySched.PlanNext(1100, 0, false, false).ShouldRun, "starts a timed preview");
             dutySched.RecordObservation(450.0, 1100.0, true, false);
-            Check(dutySched.CurrentStrideMs == 1500 && !dutySched.DisabledForTake, "backs off to keep the measured cost within 30%");
-            Check(!dutySched.PlanNext(2599, 0, false, false).ShouldRun && dutySched.PlanNext(2600, 0, false, false).ShouldRun,
+            Check(dutySched.CurrentStrideMs == 1000 && !dutySched.DisabledForTake, "backs off to keep the measured cost within 45%");
+            Check(!dutySched.PlanNext(2099, 0, false, false).ShouldRun && dutySched.PlanNext(2100, 0, false, false).ShouldRun,
                 "honors the full duty cooldown before decoding again");
             for (int i = 0; i < 15; i++) dutySched.RecordObservation(80, 1100, true, false);
             Check(dutySched.CurrentStrideMs == initialStride, "healthy decodes recover from one-time session warm-up");
 
             LivePreviewScheduler overBudget = new LivePreviewScheduler(power, false);
             Check(overBudget.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "window backoff test start");
-            overBudget.RecordObservation(1600, 5000, true, false);
-            Check(overBudget.CurrentWindowMs < 5000 && !overBudget.DisabledForTake, "shrinks the window when stride hits its cap");
-            overBudget.RecordObservation(1600, 3750, true, false);
-            overBudget.RecordObservation(1600, 3500, true, false);
+            overBudget.RecordObservation(2400, 5000, true, false);
+            Check(overBudget.CurrentWindowMs == 3500 && !overBudget.DisabledForTake, "shrinks the window (to its 3500 ms floor) when stride hits its cap");
+            overBudget.RecordObservation(2400, 3750, true, false);
+            overBudget.RecordObservation(2400, 3500, true, false);
             Check(overBudget.DisabledForTake, "exhausting stride and window headroom disables preview");
 
             // Short initial windows must calibrate cleanly despite fixed overhead.
             LivePreviewScheduler calibSched = new LivePreviewScheduler(power, false);
             Check(calibSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "calib test start");
-            calibSched.RecordObservation(400.0, 2500.0, true, false); // update 1: calibrates (0.08) & backs off stride for >30% duty
+            calibSched.RecordObservation(400.0, 2500.0, true, false); // update 1: calibrates (0.08) & backs off stride for >45% duty
             calibSched.RecordObservation(380.0, 3800.0, true, false); // update 2: refines baseline to 0.076
-            Check(!calibSched.DisabledForTake && calibSched.CurrentStrideMs > 1200, "calibration adapts without false drift disable");
+            Check(!calibSched.DisabledForTake && calibSched.CurrentStrideMs > 800, "calibration adapts without false drift disable");
             // Sustained mild drift (> 1.5x calibrated) for 3 consecutive updates backs off stride.
             int strideBeforeMild = calibSched.CurrentStrideMs;
             calibSched.RecordObservation(650.0, 5000.0, true, false); // 0.13 > 0.114 (streak 1)
@@ -1515,28 +2212,61 @@ namespace Murmur.Tests.App
             cpuSched.RecordObservation(90.0, 1100.0, true, false);
             cpuSched.RecordObservation(120.0, 1800.0, true, false);
             for (int i = 0; i < 12; i++) cpuSched.RecordObservation(300.0, 5000.0, true, false);
-            Check(!cpuSched.DisabledForTake && cpuSched.CurrentStrideMs == 1000, "normal full windows only pay the duty cooldown, stride=" + cpuSched.CurrentStrideMs);
+            Check(!cpuSched.DisabledForTake && cpuSched.CurrentStrideMs == 667, "normal full windows only pay the duty cooldown, stride=" + cpuSched.CurrentStrideMs);
 
             // One CPU spike pays its cooldown, then the cadence and the skipped audio both recover.
             LivePreviewScheduler spike = new LivePreviewScheduler(power, false);
             Check(spike.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, -1, false, out reason), "spike test start");
-            Check(spike.PlanNext(10000, 9000, false, false).WindowStartMs == 7700, "normal CPU window keeps 1.3 s of context");
+            Check(spike.PlanNext(10000, 9000, false, false).WindowStartMs == 7900, "normal CPU window keeps 1.1 s of context");
             spike.RecordObservation(1200.0, 2300.0, true, false);
-            Check(!spike.PlanNext(13900, 9000, false, false).ShouldRun, "the spike still pays its 4 s cooldown");
-            PreviewWindowPlan afterSpike = spike.PlanNext(14600, 9000, false, false);
-            Check(afterSpike.ShouldRun && afterSpike.WindowStartMs == 7700, "a late decode reaches back to the commit frontier, start=" + afterSpike.WindowStartMs);
+            Check(!spike.PlanNext(12666, 9000, false, false).ShouldRun, "the spike still pays its 2.7 s cooldown");
+            PreviewWindowPlan afterSpike = spike.PlanNext(12667, 9000, false, false);
+            Check(afterSpike.ShouldRun && afterSpike.WindowStartMs == 7900, "a late decode reaches back to the commit frontier, start=" + afterSpike.WindowStartMs);
             spike.RecordObservation(200.0, 6900.0, true, false);
-            Check(spike.CurrentStrideMs == 700 && !spike.DisabledForTake, "one cheap decode restores the cadence");
+            Check(spike.CurrentStrideMs == 450 && !spike.DisabledForTake, "one cheap decode restores the cadence: stride=" + spike.CurrentStrideMs);
 
             // Sustained severe RTF drift (> 2.5x calibrated) disables after 2 updates.
             LivePreviewScheduler driftSched = new LivePreviewScheduler(power, false);
             Check(driftSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "drift test start");
-            driftSched.RecordObservation(140.0, 5000.0, true, false); // calibrate at 0.028
+            driftSched.RecordObservation(140.0, 5000.0, true, false); // calibrate at 0.028 (baseline floored at nominal 0.045)
             driftSched.RecordObservation(140.0, 5000.0, true, false);
-            driftSched.RecordObservation(420.0, 5000.0, true, false); // 0.084 = 3x baseline (streak 1)
+            driftSched.RecordObservation(700.0, 5000.0, true, false); // 0.14 > 2.5 x 0.045 (streak 1)
             Check(!driftSched.DisabledForTake, "single spike does not kill session");
-            driftSched.RecordObservation(420.0, 5000.0, true, false); // streak 2 -> disabled
+            driftSched.RecordObservation(700.0, 5000.0, true, false); // streak 2 -> disabled
             Check(driftSched.DisabledForTake, "2 consecutive > 2.5x RTF spikes disable preview");
+
+            // CancelLastTrigger reverts the trigger so a silent window does not burn the stride, and
+            // sets a 150 ms silence backoff so silent polls do not re-snapshot every 30 ms.
+            LivePreviewScheduler cancelSched = new LivePreviewScheduler(power, false);
+            Check(cancelSched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "cancel test start");
+            Check(cancelSched.PlanNext(650, 0, false, false).ShouldRun, "cancel test first trigger");
+            cancelSched.CancelLastTrigger();
+            Check(cancelSched.SilenceCooldownUntilAudioMs == 800, "cancel sets silenceCooldownUntilAudioMs = totalAudioMs + 150");
+            Check(!cancelSched.PlanNext(650, 0, false, false).ShouldRun, "silence backoff blocks an immediate re-plan at the same audio point");
+            Check(!cancelSched.PlanNext(799, 0, false, false).ShouldRun, "silence backoff holds until 150 ms of audio later");
+            Check(cancelSched.PlanNext(800, 0, false, false).ShouldRun, "silence backoff expires after 150 ms");
+            Check(cancelSched.PlanNext(1150, 0, false, false).ShouldRun, "second trigger at the stride");
+            cancelSched.CancelLastTrigger(1150);
+            Check(cancelSched.SilenceCooldownUntilAudioMs == 1300, "explicit totalAudioMs overload sets the backoff from that point");
+            Check(!cancelSched.PlanNext(1299, 0, false, false).ShouldRun, "reverted trigger held by the silence backoff");
+            Check(cancelSched.PlanNext(1300, 0, false, false).ShouldRun, "reverted trigger fires again when the backoff expires");
+            cancelSched.CancelLastTrigger();
+            Check(cancelSched.SilenceCooldownUntilAudioMs == 1450, "no-arg cancel backoffs from the last trigger point");
+
+            // Pause-triggered preview: a detected pause fires after 120 ms instead of the stride.
+            LivePreviewScheduler pauseSched = new LivePreviewScheduler(power, false);
+            Check(pauseSched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "pause test start");
+            Check(pauseSched.PlanNext(650, 0, false, false).ShouldRun, "pause test first trigger");
+            Check(!pauseSched.PlanNext(800, 0, false, false).ShouldRun, "150 ms is inside the 350 ms stride without a pause");
+            Check(pauseSched.PlanNext(800, 0, false, false, true).ShouldRun, "pause fires the preview after 120 ms");
+
+            // First-commit accelerator: the 2nd decode may fire after max(200 ms, dutyCooldown).
+            LivePreviewScheduler accel = new LivePreviewScheduler(power, false);
+            Check(accel.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "accelerator test start");
+            Check(accel.PlanNext(650, 0, false, false).ShouldRun, "accelerator first trigger");
+            accel.RecordObservation(80.0, 1100.0, true, false);   // dutyCooldown 178 ms, calibrationCount 1
+            Check(!accel.PlanNext(849, 0, false, false).ShouldRun, "accelerator still honors max(200 ms, dutyCooldown) (199 < 200)");
+            Check(accel.PlanNext(850, 0, false, false).ShouldRun, "accelerator fires the 2nd decode at 200 ms, before the 350 ms stride");
         }
 
         private static void TestPreviewAbortAtKeyUp()
@@ -1579,6 +2309,784 @@ namespace Murmur.Tests.App
                     "final transcribe succeeded right after abort: " + finalRes.Error + " " + finalRes.Message);
                 Check(keyUp.ElapsedMilliseconds < 2500, "abort + final completed rapidly: " + keyUp.ElapsedMilliseconds + " ms");
             }
+        }
+
+        private static LocalEngineConfig FakeLocalConfig(string mode, string models)
+        {
+            LocalEngineConfig config = new LocalEngineConfig();
+            config.WorkerPath = self;
+            config.WorkerArguments = new[] { "--fake-worker", mode };
+            config.ModelsRoot = models;
+            config.IdleMinutes = 1;
+            return config;
+        }
+
+        private static void SetupFakeModels(string root, string models)
+        {
+            Touch(Path.Combine(models, "m", "fake-model.gguf"), 1024);
+            Touch(Path.Combine(models, "runtime", LocalRuntime.FolderName, "transcribe.dll"), 1);
+        }
+
+        private static float[] LoudSpeech(int samples)
+        {
+            float[] speech = new float[samples];
+            for (int i = 0; i < speech.Length; i++) speech[i] = (float)(0.2 * Math.Sin(i * 0.05));
+            return speech;
+        }
+
+        private static void TestVulkanEmptyRetryAndBenchRecovery()
+        {
+            // Vulkan returns empty on sound, CPU finds text: only then is Vulkan struck.
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("vulkan-empty", models));
+                    LocalOutcome first = local.Transcribe(LoudSpeech(16000), null);
+                    Check(first.Ok && first.Text.StartsWith("chunk", StringComparison.Ordinal) && first.Backend == "cpu" && first.RetriedOnCpu,
+                        "vulkan-empty retries on CPU and returns its text: " + first.Error + " " + first.Message);
+                    Check(new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan) == null, "one confirmed strike does not mark Vulkan bad");
+                    LocalOutcome second = local.Transcribe(LoudSpeech(16000), null);
+                    Check(second.Ok && second.RetriedOnCpu, "second vulkan-empty take retries on CPU");
+                    BenchRecord record = new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan);
+                    Check(record != null && record.Status == "bad", "two confirmed strikes mark Vulkan bad");
+                    LocalOutcome third = local.Transcribe(LoudSpeech(16000), null);
+                    Check(third.Ok && third.Backend == "cpu" && !third.RetriedOnCpu, "bad Vulkan plans CPU directly");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+
+            // Both backends empty (non-speech noise): never strike Vulkan.
+            string root2 = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root2, "models");
+                SetupFakeModels(root2, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("empty-all", models));
+                    for (int i = 0; i < 3; i++)
+                    {
+                        LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                        Check(outcome.Ok && outcome.Text == "" && outcome.RetriedOnCpu, "empty on both backends returns the empty CPU outcome");
+                    }
+                    Check(new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan) == null, "non-speech noise never marks Vulkan bad");
+                }
+            }
+            finally { try { Directory.Delete(root2, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+
+            // An expired "bad" record lets Vulkan retry, and success overwrites it with "ok".
+            string root3 = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root3, "models");
+                SetupFakeModels(root3, models);
+                BenchRecord stale = new BenchRecord();
+                stale.Status = "bad";
+                stale.Reason = "old failure";
+                stale.CheckedUtc = DateTime.UtcNow.AddDays(-8).ToString("o", CultureInfo.InvariantCulture);
+                new BenchStore(models).Put("test", "fake-model", AsrBackend.Vulkan, stale);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("ok", models));
+                    LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                    Check(outcome.Ok && outcome.Backend == "vulkan", "expired bad record allows Vulkan again: " + outcome.Error + " " + outcome.Message);
+                    BenchRecord recovered = new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan);
+                    Check(recovered != null && recovered.Status == "ok", "Vulkan success overwrites stale bad with ok");
+                }
+            }
+            finally { try { Directory.Delete(root3, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        private static void TestStreamClientWithFake()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                AsrLoadResult loaded = client.Load(LoadFor(AsrBackend.Cpu));
+                Check(loaded.Ok && loaded.SupportsStreaming, "fake load reports streaming support");
+                StreamUpdateResult begin = client.StreamBegin(new StreamBeginRequest());
+                Check(begin.Ok && begin.Id != 0, "stream begin ok");
+                StreamUpdateResult feed = client.StreamFeed(new float[16000]);
+                Check(feed.Ok && feed.Id != 0 && feed.Id != begin.Id && feed.CommittedText == "fake" && feed.TentativeText == "stream"
+                    && feed.FullText == "fake stream" && feed.Revision > begin.Revision, "stream feed returns committed/tentative/full");
+                StreamUpdateResult final = client.StreamFinalize();
+                Check(final.Ok && final.IsFinal && final.TentativeText == "" && final.CommittedText == "fake stream", "stream finalize commits all text");
+                Check(client.StreamReset().Ok, "stream reset ok");
+            }
+
+            // LocalTranscriber passthrough loads on demand at begin.
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("ok", models));
+                    StreamUpdateResult begin = local.StreamBegin(new StreamBeginRequest());
+                    Check(begin.Ok && local.SupportsStreaming, "local stream begin loads and streams: " + begin.Message);
+                    Check(local.StreamFeed(new float[16000]).Ok, "local stream feed ok");
+                    Check(local.StreamFinalize().Ok, "local stream finalize ok");
+                    Check(local.StreamReset().Ok, "local stream reset ok");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        // Finding #14: an abandoned stream is reset inside the engine before Run/RunPreview.
+        private static void TestStreamResetGuard()
+        {
+            TranscribeEngine engine = new TranscribeEngine();
+            FieldInfo streamActive = typeof(TranscribeEngine).GetField("streamActive", BindingFlags.NonPublic | BindingFlags.Instance);
+            Check(streamActive != null, "TranscribeEngine tracks streamActive");
+            streamActive.SetValue(engine, true);
+            bool notLoaded = false;
+            try { engine.Run(new float[16000], 0, 16000, null, delegate { return false; }); }
+            catch (AsrException error) { notLoaded = error.Code == AsrError.NotLoaded; }
+            Check(notLoaded && !(bool)streamActive.GetValue(engine), "Run resets an active stream before decoding (and clears the flag)");
+
+            streamActive.SetValue(engine, true);
+            notLoaded = false;
+            try { engine.RunPreview(new float[16000], 0, 16000, null, delegate { return false; }); }
+            catch (AsrException error) { notLoaded = error.Code == AsrError.NotLoaded; }
+            Check(notLoaded && !(bool)streamActive.GetValue(engine), "RunPreview resets an active stream before decoding (and clears the flag)");
+
+            streamActive.SetValue(engine, true);
+            engine.StreamReset();
+            Check(!(bool)streamActive.GetValue(engine), "StreamReset clears streamActive");
+            streamActive.SetValue(engine, true);
+            engine.Unload();
+            Check(!(bool)streamActive.GetValue(engine), "Unload clears streamActive");
+        }
+
+        // Finding #17: IntegratedGpu reaches the worker memory gate (unit-level estimates are in
+        // TestMemoryGate; here the load request itself carries the flag to the worker unchanged).
+        private static void TestIntegratedGpuWiring()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                AsrLoadRequest load = LoadFor(AsrBackend.Vulkan);
+                load.IntegratedGpu = true;
+                Check(client.Load(load).Ok && client.LastLoad != null && client.LastLoad.IntegratedGpu,
+                    "IntegratedGpu survives Load and is recorded as the last load request");
+            }
+            Check(MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Vulkan, true)
+                > MemoryGate.EstimateLoadBytes(1073741824L, AsrBackend.Vulkan, false),
+                "integrated Vulkan estimate counts full weights against RAM");
+        }
+
+        // Finding #19: quiet noise never swaps Vulkan->CPU; once Vulkan has produced text, a short
+        // empty clip is trusted as non-speech, but a substantial speech-level clip still cross-checks.
+        // Vulkan timeout/OOM always retry on CPU.
+        private static void TestVulkanVerifiedWorkingGate()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    float[] roomNoise = new float[16000];
+                    for (int i = 0; i < roomNoise.Length; i++) roomNoise[i] = (float)(0.011 * Math.Sin(i * 0.05));
+                    local.Configure(FakeLocalConfig("vulkan-empty", models));
+                    LocalOutcome noise = local.Transcribe(roomNoise, null);
+                    Check(noise.Ok && noise.Text == "" && noise.Backend == "vulkan" && !noise.RetriedOnCpu,
+                        "sub-speech-level noise returns the empty Vulkan outcome without a CPU swap: backend=" + noise.Backend + " retried=" + noise.RetriedOnCpu);
+
+                    local.Configure(FakeLocalConfig("ok", models));
+                    LocalOutcome spoken = local.Transcribe(LoudSpeech(16000), null);
+                    Check(spoken.Ok && spoken.Backend == "vulkan" && spoken.Text.StartsWith("chunk", StringComparison.Ordinal),
+                        "Vulkan success establishes the verified-working flag");
+
+                    local.Configure(FakeLocalConfig("vulkan-empty", models));
+                    LocalOutcome shortEmpty = local.Transcribe(LoudSpeech(16000), null);
+                    Check(shortEmpty.Ok && shortEmpty.Text == "" && shortEmpty.Backend == "vulkan" && !shortEmpty.RetriedOnCpu,
+                        "verified Vulkan returning empty on a short clip is trusted, no swap ping-pong");
+
+                    LocalOutcome longEmpty = local.Transcribe(LoudSpeech(32000), null);
+                    Check(longEmpty.Ok && longEmpty.RetriedOnCpu && longEmpty.Backend == "cpu" && longEmpty.Text.StartsWith("chunk", StringComparison.Ordinal),
+                        "verified Vulkan returning empty on a >=1.5s speech-level clip still cross-checks on CPU");
+                    BenchRecord record = new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan);
+                    Check(record == null || record.Status != "bad", "one confirmed miss does not mark Vulkan bad");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+
+            foreach (string mode in new[] { "vulkan-oom", "vulkan-timeout" })
+            {
+                string modeRoot = LocalScratch();
+                try
+                {
+                    string models = Path.Combine(modeRoot, "models");
+                    SetupFakeModels(modeRoot, models);
+                    using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                    {
+                        local.Configure(FakeLocalConfig(mode, models));
+                        LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                        Check(outcome.Ok && outcome.RetriedOnCpu && outcome.Backend == "cpu"
+                            && outcome.Text.StartsWith("chunk", StringComparison.Ordinal),
+                            mode + " on Vulkan retries cleanly on CPU: " + outcome.Error + " " + outcome.Message);
+                    }
+                }
+                finally { try { Directory.Delete(modeRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+            }
+        }
+
+        private static PreviewRequest PreviewForTest(ulong id, ulong revision, long windowStartMs)
+        {
+            PreviewRequest request = new PreviewRequest();
+            request.Id = id; request.Revision = revision; request.WindowStartMs = windowStartMs;
+            request.Pcm = new float[16000]; request.WireFormat = AsrPcmFormat.Int16; request.Vocabulary = new string[0];
+            return request;
+        }
+
+        private static Frame ReadFrameWithTimeout(Stream pipe, int timeoutMs, string what)
+        {
+            Frame result = null;
+            Exception error = null;
+            Thread reader = new Thread(delegate()
+            {
+                try { result = FrameIo.Read(pipe); }
+                catch (Exception readError) { error = readError; }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+            Check(reader.Join(timeoutMs), what + " never hangs (no reply within " + timeoutMs + " ms)");
+            Check(error == null, what + " read failed: " + error);
+            Check(result != null, what + " got a clean end of stream instead of a reply");
+            return result;
+        }
+
+        private static AsrPreviewResult ReadPreviewReplyWithTimeout(Stream pipe, int timeoutMs, string what)
+        {
+            Frame frame = ReadFrameWithTimeout(pipe, timeoutMs, what);
+            Check(frame.Type == MessageType.PreviewReply, what + " got reply type " + frame.Type + " instead of PreviewReply");
+            return AsrPreviewResult.Decode(frame);
+        }
+
+        // Finding #20: a queued preview that is cancelled, overwritten or preempted still replies
+        // Cancelled promptly, so its caller never waits out the preview timeout.
+        private static void TestPreviewDropRepliesCancelled()
+        {
+            // Client level: rapid preview + immediate cancel returns promptly (never hangs).
+            using (AsrClient client = Fake("preview-slow"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "drop-test client load");
+                AsrPreviewResult previewRes = null;
+                Thread previewThread = new Thread(delegate () { previewRes = client.Preview(new float[16000 * 3], 0, 1, null, 15000); });
+                previewThread.Start();
+                Thread.Sleep(250);
+                Stopwatch clock = Stopwatch.StartNew();
+                client.CancelPreview();
+                Check(previewThread.Join(5000), "rapid preview+cancel thread finished instead of hanging");
+                clock.Stop();
+                Check(previewRes != null && previewRes.Aborted && previewRes.Error == AsrError.Cancelled,
+                    "rapid preview+cancel replies Cancelled/aborted");
+                Check(clock.ElapsedMilliseconds < 4000, "rapid preview+cancel is prompt: " + clock.ElapsedMilliseconds + " ms");
+            }
+
+            // Worker level (raw pipe): preview #1 occupies the worker, so #2/#3/#4 stay queued and
+            // are dropped by Cancel, overwrite and Transcribe preemption respectively.
+            string name = "murmur-asr-drop-" + Guid.NewGuid().ToString("N");
+            using (NamedPipeServerStream pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None))
+            {
+                Process process = null;
+                try
+                {
+                    ProcessStartInfo start = new ProcessStartInfo(self, "--fake-worker preview-slow " + name);
+                    start.UseShellExecute = false;
+                    start.CreateNoWindow = true;
+                    start.RedirectStandardError = true;
+                    start.RedirectStandardOutput = true;
+                    process = Process.Start(start);
+                    process.ErrorDataReceived += delegate { };
+                    process.OutputDataReceived += delegate { };
+                    process.BeginErrorReadLine();
+                    process.BeginOutputReadLine();
+                    pipe.WaitForConnection();
+                    FrameIo.Write(pipe, new HelloRequest { ProtocolVersion = HelloRequest.CurrentVersion, RuntimeDirectory = "fake-runtime", IdleExitSeconds = 60 }.Encode());
+                    Check(HelloReply.Decode(FrameIo.Read(pipe)).Error == AsrError.Ok, "drop-test hello");
+                    FrameIo.Write(pipe, LoadFor(AsrBackend.Cpu).Encode());
+                    Check(AsrLoadResult.Decode(FrameIo.Read(pipe)).Ok, "drop-test load");
+
+                    FrameIo.Write(pipe, PreviewForTest(101, 1, 0).Encode());   // slow, in flight
+                    Thread.Sleep(300);
+                    FrameIo.Write(pipe, PreviewForTest(102, 2, 1000).Encode()); // queued behind #1
+                    Thread.Sleep(100);
+                    FrameIo.Write(pipe, SimpleRequest.Cancel(102));
+                    AsrPreviewResult cancelledQueued = ReadPreviewReplyWithTimeout(pipe, 5000, "cancelled queued preview #102");
+                    Check(cancelledQueued.Id == 102 && cancelledQueued.Revision == 2 && cancelledQueued.WindowStartMs == 1000
+                        && cancelledQueued.Error == AsrError.Cancelled && cancelledQueued.Aborted,
+                        "queued preview dropped by Cancel replies Cancelled with its header ids");
+
+                    FrameIo.Write(pipe, PreviewForTest(103, 3, 2000).Encode()); // queued
+                    Thread.Sleep(100);
+                    FrameIo.Write(pipe, PreviewForTest(104, 4, 3000).Encode()); // overwrites #103
+                    AsrPreviewResult overwritten = ReadPreviewReplyWithTimeout(pipe, 5000, "overwritten queued preview #103");
+                    Check(overwritten.Id == 103 && overwritten.Revision == 3 && overwritten.Error == AsrError.Cancelled && overwritten.Aborted,
+                        "queued preview overwritten by a newer preview replies Cancelled");
+
+                    TranscribeRequest transcribe = new TranscribeRequest();
+                    transcribe.Id = 201; transcribe.Pcm = new float[16000]; transcribe.WireFormat = AsrPcmFormat.Int16;
+                    FrameIo.Write(pipe, transcribe.Encode());   // preempts queued #104 and in-flight #101
+                    List<AsrPreviewResult> previews = new List<AsrPreviewResult>();
+                    AsrTranscription final = null;
+                    for (int i = 0; i < 3; i++)
+                    {
+                        Frame reply = ReadFrameWithTimeout(pipe, 8000, "preempted replies");
+                        if (reply.Type == MessageType.PreviewReply) previews.Add(AsrPreviewResult.Decode(reply));
+                        else if (reply.Type == MessageType.TranscribeReply) final = AsrTranscription.Decode(reply);
+                        else Check(false, "unexpected reply type " + reply.Type + " during preemption");
+                    }
+                    Check(previews.Count == 2 && previews.Exists(delegate(AsrPreviewResult p) { return p.Id == 104 && p.Error == AsrError.Cancelled && p.Aborted; }),
+                        "queued preview dropped by Transcribe preemption replies Cancelled");
+                    Check(previews.Exists(delegate(AsrPreviewResult p) { return p.Id == 101 && p.Error == AsrError.Cancelled && p.Aborted; }),
+                        "in-flight preview preempted by Transcribe replies Cancelled");
+                    Check(final != null && final.Id == 201 && final.Ok, "preempting transcribe still completes");
+
+                    FrameIo.Write(pipe, SimpleRequest.Empty(MessageType.Status));
+                    Check(AsrStatus.Decode(ReadFrameWithTimeout(pipe, 5000, "status after drops")).Error == AsrError.Ok, "worker keeps serving after preview drops");
+                    FrameIo.Write(pipe, SimpleRequest.Empty(MessageType.Shutdown));
+                    ReadFrameWithTimeout(pipe, 5000, "shutdown after drops");
+                    Check(process.WaitForExit(5000), "drop-test worker exits after shutdown");
+                }
+                finally
+                {
+                    if (process != null)
+                    {
+                        try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) { }
+                        process.Dispose();
+                    }
+                }
+            }
+        }
+
+        // P2: StreamBegin always mints a fresh nextId instead of trusting a caller revision id.
+        private static void TestStreamBeginMintsFreshId()
+        {
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "stream-id load");
+                StreamBeginRequest request = new StreamBeginRequest();
+                request.Id = 999999;
+                StreamUpdateResult begin = client.StreamBegin(request);
+                Check(begin.Ok && begin.Id != 0 && begin.Id != 999999 && request.Id == begin.Id,
+                    "StreamBegin ignores the caller-supplied id and mints a fresh one: got " + begin.Id);
+                Check(client.StreamReset().Ok, "stream reset after id minting");
+            }
+        }
+
+        // Vulkan warm-up on Prewarm must never run on a fake worker (and so never slows one down).
+        private static void TestPrewarmSkipsWarmupOnFakeWorker()
+        {
+            string root = LocalScratch();
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("preview-slow", models));
+                    local.Prewarm();
+                    LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                    Check(outcome.Ok && outcome.Backend == "vulkan", "prewarm+transcribe on a fake worker still works");
+                    FieldInfo warmed = typeof(LocalTranscriber).GetField("warmedKey", BindingFlags.NonPublic | BindingFlags.Instance);
+                    Check(warmed != null && warmed.GetValue(local) == null, "no shader warm-up is attempted on a fake worker");
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        // GPT-6.3 Astra Bucket-A hardening: VAD bypass/fail-safe, guarded-word trimming,
+        // cancellable stream finalize, no-strike OOM, strict RAM/preset gates, warm-up
+        // generation scoping, preview style freshness, and dead power polling removal.
+        private static void TestHardeningBucketA()
+        {
+            // --- Preview protocol: BypassVad + StyleOverride trailing fields -------------------
+            PreviewRequest req = new PreviewRequest { Id = 301, Revision = 4, WindowStartMs = 1000,
+                Pcm = new float[] { 0f, 0.5f, -0.5f }, WireFormat = AsrPcmFormat.Float32,
+                Vocabulary = new[] { "Murmur" }, BypassVad = true, StyleOverride = 2 };
+            PreviewRequest dec = PreviewRequest.Decode(RoundTrip(req.Encode()));
+            Check(dec.BypassVad && dec.StyleOverride == 2, "preview BypassVad/StyleOverride round trip");
+            MemoryStream streamA = new MemoryStream();
+            FrameIo.Write(streamA, req.Encode());
+            MemoryStream streamB = new MemoryStream();
+            req.WriteTo(streamB);
+            Check(streamA.Length == streamB.Length, "preview WriteTo length matches Encode with trailing fields");
+            byte[] bytesA = streamA.ToArray(), bytesB = streamB.ToArray();
+            for (int i = 0; i < bytesA.Length; i++) Check(bytesA[i] == bytesB[i], "preview WriteTo byte " + i + " matches Encode with trailing fields");
+            // Legacy payloads (trailing fields stripped) decode with safe defaults.
+            byte[] payload = req.Encode().Payload;
+            byte[] legacyPayload = new byte[payload.Length - 2];
+            Buffer.BlockCopy(payload, 0, legacyPayload, 0, legacyPayload.Length);
+            PreviewRequest decLegacy = PreviewRequest.Decode(new Frame(MessageType.Preview, legacyPayload));
+            Check(!decLegacy.BypassVad && decLegacy.StyleOverride == 0, "legacy preview payload defaults BypassVad=false, StyleOverride=0");
+            PreviewRequest badStyle = new PreviewRequest { Id = 302, Revision = 1, WindowStartMs = 0,
+                Pcm = new float[] { 0.1f }, WireFormat = AsrPcmFormat.Float32, StyleOverride = 3 };
+            ExpectProtocolError(delegate { PreviewRequest.Decode(badStyle.Encode()); }, "preview style override out of range");
+
+            // --- VAD fail-safe defaults, result mapping, pin verification -----------------------
+            Check(new VadParams().MinSpeechMs == 120 && VadEngine.DefaultParams().MinSpeechMs == 120, "VAD MinSpeechMs default is 120 ms (short answers preserved)");
+            Check(VadEngine.ReadSucceeded(TranscribeNative.TRANSCRIBE_OK, 0)
+                && !VadEngine.ReadSucceeded(1, 0) && !VadEngine.ReadSucceeded(TranscribeNative.TRANSCRIBE_OK, 1),
+                "VAD result mapping: any native read failure is not success");
+            using (VadEngine vad = new VadEngine())
+            {
+                VadRunResult notLoaded = vad.RunSegments(new float[16000]);
+                Check(!notLoaded.Ok && notLoaded.Error == AsrError.NotLoaded, "unloaded VAD run is !Ok (never success-shaped silence)");
+            }
+            Check(AsrWorker.VadModelSizeBytes == 1241056
+                && AsrWorker.VadModelSha256 == "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6", "local Silero pin constants match VadModelPin");
+            Check(!AsrWorker.ShouldSkipPreviewForVad(true, true, false, false), "BypassVad=true never skips the preview decode");
+            Check(AsrWorker.ShouldSkipPreviewForVad(false, true, false, false), "successful no-speech VAD skips the preview decode");
+            Check(!AsrWorker.ShouldSkipPreviewForVad(false, false, false, false), "failed VAD run falls back to a full decode");
+            Check(!AsrWorker.ShouldSkipPreviewForVad(false, true, false, true), "speech-level sound defeats the preview skip");
+            FieldInfo peakField = typeof(AsrWorker).GetField("VadNoSpeechPeakDbfs", BindingFlags.NonPublic | BindingFlags.Static);
+            Check(peakField != null && Math.Abs((double)peakField.GetValue(null) - (-44.0)) < 1e-9, "final VAD silence-rejection peak gate is -44 dBFS");
+            string vadRoot = LocalScratch();
+            try
+            {
+                string wrongSize = Path.Combine(vadRoot, "vad-wrong-size.gguf");
+                File.WriteAllBytes(wrongSize, new byte[100]);
+                Check(!AsrWorker.VerifyVadModelFile(wrongSize), "VAD file with wrong size is rejected");
+                string wrongHash = Path.Combine(vadRoot, "vad-wrong-hash.gguf");
+                Touch(wrongHash, (int)AsrWorker.VadModelSizeBytes);
+                Check(!AsrWorker.VerifyVadModelFile(wrongHash), "VAD file with hash mismatch is rejected");
+                Check(!AsrWorker.VerifyVadModelFile(Path.Combine(vadRoot, "missing.gguf")), "missing VAD file is rejected");
+            }
+            finally { try { Directory.Delete(vadRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+
+            // --- Guarded words trimming (helper level) -------------------------------------------
+            List<AsrWord> loopWords = new List<AsrWord>();
+            for (int i = 0; i < 10; i++) loopWords.Add(Word(i * 100, i * 100 + 80, "w" + i));
+            Check(AsrWorker.TrimWordsToGuardedText(loopWords, "So I went to the store.", true).Count == 6,
+                "suspect guard trims words to the retained text prefix");
+            Check(AsrWorker.TrimWordsToGuardedText(loopWords, "So I went to the store.", false).Count == 10,
+                "non-suspect guard leaves words untouched");
+            Check(AsrWorker.TrimWordsToGuardedText(null, "x", true).Count == 0, "null words trim to empty");
+
+            // --- Warm-up: BypassVad reaches RunPreview; restart invalidates via generation -------
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "warm-up plumbing load");
+                int generation1 = client.WorkerGeneration;
+                int pid1 = client.WorkerProcessId;
+                Check(generation1 > 0 && pid1 > 0, "worker generation and pid recorded after spawn");
+                AsrPreviewResult warmed = client.Preview(new float[8000], 0, 0, null, 5000, default(CancellationToken), true);
+                Check(warmed.Ok && !warmed.VadUsed && warmed.Text == "preview hello world",
+                    "BypassVad preview actually decodes a silent window (shader warm-up path): " + warmed.Error + " " + warmed.Text);
+                client.Stop();
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "reload after stop");
+                Check(client.WorkerGeneration > generation1 && client.WorkerProcessId != pid1,
+                    "worker restart increments the generation, invalidating any warmed cache");
+            }
+            Check(LocalTranscriber.WarmedKeyFor("key", 2) == "key|2"
+                && LocalTranscriber.IsWarmed("key|2", "key", 2)
+                && !LocalTranscriber.IsWarmed("key|1", "key", 2)
+                && !LocalTranscriber.IsWarmed(null, "key", 2), "warmed key is scoped to the worker generation");
+
+            // --- Preview style override reaches the engine ----------------------------------------
+            using (AsrClient client = Fake("preview-style"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "preview-style load");
+                Check(client.Preview(new float[16000], 0, 1, null, 5000, default(CancellationToken), false, 2).Text == "verbatim",
+                    "preview style override Verbatim reaches RunPreview");
+                Check(client.Preview(new float[16000], 0, 2, null, 5000, default(CancellationToken), false, 1).Text == "clean",
+                    "preview style override Clean reaches RunPreview");
+                Check(client.Preview(new float[16000], 0, 3, null, 5000).Text == "clean",
+                    "preview without override uses the loaded style");
+            }
+
+            // --- RepetitionGuard trims preview and final Words ------------------------------------
+            using (AsrClient client = Fake("loop-preview"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "loop-preview load");
+                AsrPreviewResult res = client.Preview(new float[16000 * 3], 0, 1, null, 5000);
+                Check(res.Ok && res.Text == "So I went to the store." && res.Words.Length == 6,
+                    "preview Words trimmed with guarded Text: " + res.Text + " / " + res.Words.Length + " words");
+            }
+            using (AsrClient client = Fake("loop-words"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "loop-words load");
+                AsrTranscription res = client.Transcribe(new float[32000], null);
+                Check(res.Ok && res.Suspect && res.Text == "So I went to the store." && res.Words.Length == 6,
+                    "final Words trimmed with guarded Text: " + res.Text + " / " + res.Words.Length + " words");
+            }
+
+            // --- Recovery requires both halves (or speech-free empty side) ------------------------
+            float[] tenSeconds = SpeechWithGap(10 * 16000, 76800, 83200);
+            using (AsrClient client = Fake("recover-one-sided"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "recover-one-sided load");
+                AsrTranscription res = client.Transcribe(tenSeconds, null);
+                Check(res.Ok && res.Suspect && res.Text == "we need to deploy now",
+                    "one-sided recovery with speech after the split is rejected, guarded original kept: " + res.Text);
+            }
+
+            // --- StreamFinalize mints a cancellable id; StreamSnapshot fails loudly ----------------
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "finalize-id load");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "finalize-id begin");
+                Check(client.StreamFeed(new float[16000]).Ok, "finalize-id feed");
+                StreamUpdateResult final = client.StreamFinalize();
+                Check(final.Ok && final.IsFinal && final.Id != 0, "StreamFinalize mints a non-zero request id: " + final.Id);
+            }
+            using (AsrClient client = Fake("finalize-slow"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "finalize-slow load");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "finalize-slow begin");
+                Check(client.StreamFeed(new float[16000]).Ok, "finalize-slow feed");
+                StreamUpdateResult finalRes = null;
+                Exception threadError = null;
+                Thread finalThread = new Thread(delegate()
+                {
+                    try { finalRes = client.StreamFinalize(); }
+                    catch (Exception error) { threadError = error; }
+                });
+                finalThread.Start();
+                Thread.Sleep(300);
+                client.Cancel();
+                Check(finalThread.Join(5000), "cancelled finalize thread exited");
+                Check(threadError == null && finalRes != null && finalRes.Error == AsrError.Cancelled && finalRes.Id != 0,
+                    "Cancel() aborts an in-flight StreamFinalize via its minted id: " + (finalRes == null ? "null" : finalRes.Error + " id=" + finalRes.Id));
+            }
+            TranscribeEngine engine = new TranscribeEngine();
+            MethodInfo snapshot = typeof(TranscribeEngine).GetMethod("StreamSnapshot", BindingFlags.NonPublic | BindingFlags.Instance);
+            Check(snapshot != null, "TranscribeEngine.StreamSnapshot exists");
+            StreamUpdateResult snap = (StreamUpdateResult)snapshot.Invoke(engine, new object[] { (ulong)7, 0.0, false });
+            Check(snap != null && !snap.Ok && snap.Error == AsrError.NotLoaded, "StreamSnapshot without a session returns !Ok, not empty success");
+
+            // --- InsufficientMemory retries CPU without a Vulkan strike ----------------------------
+            string oomRoot = LocalScratch();
+            try
+            {
+                string models = Path.Combine(oomRoot, "models");
+                SetupFakeModels(oomRoot, models);
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
+                {
+                    local.Configure(FakeLocalConfig("vulkan-oom", models));
+                    for (int i = 0; i < 2; i++)
+                    {
+                        LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
+                        Check(outcome.Ok && outcome.RetriedOnCpu && outcome.Backend == "cpu",
+                            "OOM on Vulkan retries on CPU: " + outcome.Error + " " + outcome.Message);
+                    }
+                    Check(new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan) == null,
+                        "InsufficientMemory records no Vulkan bench strike after two OOM takes");
+                }
+            }
+            finally { try { Directory.Delete(oomRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+
+            // --- Resident-model discount, preset-over-stale-id, >1.6 GiB gates ---------------------
+            const long MiB = 1024L * 1024L;
+            const ulong GiB = 1024UL * 1024 * 1024;
+            LocalModelInfo bigQ8 = Model("cohere-transcribe-2.0-Q8_0", 2400 * MiB), bigQ4 = Model("cohere-transcribe-2.0-Q4_K_M", 1450 * MiB),
+                nanoQ8 = Model("cohere-transcribe-2.0-nano-Q8_0", 990 * MiB),
+                paraStream = Model("parakeet-unified-en-0.6b-Q8_0", 730 * MiB);
+            List<LocalModelInfo> allModels = new List<LocalModelInfo> { bigQ8, bigQ4, nanoQ8, paraStream };
+            Func<LocalPlan, string, AsrBackend, bool> isPlan = delegate(LocalPlan p, string id, AsrBackend b) { return p != null && p.Model.Id == id && p.Backend == b; };
+            ulong tightTotal = 16 * GiB, tightAvail = 5 * GiB / 2;   // 84.375% already used
+            Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan),
+                "tight RAM without resident discount falls back from compact 2B to Nano");
+            Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal, bigQ4.Id, bigQ4.SizeBytes), bigQ4.Id, AsrBackend.Vulkan),
+                "resident compact 2B is not double-counted near the 85% gate");
+            Check(isPlan(LocalModelResolver.Resolve(allModels, bigQ8.Id, null, Gpu(true, 6000), null, LocalModelPreset.Auto, 24 * GiB, 32 * GiB), bigQ4.Id, AsrBackend.Vulkan),
+                "Auto ignores a stale Q8 modelId and follows the preset");
+            Check(isPlan(LocalModelResolver.Resolve(allModels, bigQ8.Id, null, Gpu(true, 6000), null, LocalModelPreset.Fastest), paraStream.Id, AsrBackend.Vulkan),
+                "Fastest ignores a stale Q8 modelId and follows the preset");
+            LocalHardwareFacts integratedFacts = new LocalHardwareFacts { Known = true, VulkanUsable = true, IntegratedGpu = true, FreeVramMiB = 8192, Key = "test" };
+            Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, integratedFacts, null, LocalModelPreset.BestQuality, 24 * GiB, 32 * GiB), bigQ4.Id, AsrBackend.Vulkan),
+                "BestQuality never picks Q8_0 on an integrated GPU when Q4 exists");
+            Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, Gpu(true, 6000), null, LocalModelPreset.BestQuality, tightAvail, tightTotal), bigQ4.Id, AsrBackend.Vulkan),
+                "BestQuality with discrete GPU but RAM over 85% projected falls back to compact 2B");
+            Check(isPlan(LocalModelResolver.Resolve(new List<LocalModelInfo> { bigQ8 }, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto), bigQ8.Id, AsrBackend.Vulkan),
+                "Auto may pick a >1.6 GiB model only when it is the only installed model");
+
+            // --- LivePreviewScheduler no longer polls power at runtime ------------------------------
+            FakePowerProvider power = new FakePowerProvider { Current = new PowerState { OnAc = false, BatteryPercent = 5, BatterySaver = true } };
+            LivePreviewScheduler scheduler = new LivePreviewScheduler(power, false);
+            string reason;
+            Check(scheduler.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason) && reason == "", "BeginTake succeeds without power polling");
+            Check(scheduler.PlanNext(650, 0, false, false).ShouldRun, "PlanNext succeeds without power polling");
+            Check(power.ReadCount == 0, "scheduler never polls the power provider at runtime");
+        }
+
+        // P1 #2: an over-emitting segment writer must not put excess bytes on the pipe, and a
+        // writer that throws mid-frame must retire the worker connection (structured failure,
+        // fresh worker on the next call) instead of desyncing or throwing at the caller.
+        private static void TestSegmentWriterFailureRetiresWorker()
+        {
+            short[] data = new short[1000];
+            for (int i = 0; i < data.Length; i++) data[i] = (short)(i % 32767);
+
+            // Over-emission past the declared count (60 + 60 > 100): rejected before the
+            // second segment's bytes are written (header 26 B + first segment 120 B only).
+            Int16SegmentWriter overWriter = delegate(Action<short[], int, int> emit)
+            {
+                emit(data, 0, 60);
+                emit(data, 60, 60);
+            };
+            TranscribeRequest overRequest = new TranscribeRequest { Id = 910, Pcm16Segments = overWriter, Pcm16SegmentSampleCount = 100, Vocabulary = new string[0] };
+            MemoryStream overStream = new MemoryStream();
+            bool overThrew = false;
+            try { overRequest.WriteTo(overStream); }
+            catch (InvalidDataException) { overThrew = true; }
+            Check(overThrew, "over-emitting segment writer throws InvalidDataException");
+            Check(overStream.Length == 26 + 60 * 2, "no excess segment bytes written, stream length " + overStream.Length);
+
+            // A writer throwing a custom exception mid-stream propagates that exception at the
+            // protocol layer with only the already-emitted segment on the wire.
+            Int16SegmentWriter throwingWriter = delegate(Action<short[], int, int> emit)
+            {
+                emit(data, 0, 50);
+                throw new InvalidOperationException("boom mid-stream");
+            };
+            TranscribeRequest throwingRequest = new TranscribeRequest { Id = 911, Pcm16Segments = throwingWriter, Pcm16SegmentSampleCount = 100, Vocabulary = new string[0] };
+            MemoryStream throwingStream = new MemoryStream();
+            bool throwingCaught = false;
+            try { throwingRequest.WriteTo(throwingStream); }
+            catch (InvalidOperationException) { throwingCaught = true; }
+            Check(throwingCaught, "throwing segment writer propagates InvalidOperationException");
+            Check(throwingStream.Length == 26 + 50 * 2, "only the emitted segment precedes the throw, stream length " + throwingStream.Length);
+
+            // Client layer: the same throwing writer yields a structured failure (never an
+            // exception), the poisoned connection is retired, and the next call restarts
+            // cleanly on a fresh worker without pipe desync.
+            using (AsrClient client = Fake("ok"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "segment-retire load");
+                int generationBefore = client.WorkerGeneration;
+                float[] speech = LoudSpeech(16000);
+                short[] speech16 = FloatsToInt16(speech);
+                Int16SegmentWriter brokenWriter = delegate(Action<short[], int, int> emit)
+                {
+                    emit(speech16, 0, 100);
+                    throw new InvalidOperationException("boom mid-stream");
+                };
+                AsrTranscription failed = client.Transcribe(brokenWriter, speech16.Length, null);
+                Check(!failed.Ok && (failed.Error == AsrError.WorkerCrashed || failed.Error == AsrError.Protocol),
+                    "broken segment writer fails structured, not thrown: " + failed.Error + " " + failed.Message);
+                Check(!client.IsRunning, "broken segment writer retired the worker connection");
+                AsrTranscription next = client.Transcribe(SegmentWriterOf(speech16, 0, speech16.Length, new[] { 4096, 17 }), speech16.Length, null);
+                Check(next.Ok, "next call restarts cleanly without pipe desync: " + next.Error + " " + next.Message);
+                Check(client.WorkerGeneration > generationBefore, "restarted worker has a fresh generation");
+            }
+        }
+
+        // P1 #3: a delta-base mismatch invalidates the reconstructed stream; further feeds are
+        // rejected client-side until a fresh StreamBegin/StreamReset resyncs the base.
+        private static void TestStreamDeltaInvalidation()
+        {
+            FieldInfo committedField = typeof(AsrClient).GetField("lastClientStreamCommitted", BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo invalidatedField = typeof(AsrClient).GetField("streamInvalidated", BindingFlags.NonPublic | BindingFlags.Instance);
+            Check(committedField != null && invalidatedField != null, "client stream state fields exist");
+
+            using (AsrClient client = Fake("stream-evolve"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "delta-invalidate load");
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "delta-invalidate begin");
+                StreamUpdateResult first = client.StreamFeed(new float[16000]);
+                Check(first.Ok && first.CommittedText == "alpha", "first feed establishes the delta base");
+                Check((string)committedField.GetValue(client) == "alpha", "client base tracks the first feed");
+                Check(!(bool)invalidatedField.GetValue(client), "stream starts valid");
+
+                // Corrupt the reconstructed base length; the worker's next delta (base 5)
+                // can no longer match the client's expectation (19).
+                committedField.SetValue(client, "alpha bravo charlie");
+                StreamUpdateResult mismatched = client.StreamFeed(new float[16000]);
+                Check(!mismatched.Ok && mismatched.Error == AsrError.Protocol && mismatched.Message.Contains("delta base mismatch"),
+                    "delta-base mismatch fails as a protocol error: " + mismatched.Error + " " + mismatched.Message);
+                Check((bool)invalidatedField.GetValue(client), "mismatch invalidates the stream");
+                Check((string)committedField.GetValue(client) == "", "mismatch clears the reconstructed base");
+
+                int pid = client.WorkerProcessId;
+                StreamUpdateResult rejected = client.StreamFeed(new float[16000]);
+                Check(!rejected.Ok && rejected.Error == AsrError.Protocol && rejected.Message.Contains("StreamBegin"),
+                    "feed after invalidation is rejected until StreamBegin/StreamReset: " + rejected.Error + " " + rejected.Message);
+                Check(client.WorkerProcessId == pid, "rejected feed never reaches the worker");
+
+                Check(client.StreamBegin(new StreamBeginRequest()).Ok, "StreamBegin after invalidation");
+                Check(!(bool)invalidatedField.GetValue(client), "StreamBegin clears invalidation");
+                StreamUpdateResult afterBegin = client.StreamFeed(new float[16000]);
+                Check(afterBegin.Ok && !afterBegin.IsDelta && afterBegin.CommittedText == "alpha",
+                    "feed after re-begin resyncs with a full snapshot");
+
+                // Same poison-and-recover cycle through StreamReset.
+                committedField.SetValue(client, "x");
+                StreamUpdateResult mismatchedAgain = client.StreamFeed(new float[16000]);
+                Check(!mismatchedAgain.Ok && mismatchedAgain.Error == AsrError.Protocol, "second mismatch fails as a protocol error");
+                Check((bool)invalidatedField.GetValue(client), "second mismatch invalidates again");
+                Check(client.StreamReset().Ok, "StreamReset after invalidation");
+                Check(!(bool)invalidatedField.GetValue(client), "StreamReset clears invalidation");
+                StreamUpdateResult afterReset = client.StreamFeed(new float[16000]);
+                Check(afterReset.Ok && afterReset.CommittedText == "alpha", "feed after reset works again");
+                Check(client.StreamFinalize().Ok, "delta-invalidate finalize");
+            }
+        }
+
+        // P1 #7: system RAM pressure policy - idle unload at >= 93%, 5 s busy escalation,
+        // and recovery below 90% only while idle and under the private cap.
+        private static void TestSystemPressurePolicy()
+        {
+            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 0) == AsrWorker.SystemPressureAction.UnloadIdle,
+                "idle model at 93% system RAM unloads immediately");
+            Check(AsrWorker.EvaluateSystemPressure(100, false, true, 6000) == AsrWorker.SystemPressureAction.UnloadIdle,
+                "idle unload does not wait out the busy grace period");
+            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 0) == AsrWorker.SystemPressureAction.TripAndWait,
+                "busy decode at 93% trips the abort flag first");
+            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 4999) == AsrWorker.SystemPressureAction.TripAndWait,
+                "busy decode still trips (not exits) just before 5 s");
+            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 5000) == AsrWorker.SystemPressureAction.ExitBusy,
+                "busy decode at 93% for 5 continuous seconds escalates to exit");
+            Check(AsrWorker.EvaluateSystemPressure(92, true, true, 60000) == AsrWorker.SystemPressureAction.None,
+                "92% system RAM is below the critical threshold");
+            Check(AsrWorker.EvaluateSystemPressure(95, false, false, 0) == AsrWorker.SystemPressureAction.None,
+                "no loaded model means nothing to unload or trip");
+            Check(AsrWorker.EvaluateSystemPressure(95, true, false, 60000) == AsrWorker.SystemPressureAction.None,
+                "no loaded model never escalates");
+
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(89, false, 100, 1000),
+                "idle below 90% under the private cap recovers");
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0),
+                "idle with no cap set recovers");
+            Check(!AsrWorker.ShouldRecoverFromSystemPressure(90, false, 100, 1000),
+                "90% is not below the recovery threshold");
+            Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, true, 100, 1000),
+                "no recovery while a run is active");
+            Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, false, 2000, 1000),
+                "no recovery while private bytes exceed the cap");
+        }
+
+        private static void TestSpeechPauseDetector()
+        {
+            SpeechPauseDetector detector = new SpeechPauseDetector();
+            SpeechPauseResult loud = detector.Feed(LoudSpeech(16000));
+            Check(loud.HasSpeech && !loud.PauseDetected && loud.TrailingSilenceMs == 0, "1 s of speech is not a pause");
+            SpeechPauseResult shortSilence = detector.Feed(new float[3200]);   // 200 ms
+            Check(!shortSilence.PauseDetected && shortSilence.TrailingSilenceMs >= 200 && shortSilence.TrailingSilenceMs < 250, "200 ms trailing silence is below the preview pause");
+            SpeechPauseResult pause = detector.Feed(new float[1600]);          // +100 ms = 300 ms
+            Check(pause.PauseDetected && !pause.SpeculativePause, "300 ms trailing silence is a preview pause but not speculative");
+            SpeechPauseResult speculative = detector.Feed(new float[3200]);    // +200 ms = 500 ms
+            Check(speculative.SpeculativePause, "500 ms trailing silence is a speculative pause");
+
+            // Onset debounce: a single loud 20 ms frame (click) never registers as speech.
+            SpeechPauseDetector clicks = new SpeechPauseDetector();
+            SpeechPauseResult click = clicks.Feed(LoudSpeech(320));
+            Check(!click.HasSpeech, "single loud frame does not register speech");
+            SpeechPauseResult afterClick = clicks.Feed(new float[4800]);
+            Check(!afterClick.PauseDetected && !afterClick.HasSpeech, "click plus silence is not a speech pause");
+
+            float[] window = new float[16000 + 4800];
+            Array.Copy(LoudSpeech(16000), window, 16000);
+            long trailing = SpeechPauseDetector.DetectTrailingSilenceMs(window, 0);
+            Check(trailing >= 300 && trailing < 400, "static trailing silence measures the silent tail: " + trailing);
+            Check(!SpeechPauseDetector.HasPauseAtEnd(window, 400), "300 ms tail is not a 400 ms pause");
+            Check(SpeechPauseDetector.HasPauseAtEnd(window, 250), "300 ms tail is a 250 ms pause");
         }
 
         // ---- Live (opt-in) ------------------------------------------------------------------------------
@@ -1864,6 +3372,16 @@ namespace Murmur.Tests.App
 
         public bool Loaded { get; private set; }
         public string Backend { get; private set; }
+        public string Arch { get; private set; }
+        public bool SupportsStreaming { get { return true; } }
+        public long MaxAudioMs { get { return 0; } }
+        public Func<bool> StreamAbortCheck { get; set; }
+        public AsrStyle LastStyle { get; private set; }
+        public AsrStyle LastPreviewStyle { get; private set; }
+        public bool LastPreviewStyleOverride { get; private set; }
+        public AsrTimestamps LastTimestamps { get; private set; }
+        public bool LastHasOverrides { get; private set; }
+        private int streamRevision;
 
         public string[] Initialize(string runtimeDirectory)
         {
@@ -1879,9 +3397,12 @@ namespace Murmur.Tests.App
                 throw new AsrException(AsrError.BackendUnavailable, "fake vulkan broken");
             Loaded = true;
             Backend = request.Backend == AsrBackend.Vulkan ? "vulkan" : "cpu";
+            Arch = "fake";
+            streamRevision = 0;
             AsrLoadResult result = AsrLoadResult.Failure(AsrError.Ok, "");
             result.BackendUsed = Backend;
-            result.Arch = "fake";
+            result.Arch = Arch;
+            result.SupportsStreaming = true;
             return result;
         }
 
@@ -1912,6 +3433,54 @@ namespace Murmur.Tests.App
                     Thread.Sleep(50);
                 }
             }
+            if (mode == "vulkan-timeout" && Backend == "vulkan") throw new AsrException(AsrError.Timeout, "fake vulkan timeout");
+            if (mode == "vulkan-oom" && Backend == "vulkan") throw new AsrException(AsrError.InsufficientMemory, "fake vulkan oom");
+            if (mode == "empty-all" || (mode == "vulkan-empty" && Backend == "vulkan"))
+            {
+                output.Text = "";
+                return output;
+            }
+            if (mode == "truncated")
+            {
+                // Every decode (including recovery halves) truncates: recovery must be rejected.
+                output.Truncated = true;
+                output.Text = "chunk" + calls++;
+                return output;
+            }
+            if (mode == "auto-recover")
+            {
+                // The long chunk truncates with a looping text; shorter halves decode cleanly.
+                if (count >= 6 * 16000)
+                {
+                    output.Truncated = true;
+                    output.Text = "we need to deploy now we need to deploy now we need to deploy now we need to deploy now we need to deploy now";
+                    return output;
+                }
+                output.Text = offset == 0 ? "alpha bravo charlie delta echo foxtrot" : "golf hotel india juliet kilo lima";
+                return output;
+            }
+            if (mode == "loop-words")
+            {
+                // Looping decode with word timestamps: the worker must trim Words with Text.
+                output.Text = "So I went to the store. I went to the store, I went to the store I went to the store I went to the store and then";
+                string[] tokens = output.Text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < tokens.Length; i++)
+                    output.Words.Add(new AsrWord { StartMs = i * 100, EndMs = i * 100 + 80, Text = tokens[i] });
+                return output;
+            }
+            if (mode == "recover-one-sided")
+            {
+                // Long chunk truncates/loops; recovery halves: first decodes, second is empty
+                // despite speech-level audio after the split, so recovery must be rejected.
+                if (count >= 6 * 16000)
+                {
+                    output.Truncated = true;
+                    output.Text = "we need to deploy now we need to deploy now we need to deploy now we need to deploy now we need to deploy now";
+                    return output;
+                }
+                output.Text = offset == 0 ? "alpha bravo charlie delta echo foxtrot" : "";
+                return output;
+            }
             if (pcm[offset] == 0.75f)
             {
                 output.Text = "we need to deploy now we need to deploy now we need to deploy now we need to deploy now we need to deploy now";
@@ -1923,8 +3492,100 @@ namespace Murmur.Tests.App
             return output;
         }
 
+        public ChunkOutput Run(float[] pcm, int offset, int count, string[] vocabulary, Func<bool> abort,
+            AsrStyle style, AsrTimestamps timestamps, bool hasOverrides)
+        {
+            LastStyle = style;
+            LastTimestamps = timestamps;
+            LastHasOverrides = hasOverrides;
+            return Run(pcm, offset, count, vocabulary, abort);
+        }
+
+        public StreamUpdateResult StreamBegin(StreamBeginRequest request)
+        {
+            if (!Loaded) throw new AsrException(AsrError.NotLoaded, "fake: no stream model loaded");
+            streamRevision = 0;
+            StreamUpdateResult result = StreamUpdateResult.Failure(request == null ? 0 : request.Id, AsrError.Ok, "");
+            result.Revision = streamRevision;
+            return result;
+        }
+
+        // Evolving committed text per feed: "evolve" extends the previous prefix (delta
+        // eligible); "diverge" rewrites it on feed 2, then extends again.
+        private static string EvolveCommitted(string evolveMode, int revision)
+        {
+            int index = revision < 1 ? 1 : (revision > 3 ? 3 : revision);
+            if (evolveMode == "stream-diverge")
+                return new[] { "alpha bravo", "gamma delta", "gamma delta echo" }[index - 1];
+            return new[] { "alpha", "alpha bravo", "alpha bravo charlie" }[index - 1];
+        }
+
+        public StreamUpdateResult StreamFeed(float[] pcm16k)
+        {
+            if (!Loaded) throw new AsrException(AsrError.NotLoaded, "fake: no stream model loaded");
+            if (mode == "stream-evolve" || mode == "stream-diverge")
+            {
+                StreamUpdateResult evolved = new StreamUpdateResult();
+                evolved.CommittedText = EvolveCommitted(mode, streamRevision + 1);
+                evolved.TentativeText = "tent" + (streamRevision + 1);
+                evolved.FullText = evolved.CommittedText + " " + evolved.TentativeText;
+                evolved.Revision = ++streamRevision;
+                evolved.RunMs = 1.0;
+                return evolved;
+            }
+            StreamUpdateResult result = new StreamUpdateResult();
+            result.CommittedText = "fake";
+            result.TentativeText = "stream";
+            result.FullText = "fake stream";
+            result.Revision = ++streamRevision;
+            result.RunMs = 1.0;
+            return result;
+        }
+
+        public StreamUpdateResult StreamFinalize()
+        {
+            if (mode == "finalize-slow")
+            {
+                for (int i = 0; i < 200; i++)
+                {
+                    if (StreamAbortCheck != null && StreamAbortCheck())
+                        return StreamUpdateResult.Failure(0, AsrError.Cancelled, "fake: aborted");
+                    Thread.Sleep(25);
+                }
+            }
+            if (mode == "stream-evolve" || mode == "stream-diverge")
+            {
+                StreamUpdateResult evolvedFinal = new StreamUpdateResult();
+                evolvedFinal.CommittedText = EvolveCommitted(mode, streamRevision);
+                evolvedFinal.FullText = evolvedFinal.CommittedText;
+                evolvedFinal.Revision = ++streamRevision;
+                evolvedFinal.IsFinal = true;
+                return evolvedFinal;
+            }
+            StreamUpdateResult result = new StreamUpdateResult();
+            result.CommittedText = "fake stream";
+            result.FullText = "fake stream";
+            result.Revision = ++streamRevision;
+            result.IsFinal = true;
+            return result;
+        }
+
+        public StreamUpdateResult StreamReset()
+        {
+            streamRevision = 0;
+            return StreamUpdateResult.Failure(0, AsrError.Ok, "");
+        }
+
         public ChunkOutput RunPreview(float[] pcm, int offset, int count, string[] vocabulary, Func<bool> abort)
         {
+            return RunPreview(pcm, offset, count, vocabulary, abort, AsrStyle.Clean, false);
+        }
+
+        public ChunkOutput RunPreview(float[] pcm, int offset, int count, string[] vocabulary, Func<bool> abort,
+            AsrStyle style, bool hasStyleOverride)
+        {
+            LastPreviewStyle = style;
+            LastPreviewStyleOverride = hasStyleOverride;
             if (count > 35 * 16000) throw new AsrException(AsrError.BadAudio, "fake: preview over 35 s");
             ChunkOutput output = new ChunkOutput();
             if (mode == "preview-slow" || mode == "slow")
@@ -1934,6 +3595,20 @@ namespace Murmur.Tests.App
                     if (abort()) { output.Aborted = true; output.Text = ""; return output; }
                     Thread.Sleep(25);
                 }
+            }
+            if (mode == "loop-preview")
+            {
+                output.Text = "So I went to the store. I went to the store, I went to the store I went to the store I went to the store and then";
+                string[] tokens = output.Text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < tokens.Length; i++)
+                    output.Words.Add(new AsrWord { StartMs = i * 100, EndMs = i * 100 + 80, Text = tokens[i] });
+                return output;
+            }
+            if (mode == "preview-style")
+            {
+                output.Text = style == AsrStyle.Verbatim ? "verbatim" : "clean";
+                output.Words.Add(new AsrWord { StartMs = 100, EndMs = 450, Text = output.Text });
+                return output;
             }
             output.Text = "preview hello world";
             output.EncodeMs = 12.0;

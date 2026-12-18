@@ -648,14 +648,16 @@ namespace Murmur.App.Files
             try { bench = new BenchStore(config.ModelsRoot); }
             catch (Exception) { bench = null; }
             string key = facts.Key;
+            ulong totalRam, availRam;
+            if (!LocalMemory.TryGetSystem(out totalRam, out availRam)) { totalRam = 0; availRam = 0; }
             LocalPlan plan = LocalModelResolver.Resolve(installed, config.ModelId, config.Backend, facts, delegate(string id)
             {
                 BenchRecord record = bench == null ? null : bench.Get(key, id, AsrBackend.Vulkan);
-                return record != null && record.Status == "bad";
-            });
+                return BenchStore.IsBadUnexpired(record, DateTime.UtcNow);
+            }, config.Preset, availRam, totalRam);
             if (plan == null) { message = "No usable local model is installed."; return false; }
             modelId = plan.Model.Id;
-            long required = MemoryGate.EstimateLoadBytes(plan.Model.SizeBytes, plan.Backend);
+            long required = MemoryGate.EstimateLoadBytes(plan.Model.SizeBytes, plan.Backend, facts.IntegratedGpu);
             int percent = config.MaxSystemRamPercent <= 0 ? MemoryGate.DefaultMaxSystemPercent : config.MaxSystemRamPercent;
             MemoryGateResult gate = LocalMemory.CheckSystem(required, percent);
             if (!gate.Allowed)

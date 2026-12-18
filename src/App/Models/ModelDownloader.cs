@@ -98,10 +98,11 @@ namespace Murmur.App.Models
             using (store.LockForWrite())
             {
                 string directory = store.ModelDirectory(record.id);
-                if (entry.Kind == DiarizationModelPin.Kind)
+                if (entry.Kind == DiarizationModelPin.Kind || entry.Kind == VadModelPin.Kind)
                 {
                     Directory.CreateDirectory(store.Root);
-                    RuntimeInstaller.CreatePrivateDirectory(directory, "speaker labeling model folder");
+                    RuntimeInstaller.CreatePrivateDirectory(directory,
+                        entry.Kind == DiarizationModelPin.Kind ? "speaker labeling model folder" : "voice activity model folder");
                 }
                 else Directory.CreateDirectory(directory);
                 var needed = new bool[record.files.Length];

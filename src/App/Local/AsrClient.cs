@@ -46,9 +46,12 @@ namespace Murmur.App.Local
         private bool modelLoaded;
         private bool workerRejected;   // the last request failed with a well-formed ErrorReply (worker still serving)
         private long nextId;
+        private int workerGeneration;
         private long activeId;
         private long activePreviewId;
         private bool disposed;
+        private string lastClientStreamCommitted = "";   // last committed text reconstructed from the wire
+        private bool streamInvalidated;   // a delta-base mismatch poisoned the reconstructed base; feeds are rejected until StreamBegin/StreamReset
 
         private sealed class Worker
         {
@@ -71,6 +74,12 @@ namespace Murmur.App.Local
         {
             get { Worker w = worker; try { return w == null ? 0 : w.Process.Id; } catch (InvalidOperationException) { return 0; } }
         }
+
+        // Incremented on every worker spawn; callers cache per-process state (e.g. Vulkan
+        // shader warm-up) against it so a restarted worker is never mistaken for the old one.
+        public int WorkerGeneration { get { return workerGeneration; } }
+
+        private ulong NextRequestId() { return (ulong)Interlocked.Increment(ref nextId); }
 
         public bool IsRunning { get { Worker w = worker; return w != null && !HasExited(w.Process); } }
         public AsrLoadRequest LastLoad { get { return lastLoad; } }
@@ -107,6 +116,140 @@ namespace Murmur.App.Local
 
         public AsrTranscription Transcribe(float[] pcm16k, string[] vocabulary)
         {
+            return Transcribe(pcm16k, vocabulary, AsrStyle.Clean, AsrTimestamps.None, false);
+        }
+
+        // Per-run style/timestamps: applied to this transcription only, never reloads the model.
+        public AsrTranscription Transcribe(float[] pcm16k, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps)
+        {
+            return Transcribe(pcm16k, vocabulary, style, timestamps, true);
+        }
+
+        private AsrTranscription Transcribe(float[] pcm16k, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps, bool hasOverrides)
+        {
+            float[] pcm = pcm16k;
+            int count = pcm == null ? 0 : pcm.Length;
+            return TranscribeCoreRequest(delegate(ulong rid)
+            {
+                TranscribeRequest request = new TranscribeRequest();
+                request.Id = rid;
+                request.Pcm = pcm == null ? new float[0] : FiniteSamples(pcm);
+                // Int16 wire format by default: halves pipe bytes/LOH and the worker skips its NaN scan.
+                request.WireFormat = AsrPcmFormat.Int16;
+                request.Vocabulary = vocabulary ?? new string[0];
+                request.HasOverrides = hasOverrides;
+                request.Style = style;
+                request.Timestamps = timestamps;
+                return request;
+            }, count);
+        }
+
+        // Direct Int16 transcription: samples travel as Int16 with no float[] materialized.
+        public AsrTranscription Transcribe(short[] pcm16, int offset, int count, string[] vocabulary)
+        {
+            return Transcribe(pcm16, offset, count, vocabulary, AsrStyle.Clean, AsrTimestamps.None, false);
+        }
+
+        public AsrTranscription Transcribe(short[] pcm16, int offset, int count, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps)
+        {
+            return Transcribe(pcm16, offset, count, vocabulary, style, timestamps, true);
+        }
+
+        private AsrTranscription Transcribe(short[] pcm16, int offset, int count, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps, bool hasOverrides)
+        {
+            return TranscribeCoreRequest(delegate(ulong rid)
+            {
+                TranscribeRequest request = new TranscribeRequest();
+                request.Id = rid;
+                request.Pcm16 = pcm16;
+                request.Pcm16Offset = offset;
+                request.Pcm16Count = count;
+                request.WireFormat = AsrPcmFormat.Int16;
+                request.Vocabulary = vocabulary ?? new string[0];
+                request.HasOverrides = hasOverrides;
+                request.Style = style;
+                request.Timestamps = timestamps;
+                return request;
+            }, count);
+        }
+
+        // Zero-copy segment transcription: the writer's short[] slices stream straight to the pipe.
+        public AsrTranscription Transcribe(Int16SegmentWriter segments, int sampleCount, string[] vocabulary)
+        {
+            return Transcribe(segments, sampleCount, vocabulary, AsrStyle.Clean, AsrTimestamps.None, false);
+        }
+
+        public AsrTranscription Transcribe(Int16SegmentWriter segments, int sampleCount, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps)
+        {
+            return Transcribe(segments, sampleCount, vocabulary, style, timestamps, true);
+        }
+
+        private AsrTranscription Transcribe(Int16SegmentWriter segments, int sampleCount, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps, bool hasOverrides)
+        {
+            return TranscribeCoreRequest(delegate(ulong rid)
+            {
+                TranscribeRequest request = new TranscribeRequest();
+                request.Id = rid;
+                request.Pcm16Segments = segments;
+                request.Pcm16SegmentSampleCount = sampleCount;
+                request.WireFormat = AsrPcmFormat.Int16;
+                request.Vocabulary = vocabulary ?? new string[0];
+                request.HasOverrides = hasOverrides;
+                request.Style = style;
+                request.Timestamps = timestamps;
+                return request;
+            }, sampleCount);
+        }
+
+        public AsrTranscription TranscribeInt16(short[] pcm16, int offset, int count, string[] vocabulary)
+        {
+            return Transcribe(pcm16, offset, count, vocabulary);
+        }
+
+        public AsrTranscription TranscribeInt16(short[] pcm16, int offset, int count, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps)
+        {
+            return Transcribe(pcm16, offset, count, vocabulary, style, timestamps);
+        }
+
+        public AsrTranscription TranscribeInt16(Int16SegmentWriter segments, int sampleCount, string[] vocabulary)
+        {
+            return Transcribe(segments, sampleCount, vocabulary);
+        }
+
+        public AsrTranscription TranscribeInt16(Int16SegmentWriter segments, int sampleCount, string[] vocabulary, AsrStyle style, AsrTimestamps timestamps)
+        {
+            return Transcribe(segments, sampleCount, vocabulary, style, timestamps);
+        }
+
+        // Sends a caller-built request (float, Int16 array, or segment source) under a fresh id.
+        public AsrTranscription Transcribe(TranscribeRequest request)
+        {
+            if (request == null) return AsrTranscription.Failure(0, AsrError.BadAudio, "Audio is empty or longer than 10 minutes.");
+            int count;
+            try { count = request.WireSampleCount(); }
+            catch (ProtocolException error) { return AsrTranscription.Failure(0, AsrError.Protocol, error.Message); }
+            TranscribeRequest template = request;
+            return TranscribeCoreRequest(delegate(ulong rid)
+            {
+                TranscribeRequest copy = new TranscribeRequest();
+                copy.Id = rid;
+                copy.Pcm = template.Pcm == null ? null : FiniteSamples(template.Pcm);
+                copy.Pcm16 = template.Pcm16;
+                copy.Pcm16Offset = template.Pcm16Offset;
+                copy.Pcm16Count = template.Pcm16Count;
+                copy.Pcm16Segments = template.Pcm16Segments;
+                copy.Pcm16SegmentSampleCount = template.Pcm16SegmentSampleCount;
+                copy.WireFormat = template.WireFormat;
+                copy.Vocabulary = template.Vocabulary ?? new string[0];
+                copy.HasOverrides = template.HasOverrides;
+                copy.Style = template.Style;
+                copy.Timestamps = template.Timestamps;
+                return copy;
+            }, count);
+        }
+
+        private AsrTranscription TranscribeCoreRequest(Func<ulong, TranscribeRequest> makeRequest, int sampleCount)
+        {
             // Abort any in-flight preview immediately before waiting for requestLock so key-up is never delayed.
             CancelPreview();
             Stopwatch clock = Stopwatch.StartNew();
@@ -114,20 +257,19 @@ namespace Murmur.App.Local
             {
                 Touch();
                 AsrTranscription result;
-                if (pcm16k == null || pcm16k.Length == 0 || pcm16k.Length > TranscribeRequest.MaxSamples)
+                if (sampleCount <= 0 || sampleCount > TranscribeRequest.MaxSamples)
                     result = AsrTranscription.Failure(0, AsrError.BadAudio, "Audio is empty or longer than 10 minutes.");
                 else if (lastLoad == null)
                     result = AsrTranscription.Failure(0, AsrError.NotLoaded, "Call Load first.");
                 else
                 {
-                    pcm16k = FiniteSamples(pcm16k);
-                    result = TranscribeOnce(pcm16k, vocabulary);
+                    result = TranscribeOnceRequest(makeRequest, sampleCount);
                     // A payload the worker rejected with an ErrorReply would be rejected again: no restart.
                     if (result.Error == AsrError.Timeout || result.Error == AsrError.WorkerCrashed
                         || (result.Error == AsrError.Protocol && !workerRejected))
                     {
                         Kill();
-                        AsrTranscription retry = TranscribeOnce(pcm16k, vocabulary);
+                        AsrTranscription retry = TranscribeOnceRequest(makeRequest, sampleCount);
                         retry.Restarted = true;
                         if (!retry.Ok) retry.Message = "After one restart: " + retry.Message;
                         result = retry;
@@ -156,10 +298,111 @@ namespace Murmur.App.Local
         // Runs a rolling-window preview on the worker's dedicated preview session. Never restarts
         // the worker and never blocks behind Prewarm or final Transcribe (returns Cancelled if busy).
         public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            int count = pcm16k == null ? 0 : pcm16k.Length;
+            if (count == 0 || count > PreviewRequest.MaxSamples)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (styleOverride > 2)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.Protocol, "Invalid preview style override.");
+            PreviewRequest request = new PreviewRequest();
+            request.Revision = revision;
+            request.WindowStartMs = windowStartMs;
+            request.Pcm = FiniteSamples(pcm16k);
+            request.WireFormat = AsrPcmFormat.Int16;
+            request.Vocabulary = vocabulary ?? new string[0];
+            request.BypassVad = bypassVad;
+            request.StyleOverride = styleOverride;
+            return PreviewCore(request, timeoutMs, cancellation);
+        }
+
+        // Direct Int16 preview: samples travel as Int16 with no float[] materialized.
+        public AsrPreviewResult Preview(short[] pcm16, int offset, int count, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            if (pcm16 == null || offset < 0 || count <= 0 || offset > pcm16.Length || count > pcm16.Length - offset
+                || count > PreviewRequest.MaxSamples)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (styleOverride > 2)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.Protocol, "Invalid preview style override.");
+            PreviewRequest request = new PreviewRequest();
+            request.Revision = revision;
+            request.WindowStartMs = windowStartMs;
+            request.Pcm16 = pcm16;
+            request.Pcm16Offset = offset;
+            request.Pcm16Count = count;
+            request.WireFormat = AsrPcmFormat.Int16;
+            request.Vocabulary = vocabulary ?? new string[0];
+            request.BypassVad = bypassVad;
+            request.StyleOverride = styleOverride;
+            return PreviewCore(request, timeoutMs, cancellation);
+        }
+
+        // Zero-copy segment preview: the writer's short[] slices stream straight to the pipe.
+        public AsrPreviewResult Preview(Int16SegmentWriter segments, int sampleCount, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            if (segments == null || sampleCount <= 0 || sampleCount > PreviewRequest.MaxSamples)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (styleOverride > 2)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.Protocol, "Invalid preview style override.");
+            PreviewRequest request = new PreviewRequest();
+            request.Revision = revision;
+            request.WindowStartMs = windowStartMs;
+            request.Pcm16Segments = segments;
+            request.Pcm16SegmentSampleCount = sampleCount;
+            request.WireFormat = AsrPcmFormat.Int16;
+            request.Vocabulary = vocabulary ?? new string[0];
+            request.BypassVad = bypassVad;
+            request.StyleOverride = styleOverride;
+            return PreviewCore(request, timeoutMs, cancellation);
+        }
+
+        public AsrPreviewResult PreviewInt16(short[] pcm16, int offset, int count, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            return Preview(pcm16, offset, count, windowStartMs, revision, vocabulary, timeoutMs, cancellation, bypassVad, styleOverride);
+        }
+
+        public AsrPreviewResult PreviewInt16(Int16SegmentWriter segments, int sampleCount, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            return Preview(segments, sampleCount, windowStartMs, revision, vocabulary, timeoutMs, cancellation, bypassVad, styleOverride);
+        }
+
+        // Sends a caller-built request (float, Int16 array, or segment source) under a fresh id.
+        public AsrPreviewResult Preview(PreviewRequest request, int timeoutMs,
             CancellationToken cancellation = default(CancellationToken))
         {
-            if (pcm16k == null || pcm16k.Length == 0 || pcm16k.Length > PreviewRequest.MaxSamples)
-                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (request == null)
+                return AsrPreviewResult.Failure(0, 0, 0, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            int count;
+            try { count = request.WireSampleCount(); }
+            catch (ProtocolException error) { return AsrPreviewResult.Failure(0, request.Revision, request.WindowStartMs, AsrError.Protocol, error.Message); }
+            if (count <= 0 || count > PreviewRequest.MaxSamples)
+                return AsrPreviewResult.Failure(0, request.Revision, request.WindowStartMs, AsrError.BadAudio, "Preview audio is empty or longer than 30 s.");
+            if (request.StyleOverride > 2)
+                return AsrPreviewResult.Failure(0, request.Revision, request.WindowStartMs, AsrError.Protocol, "Invalid preview style override.");
+            PreviewRequest copy = new PreviewRequest();
+            copy.Revision = request.Revision;
+            copy.WindowStartMs = request.WindowStartMs;
+            copy.Pcm = request.Pcm == null ? null : FiniteSamples(request.Pcm);
+            copy.Pcm16 = request.Pcm16;
+            copy.Pcm16Offset = request.Pcm16Offset;
+            copy.Pcm16Count = request.Pcm16Count;
+            copy.Pcm16Segments = request.Pcm16Segments;
+            copy.Pcm16SegmentSampleCount = request.Pcm16SegmentSampleCount;
+            copy.WireFormat = request.WireFormat;
+            copy.Vocabulary = request.Vocabulary ?? new string[0];
+            copy.BypassVad = request.BypassVad;
+            copy.StyleOverride = request.StyleOverride;
+            return PreviewCore(copy, timeoutMs, cancellation);
+        }
+
+        private AsrPreviewResult PreviewCore(PreviewRequest request, int timeoutMs, CancellationToken cancellation)
+        {
+            ulong revision = request.Revision;
+            long windowStartMs = request.WindowStartMs;
             if (!Monitor.TryEnter(requestLock, 0))
             {
                 AsrPreviewResult busy = AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.Cancelled, "Engine busy.");
@@ -172,18 +415,11 @@ namespace Murmur.App.Local
                     return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Model is not loaded.");
                 Touch();
                 ulong id = (ulong)Interlocked.Increment(ref nextId);
-                PreviewRequest request = new PreviewRequest();
                 request.Id = id;
-                request.Revision = revision;
-                request.WindowStartMs = windowStartMs;
-                request.Pcm = FiniteSamples(pcm16k);
-                request.WireFormat = AsrPcmFormat.Int16;
-                request.Vocabulary = vocabulary ?? new string[0];
                 int effectiveTimeout = timeoutMs > 0 ? timeoutMs : 8000;
                 Frame reply;
                 string message;
                 AsrError error;
-                Frame frame = request.Encode();
                 try
                 {
                     error = RequestStreamed(delegate(Stream pipe)
@@ -196,14 +432,20 @@ namespace Murmur.App.Local
                             Interlocked.Exchange(ref activePreviewId, 0);
                             cancellation.ThrowIfCancellationRequested();
                         }
-                        FrameIo.Write(pipe, frame);
-                    }, MessageType.PreviewReply, effectiveTimeout, out reply, out message);
+                        request.WriteTo(pipe);
+                    }, MessageType.PreviewReply, effectiveTimeout, true, out reply, out message);
                 }
                 catch (OperationCanceledException)
                 {
                     AsrPreviewResult cancelled = AsrPreviewResult.Failure(id, revision, windowStartMs, AsrError.Cancelled, "Take ended.");
                     cancelled.Aborted = true;
                     return cancelled;
+                }
+                catch (ProtocolException e)
+                {
+                    // A broken segment writer desyncs the pipe: kill the worker, never throw.
+                    Kill();
+                    return AsrPreviewResult.Failure(id, revision, windowStartMs, AsrError.Protocol, e.Message);
                 }
                 finally { Interlocked.Exchange(ref activePreviewId, 0); }
                 Touch();
@@ -234,6 +476,213 @@ namespace Murmur.App.Local
             catch (IOException) { }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
+        }
+
+        // ---- Native streaming client -----------------------------------------------------------
+
+        public StreamUpdateResult StreamBegin(StreamBeginRequest request)
+        {
+            lock (requestLock)
+            {
+                Touch();
+                lastClientStreamCommitted = "";
+                streamInvalidated = false;
+                if (request == null) request = new StreamBeginRequest();
+                if (!modelLoaded || !IsRunning)
+                    return StreamUpdateResult.Failure(request.Id, AsrError.NotLoaded, "Model is not loaded.");
+                // Always mint a fresh id: a caller-supplied revision counter collides with
+                // activeId/nextId ids allocated for transcribe/preview requests.
+                ulong id = (ulong)Interlocked.Increment(ref nextId);
+                request.Id = id;
+                StreamUpdateResult result = StreamRoundTrip(request.Encode(), MessageType.StreamBeginReply,
+                    Math.Max(options.ConnectTimeoutMs, 30000), id);
+                Touch();
+                return result;
+            }
+        }
+
+        public StreamUpdateResult StreamFeed(float[] pcm16k)
+        {
+            if (pcm16k == null || pcm16k.Length == 0)
+                return StreamUpdateResult.Failure(0, AsrError.BadAudio, "No audio.");
+            StreamFeedRequest request = new StreamFeedRequest();
+            request.Pcm = FiniteSamples(pcm16k);
+            request.WireFormat = AsrPcmFormat.Int16;
+            return StreamFeedCore(request, pcm16k.Length);
+        }
+
+        // Direct Int16 stream feed: samples travel as Int16 with no float[] materialized.
+        public StreamUpdateResult StreamFeed(short[] pcm16, int offset, int count)
+        {
+            if (pcm16 == null || offset < 0 || count <= 0 || offset > pcm16.Length || count > pcm16.Length - offset)
+                return StreamUpdateResult.Failure(0, AsrError.BadAudio, "No audio.");
+            StreamFeedRequest request = new StreamFeedRequest();
+            request.Pcm16 = pcm16;
+            request.Pcm16Offset = offset;
+            request.Pcm16Count = count;
+            request.WireFormat = AsrPcmFormat.Int16;
+            return StreamFeedCore(request, count);
+        }
+
+        // Zero-copy segment stream feed: the writer's short[] slices stream straight to the pipe.
+        public StreamUpdateResult StreamFeed(Int16SegmentWriter segments, int sampleCount)
+        {
+            if (segments == null || sampleCount <= 0)
+                return StreamUpdateResult.Failure(0, AsrError.BadAudio, "No audio.");
+            StreamFeedRequest request = new StreamFeedRequest();
+            request.Pcm16Segments = segments;
+            request.Pcm16SegmentSampleCount = sampleCount;
+            request.WireFormat = AsrPcmFormat.Int16;
+            return StreamFeedCore(request, sampleCount);
+        }
+
+        public StreamUpdateResult StreamFeedInt16(short[] pcm16, int offset, int count)
+        {
+            return StreamFeed(pcm16, offset, count);
+        }
+
+        public StreamUpdateResult StreamFeedInt16(Int16SegmentWriter segments, int sampleCount)
+        {
+            return StreamFeed(segments, sampleCount);
+        }
+
+        // Sends a caller-built request (float, Int16 array, or segment source) under a fresh id.
+        public StreamUpdateResult StreamFeed(StreamFeedRequest request)
+        {
+            if (request == null) return StreamUpdateResult.Failure(0, AsrError.BadAudio, "No audio.");
+            int count;
+            try { count = request.WireSampleCount(); }
+            catch (ProtocolException error) { return StreamUpdateResult.Failure(0, AsrError.Protocol, error.Message); }
+            if (count <= 0) return StreamUpdateResult.Failure(0, AsrError.BadAudio, "No audio.");
+            StreamFeedRequest copy = new StreamFeedRequest();
+            copy.Pcm = request.Pcm == null ? null : FiniteSamples(request.Pcm);
+            copy.Pcm16 = request.Pcm16;
+            copy.Pcm16Offset = request.Pcm16Offset;
+            copy.Pcm16Count = request.Pcm16Count;
+            copy.Pcm16Segments = request.Pcm16Segments;
+            copy.Pcm16SegmentSampleCount = request.Pcm16SegmentSampleCount;
+            copy.WireFormat = request.WireFormat;
+            return StreamFeedCore(copy, count);
+        }
+
+        private StreamUpdateResult StreamFeedCore(StreamFeedRequest request, int sampleCount)
+        {
+            lock (requestLock)
+            {
+                Touch();
+                // A delta-base mismatch means our reconstructed committed text no longer
+                // matches the worker's: never stitch another delta onto the wrong base.
+                if (streamInvalidated)
+                    return StreamUpdateResult.Failure(0, AsrError.Protocol, "Stream invalidated by a delta base mismatch; call StreamBegin or StreamReset.");
+                if (!modelLoaded || !IsRunning)
+                    return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Model is not loaded.");
+                ulong id = (ulong)Interlocked.Increment(ref nextId);
+                request.Id = id;
+                double seconds = sampleCount / (double)TranscribeRequest.SampleRate;
+                int timeout = (int)Math.Min(int.MaxValue, Math.Max(10000, options.TranscribeTimeoutPerAudioSecond * seconds * 1000));
+                StreamFeedRequest template = request;
+                StreamUpdateResult result = StreamRoundTripCore(delegate(Stream pipe) { template.WriteTo(pipe); },
+                    MessageType.StreamFeedReply, timeout, id);
+                Touch();
+                return result;
+            }
+        }
+
+        public StreamUpdateResult StreamFinalize()
+        {
+            lock (requestLock)
+            {
+                Touch();
+                if (!modelLoaded || !IsRunning)
+                    return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Model is not loaded.");
+                // Mint a real request id so Cancel() can abort an in-flight finalize, with a
+                // bounded 15 s timeout instead of the old unbounded-feeling 60 s.
+                ulong id = NextRequestId();
+                StreamUpdateResult result = StreamRoundTrip(SimpleRequest.IdFrame(MessageType.StreamFinalize, id),
+                    MessageType.StreamFinalizeReply, 15000, id);
+                Touch();
+                return result;
+            }
+        }
+
+        public StreamUpdateResult StreamReset()
+        {
+            lock (requestLock)
+            {
+                Touch();
+                lastClientStreamCommitted = "";
+                streamInvalidated = false;
+                if (!modelLoaded || !IsRunning)
+                    return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Model is not loaded.");
+                StreamUpdateResult result = StreamRoundTrip(SimpleRequest.Empty(MessageType.StreamReset),
+                    MessageType.StreamResetReply, options.ControlTimeoutMs, 0);
+                Touch();
+                return result;
+            }
+        }
+
+        private StreamUpdateResult StreamRoundTrip(Frame frame, byte replyType, int timeoutMs, ulong expectedId)
+        {
+            ulong id = frame != null && frame.Payload != null && frame.Payload.Length >= 8
+                ? BitConverter.ToUInt64(frame.Payload, 0) : expectedId;
+            // StreamFinalize/Reset frames are empty: fall back to the caller's expected id (0).
+            if (frame == null || frame.Payload == null || frame.Payload.Length < 8) id = expectedId;
+            return StreamRoundTripCore(delegate(Stream pipe) { FrameIo.Write(pipe, frame); }, replyType, timeoutMs, id);
+        }
+
+        private StreamUpdateResult StreamRoundTripCore(Action<Stream> writeRequest, byte replyType, int timeoutMs, ulong id)
+        {
+            Frame reply;
+            string message;
+            Interlocked.Exchange(ref activeId, (long)id);
+            AsrError error;
+            try
+            {
+                error = RequestStreamed(writeRequest, replyType, timeoutMs, out reply, out message);
+            }
+            catch (ProtocolException e)
+            {
+                // A broken segment writer desyncs the pipe: kill the worker, never throw.
+                Kill();
+                return StreamUpdateResult.Failure(id, AsrError.Protocol, e.Message);
+            }
+            finally { Interlocked.Exchange(ref activeId, 0); }
+            if (error != AsrError.Ok) return StreamUpdateResult.Failure(id, error, message);
+            StreamUpdateResult result;
+            try { result = StreamUpdateResult.Decode(reply); }
+            catch (ProtocolException e) { return StreamUpdateResult.Failure(id, AsrError.Protocol, e.Message); }
+            if (id != 0 && result.Id != 0 && result.Id != id)
+                return StreamUpdateResult.Failure(id, AsrError.Protocol, "Stream reply id mismatch.");
+            if (result.Id == 0) result.Id = id;
+            if (result.IsDelta)
+            {
+                if (streamInvalidated || result.CommittedBaseLength != lastClientStreamCommitted.Length)
+                {
+                    // Impossible in lockstep; fail safe rather than splice wrong text, and
+                    // invalidate the stream so no later delta stitches onto a wrong base.
+                    streamInvalidated = true;
+                    lastClientStreamCommitted = "";
+                    return StreamUpdateResult.Failure(result.Id, AsrError.Protocol, "Stream delta base mismatch.");
+                }
+                result.CommittedText = lastClientStreamCommitted + (result.CommittedDelta ?? "");
+                result.FullText = CombineStreamText(result.CommittedText, result.TentativeText);
+                lastClientStreamCommitted = result.CommittedText;
+            }
+            else if (result.Ok)
+            {
+                lastClientStreamCommitted = result.CommittedText ?? "";
+            }
+            return result;
+        }
+
+        private static string CombineStreamText(string committed, string tentative)
+        {
+            string left = committed ?? "";
+            string right = tentative ?? "";
+            if (left.Length == 0) return right;
+            if (right.Length == 0) return left;
+            if (Char.IsWhiteSpace(left[left.Length - 1]) || Char.IsWhiteSpace(right[0])) return left + right;
+            return left + " " + right;
         }
 
         // Cancels the transcription or preview in flight, if any. Safe from any thread.
@@ -270,6 +719,8 @@ namespace Murmur.App.Local
         {
             lock (requestLock)
             {
+                lastClientStreamCommitted = "";
+                streamInvalidated = false;
                 modelLoaded = false;
                 if (!IsRunning) return AsrError.Ok;
                 string message;
@@ -336,7 +787,7 @@ namespace Murmur.App.Local
             return result;
         }
 
-        private AsrTranscription TranscribeOnce(float[] pcm, string[] vocabulary)
+        private AsrTranscription TranscribeOnceRequest(Func<ulong, TranscribeRequest> makeRequest, int sampleCount)
         {
             ulong id = (ulong)Interlocked.Increment(ref nextId);
             if (!modelLoaded || !IsRunning)
@@ -345,18 +796,23 @@ namespace Murmur.App.Local
                 if (load.Error == AsrError.BackendLocked) { Kill(); load = LoadCore(lastLoad); }
                 if (!load.Ok) return AsrTranscription.Failure(id, load.Error, "Reload failed: " + load.Message);
             }
-            TranscribeRequest request = new TranscribeRequest();
+            TranscribeRequest request = makeRequest(id);
             request.Id = id;
-            request.Pcm = pcm;
-            request.WireFormat = AsrPcmFormat.Float32;
-            request.Vocabulary = vocabulary ?? new string[0];
-            double seconds = pcm.Length / (double)TranscribeRequest.SampleRate;
+            double seconds = sampleCount / (double)TranscribeRequest.SampleRate;
             int timeout = (int)Math.Min(int.MaxValue, Math.Max(options.MinTranscribeTimeoutMs, options.TranscribeTimeoutPerAudioSecond * seconds * 1000));
             Frame reply;
             string message;
             Interlocked.Exchange(ref activeId, (long)id);
             AsrError error;
             try { error = RequestStreamed(delegate(Stream pipe) { request.WriteTo(pipe); }, MessageType.TranscribeReply, timeout, out reply, out message); }
+            catch (ProtocolException e)
+            {
+                // A segment writer that breaks its contract desyncs the pipe: kill the worker
+                // and report a structured failure instead of throwing at the caller.
+                workerRejected = true;
+                Kill();
+                return AsrTranscription.Failure(id, AsrError.Protocol, e.Message);
+            }
             finally { Interlocked.Exchange(ref activeId, 0); }
             if (error != AsrError.Ok) return AsrTranscription.Failure(id, error, message);
             AsrTranscription result;
@@ -416,6 +872,7 @@ namespace Murmur.App.Local
                 return AsrError.WorkerStartFailed;
             }
             worker = w;
+            Interlocked.Increment(ref workerGeneration);
             Thread reader = new Thread(delegate () { ReadLoop(w); });
             reader.IsBackground = true;
             reader.Name = "asr-client-reader";
@@ -484,10 +941,15 @@ namespace Murmur.App.Local
 
         private AsrError Request(Frame frame, byte replyType, int timeoutMs, out Frame reply, out string message)
         {
-            return RequestStreamed(delegate(Stream pipe) { FrameIo.Write(pipe, frame); }, replyType, timeoutMs, out reply, out message);
+            return RequestStreamed(delegate(Stream pipe) { FrameIo.Write(pipe, frame); }, replyType, timeoutMs, false, out reply, out message);
         }
 
         private AsrError RequestStreamed(Action<Stream> writeRequest, byte replyType, int timeoutMs, out Frame reply, out string message)
+        {
+            return RequestStreamed(writeRequest, replyType, timeoutMs, false, out reply, out message);
+        }
+
+        private AsrError RequestStreamed(Action<Stream> writeRequest, byte replyType, int timeoutMs, bool previewTimeout, out Frame reply, out string message)
         {
             reply = null;
             message = "";
@@ -496,18 +958,45 @@ namespace Murmur.App.Local
             if (w == null) { message = "No worker is running."; return AsrError.WorkerCrashed; }
             Frame stale;
             while (w.Replies.TryTake(out stale)) { if (stale == Ended) { w.Replies.Add(Ended); break; } }
+            // Start the deadline before acquiring writeLock so time blocked behind another
+            // writer (or inside a slow pipe write) counts toward the request timeout.
+            Stopwatch clock = Stopwatch.StartNew();
             try { lock (writeLock) writeRequest(w.Pipe); }
             catch (Exception error)
             {
-                if (!(error is IOException || error is ObjectDisposedException || error is InvalidOperationException)) throw;
-                return Crashed(w, out message);
+                // Cancellation is raised before any frame bytes are written (preview key-up);
+                // the pipe is still clean, so let the caller map it without retiring the worker.
+                if (error is OperationCanceledException) throw;
+                if (error is IOException || error is ObjectDisposedException || error is InvalidOperationException)
+                    return Crashed(w, out message);
+                // Any other failure after (or during) the frame write - e.g. a segment writer
+                // throwing mid-stream - leaves the worker expecting the rest of a frame that
+                // will never arrive. Retire the connection so the pipe can never desync and
+                // report a structured failure instead of throwing at the caller.
+                message = error.Message;
+                if (error is ProtocolException || error is InvalidDataException) workerRejected = true;
+                Kill();
+                return (error is ProtocolException || error is InvalidDataException) ? AsrError.Protocol : AsrError.WorkerCrashed;
             }
-            Stopwatch clock = Stopwatch.StartNew();
             while (true)
             {
                 int left = (int)Math.Max(0, timeoutMs - clock.ElapsedMilliseconds);
                 if (!w.Replies.TryTake(out reply, left))
                 {
+                    if (previewTimeout && IsRunning)
+                    {
+                        // A slow preview must not kill the worker: cancel it and wait a short
+                        // grace for the worker's aborted reply. Only a hang past the grace kills.
+                        CancelPreview();
+                        Frame late;
+                        if (w.Replies.TryTake(out late, 2000))
+                        {
+                            if (late == Ended) return Crashed(w, out message);
+                            reply = null;
+                            message = "Preview timed out after " + timeoutMs + " ms; cancelled.";
+                            return AsrError.Timeout;
+                        }
+                    }
                     Kill();
                     message = "The worker did not answer within " + timeoutMs + " ms and was killed.";
                     return AsrError.Timeout;
@@ -549,6 +1038,8 @@ namespace Murmur.App.Local
         private void Kill()
         {
             DisarmIdleTimer();
+            lastClientStreamCommitted = "";
+            streamInvalidated = false;
             Worker w = worker;
             worker = null;
             modelLoaded = false;

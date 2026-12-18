@@ -69,6 +69,22 @@ namespace Murmur.App.Audio
         }
     }
 
+    // O(1) snapshot of the buffer's incremental 20 ms frame energy/activity state.
+    public sealed class TakeActivitySnapshot
+    {
+        public int TotalSamples;
+        public int TotalFrames;           // 20 ms frames (320 samples each)
+        public int SpeechFrames;          // frames >= speech threshold (-36 dBFS RMS)
+        public int LastSpeechFrame = -1;  // -1 if none yet
+        public int FirstSpeechFrame = -1; // -1 if none yet
+        public int TrailingSilenceMs;     // ms of consecutive quiet frames after speech (0 if no speech yet)
+        public int LeadingSilenceMs;      // ms before FirstSpeechFrame (TotalFrames * 20 if no speech yet)
+        public bool HasSpeechLevelSound;  // true once >= 10 speech frames (200 ms) observed, OR >= 1 frame with high peak
+        public bool PreviewPauseDetected; // TrailingSilenceMs >= 250 && HasSpeechLevelSound
+        public bool SpeculativePauseDetected; // TrailingSilenceMs >= 400 && HasSpeechLevelSound
+        public int PauseEpoch;            // increments when speech resumes after a >= 250 ms pause
+    }
+
     // In-memory, chunked 16 kHz mono signed 16-bit PCM store for the current take
     // (or the most recent failed take retained for local rescue).
     // Never writes audio to disk. Overwrites all segments with zeros on Discard.
@@ -85,6 +101,16 @@ namespace Murmur.App.Audio
         private static readonly short[] EmptyInt16 = new short[0];
         private static readonly float[] EmptyFloat32 = new float[0];
 
+        private const int ActivityFrameSamples = 320; // 20 ms at 16 kHz
+        private const int ActivityFrameMs = 20;
+        private const double SpeechOnsetRms = 0.0158;   // ~-36 dBFS
+        private const double SpeechQuietRms = 0.010;    // ~-40 dBFS hangover/quiet threshold
+        private const double HighPeakThreshold = 0.5;
+        private const int OnsetConfirmFrames = 2;
+        private const int SpeechSoundMinFrames = 10;    // 200 ms
+        private const int PreviewPauseMs = 250;
+        private const int SpeculativePauseMs = 400;
+
         private enum BufferState
         {
             Empty,
@@ -93,10 +119,18 @@ namespace Murmur.App.Audio
             Retained
         }
 
+        private struct SegmentSlice
+        {
+            public short[] Buffer;
+            public int Offset;
+            public int Count;
+        }
+
         public event Action<string> Diagnostic;
 
         private readonly object gate = new object();
         private readonly List<short[]> segments = new List<short[]>();
+        private readonly List<float> frameRms = new List<float>();
         private readonly int maxSamples;
         private readonly int segmentSamples;
         private readonly TimeSpan rescueRetention;
@@ -109,6 +143,20 @@ namespace Murmur.App.Audio
         private bool unavailable;
         private string unavailableReason;
         private DateTime retainedAtUtc;
+
+        private long frameSumSq;
+        private int frameSamplesInProgress;
+        private int framePeakAbs;
+        private int speechFrameCount;
+        private int firstSpeechFrame = -1;
+        private int lastSpeechFrame = -1;
+        private int pauseEpoch;
+        private bool hasSpeechLevelSound;
+        private int consecutiveLoudFrames;
+        private double consecutiveLoudPeak;
+        private bool speechVoiced;
+        private int activeSegmentReaders;
+        private List<List<short[]>> deferredZeroLists;
 
         public TakeAudioBuffer()
             : this(MaxSamples, SegmentSamples, DefaultRescueRetention, delegate { return DateTime.UtcNow; })
@@ -233,6 +281,8 @@ namespace Murmur.App.Audio
                     totalSamples += copy;
                 }
 
+                AccumulateActivityLocked(samples, offset, toWrite);
+
                 if (hitCap && !truncated)
                 {
                     truncated = true;
@@ -272,6 +322,7 @@ namespace Murmur.App.Audio
                     truncated = false;
                     unavailable = true;
                     unavailableReason = reason;
+                    ResetActivityLocked();
                 }
             }
         }
@@ -349,6 +400,277 @@ namespace Murmur.App.Audio
             }
         }
 
+        public short[] SnapshotInt16(int startSample, int maxSamples)
+        {
+            if (maxSamples <= 0) return EmptyInt16;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0)
+                {
+                    return EmptyInt16;
+                }
+                int start = startSample < 0 ? 0 : startSample;
+                if (start >= totalSamples)
+                {
+                    return EmptyInt16;
+                }
+                int available = totalSamples - start;
+                int actual = maxSamples < available ? maxSamples : available;
+                short[] result = new short[actual];
+                int copied = 0;
+                int pos = start;
+                while (copied < actual)
+                {
+                    int segIndex = pos / segmentSamples;
+                    int segOffset = pos % segmentSamples;
+                    short[] seg = segments[segIndex];
+                    int segAvail = segmentSamples - segOffset;
+                    int left = actual - copied;
+                    int chunk = left < segAvail ? left : segAvail;
+                    Array.Copy(seg, segOffset, result, copied, chunk);
+                    copied += chunk;
+                    pos += chunk;
+                }
+                return result;
+            }
+        }
+
+        // Copies up to maxSamples Int16 samples starting at startSample into destination with zero
+        // heap allocations. Both startSample and maxSamples are safely clamped to the buffered range.
+        public int CopyInt16Range(int startSample, short[] destination, int destOffset, int maxSamples)
+        {
+            if (destination == null || maxSamples <= 0) return 0;
+            if (destOffset < 0 || destOffset >= destination.Length) return 0;
+            int capacity = destination.Length - destOffset;
+            if (maxSamples > capacity) maxSamples = capacity;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0)
+                {
+                    return 0;
+                }
+                int start = startSample < 0 ? 0 : startSample;
+                if (start >= totalSamples)
+                {
+                    return 0;
+                }
+                int available = totalSamples - start;
+                int actual = maxSamples < available ? maxSamples : available;
+                int copied = 0;
+                int pos = start;
+                while (copied < actual)
+                {
+                    int segIndex = pos / segmentSamples;
+                    int segOffset = pos % segmentSamples;
+                    short[] seg = segments[segIndex];
+                    int segAvail = segmentSamples - segOffset;
+                    int left = actual - copied;
+                    int chunk = left < segAvail ? left : segAvail;
+                    Array.Copy(seg, segOffset, destination, destOffset + copied, chunk);
+                    copied += chunk;
+                    pos += chunk;
+                }
+                return copied;
+            }
+        }
+
+        // Visits each segment slice covering [startSample, startSample + maxSamples) without holding
+        // gate during the callback (so the consumer may block on a pipe write). Segment arrays are
+        // exposed read-only: Append only writes past the captured count, and Begin/Discard defer
+        // zeroing any segments still referenced by an active reader until it returns.
+        public int ForEachInt16Segment(int startSample, int maxSamples, Action<short[], int, int> visitor)
+        {
+            return ForEachInt16Segment(0, startSample, maxSamples, visitor);
+        }
+
+        // Validated overload: when expectedTakeId is positive and no longer matches the active
+        // take (stale/cancelled worker after Begin), fails with -1 before snapshotting any
+        // segment descriptor and without invoking the visitor.
+        public int ForEachInt16Segment(int expectedTakeId, int startSample, int maxSamples, Action<short[], int, int> visitor)
+        {
+            if (visitor == null) throw new ArgumentNullException("visitor");
+            if (maxSamples <= 0) return 0;
+
+            SegmentSlice[] slices;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (expectedTakeId > 0 && currentTakeId != expectedTakeId)
+                {
+                    return -1;
+                }
+                if (unavailable || totalSamples <= 0)
+                {
+                    return 0;
+                }
+                int start = startSample < 0 ? 0 : startSample;
+                if (start >= totalSamples)
+                {
+                    return 0;
+                }
+                int available = totalSamples - start;
+                int total = maxSamples < available ? maxSamples : available;
+
+                int sliceCount = 0;
+                int pos = start;
+                int left = total;
+                while (left > 0)
+                {
+                    int segOffset = pos % segmentSamples;
+                    int segAvail = segmentSamples - segOffset;
+                    int chunk = left < segAvail ? left : segAvail;
+                    sliceCount++;
+                    pos += chunk;
+                    left -= chunk;
+                }
+
+                slices = new SegmentSlice[sliceCount];
+                pos = start;
+                left = total;
+                int index = 0;
+                while (left > 0)
+                {
+                    int segIndex = pos / segmentSamples;
+                    int segOffset = pos % segmentSamples;
+                    short[] seg = segments[segIndex];
+                    int segAvail = segmentSamples - segOffset;
+                    int chunk = left < segAvail ? left : segAvail;
+                    slices[index].Buffer = seg;
+                    slices[index].Offset = segOffset;
+                    slices[index].Count = chunk;
+                    index++;
+                    pos += chunk;
+                    left -= chunk;
+                }
+                activeSegmentReaders++;
+            }
+
+            int copied = 0;
+            try
+            {
+                for (int i = 0; i < slices.Length; i++)
+                {
+                    visitor(slices[i].Buffer, slices[i].Offset, slices[i].Count);
+                    copied += slices[i].Count;
+                }
+            }
+            finally
+            {
+                EndSegmentReader();
+            }
+            return copied;
+        }
+
+        // O(1) read of incremental 20 ms frame energy/activity state.
+        public TakeActivitySnapshot GetActivitySnapshot()
+        {
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                TakeActivitySnapshot snapshot = new TakeActivitySnapshot();
+                snapshot.TotalSamples = totalSamples;
+                snapshot.TotalFrames = frameRms.Count;
+                snapshot.SpeechFrames = speechFrameCount;
+                snapshot.FirstSpeechFrame = firstSpeechFrame;
+                snapshot.LastSpeechFrame = lastSpeechFrame;
+                if (lastSpeechFrame >= 0)
+                {
+                    int trailingFrames = frameRms.Count - 1 - lastSpeechFrame;
+                    if (trailingFrames < 0) trailingFrames = 0;
+                    snapshot.TrailingSilenceMs = trailingFrames * ActivityFrameMs;
+                }
+                else
+                {
+                    snapshot.TrailingSilenceMs = 0;
+                }
+                if (firstSpeechFrame >= 0)
+                {
+                    snapshot.LeadingSilenceMs = firstSpeechFrame * ActivityFrameMs;
+                }
+                else
+                {
+                    snapshot.LeadingSilenceMs = frameRms.Count * ActivityFrameMs;
+                }
+                snapshot.HasSpeechLevelSound = hasSpeechLevelSound;
+                snapshot.PreviewPauseDetected = snapshot.TrailingSilenceMs >= PreviewPauseMs && hasSpeechLevelSound;
+                snapshot.SpeculativePauseDetected = snapshot.TrailingSilenceMs >= SpeculativePauseMs && hasSpeechLevelSound;
+                snapshot.PauseEpoch = pauseEpoch;
+                return snapshot;
+            }
+        }
+
+        // Scans the precomputed 20 ms frame RMS list for [startSample, startSample + sampleCount)
+        // with zero PCM copying.
+        public bool HasSoundInRange(int startSample, int sampleCount, float minRms = 0.004f)
+        {
+            if (sampleCount <= 0) return false;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || totalSamples <= 0 || frameRms.Count == 0)
+                {
+                    return false;
+                }
+                int start = startSample < 0 ? 0 : startSample;
+                if (start >= totalSamples) return false;
+                long endLong = (long)start + (long)sampleCount;
+                int end = endLong > totalSamples ? totalSamples : (int)endLong;
+                if (end <= start) return false;
+                int firstFrame = start / ActivityFrameSamples;
+                int lastFrame = (end - 1) / ActivityFrameSamples;
+                if (firstFrame >= frameRms.Count) return false;
+                if (lastFrame >= frameRms.Count) lastFrame = frameRms.Count - 1;
+                for (int i = firstFrame; i <= lastFrame; i++)
+                {
+                    if (frameRms[i] >= minRms) return true;
+                }
+                return false;
+            }
+        }
+
+        // True when both the first and last marginMs of audio contain at least minSpeechFrames
+        // speech-level 20 ms frames.
+        public bool HasSpeechAtMargins(int marginMs = 450, int minSpeechFrames = 4)
+        {
+            if (marginMs <= 0 || minSpeechFrames <= 0) return false;
+            int marginFrames = marginMs / ActivityFrameMs;
+            if (marginFrames < 1) marginFrames = 1;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable || frameRms.Count == 0)
+                {
+                    return false;
+                }
+                int totalFrames = frameRms.Count;
+                int firstEnd = marginFrames < totalFrames ? marginFrames : totalFrames;
+                int firstCount = 0;
+                for (int i = 0; i < firstEnd; i++)
+                {
+                    if (frameRms[i] >= SpeechOnsetRms)
+                    {
+                        firstCount++;
+                        if (firstCount >= minSpeechFrames) break;
+                    }
+                }
+                if (firstCount < minSpeechFrames) return false;
+                int lastStart = totalFrames - marginFrames;
+                if (lastStart < 0) lastStart = 0;
+                int lastCount = 0;
+                for (int i = lastStart; i < totalFrames; i++)
+                {
+                    if (frameRms[i] >= SpeechOnsetRms)
+                    {
+                        lastCount++;
+                        if (lastCount >= minSpeechFrames) break;
+                    }
+                }
+                return lastCount >= minSpeechFrames;
+            }
+        }
+
         public float[] SnapshotFloat32()
         {
             const float inv32768 = 1.0f / 32768.0f;
@@ -360,17 +682,19 @@ namespace Murmur.App.Audio
                     return EmptyFloat32;
                 }
                 float[] result = new float[totalSamples];
-                int copied = 0;
-                for (int i = 0; i < segments.Count && copied < totalSamples; i++)
+                int remaining = totalSamples;
+                int dst = 0;
+                int segmentCount = segments.Count;
+                int segmentLimit = segmentSamples;
+                for (int i = 0; i < segmentCount && remaining > 0; i++)
                 {
                     short[] seg = segments[i];
-                    int chunk = totalSamples - copied;
-                    if (chunk > segmentSamples) chunk = segmentSamples;
-                    for (int j = 0; j < chunk; j++)
+                    int chunk = remaining < segmentLimit ? remaining : segmentLimit;
+                    for (int j = 0; j < chunk; j++, dst++)
                     {
-                        result[copied + j] = seg[j] * inv32768;
+                        result[dst] = seg[j] * inv32768;
                     }
-                    copied += chunk;
+                    remaining -= chunk;
                 }
                 return result;
             }
@@ -475,15 +799,151 @@ namespace Murmur.App.Audio
             unavailable = false;
             unavailableReason = null;
             retainedAtUtc = DateTime.MinValue;
+            ResetActivityLocked();
         }
 
         private void ZeroSegmentsLocked()
         {
+            if (segments.Count == 0) return;
+            if (activeSegmentReaders > 0)
+            {
+                List<short[]> pending = new List<short[]>(segments);
+                if (deferredZeroLists == null) deferredZeroLists = new List<List<short[]>>();
+                deferredZeroLists.Add(pending);
+                segments.Clear();
+                return;
+            }
             for (int i = 0; i < segments.Count; i++)
             {
                 Array.Clear(segments[i], 0, segments[i].Length);
             }
             segments.Clear();
+        }
+
+        private void EndSegmentReader()
+        {
+            List<List<short[]>> toZero = null;
+            lock (gate)
+            {
+                if (activeSegmentReaders > 0) activeSegmentReaders--;
+                if (activeSegmentReaders == 0 && deferredZeroLists != null && deferredZeroLists.Count > 0)
+                {
+                    toZero = deferredZeroLists;
+                    deferredZeroLists = null;
+                }
+            }
+            if (toZero == null) return;
+            for (int l = 0; l < toZero.Count; l++)
+            {
+                List<short[]> list = toZero[l];
+                for (int s = 0; s < list.Count; s++)
+                {
+                    short[] seg = list[s];
+                    Array.Clear(seg, 0, seg.Length);
+                }
+            }
+        }
+
+        private void AccumulateActivityLocked(short[] samples, int offset, int count)
+        {
+            int pos = offset;
+            int left = count;
+            while (left > 0)
+            {
+                int take = ActivityFrameSamples - frameSamplesInProgress;
+                if (take > left) take = left;
+                long sum = frameSumSq;
+                int peak = framePeakAbs;
+                for (int i = 0; i < take; i++)
+                {
+                    int s = samples[pos + i];
+                    sum += (long)s * s;
+                    int abs = s < 0 ? -s : s;
+                    if (abs > peak) peak = abs;
+                }
+                frameSumSq = sum;
+                framePeakAbs = peak;
+                frameSamplesInProgress += take;
+                pos += take;
+                left -= take;
+                if (frameSamplesInProgress == ActivityFrameSamples)
+                {
+                    double rms = Math.Sqrt((double)frameSumSq / ((double)ActivityFrameSamples * 32768.0 * 32768.0));
+                    double peakNorm = (double)framePeakAbs / 32768.0;
+                    float storedRms = (float)rms;
+                    frameRms.Add(storedRms);
+                    ProcessActivityFrameLocked(storedRms, peakNorm);
+                    frameSumSq = 0;
+                    framePeakAbs = 0;
+                    frameSamplesInProgress = 0;
+                }
+            }
+        }
+
+        private void ProcessActivityFrameLocked(float rms, double peakNorm)
+        {
+            int frameIndex = frameRms.Count - 1;
+            bool loud = rms >= SpeechOnsetRms;
+            bool quiet = rms < SpeechQuietRms;
+            if (loud)
+            {
+                speechFrameCount++;
+                if (speechFrameCount >= SpeechSoundMinFrames) hasSpeechLevelSound = true;
+                consecutiveLoudFrames++;
+                if (consecutiveLoudFrames == 1) consecutiveLoudPeak = peakNorm;
+                else if (peakNorm > consecutiveLoudPeak) consecutiveLoudPeak = peakNorm;
+            }
+            else
+            {
+                consecutiveLoudFrames = 0;
+                consecutiveLoudPeak = 0.0;
+            }
+
+            if (!speechVoiced)
+            {
+                if (loud && consecutiveLoudFrames >= OnsetConfirmFrames)
+                {
+                    int onsetStart = frameIndex - 1;
+                    if (onsetStart < 0) onsetStart = 0;
+                    if (firstSpeechFrame < 0) firstSpeechFrame = onsetStart;
+                    if (lastSpeechFrame >= 0)
+                    {
+                        int gapFrames = onsetStart - lastSpeechFrame - 1;
+                        if (gapFrames > 0 && gapFrames * ActivityFrameMs >= PreviewPauseMs) pauseEpoch++;
+                    }
+                    lastSpeechFrame = frameIndex;
+                    speechVoiced = true;
+                    if (consecutiveLoudPeak >= HighPeakThreshold) hasSpeechLevelSound = true;
+                }
+            }
+            else
+            {
+                if (quiet)
+                {
+                    speechVoiced = false;
+                }
+                else
+                {
+                    lastSpeechFrame = frameIndex;
+                    if (peakNorm >= HighPeakThreshold) hasSpeechLevelSound = true;
+                }
+            }
+        }
+
+        private void ResetActivityLocked()
+        {
+            frameRms.Clear();
+            frameSumSq = 0;
+            frameSamplesInProgress = 0;
+            framePeakAbs = 0;
+            speechFrameCount = 0;
+            firstSpeechFrame = -1;
+            lastSpeechFrame = -1;
+            pauseEpoch = 0;
+            hasSpeechLevelSound = false;
+            consecutiveLoudFrames = 0;
+            consecutiveLoudPeak = 0.0;
+            speechVoiced = false;
         }
 
         private void RaiseDiagnostic(string message)

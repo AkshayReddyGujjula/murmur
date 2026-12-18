@@ -60,6 +60,7 @@ namespace Murmur.App.Ui
         public const int MaxRetainedWords = 48;
 
         private readonly List<LiveWordToken> tokens = new List<LiveWordToken>();
+        private readonly List<LiveWordToken> nextTokens = new List<LiveWordToken>(MaxRetainedWords);
         private string lastCommitted = "";
         private string lastTentative = "";
         private int firstRetainedWord;
@@ -92,53 +93,48 @@ namespace Murmur.App.Ui
             lastCommitted = c;
             lastTentative = t;
 
-            List<string> committedWords = SplitWords(c);
-            List<string> tentativeWords = SplitWords(t);
-            int total = committedWords.Count + tentativeWords.Count;
+            nextTokens.Clear();
+            int tentativeWords = CollectTailWords(t, true, MaxRetainedWords, nextTokens);
+            int committedWords = CollectTailWords(c, false,
+                MaxRetainedWords - Math.Min(tentativeWords, MaxRetainedWords), nextTokens);
+            int total = committedWords + tentativeWords;
             int skip = total > MaxRetainedWords ? total - MaxRetainedWords : 0;
-
-            List<LiveWordToken> next = new List<LiveWordToken>(total - skip);
-            for (int i = skip; i < total; i++)
-            {
-                bool isTentative = i >= committedWords.Count;
-                string word = isTentative ? tentativeWords[i - committedWords.Count] : committedWords[i];
-                next.Add(new LiveWordToken(word, isTentative, Double.NaN));
-            }
+            nextTokens.Reverse();
 
             // Preserve original AppearedAt for matching prefix words so neither existing committed
             // words nor tentative words promoting to committed ever flicker or re-fade.
             int offset = skip - firstRetainedWord;
-            int newWords = next.Count;
-            for (int i = 0; i < next.Count; i++)
+            int newWords = nextTokens.Count;
+            for (int i = 0; i < nextTokens.Count; i++)
             {
                 int oldIdx = i + offset;
                 if (oldIdx >= 0 && oldIdx < tokens.Count
-                    && String.Equals(tokens[oldIdx].Text, next[i].Text, StringComparison.OrdinalIgnoreCase))
+                    && String.Equals(tokens[oldIdx].Text, nextTokens[i].Text, StringComparison.OrdinalIgnoreCase))
                 {
-                    next[i] = new LiveWordToken(next[i].Text, next[i].Tentative, tokens[oldIdx].AppearedAt);
+                    nextTokens[i] = new LiveWordToken(nextTokens[i].Text, nextTokens[i].Tentative, tokens[oldIdx].AppearedAt);
                     newWords--;
                 }
             }
 
-            // Show the first new word immediately. Finish revealing this update well before
-            // the next decode, even when many words arrived together.
-            double budget = Math.Min(0.360, previewStrideMs / 2000.0);
-            double spacing = Math.Min(0.110, budget / Math.Max(1, newWords - 1));
+            // Show the first new word immediately. Finish revealing this update quickly so live
+            // captions keep pace with fast streaming decodes.
+            double budget = Math.Min(0.180, previewStrideMs / 3000.0);
+            double spacing = Math.Min(0.055, budget / Math.Max(1, newWords - 1));
             double nextAt = nowSeconds;
-            for (int i = 0; i < next.Count; i++)
+            for (int i = 0; i < nextTokens.Count; i++)
             {
-                LiveWordToken token = next[i];
+                LiveWordToken token = nextTokens[i];
                 if (Double.IsNaN(token.AppearedAt))
                 {
                     token = new LiveWordToken(token.Text, token.Tentative, Math.Min(nextAt, nowSeconds + budget));
-                    next[i] = token;
+                    nextTokens[i] = token;
                 }
                 if (token.AppearedAt >= nowSeconds)
                     nextAt = Math.Max(nextAt, token.AppearedAt + spacing);
             }
 
             tokens.Clear();
-            tokens.AddRange(next);
+            tokens.AddRange(nextTokens);
             firstRetainedWord = skip;
         }
 
@@ -150,6 +146,17 @@ namespace Murmur.App.Ui
             {
                 // Settle quickly without re-animating words that were already visible.
                 tokens[i] = new LiveWordToken(tokens[i].Text, false, Math.Min(tokens[i].AppearedAt, nowSeconds - WordFadeSeconds));
+            }
+        }
+
+        // Freezes committed + tentative words for the brief finalization pass so tentative text
+        // does not vanish when the user releases the shortcut.
+        public void SetFrozen(string committed, string tentative, double nowSeconds)
+        {
+            Update(committed ?? "", tentative ?? "", nowSeconds);
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                tokens[i] = new LiveWordToken(tokens[i].Text, tokens[i].Tentative, Math.Min(tokens[i].AppearedAt, nowSeconds - WordFadeSeconds));
             }
         }
 
@@ -172,13 +179,25 @@ namespace Murmur.App.Ui
             return (1f - t) * 3.0f * scale;
         }
 
-        private static List<string> SplitWords(string text)
+        // Walks from the end of text, counting every word while extracting only the last
+        // maxWords as tokens in reverse order. Matches Split(null, RemoveEmptyEntries) on
+        // Char.IsWhiteSpace without allocating a full word array for long transcripts.
+        private static int CollectTailWords(string text, bool tentative, int maxWords, List<LiveWordToken> destination)
         {
-            List<string> list = new List<string>();
-            if (String.IsNullOrWhiteSpace(text)) return list;
-            string[] parts = text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < parts.Length; i++) list.Add(parts[i]);
-            return list;
+            int wordCount = 0;
+            int i = text.Length - 1;
+            while (i >= 0)
+            {
+                while (i >= 0 && Char.IsWhiteSpace(text[i])) i--;
+                if (i < 0) break;
+                int end = i + 1;
+                while (i >= 0 && !Char.IsWhiteSpace(text[i])) i--;
+                int start = i + 1;
+                wordCount++;
+                if (wordCount <= maxWords)
+                    destination.Add(new LiveWordToken(text.Substring(start, end - start), tentative, Double.NaN));
+            }
+            return wordCount;
         }
     }
 

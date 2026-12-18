@@ -15,6 +15,7 @@ namespace Murmur.App.Local
         public string RuntimeDirectory;   // setting value; empty = LocalRuntime default
         public string ModelId;            // empty = recommended
         public AsrBackend? Backend;       // null = auto
+        public LocalModelPreset Preset = LocalModelPreset.Auto;
         public AsrStyle Style = AsrStyle.Clean;
         public int IdleMinutes = 5;
         public byte MaxSystemRamPercent = 90;
@@ -41,6 +42,7 @@ namespace Murmur.App.Local
         public double RunMs;
         public double AudioSeconds;
         public bool Suspect;
+        public bool Truncated;
         public bool RetriedOnCpu;
         public AsrWord[] Words = new AsrWord[0];
     }
@@ -55,6 +57,7 @@ namespace Murmur.App.Local
         private readonly object gate = new object();
         private readonly Func<LocalHardwareFacts> factsProvider;
         private readonly Dictionary<string, int> strikes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> vulkanVerifiedWorking = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private volatile LocalEngineConfig config;   // published by Configure without taking gate
         private volatile AsrClient client;
         private sealed class FailedRuntime
@@ -67,6 +70,9 @@ namespace Murmur.App.Local
 
         private string clientKey;
         private string loadedKey;          // plan key of the last successful load
+        private string loadedModelId;      // resident model id (for Plan's no-double-count discount)
+        private long loadedModelBytes;
+        private string warmedKey;          // loadedKey + worker generation whose Vulkan shaders were warmed up
         private AsrLoadResult lastLoad;
         private volatile FailedRuntime failedRuntime;
         private string aclWarnedPath;
@@ -97,7 +103,7 @@ namespace Murmur.App.Local
             try
             {
                 string key = next == null ? null : next.ProcessKey();
-                if (client != null && key != clientKey) { stale = client; client = null; loadedKey = null; }
+                if (client != null && key != clientKey) { stale = client; client = null; loadedKey = null; loadedModelId = null; loadedModelBytes = 0; warmedKey = null; }
             }
             finally { Monitor.Exit(gate); }
             if (stale != null) ThreadPool.QueueUserWorkItem(delegate { stale.Dispose(); });
@@ -144,9 +150,18 @@ namespace Murmur.App.Local
         // Returns the currently planned model tier, backend and hardware facts for live-preview scheduling.
         public bool TryGetPlanInfo(out LocalModelTier tier, out AsrBackend backend, out long freeVramMiB)
         {
+            string modelId;
+            return TryGetPlanInfo(out tier, out backend, out freeVramMiB, out modelId);
+        }
+
+        // Also returns the resolved model id, so the Settings UI / logs can show which model
+        // the configured preset picked.
+        public bool TryGetPlanInfo(out LocalModelTier tier, out AsrBackend backend, out long freeVramMiB, out string modelId)
+        {
             tier = LocalModelTier.Other;
             backend = AsrBackend.Cpu;
             freeVramMiB = -1;
+            modelId = "";
             LocalEngineConfig c = config;
             LocalPlan plan;
             string message;
@@ -154,17 +169,62 @@ namespace Murmur.App.Local
             tier = plan.Model.Tier;
             backend = plan.Backend;
             freeVramMiB = Facts().FreeVramMiB;
+            modelId = plan.Model.Id ?? "";
             return true;
         }
 
         // Runs one rolling-window preview on the already-loaded worker without blocking final Transcribe.
         public AsrPreviewResult Preview(float[] pcm16k, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
-            CancellationToken cancellation = default(CancellationToken))
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
         {
             AsrClient c = client;
             if (disposed || c == null || !c.IsRunning)
                 return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Worker not ready.");
-            return c.Preview(pcm16k, windowStartMs, revision, vocabulary, timeoutMs, cancellation);
+            // No explicit override: use the current config style so toggling Clean/Verbatim
+            // updates live previews immediately instead of sticking to the load-time style.
+            if (styleOverride == 0)
+            {
+                LocalEngineConfig cfg = config;
+                if (cfg != null) styleOverride = cfg.Style == AsrStyle.Verbatim ? (byte)2 : (byte)1;
+            }
+            return c.Preview(pcm16k, windowStartMs, revision, vocabulary, timeoutMs, cancellation, bypassVad, styleOverride);
+        }
+
+        // Direct Int16 preview over the already-loaded worker (no float[] materialized).
+        public AsrPreviewResult PreviewInt16(Int16SegmentWriter segments, int sampleCount, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Worker not ready.");
+            if (styleOverride == 0)
+            {
+                LocalEngineConfig cfg = config;
+                if (cfg != null) styleOverride = cfg.Style == AsrStyle.Verbatim ? (byte)2 : (byte)1;
+            }
+            return c.PreviewInt16(segments, sampleCount, windowStartMs, revision, vocabulary, timeoutMs, cancellation, bypassVad, styleOverride);
+        }
+
+        public AsrPreviewResult PreviewInt16(short[] pcm16, int offset, int count, long windowStartMs, ulong revision, string[] vocabulary, int timeoutMs,
+            CancellationToken cancellation = default(CancellationToken), bool bypassVad = false, byte styleOverride = 0)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return AsrPreviewResult.Failure(0, revision, windowStartMs, AsrError.NotLoaded, "Worker not ready.");
+            if (styleOverride == 0)
+            {
+                LocalEngineConfig cfg = config;
+                if (cfg != null) styleOverride = cfg.Style == AsrStyle.Verbatim ? (byte)2 : (byte)1;
+            }
+            return c.PreviewInt16(pcm16, offset, count, windowStartMs, revision, vocabulary, timeoutMs, cancellation, bypassVad, styleOverride);
+        }
+
+        // Convenience shape for fire-and-forget previews: window at the take origin, 8 s timeout.
+        public AsrPreviewResult PreviewInt16(Int16SegmentWriter segments, int sampleCount, ulong revision, string[] vocabulary, AsrStyle? styleOverride = null)
+        {
+            byte overrideByte = 0;
+            if (styleOverride.HasValue) overrideByte = styleOverride.Value == AsrStyle.Verbatim ? (byte)2 : (byte)1;
+            return PreviewInt16(segments, sampleCount, 0, revision, vocabulary, 8000, default(CancellationToken), false, overrideByte);
         }
 
         // Aborts any in-flight preview immediately (called at key-up before final Transcribe).
@@ -192,11 +252,52 @@ namespace Murmur.App.Local
                         LocalPlan plan;
                         string message;
                         if (!Plan(c, out plan, out message)) return;
-                        EnsureLoaded(c, plan, plan.Backend, timestamps);
+                        AsrLoadResult load = EnsureLoaded(c, plan, plan.Backend, timestamps);
+                        WarmVulkanShaders(c, plan, load);
                     }
                 }
                 catch (Exception error) { Log("Local prewarm failed: " + error.GetType().Name); }
             });
+        }
+
+        // One tiny silent preview on a freshly loaded Vulkan model compiles the compute pipelines
+        // now, in the background, instead of on the user's first word. Runs at most once per
+        // model+backend key, never on a fake worker, and never fails prewarm (a Cancel() aborts
+        // the preview through the client's preview cancellation and the result is ignored).
+        internal static string WarmedKeyFor(string loadedKeyValue, int workerGeneration)
+        {
+            return loadedKeyValue + "|" + workerGeneration.ToString(CultureInfo.InvariantCulture);
+        }
+
+        internal static bool IsWarmed(string warmedKeyValue, string loadedKeyValue, int workerGeneration)
+        {
+            return loadedKeyValue != null && String.Equals(warmedKeyValue, WarmedKeyFor(loadedKeyValue, workerGeneration), StringComparison.Ordinal);
+        }
+
+        private void WarmVulkanShaders(LocalEngineConfig c, LocalPlan plan, AsrLoadResult load)
+        {
+            if (load == null || !load.Ok || plan == null || plan.Backend != AsrBackend.Vulkan) return;
+            if (!String.Equals(load.BackendUsed, "vulkan", StringComparison.OrdinalIgnoreCase)) return;
+            if (loadedKey == null) return;
+            AsrClient currentClient = client;
+            int generation = currentClient == null ? 0 : currentClient.WorkerGeneration;
+            if (IsWarmed(warmedKey, loadedKey, generation)) return;
+            if (IsFakeWorker(c)) return;
+            try
+            {
+                // BypassVad: the silent warm-up window must ACTUALLY decode (compile Vulkan
+                // shaders), not short-circuit on Silero silence. Only a reply where native
+                // inference ran (!VadUsed) counts as warmed; a restarted worker (new
+                // generation) always warms again.
+                AsrPreviewResult warmed = Preview(new float[8000], 0, 0, null, 8000, default(CancellationToken), true);
+                if (warmed != null && warmed.Ok && !warmed.VadUsed)
+                {
+                    AsrClient after = client;
+                    int afterGeneration = after == null ? 0 : after.WorkerGeneration;
+                    if (afterGeneration == generation) warmedKey = WarmedKeyFor(loadedKey, generation);
+                }
+            }
+            catch (Exception) { }
         }
 
         // A Cancel() issued after this call began cancels it (whether it is running or still
@@ -207,6 +308,11 @@ namespace Murmur.App.Local
         }
 
         internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps)
+        {
+            return Transcribe(pcm16k, vocabulary, timestamps, config == null ? AsrStyle.Clean : config.Style);
+        }
+
+        internal LocalOutcome Transcribe(float[] pcm16k, string[] vocabulary, AsrTimestamps timestamps, AsrStyle style)
         {
             CancelPreview();
             long epoch = Interlocked.Read(ref cancelEpoch);
@@ -221,33 +327,320 @@ namespace Murmur.App.Local
                 string message;
                 if (!Plan(c, out plan, out message)) return Fail(outcome, AsrError.ModelNotFound, message);
                 outcome.ModelId = plan.Model.Id;
-                bool hasSound = TranscriberPolicy.HasSound(pcm16k);
-
                 AsrBackend backend = plan.Backend;
-                RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch, timestamps);
-                if (backend == AsrBackend.Vulkan && !Cancelled(epoch))
-                {
-                    bool backendFailed = (!outcome.Ok && (outcome.Error == AsrError.RunFailed || outcome.Error == AsrError.BackendUnavailable
-                                                          || outcome.Error == AsrError.LoadFailed || outcome.Error == AsrError.WorkerCrashed))
-                                         || (outcome.Ok && hasSound && String.IsNullOrWhiteSpace(outcome.Text))
-                                         || (outcome.Ok && String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase));
-                    if (backendFailed)
+                RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch, timestamps, style);
+                return FinishWithVulkanPolicy(c, plan, backend, outcome, epoch,
+                    delegate { return TranscriberPolicy.HasSound(pcm16k); },
+                    delegate { return TranscriberPolicy.SpeechLevelSoundMs(pcm16k); },
+                    delegate(AsrBackend retryBackend, LocalOutcome retryOutcome)
                     {
-                        Strike(c, plan.Model.Id, outcome.Ok ? "Vulkan produced no text or fell back to CPU" : outcome.Error + ": " + outcome.Message);
-                        if (!String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase) || !outcome.Ok)
-                        {
-                            LocalOutcome retry = new LocalOutcome();
-                            retry.AudioSeconds = outcome.AudioSeconds;
-                            retry.ModelId = plan.Model.Id;
-                            RunOnce(c, plan, AsrBackend.Cpu, pcm16k, vocabulary, retry, epoch, timestamps);
-                            retry.RetriedOnCpu = true;
-                            outcome = retry;
-                        }
-                    }
-                    else if (outcome.Ok) Succeeded(c, plan.Model.Id);
-                }
-                return outcome;
+                        RunOnce(c, plan, retryBackend, pcm16k, vocabulary, retryOutcome, epoch, timestamps, style);
+                    });
             }
+        }
+
+        // Vulkan verdict for one finished first attempt: verify, strike after two confirmed
+        // faults, and cross-check empty-on-sound results on CPU. Sound statistics are sampled
+        // lazily through the providers (segment sources enumerate at most once, only here).
+        private LocalOutcome FinishWithVulkanPolicy(LocalEngineConfig c, LocalPlan plan, AsrBackend backend, LocalOutcome outcome, long epoch,
+            Func<bool> hasSoundProvider, Func<long> speechLevelMsProvider, Action<AsrBackend, LocalOutcome> runOnce)
+        {
+            if (backend != AsrBackend.Vulkan || Cancelled(epoch)) return outcome;
+            bool fellBackToCpu = String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase);
+            string verifyKey = Facts().Key + "|" + plan.Model.Id;
+            if (outcome.Ok && !fellBackToCpu && !String.IsNullOrWhiteSpace(outcome.Text))
+                vulkanVerifiedWorking.Add(verifyKey);
+            bool verifiedWorking = vulkanVerifiedWorking.Contains(verifyKey);
+            // InsufficientMemory is system RAM pressure, not GPU instability: retry on
+            // CPU below but never strike Vulkan (no bench "bad" mark) for it.
+            bool memoryFailed = !outcome.Ok && outcome.Error == AsrError.InsufficientMemory;
+            bool hardFailed = (!outcome.Ok && (outcome.Error == AsrError.RunFailed || outcome.Error == AsrError.BackendUnavailable
+                                                  || outcome.Error == AsrError.LoadFailed || outcome.Error == AsrError.WorkerCrashed
+                                                  || outcome.Error == AsrError.Timeout))
+                                 || (outcome.Ok && fellBackToCpu);
+            // Only speech-level audio (>= 200 ms above -36 dBFS) can prove Vulkan missed text;
+            // quieter noise is trusted as non-speech, especially once Vulkan has already
+            // produced text for this model in this session (substantial clips still cross-check).
+            bool emptyOnSound = false;
+            if (outcome.Ok && !fellBackToCpu && String.IsNullOrWhiteSpace(outcome.Text))
+            {
+                long speechLevelMs = speechLevelMsProvider();
+                emptyOnSound = hasSoundProvider() && speechLevelMs >= TranscriberPolicy.SpeechLevelMinMs
+                    && (!verifiedWorking || speechLevelMs >= 1500);
+            }
+            if (hardFailed || memoryFailed)
+            {
+                if (hardFailed) Strike(c, plan.Model.Id, outcome.Ok ? "Vulkan produced no text or fell back to CPU" : outcome.Error + ": " + outcome.Message);
+                if (!String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase) || !outcome.Ok)
+                {
+                    LocalOutcome retry = new LocalOutcome();
+                    retry.AudioSeconds = outcome.AudioSeconds;
+                    retry.ModelId = plan.Model.Id;
+                    runOnce(AsrBackend.Cpu, retry);
+                    retry.RetriedOnCpu = true;
+                    outcome = retry;
+                }
+            }
+            else if (emptyOnSound)
+            {
+                // Empty text on speech-level audio is not yet a Vulkan fault: retry on CPU
+                // first and strike only if CPU finds text Vulkan missed. If CPU is also
+                // empty it was non-speech; return that without striking. Quiet noise and
+                // short clips never reach here (see emptyOnSound), so no swap ping-pong.
+                LocalOutcome retry = new LocalOutcome();
+                retry.AudioSeconds = outcome.AudioSeconds;
+                retry.ModelId = plan.Model.Id;
+                runOnce(AsrBackend.Cpu, retry);
+                retry.RetriedOnCpu = true;
+                if (retry.Ok && !String.IsNullOrWhiteSpace(retry.Text))
+                    Strike(c, plan.Model.Id, "Vulkan produced no text where CPU found text");
+                outcome = retry;
+            }
+            else if (outcome.Ok) Succeeded(c, plan.Model.Id);
+            return outcome;
+        }
+
+        // Direct Int16 transcription: a single slice up to 10 minutes streams through the
+        // segment writer with no float[] (and no combined short[]) ever allocated; longer
+        // takes chunk through range writers over the same source segments.
+        public LocalOutcome TranscribeInt16(Int16SegmentWriter segments, int sampleCount, string[] vocabulary,
+            AsrStyle? styleOverride = null, AsrTimestamps? timestampsOverride = null)
+        {
+            AsrStyle style = styleOverride.HasValue ? styleOverride.Value : (config == null ? AsrStyle.Clean : config.Style);
+            AsrTimestamps timestamps = timestampsOverride.HasValue ? timestampsOverride.Value : AsrTimestamps.None;
+            if (segments == null)
+            {
+                segments = delegate(Action<short[], int, int> emit) { };
+                sampleCount = 0;
+            }
+            return TranscribeInt16Core(segments, sampleCount, vocabulary, style, timestamps);
+        }
+
+        public LocalOutcome TranscribeInt16(short[] pcm16, int offset, int count, string[] vocabulary,
+            AsrStyle? styleOverride = null, AsrTimestamps? timestampsOverride = null)
+        {
+            AsrStyle style = styleOverride.HasValue ? styleOverride.Value : (config == null ? AsrStyle.Clean : config.Style);
+            AsrTimestamps timestamps = timestampsOverride.HasValue ? timestampsOverride.Value : AsrTimestamps.None;
+            Int16SegmentWriter writer;
+            int sampleCount;
+            if (pcm16 != null && offset >= 0 && count >= 0 && offset <= pcm16.Length && count <= pcm16.Length - offset)
+            {
+                short[] source = pcm16;
+                int sliceOffset = offset;
+                int sliceCount = count;
+                writer = delegate(Action<short[], int, int> emit) { emit(source, sliceOffset, sliceCount); };
+                sampleCount = count;
+            }
+            else
+            {
+                writer = delegate(Action<short[], int, int> emit) { };
+                sampleCount = 0;
+            }
+            return TranscribeInt16Core(writer, sampleCount, vocabulary, style, timestamps);
+        }
+
+        private LocalOutcome TranscribeInt16Core(Int16SegmentWriter source, int sampleCount, string[] vocabulary,
+            AsrStyle style, AsrTimestamps timestamps)
+        {
+            CancelPreview();
+            long epoch = Interlocked.Read(ref cancelEpoch);
+            lock (gate)
+            {
+                LocalOutcome outcome = new LocalOutcome();
+                outcome.AudioSeconds = sampleCount < 0 ? 0 : sampleCount / (double)TranscribeRequest.SampleRate;
+                if (disposed) return Fail(outcome, AsrError.NotInitialized, "The local engine was closed.");
+                if (Cancelled(epoch)) return Fail(outcome, AsrError.Cancelled, "Cancelled.");
+                LocalEngineConfig c = config;
+                LocalPlan plan;
+                string message;
+                if (!Plan(c, out plan, out message)) return Fail(outcome, AsrError.ModelNotFound, message);
+                outcome.ModelId = plan.Model.Id;
+                SegmentStats stats = new SegmentStats();
+                AsrBackend backend = plan.Backend;
+                RunOnceInt16(c, plan, backend, source, sampleCount, vocabulary, outcome, epoch, timestamps, style);
+                return FinishWithVulkanPolicy(c, plan, backend, outcome, epoch,
+                    delegate { stats.EnsureComputed(source); return stats.HasSound; },
+                    delegate { stats.EnsureComputed(source); return stats.SpeechLevelMs; },
+                    delegate(AsrBackend retryBackend, LocalOutcome retryOutcome)
+                    {
+                        RunOnceInt16(c, plan, retryBackend, source, sampleCount, vocabulary, retryOutcome, epoch, timestamps, style);
+                    });
+            }
+        }
+
+        // Restricts a segment source to one [start, start + count) range: the source is replayed
+        // per chunk (writers emit borrowed slices, so replay is allocation-free) and only the
+        // overlapping part of each segment is forwarded.
+        private static Int16SegmentWriter SegmentRangeWriter(Int16SegmentWriter source, long rangeStart, int rangeCount)
+        {
+            long rangeEnd = rangeStart + rangeCount;
+            return delegate(Action<short[], int, int> emit)
+            {
+                long position = 0;
+                source(delegate(short[] segment, int segOffset, int segCount)
+                {
+                    long segStart = position;
+                    position += segCount;
+                    long overlapStart = Math.Max(segStart, rangeStart);
+                    long overlapEnd = Math.Min(segStart + segCount, rangeEnd);
+                    if (overlapEnd > overlapStart)
+                        emit(segment, segOffset + (int)(overlapStart - segStart), (int)(overlapEnd - overlapStart));
+                });
+            };
+        }
+
+        // Sound statistics over streamed Int16 segments, mirroring TranscriberPolicy's fixed
+        // 100 ms windows (final partial window counts for HasSound only). Computed at most once.
+        private sealed class SegmentStats
+        {
+            private const int WindowSamples = 1600;   // 100 ms at 16 kHz
+            private double windowSum;
+            private int windowCount;
+            private bool computed;
+            public bool HasSound { get; private set; }
+            public long SpeechLevelMs { get; private set; }
+
+            public void EnsureComputed(Int16SegmentWriter source)
+            {
+                if (computed) return;
+                computed = true;
+                if (source == null) return;
+                source(delegate(short[] segment, int offset, int count) { Add(segment, offset, count); });
+                if (windowCount > 0 && Math.Sqrt(windowSum / windowCount) >= TranscriberPolicy.SoundThresholdRms)
+                    HasSound = true;
+            }
+
+            private void Add(short[] segment, int offset, int count)
+            {
+                if (segment == null || count <= 0) return;
+                int start = offset < 0 ? 0 : offset;
+                long stopLong = (long)start + count;
+                int stop = stopLong > segment.Length ? segment.Length : (int)stopLong;
+                for (int i = start; i < stop; i++)
+                {
+                    double v = segment[i] / 32768.0;
+                    windowSum += v * v;
+                    windowCount++;
+                    if (windowCount >= WindowSamples)
+                    {
+                        double rms = Math.Sqrt(windowSum / WindowSamples);
+                        if (rms >= TranscriberPolicy.SoundThresholdRms) HasSound = true;
+                        if (rms >= TranscriberPolicy.SpeechLevelThresholdRms) SpeechLevelMs += TranscriberPolicy.SpeechLevelWindowMs;
+                        windowSum = 0;
+                        windowCount = 0;
+                    }
+                }
+            }
+        }
+
+        private void RunOnceInt16(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend, Int16SegmentWriter source, int sampleCount,
+            string[] vocabulary, LocalOutcome outcome, long epoch, AsrTimestamps timestamps, AsrStyle style)
+        {
+            outcome.Backend = BenchStore.Name(backend);
+            AsrLoadResult load = EnsureLoaded(cfg, plan, backend, timestamps);
+            outcome.LoadMs = load.LoadMs;
+            if (!load.Ok) { Fail(outcome, load.Error, load.Message); return; }
+            outcome.Backend = load.BackendUsed ?? outcome.Backend;
+            if (source == null || sampleCount <= 0) { Fail(outcome, AsrError.BadAudio, "No audio was recorded."); return; }
+            StringBuilder text = new StringBuilder();
+            List<AsrWord> words = timestamps == AsrTimestamps.Word ? new List<AsrWord>() : null;
+            for (long offset = 0; offset < sampleCount; offset += TranscribeRequest.MaxSamples)
+            {
+                if (Cancelled(epoch)) { Fail(outcome, AsrError.Cancelled, "Cancelled."); return; }
+                int count = (int)Math.Min((long)TranscribeRequest.MaxSamples, sampleCount - offset);
+                Int16SegmentWriter chunkWriter = offset == 0 && count == sampleCount
+                    ? source
+                    : SegmentRangeWriter(source, offset, count);
+                AsrTranscription result = client.Transcribe(chunkWriter, count, vocabulary, style, timestamps);
+                if (!result.Ok) { Fail(outcome, result.Error, result.Message); return; }
+                outcome.RunMs += result.RunMs;
+                outcome.Suspect |= result.Suspect;
+                outcome.Truncated |= result.Truncated;
+                if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
+                string part = (result.Text ?? "").Trim();
+                if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
+                if (words != null)
+                {
+                    long offsetMs = offset * 1000 / TranscribeRequest.SampleRate;
+                    foreach (AsrWord word in result.Words)
+                        words.Add(new AsrWord { StartMs = word.StartMs + offsetMs, EndMs = word.EndMs + offsetMs, Text = word.Text });
+                }
+            }
+            outcome.Ok = true;
+            outcome.Error = AsrError.Ok;
+            outcome.Text = text.ToString();
+            if (words != null) outcome.Words = words.ToArray();
+        }
+
+        // ---- Native streaming passthrough (worker must already be loaded via Transcribe/Prewarm) --
+
+        public bool SupportsStreaming
+        {
+            get { AsrLoadResult load = lastLoad; return load != null && load.Ok && load.SupportsStreaming; }
+        }
+
+        public long MaxAudioMs
+        {
+            get { AsrLoadResult load = lastLoad; return load != null && load.Ok ? load.MaxAudioMs : 0; }
+        }
+
+        public StreamUpdateResult StreamBegin(StreamBeginRequest request)
+        {
+            if (disposed) return StreamUpdateResult.Failure(request == null ? 0 : request.Id, AsrError.NotLoaded, "The local engine was closed.");
+            if (request == null) request = new StreamBeginRequest();
+            lock (gate)
+            {
+                LocalEngineConfig c = config;
+                LocalPlan plan;
+                string message;
+                if (!Plan(c, out plan, out message)) return StreamUpdateResult.Failure(request.Id, AsrError.ModelNotFound, message);
+                AsrLoadResult load = EnsureLoaded(c, plan, plan.Backend, request.Timestamps);
+                if (!load.Ok) return StreamUpdateResult.Failure(request.Id, load.Error, load.Message);
+                AsrClient clientStream = client;
+                if (clientStream == null) return StreamUpdateResult.Failure(request.Id, AsrError.NotLoaded, "Worker not ready.");
+                return clientStream.StreamBegin(request);
+            }
+        }
+
+        public StreamUpdateResult StreamFeed(float[] pcm16k)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Worker not ready.");
+            return c.StreamFeed(pcm16k);
+        }
+
+        // Direct Int16 stream feeds (no float[] materialized on either hop).
+        public StreamUpdateResult StreamFeedInt16(Int16SegmentWriter segments, int sampleCount)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Worker not ready.");
+            return c.StreamFeedInt16(segments, sampleCount);
+        }
+
+        public StreamUpdateResult StreamFeedInt16(short[] pcm16, int offset, int count)
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Worker not ready.");
+            return c.StreamFeedInt16(pcm16, offset, count);
+        }
+
+        public StreamUpdateResult StreamFinalize()
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Worker not ready.");
+            return c.StreamFinalize();
+        }
+
+        public StreamUpdateResult StreamReset()
+        {
+            AsrClient c = client;
+            if (disposed || c == null || !c.IsRunning)
+                return StreamUpdateResult.Failure(0, AsrError.NotLoaded, "Worker not ready.");
+            return c.StreamReset();
         }
 
         internal DiarizeResult Diarize(string modelPath, string wavPath)
@@ -259,6 +652,8 @@ namespace Murmur.App.Local
                     return DiarizeResult.Failure(0, AsrError.NotInitialized, "The local engine was closed.");
                 LocalEngineConfig cfg = config;
                 loadedKey = null;
+                loadedModelId = null;
+                loadedModelBytes = 0;
                 diarizing = true;
                 try { return Client(cfg).Diarize(modelPath, wavPath, cfg.MaxSystemRamPercent); }
                 finally { diarizing = false; }
@@ -278,7 +673,7 @@ namespace Murmur.App.Local
         public void Stop()
         {
             AsrClient stale;
-            lock (gate) { stale = client; client = null; loadedKey = null; }
+            lock (gate) { stale = client; client = null; loadedKey = null; loadedModelId = null; loadedModelBytes = 0; warmedKey = null; }
             if (stale != null) stale.Dispose();
         }
 
@@ -307,7 +702,7 @@ namespace Murmur.App.Local
                     float[] tone = new float[TranscribeRequest.SampleRate];
                     for (int i = 0; i < tone.Length; i++) tone[i] = (float)(0.1 * Math.Sin(2 * Math.PI * 440 * i / TranscribeRequest.SampleRate));
                     outcome.ModelId = plan.Model.Id;
-                    local.RunOnce(c, plan, plan.Backend, tone, null, outcome, Interlocked.Read(ref local.cancelEpoch), AsrTimestamps.None);
+                    local.RunOnce(c, plan, plan.Backend, tone, null, outcome, Interlocked.Read(ref local.cancelEpoch), AsrTimestamps.None, c == null ? AsrStyle.Clean : c.Style);
                 }
                 return outcome;
             }
@@ -332,11 +727,24 @@ namespace Murmur.App.Local
             catch (IOException) { }
             catch (NotSupportedException) { }
             string key = facts.Key;
+            DateTime nowUtc = DateTime.UtcNow;
+            ulong totalRamBytes, availableRamBytes;
+            if (!LocalMemory.TryGetSystem(out totalRamBytes, out availableRamBytes)) { totalRamBytes = 0; availableRamBytes = 0; }
+            // No double-counting: a candidate already resident in the running worker adds no
+            // new RAM, so its projected load is discounted to zero by the resolver.
+            AsrClient currentClient = client;
+            string residentModelId = null;
+            long residentModelBytes = 0;
+            if (loadedKey != null && currentClient != null && currentClient.IsRunning)
+            {
+                residentModelId = loadedModelId;
+                residentModelBytes = loadedModelBytes;
+            }
             plan = LocalModelResolver.Resolve(installed, c.ModelId, c.Backend, facts, delegate(string id)
             {
                 BenchRecord record = bench == null ? null : bench.Get(key, id, AsrBackend.Vulkan);
-                return record != null && record.Status == "bad";
-            });
+                return BenchStore.IsBadUnexpired(record, nowUtc);
+            }, c.Preset, availableRamBytes, totalRamBytes, residentModelId, residentModelBytes);
             message = plan == null ? "No usable local model." : "";
             return plan != null;
         }
@@ -368,6 +776,9 @@ namespace Murmur.App.Local
             client = new AsrClient(options);
             clientKey = key;
             loadedKey = null;
+            loadedModelId = null;
+            loadedModelBytes = 0;
+            warmedKey = null;   // a fresh worker process has cold Vulkan shaders again
             return client;
         }
 
@@ -381,11 +792,18 @@ namespace Murmur.App.Local
             request.Timestamps = timestamps;
             request.MaxSystemRamPercent = cfg.MaxSystemRamPercent;
             request.AllowCpuFallback = true;
-            string key = request.ModelPath + "|" + backend + "|" + request.Style + "|" + timestamps;
+            request.IntegratedGpu = Facts().IntegratedGpu;
+            request.VadModelPath = LocalModels.FindVadModelPath(cfg.ModelsRoot);
+            // Style/Timestamps are per-run (sent on each TranscribeRequest), so they never reload.
+            string key = request.ModelPath + "|" + backend + "|" + (request.VadModelPath ?? "");
             if (loadedKey == key && c.IsRunning && lastLoad != null && lastLoad.Ok) return lastLoad;
             AsrLoadResult result = c.Load(request);
             lastLoad = result;
+            // Keyed by the requested backend even on a CPU fallback: the cached load (BackendUsed
+            // "cpu") is reused and Transcribe's strike logic runs per take until bench marks it bad.
             loadedKey = result.Ok ? key : null;
+            loadedModelId = result.Ok ? plan.Model.Id : null;
+            loadedModelBytes = result.Ok ? plan.Model.SizeBytes : 0;
             if (result.Error == AsrError.RuntimeVerificationFailed)
             {
                 string runtime = LocalRuntime.Resolve(cfg.RuntimeDirectory, cfg.ModelsRoot);
@@ -404,7 +822,7 @@ namespace Murmur.App.Local
         }
 
         private void RunOnce(LocalEngineConfig cfg, LocalPlan plan, AsrBackend backend, float[] pcm, string[] vocabulary,
-            LocalOutcome outcome, long epoch, AsrTimestamps timestamps)
+            LocalOutcome outcome, long epoch, AsrTimestamps timestamps, AsrStyle style)
         {
             outcome.Backend = BenchStore.Name(backend);
             AsrLoadResult load = EnsureLoaded(cfg, plan, backend, timestamps);
@@ -424,10 +842,11 @@ namespace Murmur.App.Local
                     piece = new float[count];
                     Array.Copy(pcm, offset, piece, 0, count);
                 }
-                AsrTranscription result = client.Transcribe(piece, vocabulary);
+                AsrTranscription result = client.Transcribe(piece, vocabulary, style, timestamps);
                 if (!result.Ok) { Fail(outcome, result.Error, result.Message); return; }
                 outcome.RunMs += result.RunMs;
                 outcome.Suspect |= result.Suspect;
+                outcome.Truncated |= result.Truncated;
                 if (!String.IsNullOrEmpty(result.BackendUsed)) outcome.Backend = result.BackendUsed;
                 string part = (result.Text ?? "").Trim();
                 if (part.Length > 0) { if (text.Length > 0) text.Append(' '); text.Append(part); }
@@ -463,7 +882,9 @@ namespace Murmur.App.Local
             try
             {
                 BenchStore bench = new BenchStore(c.ModelsRoot);
-                if (bench.Get(Facts().Key, modelId, AsrBackend.Vulkan) == null) PutBench(c, modelId, "ok", "");
+                BenchRecord existing = bench.Get(Facts().Key, modelId, AsrBackend.Vulkan);
+                // Overwrite a stale "bad" (e.g. expired/recovered Vulkan) with "ok".
+                if (existing == null || existing.Status == "bad") PutBench(c, modelId, "ok", "");
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }

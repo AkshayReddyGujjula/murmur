@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Murmur.App;
 using Murmur.App.Core;
+using Murmur.App.Local;
+using Murmur.App.Models;
 using Murmur.App.Settings;
 using Murmur.App.Setup;
 
@@ -41,6 +44,7 @@ namespace Murmur.Tests.App
                 CheckSpeechDetector();
                 CheckKeyTranslate();
                 CheckWizardButtons();
+                CheckSpeechModelKindFilter();
                 Console.WriteLine("PASS: setup first-run decision, sync folders, writable check, drive advice, settings round-trip, choices merge, messages, auth parsing, speech and key checks (" + checks + " checks).");
                 return 0;
             }
@@ -435,6 +439,43 @@ namespace Murmur.Tests.App
                 Check(primary.BackColor.ToArgb() == Murmur.App.Ui.Theme.Text.ToArgb()
                     && primary.FlatAppearance.BorderColor.ToArgb() == Murmur.App.Ui.Theme.Text.ToArgb(), "wizard primary button keeps the Ink fill");
             }
+        }
+
+        // Only kind == "model" is a speech transcription model: installing Silero VAD or the
+        // diarization model alone must never satisfy the Offline model step.
+        private static void CheckSpeechModelKindFilter()
+        {
+            string folder = TempFolder();
+            try
+            {
+                var store = new ModelStore(folder);
+                WriteInstalled(store, EmbeddedModelCatalog.CreateVad());
+                WriteInstalled(store, EmbeddedModelCatalog.CreateDiarization());
+                IList<InstalledModel> installed = store.ListInstalled();
+                Check(installed.Count == 2, "VAD and diarization markers are listed as installed");
+                Check(installed.FirstOrDefault(item => item.Kind == "model") == null, "VAD and diarization do not count as an installed speech model");
+                Check(LocalModels.Scan(folder).Count == 0, "VAD and diarization are excluded from the speech model scan");
+                ModelEntry speech = EmbeddedModelCatalog.Create().Entries.First(entry => entry.Kind == "model");
+                WriteInstalled(store, speech);
+                InstalledModel found = store.ListInstalled().FirstOrDefault(item => item.Kind == "model");
+                Check(found != null && found.Id == speech.Id, "a speech model kind counts as installed");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void WriteInstalled(ModelStore store, ModelEntry entry)
+        {
+            string folder = store.ModelDirectory(entry.Id);
+            Directory.CreateDirectory(folder);
+            ModelFile file = entry.Files[0];
+            string path = Path.Combine(folder, file.FileName);
+            using (var stream = File.Create(path)) stream.SetLength(file.SizeBytes);
+            ModelStore.WriteMarker(folder, new InstallRecord
+            {
+                id = entry.Id, kind = entry.Kind, displayName = entry.DisplayName,
+                family = entry.Family, runtime = entry.Runtime, catalogVersion = 2,
+                files = new[] { new InstalledFile { fileName = file.FileName, sizeBytes = file.SizeBytes, sha256 = file.Sha256 } }
+            });
         }
 
         private static void CheckSpeechDetector()

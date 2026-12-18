@@ -24,9 +24,10 @@ namespace Murmur.App.Core
     {
         private const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
         private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
+        private const int WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207;
         private const int WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C;
         private const uint WM_TIMER = 0x113, WM_QUIT = 0x12, WM_APP = 0x8000;
-        private const uint MsgConfig = WM_APP + 1, MsgTake = WM_APP + 2, MsgMask = WM_APP + 3;
+        private const uint MsgConfig = WM_APP + 1, MsgTake = WM_APP + 2, MsgMask = WM_APP + 3, MsgForeign = WM_APP + 4, MsgDeliveryWatch = WM_APP + 5;
         private const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
         private const int SilenceMs = 1500, ReinstallMs = 5 * 60 * 1000;
 
@@ -62,9 +63,22 @@ namespace Murmur.App.Core
         private IntPtr _keyboardHook, _mouseHook;
         private volatile ShortcutConfig _pendingConfig;
         private volatile bool _installed, _disposed;
+        private volatile bool _takeActiveRequested;
+        private volatile bool _deliveryWatchActive;
         private int _lastKeyboardTick;
+        private volatile int _foreignInputFlag;
+        private long _foreignInputGeneration;
 
         public event Action<string> Diagnostic; // raised on the hook thread, never from the callback
+        public event Action ForeignInput;       // posted to the hook thread queue, never raised in the callback
+
+        public bool HasForeignInput { get { return _foreignInputFlag != 0; } }
+        public long ForeignInputGeneration { get { return Interlocked.Read(ref _foreignInputGeneration); } }
+
+        public void ResetForeignInput()
+        {
+            _foreignInputFlag = 0;
+        }
 
         public ShortcutHook(Action<ShortcutAction> sink)
         {
@@ -102,8 +116,30 @@ namespace Murmur.App.Core
 
         public void SetTakeActive(bool active)
         {
+            if (active)
+            {
+                if (!_takeActiveRequested)
+                {
+                    _takeActiveRequested = true;
+                    _foreignInputFlag = 0;
+                }
+            }
+            else
+            {
+                _takeActiveRequested = false;
+            }
             Post(MsgTake, new IntPtr(active ? 1 : 0));
         }
+
+        // Keeps keyboard/mouse foreign-input detection (and the mouse hook) live while a
+        // modifier-delayed final tail patch is pending after the take itself has ended.
+        public void SetDeliveryWatch(bool active)
+        {
+            _deliveryWatchActive = active;
+            Post(MsgDeliveryWatch, new IntPtr(active ? 1 : 0));
+        }
+
+        public bool DeliveryWatchActive { get { return _deliveryWatchActive; } }
 
         private void Post(uint message, IntPtr wParam)
         {
@@ -125,7 +161,33 @@ namespace Murmur.App.Core
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
             {
                 if (msg.message == MsgConfig) ApplyConfig();
-                else if (msg.message == MsgTake) _machine.SetTakeActive(msg.wParam != IntPtr.Zero);
+                else if (msg.message == MsgTake)
+                {
+                    _machine.SetTakeActive(msg.wParam != IntPtr.Zero);
+                    if (_installed)
+                    {
+                        if (WantMouseHook()) InstallMouse();
+                        else UninstallMouseIfUnwanted();
+                    }
+                }
+                else if (msg.message == MsgDeliveryWatch)
+                {
+                    _deliveryWatchActive = msg.wParam != IntPtr.Zero;
+                    if (_installed)
+                    {
+                        if (WantMouseHook()) InstallMouse();
+                        else UninstallMouseIfUnwanted();
+                    }
+                }
+                else if (msg.message == MsgForeign)
+                {
+                    Action handler = ForeignInput;
+                    if (handler != null)
+                    {
+                        try { handler(); }
+                        catch (Exception) { }
+                    }
+                }
                 else if (msg.message == MsgMask)
                 {
                     string error;
@@ -160,8 +222,23 @@ namespace Murmur.App.Core
             _machine.Configure(config);
             if (_installed)
             {
-                if (config.Mouse != MouseTrigger.None) InstallMouse();
-                else if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+                if (WantMouseHook()) InstallMouse();
+                else UninstallMouseIfUnwanted();
+            }
+        }
+
+        private bool WantMouseHook()
+        {
+            return (_pendingConfig != null && _pendingConfig.Mouse != MouseTrigger.None)
+                || _machine.TakeActive || _deliveryWatchActive;
+        }
+
+        private void UninstallMouseIfUnwanted()
+        {
+            if (_mouseHook != IntPtr.Zero && !WantMouseHook())
+            {
+                UnhookWindowsHookEx(_mouseHook);
+                _mouseHook = IntPtr.Zero;
             }
         }
 
@@ -178,20 +255,20 @@ namespace Murmur.App.Core
 
         private void InstallMouse()
         {
-            if (_mouseHook != IntPtr.Zero || _pendingConfig == null || _pendingConfig.Mouse == MouseTrigger.None) return;
+            if (_mouseHook != IntPtr.Zero || !WantMouseHook()) return;
             _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(null), 0);
-            if (_mouseHook == IntPtr.Zero) Log("Mouse hook could not be installed; the side-button trigger is off.");
+            if (_mouseHook == IntPtr.Zero) Log("Mouse hook could not be installed; side-button trigger and foreign-input detection are off.");
         }
 
         private void Reinstall()
         {
             if (!InstallKeyboard()) Log("Keyboard hook reinstall failed; keeping the previous hook.");
-            if (_mouseHook != IntPtr.Zero)
+            if (_mouseHook != IntPtr.Zero || WantMouseHook())
             {
                 IntPtr old = _mouseHook;
                 _mouseHook = IntPtr.Zero;
                 InstallMouse();
-                UnhookWindowsHookEx(old);
+                if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
             }
         }
 
@@ -226,7 +303,15 @@ namespace Murmur.App.Core
                 e.Injected = (flags & LLKHF_INJECTED) != 0;
                 e.ExtraInfo = extra.ToInt64();
                 if (e.Down) _machine.Reconcile(_isDown, (int)vkCode);
-                if (Handle(_machine.Feed(e))) return new IntPtr(1);
+                InputResult result = _machine.Feed(e);
+                bool monitoring = _machine.TakeActive || _takeActiveRequested || _deliveryWatchActive;
+                if (IsForeignKeyboardInput(e, result, monitoring))
+                {
+                    Interlocked.Increment(ref _foreignInputGeneration);
+                    _foreignInputFlag = 1;
+                    Post(MsgForeign, IntPtr.Zero);
+                }
+                if (Handle(result)) return new IntPtr(1);
             }
             return CallNextHookEx(_keyboardHook, code, wParam, lParam);
         }
@@ -234,20 +319,65 @@ namespace Murmur.App.Core
         private IntPtr MouseCallback(int code, IntPtr wParam, IntPtr lParam)
         {
             int message = wParam.ToInt32();
-            if (code >= 0 && (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP))
+            if (code >= 0)
             {
-                // Read MSLLHOOKSTRUCT fields directly without Marshal.PtrToStructure boxing.
-                uint mouseData = (uint)Marshal.ReadInt32(lParam, 8);
-                uint flags = (uint)Marshal.ReadInt32(lParam, 12);
-                uint time = (uint)Marshal.ReadInt32(lParam, 16);
-                IntPtr extra = Marshal.ReadIntPtr(lParam, MouseExtraInfoOffset);
-                int button = (int)(mouseData >> 16);
-                InputEvent e = new InputEvent(button == 2 ? 0x06 : 0x05, message == WM_XBUTTONDOWN, time);
-                e.Injected = (flags & LLMHF_INJECTED) != 0;
-                e.ExtraInfo = extra.ToInt64();
-                if (Handle(_machine.Feed(e))) return new IntPtr(1);
+                if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN)
+                {
+                    uint flags = (uint)Marshal.ReadInt32(lParam, 12);
+                    IntPtr extra = Marshal.ReadIntPtr(lParam, MouseExtraInfoOffset);
+                    bool monitoring = _machine.TakeActive || _takeActiveRequested || _deliveryWatchActive;
+                    if (IsForeignMouseButton(message, (flags & LLMHF_INJECTED) != 0, extra.ToInt64(), monitoring))
+                    {
+                        Interlocked.Increment(ref _foreignInputGeneration);
+                        _foreignInputFlag = 1;
+                        Post(MsgForeign, IntPtr.Zero);
+                    }
+                    return CallNextHookEx(_mouseHook, code, wParam, lParam);
+                }
+                if (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP)
+                {
+                    // Read MSLLHOOKSTRUCT fields directly without Marshal.PtrToStructure boxing.
+                    uint mouseData = (uint)Marshal.ReadInt32(lParam, 8);
+                    uint flags = (uint)Marshal.ReadInt32(lParam, 12);
+                    uint time = (uint)Marshal.ReadInt32(lParam, 16);
+                    IntPtr extra = Marshal.ReadIntPtr(lParam, MouseExtraInfoOffset);
+                    int button = (int)(mouseData >> 16);
+                    InputEvent e = new InputEvent(button == 2 ? 0x06 : 0x05, message == WM_XBUTTONDOWN, time);
+                    e.Injected = (flags & LLMHF_INJECTED) != 0;
+                    e.ExtraInfo = extra.ToInt64();
+                    if (Handle(_machine.Feed(e))) return new IntPtr(1);
+                }
             }
             return CallNextHookEx(_mouseHook, code, wParam, lParam);
+        }
+
+        internal static bool IsForeignKeyboardInput(InputEvent e, InputResult result, bool takeActive, bool deliveryWatchActive)
+        {
+            return IsForeignKeyboardInput(e, result, takeActive || deliveryWatchActive);
+        }
+
+        internal static bool IsForeignKeyboardInput(InputEvent e, InputResult result, bool takeActive)
+        {
+            if (!takeActive || !e.Down || e.Injected || e.ExtraInfo == AutoPaste.InjectedTag) return false;
+            if (result.Swallow || result.Action != ShortcutAction.None) return false;
+            int vk = e.Vk;
+            if (vk <= 0 || vk > 255) return false;
+            // AltGr's synthetic Left Ctrl is not a user keystroke.
+            if (vk == 0xA2 && (e.ScanCode & 0x200) != 0) return false;
+            // A lone modifier key is a shortcut chord in progress, not foreign typing.
+            if (ShortcutBinding.FamilyOf(vk) >= 0) return false;
+            return true;
+        }
+
+        internal static bool IsForeignMouseButton(int message, bool injected, long extraInfo, bool takeActive, bool deliveryWatchActive)
+        {
+            return IsForeignMouseButton(message, injected, extraInfo, takeActive || deliveryWatchActive);
+        }
+
+        internal static bool IsForeignMouseButton(int message, bool injected, long extraInfo, bool takeActive)
+        {
+            if (!takeActive || injected || extraInfo == AutoPaste.InjectedTag) return false;
+            return message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
         }
 
         private bool Handle(InputResult result)

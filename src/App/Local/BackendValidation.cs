@@ -54,6 +54,32 @@ namespace Murmur.App.Local
 
         public static string Name(AsrBackend backend) { return backend == AsrBackend.Vulkan ? "vulkan" : "cpu"; }
 
+        public static readonly TimeSpan BadRecordTtl = TimeSpan.FromDays(7);
+
+        // A "bad" record stops blacklisting Vulkan after BadRecordTtl, so a transient failure
+        // (or a driver/runtime fix) gets retried. Missing or unparseable CheckedUtc values are
+        // treated as non-expired (records written by older builds/tests stay in force).
+        public static bool IsBadExpired(BenchRecord record, DateTime nowUtc)
+        {
+            if (record == null || record.Status != "bad") return false;
+            DateTime checkedUtc;
+            if (!TryParseCheckedUtc(record.CheckedUtc, out checkedUtc)) return false;
+            return nowUtc - checkedUtc > BadRecordTtl;
+        }
+
+        public static bool IsBadUnexpired(BenchRecord record, DateTime nowUtc)
+        {
+            return record != null && record.Status == "bad" && !IsBadExpired(record, nowUtc);
+        }
+
+        internal static bool TryParseCheckedUtc(string value, out DateTime checkedUtc)
+        {
+            checkedUtc = DateTime.MinValue;
+            if (String.IsNullOrWhiteSpace(value)) return false;
+            return DateTime.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out checkedUtc);
+        }
+
         private static Dictionary<string, Dictionary<string, Dictionary<string, BenchRecord>>> Read(string file)
         {
             try

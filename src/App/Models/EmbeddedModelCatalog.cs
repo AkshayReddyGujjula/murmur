@@ -26,6 +26,22 @@ namespace Murmur.App.Models
             };
         }
 
+        internal static ModelEntry CreateVad()
+        {
+            return new ModelEntry
+            {
+                Id = VadModelPin.Id, Kind = VadModelPin.Kind, Runtime = "transcribe-cpp",
+                Family = "Silero VAD", DisplayName = "Silero VAD v6.2",
+                Languages = new string[0], License = VadModelPin.License, LicenseUrl = VadModelPin.LicenseUrl,
+                SizeBytes = VadModelPin.SizeBytes,
+                Files = new[]
+                {
+                    new ModelFile { FileName = VadModelPin.FileName, Url = VadModelPin.Source,
+                        SizeBytes = VadModelPin.SizeBytes, Sha256 = VadModelPin.Sha256 }
+                }
+            };
+        }
+
         internal static ModelCatalog Create()
         {
             return ModelCatalog.Validate(new ModelCatalog
@@ -54,6 +70,9 @@ namespace Murmur.App.Models
                     Gguf("cohere-transcribe-2.0", "Q8_0", "Cohere Transcribe 2B", Cohere, "Apache-2.0", Apache,
                         2352361856, "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
                         "Highest clean dictation accuracy in the spike.", Profile("quality", 1, .1462, 3147, 366, 2546, 2744, 2298)),
+                    Gguf("cohere-transcribe-2.0", "Q4_K_M", "Cohere Transcribe 2B", Cohere, "Apache-2.0", Apache,
+                        1404711296, "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
+                        "Compact 2B accuracy under 2 GB RAM on GPU or CPU.", Profile("quality", 1, null, 1514, 317, 1515, 1860, 1405)),
                     Gguf("cohere-transcribe-2.0-nano", "Q8_0", "Cohere Transcribe Nano", Cohere, "Apache-2.0", Apache,
                         527797280, "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
                         "Fast dictation on CPU or GPU.", Profile("balanced", 2, .1615, 857, 144, 784, 1016, 599)),
@@ -61,6 +80,10 @@ namespace Murmur.App.Models
                         334728224, "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
                         "Smaller download for PCs with limited RAM. Accuracy and latency were not measured in the spike.",
                         Profile("low-memory", null, null, null, null, 640, 0, 0)),
+                    Gguf("nemotron-speech-streaming-en-0.6b", "Q8_0", "Nemotron Speech Streaming EN 0.6B", Parakeet, "NVIDIA Open Model License", Nvidia,
+                        729650176, "90d8c89714cd31efc88be62a40c6b2bea57e0cc2063af1ffe2c28f1a228ca110",
+                        "True cache-aware low-latency English streaming and vocabulary biasing.",
+                        Profile("optional", null, null, null, 144, 1180, 1081, 720), true),
                     Gguf("parakeet-unified-en-0.6b", "Q8_0", "Parakeet Unified EN 0.6B", Parakeet, "NVIDIA Open Model License", Nvidia,
                         731357568, "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
                         "English streaming and vocabulary biasing.", Profile("optional", 4, .2538, 1110, 191, 1198, 1189, 748), true),
@@ -68,7 +91,8 @@ namespace Murmur.App.Models
                         "https://creativecommons.org/licenses/by/4.0/", 729574912,
                         "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
                         "English batch transcription with vocabulary biasing.", Profile("optional", 3, .1769, 1145, 181, 1246, 1149, 703)),
-                    CreateDiarization()
+                    CreateDiarization(),
+                    CreateVad()
                 }
             });
         }

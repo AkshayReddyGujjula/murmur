@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -30,12 +31,19 @@ namespace Murmur.Tests.App
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-core-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
+                TestWave2Settings(baseDir);
+                TestCaretInsertionFormatter();
+                TestContextVocabulary();
+                TestContextPipeline();
+                TestCorrectionLearner();
+                Console.WriteLine("PASS: wave-2 settings, caret-aware formatting, context vocabulary and correction learner.");
                 TestTextReplacements();
                 TestTextVocabulary();
                 TestTextProtectedSpans();
                 TestTextSnippetsAndCleanup();
                 TestTextSelfCorrections();
                 TestTechnicalTextFormatting();
+                TestTextLiveSafe();
                 TestTextRulesPersistence(baseDir);
                 TestParseTextRules();
                 TestTextPipelineEquivalence();
@@ -89,9 +97,14 @@ namespace Murmur.Tests.App
             settings.AutoPaste = true;
             settings.PasteInto = PasteDestination.OriginalWindow;
             settings.EscapeCancels = false;
+            settings.AllowLivePreviewOnBattery = true;
+            settings.LiveSpeculativeTyping = false;
             settings.Save(path);
             Check(File.Exists(path), "settings file created");
             Check(!File.Exists(path + ".tmp"), "settings temp cleaned");
+            string savedSettings = File.ReadAllText(path);
+            Check(savedSettings.Contains("AllowLivePreviewOnBattery=True") && savedSettings.Contains("LiveSpeculativeTyping=False"),
+                "live preview battery and speculative typing keys saved");
             AppSettings loaded = AppSettings.Load(path);
             Check(loaded.Hotkey == HotkeyChoice.CtrlAltSpace, "settings hotkey roundtrip");
             Check(loaded.Engine == EngineMode.OnDemand, "settings engine roundtrip");
@@ -102,8 +115,12 @@ namespace Murmur.Tests.App
             Check(loaded.AutoPaste == true, "settings autopaste roundtrip");
             Check(loaded.PasteInto == PasteDestination.OriginalWindow, "paste destination survives restart");
             Check(loaded.EscapeCancels == false, "settings escape roundtrip");
+            Check(loaded.AllowLivePreviewOnBattery && !loaded.LiveSpeculativeTyping,
+                "live preview battery and speculative typing settings roundtrip");
 
             AppSettings defaults = new AppSettings();
+            Check(!defaults.AllowLivePreviewOnBattery, "live preview on battery defaults to off (AC-only)");
+            Check(defaults.LiveSpeculativeTyping, "live speculative typing defaults to on");
             Check(defaults.Hotkey == HotkeyChoice.CtrlSpace, "settings default hotkey");
             Check(defaults.Engine == EngineMode.UnloadWhenIdle, "settings default engine");
             Check(defaults.IdleUnloadMinutes == 60, "settings default idle");
@@ -115,11 +132,13 @@ namespace Murmur.Tests.App
             Check(defaults.EscapeCancels == true, "settings default escape");
 
             string corruptPath = Path.Combine(baseDir, "corrupt.ini");
-            File.WriteAllText(corruptPath, "garbage line\nHotkey=!!!\nIdleUnloadMinutes=abc\n", new UTF8Encoding(false));
+            File.WriteAllText(corruptPath, "garbage line\nHotkey=!!!\nIdleUnloadMinutes=abc\nAllowLivePreviewOnBattery=maybe\nLiveSpeculativeTyping=nope\n", new UTF8Encoding(false));
             AppSettings corrupt = AppSettings.Load(corruptPath);
             Check(corrupt.Hotkey == HotkeyChoice.CtrlSpace, "settings corrupt hotkey defaults");
             Check(corrupt.IdleUnloadMinutes == 15, "settings corrupt idle defaults");
             Check(corrupt.HistoryLimit == 25, "settings corrupt limit defaults");
+            Check(!corrupt.AllowLivePreviewOnBattery && corrupt.LiveSpeculativeTyping,
+                "invalid battery/speculative values keep defaults");
 
             string missingPath = Path.Combine(baseDir, "missing-" + Guid.NewGuid().ToString("N") + ".ini");
             AppSettings missing = AppSettings.Load(missingPath);
@@ -135,6 +154,8 @@ namespace Murmur.Tests.App
             AppSettings unknown = AppSettings.Load(unknownPath);
             Check(unknown.Hotkey == HotkeyChoice.CtrlSpace, "settings unknown keys ignored");
             Check(unknown.Engine == EngineMode.AlwaysReady && unknown.IdleUnloadMinutes == 15, "existing INI keeps legacy defaults for missing keys");
+            Check(!unknown.AllowLivePreviewOnBattery && unknown.LiveSpeculativeTyping,
+                "existing INI without new live settings keeps defaults");
             unknown.Save(unknownPath);
             Check(!File.ReadAllText(unknownPath).Contains("Sounds="), "legacy sound setting is ignored and removed on save");
 
@@ -152,6 +173,363 @@ namespace Murmur.Tests.App
             File.WriteAllText(clampPath, "Engine=UnloadWhenIdle\n", new UTF8Encoding(false));
             AppSettings legacy = AppSettings.Load(clampPath);
             Check(legacy.Engine == EngineMode.UnloadWhenIdle && legacy.IdleUnloadMinutes == 15, "existing partial engine settings retain legacy duration");
+        }
+
+        private static void TestWave2Settings(string baseDir)
+        {
+            AppSettings defaults = new AppSettings();
+            Check(defaults.LocalModelMode == LocalModelMode.Auto, "local model mode defaults to Auto");
+            Check(defaults.AdaptiveMicDsp && defaults.CaretAwareInsertion && defaults.ContextVocabulary && defaults.AutoLearnCorrections,
+                "wave-2 feature toggles default on");
+
+            string path = Path.Combine(baseDir, "wave2-settings.ini");
+            AppSettings settings = new AppSettings();
+            settings.LocalModelMode = LocalModelMode.BestQuality;
+            settings.AdaptiveMicDsp = false;
+            settings.CaretAwareInsertion = false;
+            settings.ContextVocabulary = false;
+            settings.AutoLearnCorrections = false;
+            settings.Save(path);
+            string saved = File.ReadAllText(path);
+            Check(saved.Contains("LocalModelMode=BestQuality") && saved.Contains("AdaptiveMicDsp=False")
+                && saved.Contains("CaretAwareInsertion=False") && saved.Contains("ContextVocabulary=False")
+                && saved.Contains("AutoLearnCorrections=False"), "wave-2 settings keys saved");
+            AppSettings loaded = AppSettings.Load(path);
+            Check(loaded.LocalModelMode == LocalModelMode.BestQuality && !loaded.AdaptiveMicDsp
+                && !loaded.CaretAwareInsertion && !loaded.ContextVocabulary && !loaded.AutoLearnCorrections,
+                "wave-2 settings roundtrip");
+
+            string legacyExplicit = Path.Combine(baseDir, "legacy-model-explicit.ini");
+            File.WriteAllText(legacyExplicit, "LocalModelId=cohere-transcribe-2.0-Q8_0\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(legacyExplicit).LocalModelMode == LocalModelMode.Specific,
+                "legacy INI with explicit model id becomes Specific");
+            string legacyAuto = Path.Combine(baseDir, "legacy-model-auto.ini");
+            File.WriteAllText(legacyAuto, "LocalModelId=\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(legacyAuto).LocalModelMode == LocalModelMode.Auto,
+                "legacy INI without model id stays Auto");
+            string explicitMode = Path.Combine(baseDir, "explicit-mode.ini");
+            File.WriteAllText(explicitMode, "LocalModelId=cohere-transcribe-2.0-Q8_0\nLocalModelMode=Fastest\n", new UTF8Encoding(false));
+            Check(AppSettings.Load(explicitMode).LocalModelMode == LocalModelMode.Fastest,
+                "explicit LocalModelMode wins over model id");
+            string badMode = Path.Combine(baseDir, "bad-mode.ini");
+            File.WriteAllText(badMode, "LocalModelMode=Invalid\nAdaptiveMicDsp=maybe\nAutoLearnCorrections=nope\n", new UTF8Encoding(false));
+            AppSettings bad = AppSettings.Load(badMode);
+            Check(bad.LocalModelMode == LocalModelMode.Auto && bad.AdaptiveMicDsp && bad.AutoLearnCorrections,
+                "invalid wave-2 values keep defaults");
+            Check(AppSettings.Load(Path.Combine(baseDir, "missing-wave2.ini")).LocalModelMode == LocalModelMode.Auto,
+                "missing file defaults to Auto");
+        }
+
+        private static void TestCaretInsertionFormatter()
+        {
+            TextRules rules = new TextRules();
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PyTorch" });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "TakeAudioBuffer" });
+
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested", true) == "Next", "verbatim leaves text");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", null, false) == "Next", "unknown caret leaves text");
+            Check(CaretInsertionFormatter.FormatForCaret("", "We tested", false) == "", "empty text unchanged");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "", false) == "Next", "empty context unchanged");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "Line\n", false) == "Next", "newline starts line");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "Line\r\n", false) == "Next", "CRLF starts line");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "Line\n  ", false) == "Next", "indented new line unchanged");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "   ", false) == "Next", "whitespace-only context unchanged");
+
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested", false) == " next",
+                "mid-sentence adds space and lowercases");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested ", false) == "next",
+                "mid-sentence after space only lowercases");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested,", false) == " next",
+                "comma mid-sentence adds space and lowercases");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested, ", false) == "next",
+                "comma plus space only lowercases");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested;", false) == " next",
+                "semicolon mid-sentence");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested:", false) == " next",
+                "colon mid-sentence");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "(see above)", false) == " next",
+                "closing paren mid-sentence");
+            Check(CaretInsertionFormatter.FormatForCaret(", and more", "We tested", false) == ", and more",
+                "left-attaching punctuation gets no space");
+            Check(CaretInsertionFormatter.FormatForCaret(".", "We tested", false) == ".",
+                "left-attaching period gets no space");
+            Check(CaretInsertionFormatter.FormatForCaret("", "We tested", false) == "", "empty text never changes");
+
+            Check(CaretInsertionFormatter.FormatForCaret("Next we test it.", "It works.", false) == " Next we test it.",
+                "terminator without space adds space and keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Next we test it.", "It works. ", false) == "Next we test it.",
+                "terminator with space adds no extra space and keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Next we test it.", "It works!", false) == " Next we test it.",
+                "exclamation without space adds space");
+            Check(CaretInsertionFormatter.FormatForCaret("Next we test it.", "It works? ", false) == "Next we test it.",
+                "question with space adds no space");
+
+            Check(CaretInsertionFormatter.FormatForCaret("Optional argument", "Call it (", false) == "optional argument",
+                "opening paren mid-sentence lowercases plain word");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional argument", "(", false) == "Optional argument",
+                "opening paren at line start keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional argument", "Done. (", false) == "Optional argument",
+                "opening paren after a sentence keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional argument", "Call it [", false) == "optional argument",
+                "opening bracket mid-sentence lowercases plain word");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional argument", "Call it {", false) == "optional argument",
+                "opening brace mid-sentence lowercases plain word");
+            Check(CaretInsertionFormatter.FormatForCaret("API", "Call it (", false) == "API",
+                "acronym inside paren stays");
+            Check(CaretInsertionFormatter.FormatForCaret("I", "Call it (", false) == "I",
+                "I inside paren stays");
+            Check(CaretInsertionFormatter.FormatForCaret("I'm ready", "Call it (", false) == "I'm ready",
+                "I'm inside paren stays");
+            Check(CaretInsertionFormatter.FormatForCaret("GitHub", "Call it (", false) == "GitHub",
+                "camel word inside paren stays");
+            Check(CaretInsertionFormatter.FormatForCaret("PyTorch", "Call it (", false, rules) == "PyTorch",
+                "vocabulary term inside paren stays");
+            Check(CaretInsertionFormatter.FormatForCaret("Monday", "Call it (", false) == "Monday",
+                "weekday inside paren stays");
+
+            Check(CaretInsertionFormatter.FormatForCaret("Optional", "path/", false) == "Optional",
+                "slash attached gets no space or lowercase");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional", "path\\", false) == "Optional",
+                "backslash attached gets no space or lowercase");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional", "Call it -", false) == "Optional",
+                "hyphen attached gets no space or lowercase");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional", "He said \"", false) == "Optional",
+                "double quote attached gets no space or lowercase");
+            Check(CaretInsertionFormatter.FormatForCaret("Optional", "He said '", false) == "Optional",
+                "single quote attached gets no space or lowercase");
+
+            Check(CaretInsertionFormatter.FormatForCaret("I", "We tested", false) == " I",
+                "standalone I keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("I'm ready", "We tested", false) == " I'm ready",
+                "I'm keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("API", "We tested", false) == " API",
+                "acronym keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("WASAPI", "We tested", false) == " WASAPI",
+                "WASAPI acronym keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("GitHub", "We tested", false) == " GitHub",
+                "camel identifier keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("TakeAudioBuffer", "We tested", false) == " TakeAudioBuffer",
+                "Pascal identifier keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("TakeAudioBuffer", "We tested", false, rules) == " TakeAudioBuffer",
+                "vocabulary identifier keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("MicLevelMeter.cs", "We tested", false) == " MicLevelMeter.cs",
+                "filename keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("v0.6.0", "We tested", false) == " v0.6.0",
+                "version tag keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Monday", "We tested", false) == " Monday",
+                "weekday keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Monday's plan", "We tested", false) == " Monday's plan",
+                "weekday possessive keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("January", "We tested", false) == " January",
+                "month keeps case");
+            rules.Vocabulary.Add(new VocabularyRule { Term = "New York" });
+            Check(CaretInsertionFormatter.FormatForCaret("New York", "We visited", false, rules) == " New York",
+                "multi-word vocabulary term keeps case");
+            Check(CaretInsertionFormatter.FormatForCaret("Don't stop", "We tested", false) == " don't stop",
+                "contraction lowercases");
+            Check(CaretInsertionFormatter.FormatForCaret("Hello, world", "We tested", false) == " hello, world",
+                "plain sentence start lowercases");
+        }
+
+        private static void TestContextVocabulary()
+        {
+            ContextTermList terms = ContextVocabularyExtractor.Extract(
+                "MicLevelMeter.cs - transcribe.cpp - GitHub - Visual Studio Code",
+                "Working on TakeAudioBuffer with WASAPI and LocalModelResolver; run Q4_K_M on RTX 1660 with Q8_0 v0.6.0 and 140V power. " +
+                "Use Next.js with PostgreSQL and OAuth. Files: requirements.txt and text_rules; tools sherpa-onnx and cohere-transcribe. " +
+                "Also UIA IPC API VRAM CPU GPU GTX PyTorch. e.g. well-known ordinary prose here. " +
+                "http://example.com user@example.com sk-abc123456 ghp_abcdef123456 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b " +
+                "password=abc Bearer secretToken12345 Xk9mP2qR7tL4vN8wZ3yB6cF1D5eG7hJ9",
+                48);
+            string[] expected = {
+                "MicLevelMeter.cs", "transcribe.cpp", "GitHub", "TakeAudioBuffer", "WASAPI", "LocalModelResolver",
+                "Q4_K_M", "RTX", "Q8_0", "v0.6.0", "140V", "Next.js", "PostgreSQL", "OAuth", "requirements.txt",
+                "text_rules", "sherpa-onnx", "cohere-transcribe", "UIA", "IPC", "API", "VRAM", "CPU", "GPU",
+                "GTX", "PyTorch"
+            };
+            for (int i = 0; i < expected.Length; i++)
+                Check(terms.Contains(expected[i]), "context vocabulary extracts " + expected[i]);
+            string[] rejected = { "I", "A", "AM", "PM", "OK", "Visual", "Studio", "Code", "the", "ordinary", "prose", "e.g", "well-known" };
+            for (int i = 0; i < rejected.Length; i++)
+                Check(!terms.Contains(rejected[i]), "context vocabulary skips plain word " + rejected[i]);
+            for (int i = 0; i < terms.Count; i++)
+            {
+                string term = terms[i];
+                Check(term != "secretToken12345" && term != "password" && term != "abc" && term != "Bearer"
+                    && term.IndexOf("example", StringComparison.OrdinalIgnoreCase) < 0
+                    && term.IndexOf("sk-", StringComparison.OrdinalIgnoreCase) < 0
+                    && term.IndexOf("ghp_", StringComparison.OrdinalIgnoreCase) < 0
+                    && term.IndexOf("9f86d081", StringComparison.OrdinalIgnoreCase) < 0
+                    && term != "Xk9mP2qR7tL4vN8wZ3yB6cF1D5eG7hJ9",
+                    "context vocabulary skips URLs, emails and secrets: " + term);
+            }
+
+            ContextTermList rich = ContextVocabularyExtractor.Extract("WASAPI", "we use wasapi and Wasapi and wasapi again");
+            int wasapiMatches = 0;
+            for (int i = 0; i < rich.Count; i++)
+                if (String.Equals(rich[i], "wasapi", StringComparison.OrdinalIgnoreCase)) wasapiMatches++;
+            Check(wasapiMatches == 1 && rich.Contains("WASAPI"), "context vocabulary dedupes case-insensitively preferring richest casing");
+
+            ContextTermList empty = ContextVocabularyExtractor.Extract("OK AM PM A I", "the and you are not today");
+            Check(empty.Count == 0, "context vocabulary ignores stop acronyms and ordinary words");
+            Check(ContextVocabularyExtractor.Extract(null, null).Count == 0, "context vocabulary handles null inputs");
+            Check(ContextVocabularyExtractor.Extract("MicLevelMeter.cs GitHub", "WASAPI PyTorch", 0).Count == 0, "zero maxTerms yields none");
+            ContextTermList capped = ContextVocabularyExtractor.Extract("MicLevelMeter.cs transcribe.cpp GitHub", "WASAPI PyTorch", 2);
+            Check(capped.Count == 2 && capped.Length == 2 && capped[0] == "MicLevelMeter.cs" && capped[1] == "transcribe.cpp",
+                "context vocabulary respects maxTerms cap");
+            string[] converted = ContextVocabularyExtractor.Extract("MicLevelMeter.cs", "");
+            Check(converted.Length == 1 && converted[0] == "MicLevelMeter.cs", "context vocabulary list converts to string array");
+            ContextTermList modelTerms = ContextVocabularyExtractor.Extract("", "Run cohere-transcribe-2.0-Q8_0 locally; see example.com and DEADBEEF.");
+            Check(modelTerms.Contains("cohere-transcribe-2.0-Q8_0") && !modelTerms.Contains("example.com")
+                && !modelTerms.Contains("DEADBEEF"), "context vocabulary keeps model ids and skips domains and hex-looking words");
+
+            ContextTermList titleTerms = ContextVocabularyExtractor.Extract(
+                "Main.cs - Program.cs - Index.ts - Visual Studio Code - Settings Document Window File Test Build Status Update Release", "");
+            Check(titleTerms.Contains("Main.cs") && titleTerms.Contains("Program.cs") && titleTerms.Contains("Index.ts"),
+                "context vocabulary keeps filenames in titles with extensions");
+            string[] plainTitleWords = { "Main", "Program", "Index", "Visual", "Studio", "Code",
+                "Settings", "Document", "Window", "File", "Test", "Build", "Status", "Update", "Release" };
+            for (int i = 0; i < plainTitleWords.Length; i++)
+                Check(!titleTerms.Contains(plainTitleWords[i]),
+                    "context vocabulary does not extract plain capitalized title word " + plainTitleWords[i]);
+        }
+
+        private static void TestContextPipeline()
+        {
+            TextPipeline pipeline = new TextPipeline(new TextRules());
+            bool enter, lineBreak;
+            string result = pipeline.ApplyWithContext("we use wasapi now", new string[] { "WASAPI" }, out enter, out lineBreak);
+            Check(result == "we use WASAPI now" && !enter && !lineBreak, "exact context term restores casing");
+            Check(pipeline.ApplyWithContext("open takeaudiobuffer now", new string[] { "TakeAudioBuffer" }) == "open TakeAudioBuffer now",
+                "exact context term restores camelCase");
+            Check(pipeline.ApplyWithContext("open take audio buffer now", new string[] { "TakeAudioBuffer" }) == "open TakeAudioBuffer now",
+                "space-split join restores camelCase term");
+            Check(pipeline.ApplyWithContext("show mic level meter dot cs now", new string[] { "MicLevelMeter.cs" }) == "show MicLevelMeter.cs now",
+                "spoken dot join restores filename");
+            Check(pipeline.ApplyWithContext("show mic level meter.cs now", new string[] { "MicLevelMeter.cs" }) == "show MicLevelMeter.cs now",
+                "space-split filename join");
+            Check(pipeline.ApplyWithContext("open transcribe dot cpp now", new string[] { "transcribe.cpp" }) == "open transcribe.cpp now",
+                "spoken dot join restores dotted term casing");
+            Check(pipeline.ApplyLiveSafe("use wasapi now", new string[] { "WASAPI" }) == "use WASAPI now",
+                "live-safe context restores exact term");
+            Check(pipeline.ApplyLiveSafe("open transcribe dot cpp", new string[] { "transcribe.cpp" }) == "open transcribe.cpp",
+                "live-safe context joins spoken dot");
+            Check(pipeline.ApplyWithContext("show miclevelmeter.cs with wasapi", ContextVocabularyExtractor.Extract("MicLevelMeter.cs", "WASAPI")) ==
+                "show MicLevelMeter.cs with WASAPI", "extracted context list feeds ApplyWithContext directly");
+
+            ContextTermList mainTerms = ContextVocabularyExtractor.Extract("Main.cs - Visual Studio Code", "");
+            Check(mainTerms.Contains("Main.cs") && !mainTerms.Contains("Main") && !mainTerms.Contains("Visual"),
+                "filename title extracts only the dotted filename");
+            Check(pipeline.ApplyWithContext("the main program is here", mainTerms) == "the main program is here",
+                "filename context never rewrites ordinary word main");
+            Check(pipeline.ApplyWithContext("open main dot cs now", mainTerms) == "open Main.cs now",
+                "spoken filename joins to the extracted filename");
+            Check(pipeline.ApplyWithContext("open main.cs now", mainTerms) == "open Main.cs now",
+                "literal filename restores title casing");
+            Check(pipeline.ApplyWithContext("the program failed", ContextVocabularyExtractor.Extract("Program.cs", "")) == "the program failed",
+                "filename context never rewrites ordinary word program");
+            Check(pipeline.ApplyWithContext("live speculative patcher", new string[] { "LiveSpeculativePatcher" }) == "LiveSpeculativePatcher",
+                "camelCase multi-hump context term still joins spoken words");
+            Check(pipeline.ApplyWithContext("the main program", new string[] { "Main", "Program", "Visual", "Studio", "Code" }) == "the main program",
+                "plain capitalized context terms do not rewrite ordinary prose");
+
+            string plain = "we should take a break today";
+            Check(pipeline.ApplyWithContext(plain, new string[] { "WASAPI", "TakeAudioBuffer", "MicLevelMeter.cs" }) == pipeline.Apply(plain),
+                "ordinary prose is not rewritten by context terms");
+            string[] terms = { "WASAPI" };
+            pipeline.ApplyWithContext("we use wasapi now", terms, out enter, out lineBreak);
+            Check(terms.Length == 1 && terms[0] == "WASAPI", "context terms array is not mutated");
+            Check(pipeline.Apply("we use wasapi now") == "we use wasapi now", "pipeline shared state is not mutated by context pass");
+        }
+
+        private static void TestCorrectionLearner()
+        {
+            CorrectionLearner learner = new CorrectionLearner();
+            List<CorrectionSuggestion> ready = learner.ObserveEdit("I use wasapi for audio", "I use WASAPI for audio");
+            Check(ready.Count == 0 && learner.PendingSuggestions.Count == 0, "one observation does not suggest");
+            ready = learner.ObserveEdit("Please use wasapi today", "Please use WASAPI today");
+            Check(ready.Count == 1 && ready[0].Heard == "wasapi" && ready[0].Replacement == "WASAPI" && ready[0].Count == 2,
+                "second anchored observation becomes ready");
+            Check(learner.PendingSuggestions.Count == 1, "pending suggestions include ready candidate");
+            ready = learner.ObserveEdit("I use wasapi for audio", "I use WASAPI for audio");
+            Check(ready.Count == 0 && learner.PendingSuggestions.Count == 1 && learner.PendingSuggestions[0].Count == 3,
+                "already reported suggestion is not newly-ready again");
+            List<CorrectionSuggestion> snapshot = learner.PendingSuggestions;
+            snapshot[0].Replacement = "CHANGED";
+            Check(learner.PendingSuggestions[0].Replacement == "WASAPI", "pending snapshot is a copy");
+            learner.MarkAccepted("wasapi", "WASAPI");
+            Check(learner.PendingSuggestions.Count == 0, "accepted suggestion is removed");
+            Check(learner.ObserveEdit("I use wasapi for audio", "I use WASAPI for audio").Count == 0
+                && learner.ObserveEdit("I use wasapi for audio", "I use WASAPI for audio").Count == 0
+                && learner.PendingSuggestions.Count == 0, "accepted pair stays silent");
+
+            CorrectionLearner dismisser = new CorrectionLearner();
+            List<CorrectionSuggestion> dismissed = dismisser.ObserveEdit("we use py torch here", "we use PyTorch here");
+            Check(dismissed.Count == 0, "two-word heard pair needs two hits");
+            dismissed = dismisser.ObserveEdit("we use py torch here", "we use PyTorch here");
+            Check(dismissed.Count == 1 && dismissed[0].Heard == "py torch" && dismissed[0].Replacement == "PyTorch",
+                "two-word heard normalizes with a space");
+            dismisser.MarkDismissed(dismissed[0].Heard, dismissed[0].Replacement);
+            Check(dismisser.PendingSuggestions.Count == 0, "dismissed suggestion is removed");
+            Check(dismisser.ObserveEdit("we use py torch here", "we use PyTorch here").Count == 0
+                && dismisser.ObserveEdit("we use py torch here", "we use PyTorch here").Count == 0
+                && dismisser.PendingSuggestions.Count == 0, "dismissed pair stays silent");
+
+            CorrectionLearner reject = new CorrectionLearner();
+            reject.ObserveEdit("one two three four five", "one alpha beta gamma delta five");
+            reject.ObserveEdit("one two three four five", "one alpha beta gamma delta five");
+            Check(reject.PendingSuggestions.Count == 0, "major rewrite is ignored");
+            reject.ObserveEdit("wasapi", "WASAPI");
+            reject.ObserveEdit("wasapi", "WASAPI");
+            Check(reject.PendingSuggestions.Count == 0, "correction without both anchors is ignored");
+            reject.ObserveEdit("I use wasapi", "I use WASAPI");
+            reject.ObserveEdit("I use wasapi", "I use WASAPI");
+            Check(reject.PendingSuggestions.Count == 0, "correction without right anchor is ignored");
+            reject.ObserveEdit("the cat sat", "the big cat sat");
+            reject.ObserveEdit("the cat sat", "the big cat sat");
+            reject.ObserveEdit("the big cat sat", "the cat sat");
+            reject.ObserveEdit("the big cat sat", "the cat sat");
+            Check(reject.PendingSuggestions.Count == 0, "insertions and deletions are ignored");
+            reject.ObserveEdit("it costs 100 dollars", "it costs 200 dollars");
+            reject.ObserveEdit("it costs 100 dollars", "it costs 200 dollars");
+            Check(reject.PendingSuggestions.Count == 0, "numeric-only corrections are ignored");
+            reject.ObserveEdit("the x cat", "the y cat");
+            reject.ObserveEdit("the x cat", "the y cat");
+            Check(reject.PendingSuggestions.Count == 0, "very short corrections are ignored");
+            reject.ObserveEdit("use wasapi, now", "use wasapi now");
+            reject.ObserveEdit("use wasapi, now", "use wasapi now");
+            reject.ObserveEdit("use foo-bar now", "use foobar now");
+            reject.ObserveEdit("use foo-bar now", "use foobar now");
+            Check(reject.PendingSuggestions.Count == 0, "identical-ignoring-punctuation pairs are ignored");
+            reject.ObserveEdit("my key is very secret here", "my key is sk-abc123456 here");
+            reject.ObserveEdit("my key is very secret here", "my key is sk-abc123456 here");
+            reject.ObserveEdit("my key is very secret here", "my key is ghp_abcdef123456 here");
+            reject.ObserveEdit("my key is very secret here", "my key is ghp_abcdef123456 here");
+            reject.ObserveEdit("my key is very secret here", "my key is sk-proj-xyz123 here");
+            reject.ObserveEdit("my key is very secret here", "my key is sk-proj-xyz123 here");
+            reject.ObserveEdit("my contact is old one here", "my contact is user@localhost here");
+            reject.ObserveEdit("my contact is old one here", "my contact is user@localhost here");
+            reject.ObserveEdit("my site is old one here", "my site is example.com here");
+            reject.ObserveEdit("my site is old one here", "my site is example.com here");
+            string longWord = new string('x', 41);
+            reject.ObserveEdit("my value is old one here", "my value is " + longWord + " here");
+            reject.ObserveEdit("my value is old one here", "my value is " + longWord + " here");
+            Check(reject.PendingSuggestions.Count == 0, "secret, email and long replacements are ignored");
+
+            CorrectionLearner bounded = new CorrectionLearner();
+            for (int i = 0; i < 70; i++)
+            {
+                char a = (char)('a' + (i % 26));
+                char b = (char)('a' + ((i / 26) % 26));
+                string heardWord = "old" + a + b + "word";
+                string newWord = "New" + char.ToUpperInvariant(a) + b + "Word";
+                string delivered = "prefix " + heardWord + " suffix";
+                string observed = "prefix " + newWord + " suffix";
+                bounded.ObserveEdit(delivered, observed);
+                bounded.ObserveEdit(delivered, observed);
+            }
+            Check(bounded.PendingSuggestions.Count > 0 && bounded.PendingSuggestions.Count <= 64,
+                "correction candidates are bounded to 64 recent pairs");
         }
 
         private static void TestTextReplacements()
@@ -467,6 +845,78 @@ namespace Murmur.Tests.App
             rules.FormatTechnicalText = true;
             rules.Verbatim = true;
             Check(new TextPipeline(rules).Apply(spoken) == spoken, "verbatim mode bypasses technical formatting");
+        }
+
+        private static void TestTextLiveSafe()
+        {
+            TextRules rules = new TextRules();
+            rules.Vocabulary.Add(new VocabularyRule { Term = "PyTorch", SoundsLike = new[] { "pie torch" } });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetes", SoundsLike = new[] { "kubernetis" } });
+            rules.Vocabulary.Add(new VocabularyRule { Term = "kubectl" });
+            rules.Replacements.Add(new ReplacementRule { From = "murmur app", To = "Murmur" });
+            rules.Replacements.Add(new ReplacementRule { From = "config.txt", To = "config.json" });
+            rules.Replacements.Add(new ReplacementRule { From = "new york", To = "NYC" });
+            rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
+            rules.Snippets.Add(new SnippetRule { Trigger = "whole snippet", Text = "Expanded", Enabled = true });
+            TextPipeline pipeline = new TextPipeline(rules);
+
+            Check(pipeline.ApplyLiveSafe(null) == null, "live safe null stays null");
+            Check(pipeline.ApplyLiveSafe("") == "", "live safe empty stays empty");
+            Check(pipeline.ApplyLiveSafe("PIE TORCH project, kubectl, KUBERNETES") == "PyTorch project, kubectl, Kubernetes",
+                "live safe exact vocabulary casing and SoundsLike aliases");
+            Check(pipeline.ApplyLiveSafe("murmur app ships config.txt") == "Murmur ships config.json",
+                "live safe replacements run");
+            Check(pipeline.ApplyLiveSafe("Email alex at example.com") == "Email alex@example.com",
+                "live safe email technical formatting");
+            Check(pipeline.ApplyLiveSafe("Open example dot com and localhost 3000") == "Open example.com and localhost:3000",
+                "live safe domain and host technical formatting");
+            Check(pipeline.ApplyLiveSafe("Um, hello uh world") == "Hello world",
+                "live safe removes non-trailing fillers");
+            Check(pipeline.ApplyLiveSafe("hello um") == "hello um",
+                "live safe keeps a trailing filler until more speech arrives");
+            Check(pipeline.Apply("hello um") == "hello",
+                "final cleanup strips the trailing filler that live safe kept");
+            Check(pipeline.ApplyLiveSafe("I I think the the answer") == "I think the answer",
+                "live safe collapses stutters");
+            Check(pipeline.ApplyLiveSafe("we need to we need to go") == "we need to go",
+                "live safe collapses phrase repeats");
+            Check(pipeline.ApplyLiveSafe("hello , world .") == "hello, world.", "live safe tidies punctuation");
+            Check(pipeline.ApplyLiveSafe("Use config.txt and `config.txt`.") == "Use config.json and `config.txt`.",
+                "live safe keeps protected spans intact");
+
+            Check(pipeline.ApplyLiveSafe("my sign off") == "my sign off"
+                && pipeline.ApplyLiveSafe("whole snippet") == "whole snippet",
+                "live safe never expands whole-take or anywhere snippets");
+            Check(pipeline.ApplyLiveSafe("first sentence new line") == "first sentence new line",
+                "live safe never runs voice commands");
+            Check(pipeline.ApplyLiveSafe("ship it on Tuesday, sorry, Wednesday") == "ship it on Tuesday, sorry, Wednesday",
+                "live safe never runs destructive self-corrections");
+
+            string[] samples = {
+                "Um, hello uh world", "PIE TORCH project, kubectl, KUBERNETES", "murmur app ships config.txt",
+                "Email alex at example.com", "Open example dot com and localhost 3000", "I I think the the answer",
+                "we need to we need to go", "hello , world .", "hello um", "Use config.txt and `config.txt`."
+            };
+            for (int i = 0; i < samples.Length; i++)
+            {
+                string once = pipeline.ApplyLiveSafe(samples[i]);
+                Check(pipeline.ApplyLiveSafe(once) == once, "live safe is idempotent: " + samples[i]);
+            }
+
+            TextRules fuzzyRules = new TextRules();
+            fuzzyRules.Vocabulary.Add(new VocabularyRule { Term = "Kubernetes" });
+            TextPipeline fuzzyPipeline = new TextPipeline(fuzzyRules);
+            Check(fuzzyPipeline.Apply("kubernetis") == "Kubernetes", "fuzzy vocabulary still runs in the final pass");
+            Check(fuzzyPipeline.ApplyLiveSafe("kubernetis") == "kubernetis", "live safe skips fuzzy vocabulary");
+            Check(fuzzyPipeline.ApplyLiveSafe("Um, helllo wrold") == "Helllo wrold", "live safe does not guess fuzzy words");
+
+            rules.RemoveFillers = false;
+            TextPipeline noFillers = new TextPipeline(rules);
+            Check(noFillers.ApplyLiveSafe("I I think, um") == "I I think, um", "live safe respects RemoveFillers=false");
+
+            rules.Verbatim = true;
+            TextPipeline verbatim = new TextPipeline(rules);
+            Check(verbatim.ApplyLiveSafe("  Um, PIE TORCH  ") == "  Um, PIE TORCH  ", "verbatim bypasses live safe cleanup");
         }
 
         private static void TestTextEvaluation()

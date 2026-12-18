@@ -66,6 +66,16 @@ namespace Murmur.App.Core
         Both = 3
     }
 
+    // 3-mode local model preset (Auto picks from hardware; Fastest/BestQuality pick the tier;
+    // Specific keeps the explicit LocalModelId).
+    public enum LocalModelMode
+    {
+        Auto = 0,
+        Fastest = 1,
+        BestQuality = 2,
+        Specific = 3
+    }
+
     public sealed class AppSettings
     {
         public ShortcutBinding DictationShortcut = ShortcutBinding.Parse("Ctrl+Space");
@@ -92,10 +102,17 @@ namespace Murmur.App.Core
         public bool ClaudeOptIn = false;        // the user accepted the Claude terms warning (0.3+); never set by default
         public bool LocalSwitchNotice = false;  // 0.3 moved this install off Claude: the tray owes a one-time notice
         public string LocalModelId = null;      // null = the recommended installed model
+        public LocalModelMode LocalModelMode = LocalModelMode.Auto;
+        public bool AdaptiveMicDsp = true;
+        public bool CaretAwareInsertion = true;
+        public bool ContextVocabulary = true;
+        public bool AutoLearnCorrections = true;
         public LocalBackendMode LocalBackend = LocalBackendMode.Auto;
         public int LocalIdleMinutes = 5;        // the local worker exits after this long idle (1..240)
         public LocalStyleMode LocalStyle = LocalStyleMode.Clean;   // text-rules Verbatim forces Verbatim
         public LivePreviewMode LivePreview = LivePreviewMode.CaptionPill; // offline mode only
+        public bool AllowLivePreviewOnBattery = false; // legacy INI-only key: parsed/saved for backwards compatibility, no runtime throttling effect (live preview runs identically on AC and battery)
+        public bool LiveSpeculativeTyping = true;      // type tentative words live and refine in-place with safety guards
         public string RuntimeDirectory = null;  // null = <models root>\runtime\transcribe-cpp-0.6.0
         public string MeetingsDirectory = null; // null = %USERPROFILE%\Documents\Murmur Meetings
         public int MeetingAudioRetentionDays = 7; // 0 = keep forever; clamp 0..3650
@@ -142,6 +159,7 @@ namespace Murmur.App.Core
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
                 result.Transcriber = TranscriberMode.Auto;   // the pre-0.3 default; moved to Local below
                 bool claudeOptInSeen = false;   // files written by 0.3+ always carry ClaudeOptIn
+                bool localModelModeSeen = false;
                 ShortcutBinding dictation = null;
                 bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
                 bool returnToPreviousSet = false;
@@ -316,6 +334,32 @@ namespace Murmur.App.Core
                         {
                             result.LocalModelId = CleanModelId(value);
                         }
+                        else if (string.Equals(key, "LocalModelMode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            localModelModeSeen = true;
+                            LocalModelMode parsedMode = (LocalModelMode)Enum.Parse(typeof(LocalModelMode), value, true);
+                            if (Enum.IsDefined(typeof(LocalModelMode), parsedMode)) result.LocalModelMode = parsedMode;
+                        }
+                        else if (string.Equals(key, "AdaptiveMicDsp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedMicDsp;
+                            if (TryParseBool(value, out parsedMicDsp)) result.AdaptiveMicDsp = parsedMicDsp;
+                        }
+                        else if (string.Equals(key, "CaretAwareInsertion", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedCaretAware;
+                            if (TryParseBool(value, out parsedCaretAware)) result.CaretAwareInsertion = parsedCaretAware;
+                        }
+                        else if (string.Equals(key, "ContextVocabulary", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedContextVocabulary;
+                            if (TryParseBool(value, out parsedContextVocabulary)) result.ContextVocabulary = parsedContextVocabulary;
+                        }
+                        else if (string.Equals(key, "AutoLearnCorrections", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedAutoLearn;
+                            if (TryParseBool(value, out parsedAutoLearn)) result.AutoLearnCorrections = parsedAutoLearn;
+                        }
                         else if (string.Equals(key, "LocalBackend", StringComparison.OrdinalIgnoreCase))
                         {
                             LocalBackendMode parsedBackend = (LocalBackendMode)Enum.Parse(typeof(LocalBackendMode), value, true);
@@ -335,6 +379,16 @@ namespace Murmur.App.Core
                         {
                             LivePreviewMode parsedPreview = (LivePreviewMode)Enum.Parse(typeof(LivePreviewMode), value, true);
                             if (Enum.IsDefined(typeof(LivePreviewMode), parsedPreview)) result.LivePreview = parsedPreview;
+                        }
+                        else if (string.Equals(key, "AllowLivePreviewOnBattery", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedBattery;
+                            if (TryParseBool(value, out parsedBattery)) result.AllowLivePreviewOnBattery = parsedBattery;
+                        }
+                        else if (string.Equals(key, "LiveSpeculativeTyping", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool parsedSpeculative;
+                            if (TryParseBool(value, out parsedSpeculative)) result.LiveSpeculativeTyping = parsedSpeculative;
                         }
                         else if (string.Equals(key, "RuntimeDirectory", StringComparison.OrdinalIgnoreCase))
                         {
@@ -435,6 +489,9 @@ namespace Murmur.App.Core
                     result.PasteInto = PasteDestination.OriginalWindow;
                     if (!returnToPreviousSet) result.ReturnToPreviousWindow = true;
                 }
+                // A pre-preset file with an explicit model pick keeps using that model.
+                if (!localModelModeSeen && !string.IsNullOrEmpty(result.LocalModelId))
+                    result.LocalModelMode = LocalModelMode.Specific;
                 // DictationShortcut wins over the legacy Hotkey key wherever either appears.
                 if (dictation != null) result.DictationShortcut = dictation;
                 result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
@@ -494,10 +551,17 @@ namespace Murmur.App.Core
             lines.Add("LocalSwitchNotice=" + LocalSwitchNotice.ToString());
             LocalModelId = CleanModelId(LocalModelId);
             lines.Add("LocalModelId=" + (LocalModelId ?? ""));
+            lines.Add("LocalModelMode=" + LocalModelMode.ToString());
+            lines.Add("AdaptiveMicDsp=" + AdaptiveMicDsp.ToString());
+            lines.Add("CaretAwareInsertion=" + CaretAwareInsertion.ToString());
+            lines.Add("ContextVocabulary=" + ContextVocabulary.ToString());
+            lines.Add("AutoLearnCorrections=" + AutoLearnCorrections.ToString());
             lines.Add("LocalBackend=" + LocalBackend.ToString());
             lines.Add("LocalIdleMinutes=" + LocalIdleMinutes.ToString());
             lines.Add("LocalStyle=" + LocalStyle.ToString());
             lines.Add("LivePreview=" + LivePreview.ToString());
+            lines.Add("AllowLivePreviewOnBattery=" + AllowLivePreviewOnBattery.ToString());
+            lines.Add("LiveSpeculativeTyping=" + LiveSpeculativeTyping.ToString());
             RuntimeDirectory = CleanDirectory(RuntimeDirectory);
             lines.Add("RuntimeDirectory=" + (RuntimeDirectory ?? ""));
             MeetingsDirectory = CleanDirectory(MeetingsDirectory);

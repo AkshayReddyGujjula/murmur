@@ -13,6 +13,10 @@ namespace Murmur.App.Hardware
         // struct. Read only the stable prefix and leave ample aligned storage
         // for the complete struct (also when embedded in Properties2).
         private const int PropertiesBufferSize = 4096;
+        private const int PhysicalDeviceIdPropertiesSize = 64;
+        private const int DeviceLuidOffset = 48;
+        private const int DeviceNodeMaskOffset = 56;
+        private const int DeviceLuidValidOffset = 60;
 
         internal static List<GpuProfile> Probe()
         {
@@ -121,14 +125,33 @@ namespace Murmur.App.Hardware
         {
             // Both chained structures start with sType at 0 and pNext at 8
             // on x64. Place VkPhysicalDeviceIDProperties outside the payload.
-            IntPtr ids = IntPtr.Add(buffer, PropertiesBufferSize - 64);
-            Marshal.WriteInt32(buffer, 1000059001); // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+            IntPtr ids = IntPtr.Add(buffer, PropertiesBufferSize - PhysicalDeviceIdPropertiesSize);
+            PrepareIdProperties(ids);
+            Marshal.WriteInt32(buffer, 0, 1000059001); // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
             Marshal.WriteIntPtr(buffer, 8, ids);
-            Marshal.WriteInt32(ids, 1000071004); // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
-            Marshal.WriteIntPtr(ids, 8, IntPtr.Zero);
-            Marshal.WriteInt32(ids, 60, 0); // deviceLUIDValid follows the node mask.
             properties2(device, buffer);
-            return Marshal.ReadInt32(ids, 60) != 0 ? (long?)Marshal.ReadInt64(ids, 48) : null;
+            return ReadLuidFromIdProperties(ids);
+        }
+
+        // VkPhysicalDeviceIDProperties (x64): sType @ 0, pNext @ 8,
+        // deviceUUID @ 16, driverUUID @ 32, deviceLUID @ 48,
+        // deviceNodeMask @ 56, deviceLUIDValid @ 60.
+        internal static void PrepareIdProperties(IntPtr ids)
+        {
+            Marshal.WriteInt32(ids, 0, 1000071004); // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+            Marshal.WriteIntPtr(ids, 8, IntPtr.Zero);
+            Marshal.WriteInt64(ids, DeviceLuidOffset, 0L);
+            Marshal.WriteInt32(ids, DeviceNodeMaskOffset, 0);
+            Marshal.WriteInt32(ids, DeviceLuidValidOffset, 0);
+        }
+
+        internal static long? ReadLuidFromIdProperties(IntPtr ids)
+        {
+            if (Marshal.ReadInt32(ids, DeviceLuidValidOffset) == 0)
+            {
+                return null;
+            }
+            return Marshal.ReadInt64(ids, DeviceLuidOffset);
         }
 
         internal static long LocalMemoryMiB(IntPtr buffer)
