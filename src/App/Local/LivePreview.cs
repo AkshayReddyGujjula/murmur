@@ -97,7 +97,6 @@ namespace Murmur.App.Local
         private int currentStrideMs;
         private int minimumStrideMs;
         private long dutyCooldownMs;
-        private int dutyRecoveryStreak;
         private long lastTriggeredAudioMs;
         private double calibratedRtf;
         private int calibrationCount;
@@ -127,8 +126,8 @@ namespace Murmur.App.Local
         // - 2B on CPU: disabled (RTF ~0.33 makes preview impossible)
         // - Discrete GPU (Vulkan + >= 4 GiB VRAM or 2B on Vulkan): 5 s window / 550 ms stride
         // - iGPU (Vulkan + < 4 GiB VRAM with Nano/Parakeet/Other): 6 s window / 1.5 s stride
-        // - CPU with Nano/Parakeet/Other: 5 s window / 2.0 s stride
-        // Discrete GPU starts at 1.1 s and retains more context to stabilize shorter updates.
+        // - CPU with Nano/Parakeet/Other: 5 s window / 700 ms stride
+        // Discrete GPU and CPU start at 1.1 s and retain more context to stabilize shorter updates.
         public static LivePreviewProfile SelectProfile(LocalModelTier tier, AsrBackend backend, long freeVramMiB)
         {
             LivePreviewProfile p = new LivePreviewProfile();
@@ -165,9 +164,15 @@ namespace Murmur.App.Local
             }
             else
             {
+                // Nano decodes these short windows in ~0.2 s on a laptop CPU. Slower CPUs are held
+                // back by the measured duty cooldown, not by a fixed slow stride.
                 p.WindowMs = 5000;
-                p.MaxWindowMs = 7000;
-                p.StrideMs = 2000;
+                p.MaxWindowMs = 5000;
+                p.StrideMs = 700;
+                p.FirstPreviewMs = 1100;
+                p.OverlapMs = 1300;
+                p.PollIntervalMs = 50;
+                p.TailStabilityMarginMs = 180;
                 p.NominalRtf = 0.077;
             }
             return p;
@@ -251,8 +256,12 @@ namespace Murmur.App.Local
             }
 
             long startMs = committedEndMs > profile.OverlapMs ? committedEndMs - profile.OverlapMs : 0;
-            if (totalAudioMs - startMs > currentWindowMs)
-                startMs = Math.Max(0, totalAudioMs - currentWindowMs);
+            // After a late decode (a CPU spike) look further back once: a normal window would slide past
+            // speech that was never committed and leave a hole in the typed text.
+            bool late = lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs > 2 * profile.StrideMs;
+            int windowMs = late ? 2 * currentWindowMs : currentWindowMs;
+            if (totalAudioMs - startMs > windowMs)
+                startMs = Math.Max(0, totalAudioMs - windowMs);
             if (startMs >= totalAudioMs)
             {
                 plan.SkipReason = "Empty window.";
@@ -307,8 +316,12 @@ namespace Murmur.App.Local
             }
             else
             {
+                // The first windows are short, so they can look far cheaper than a normal full window.
+                // Never treat a speed the profile already expects as drift (the duty cap still applies).
+                double baselineRtf = Math.Max(calibratedRtf, profile.NominalRtf);
+
                 // Severe drift (> 2.5x calibrated baseline) disables for the take after 2 consecutive updates.
-                if (calibratedRtf > 0 && rtf > calibratedRtf * 2.5 && runMs > 300.0)
+                if (rtf > baselineRtf * 2.5 && runMs > 300.0)
                 {
                     severeDriftStreak++;
                     if (severeDriftStreak >= 2)
@@ -323,7 +336,7 @@ namespace Murmur.App.Local
                 }
 
                 // Mild drift (> 1.5x calibrated baseline) for 3 consecutive updates increases stride x1.5.
-                if (calibratedRtf > 0 && rtf > calibratedRtf * 1.5 && runMs > 180.0)
+                if (rtf > baselineRtf * 1.5 && runMs > 180.0)
                 {
                     mildDriftStreak++;
                     if (mildDriftStreak >= 3)
@@ -332,7 +345,6 @@ namespace Murmur.App.Local
                         minimumStrideMs = Math.Min(MaxStrideMs, (int)Math.Ceiling(currentStrideMs * 1.5));
                         if (currentStrideMs == MaxStrideMs && dutyCooldownMs <= MaxStrideMs) ShrinkWindowOrDisable();
                         currentStrideMs = minimumStrideMs;
-                        dutyRecoveryStreak = 0;
                         backoffSteps++;
                     }
                 }
@@ -342,27 +354,18 @@ namespace Murmur.App.Local
                 }
             }
 
-            // Reserve enough audio time to pay for the latest decode. Return toward the
-            // normal cadence after several cheap decodes, including after session warm-up.
+            // Reserve enough audio time to pay for the latest decode. One slow decode pays its own
+            // cooldown only: the next cheap one returns to the normal cadence.
             if (disabledForTake) return;
             if (dutyCooldownMs > currentStrideMs)
             {
                 currentStrideMs = (int)Math.Min(MaxStrideMs, dutyCooldownMs);
                 if (dutyCooldownMs > MaxStrideMs) ShrinkWindowOrDisable();
-                dutyRecoveryStreak = 0;
                 backoffSteps++;
-            }
-            else if (currentStrideMs > minimumStrideMs && dutyCooldownMs <= currentStrideMs * 0.75)
-            {
-                if (++dutyRecoveryStreak >= 3)
-                {
-                    currentStrideMs = Math.Max(minimumStrideMs, (int)Math.Ceiling(currentStrideMs * 0.8));
-                    dutyRecoveryStreak = 0;
-                }
             }
             else
             {
-                dutyRecoveryStreak = 0;
+                currentStrideMs = (int)Math.Max(minimumStrideMs, dutyCooldownMs);
             }
         }
 
@@ -383,7 +386,6 @@ namespace Murmur.App.Local
             currentStrideMs = 0;
             minimumStrideMs = 0;
             dutyCooldownMs = 0;
-            dutyRecoveryStreak = 0;
             lastTriggeredAudioMs = 0;
             calibratedRtf = 0;
             calibrationCount = 0;

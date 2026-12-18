@@ -1092,6 +1092,24 @@ namespace Murmur.Tests.App
             // Input-diverged (partial SendInput failure mid-take) always falls back safely, never TailPatch/PasteRemainder.
             ReconcilePlan diverged = LiveTypingReconciler.Plan("hello", "hello world", false, true, false, true);
             Check(diverged.Action == ReconcileAction.DivergedClipboardOnly && diverged.ClipboardText == "hello world", "inputDiverged forces clipboard fallback");
+            // Punctuation or case that changed early on: keep what was typed, only finish the tail.
+            string early = "It makes the most sense for us because it keeps the cost down and we can change";
+            string earlyFinal = "It makes the most sense for us, because it keeps the cost down and we can change our minds.";
+            ReconcilePlan comma = LiveTypingReconciler.Plan(early, earlyFinal, false, true, false);
+            Check(comma.Action == ReconcileAction.TailPatch && comma.Backspaces == 0 && comma.TypeText == " our minds.", "an early comma only appends the rest");
+            ReconcilePlan commaTail = LiveTypingReconciler.Plan(early + " hour", earlyFinal, false, true, false);
+            Check(commaTail.Action == ReconcileAction.TailPatch && commaTail.Backspaces == 5 && commaTail.TypeText == " our minds.", "an early comma plus a wrong last word fixes only the tail");
+            ReconcilePlan commaOnly = LiveTypingReconciler.Plan(early.ToLowerInvariant() + ".", earlyFinal.Replace(" our minds.", "."), false, true, false);
+            Check(commaOnly.Action == ReconcileAction.ExactMatch && commaOnly.Backspaces == 0, "case and punctuation differences alone change nothing");
+            ReconcilePlan stop = LiveTypingReconciler.Plan(early, earlyFinal.Replace(" our minds.", "."), false, true, false);
+            Check(stop.Action == ReconcileAction.TailPatch && stop.Backspaces == 0 && stop.TypeText == ".", "a missing final full stop is still added");
+            ReconcilePlan commaLong = LiveTypingReconciler.Plan(early, earlyFinal + new string('x', 80), false, true, false);
+            Check(commaLong.Action == ReconcileAction.PasteRemainder && commaLong.PasteText.StartsWith(" our minds."), "a long rest is pasted");
+            ReconcilePlan wrongWord = LiveTypingReconciler.Plan(early.Replace("most", "least"), earlyFinal, false, true, false);
+            Check(wrongWord.Action == ReconcileAction.DivergedClipboardOnly, "a different early word still never deletes or duplicates text");
+            ReconcilePlan lineBreak = LiveTypingReconciler.Plan(early, earlyFinal.Replace("us, because", "us,\nbecause"), false, true, false);
+            Check(lineBreak.Action == ReconcileAction.DivergedClipboardOnly, "a line break inside the typed part is not ignored");
+
             ReconcilePlan divergedFirstWord = LiveTypingReconciler.Plan("", "hello", false, true, false, true);
             Check(divergedFirstWord.Action == ReconcileAction.DivergedClipboardOnly && divergedFirstWord.ClipboardText == "hello", "inputDiverged on first word still falls back safely");
             ReconcilePlan divergedEmpty = LiveTypingReconciler.Plan("hello", "", false, true, false, true);
@@ -1100,7 +1118,7 @@ namespace Murmur.Tests.App
 
         private static void TestLiveTypingPacing()
         {
-            Check(LiveTypingPace.WordDelayMs(2, 650) == 110, "small updates get a visible pause between words");
+            Check(LiveTypingPace.WordDelayMs(2, 650) == 45, "small updates get a visible pause between words");
             Check(LiveTypingPace.WordDelayMs(8, 650) * 7 <= 325, "larger updates drain within half a decode interval");
             Check(LiveTypingPace.RunLength("abcdefghijk", 0) == 8, "long words send short input runs");
             string withPair = "abcdefg\U0001F600h";

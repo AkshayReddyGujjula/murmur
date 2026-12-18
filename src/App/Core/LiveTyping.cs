@@ -199,12 +199,13 @@ namespace Murmur.App.Core
     internal static class LiveTypingPace
     {
         internal const int RunDelayMs = 25;
+        internal const int MaxWordDelayMs = 45;
         internal const int MaxRunChars = 8;
 
         internal static int WordDelayMs(int wordCount, int previewStrideMs)
         {
             int budgetMs = Math.Min(360, previewStrideMs / 2);
-            return Math.Max(RunDelayMs, Math.Min(110, budgetMs / Math.Max(1, wordCount - 1)));
+            return Math.Max(RunDelayMs, Math.Min(MaxWordDelayMs, budgetMs / Math.Max(1, wordCount - 1)));
         }
 
         internal static int RunLength(string text, int offset)
@@ -550,10 +551,88 @@ namespace Murmur.App.Core
                 return plan;
             }
 
+            // An early comma or capital must not strand the rest of the take on the clipboard: when the
+            // words agree, keep the typed punctuation and only finish the tail.
+            int typedEnd, finalEnd;
+            if (AlignWords(typed, final, out typedEnd, out finalEnd) && !ContainsLineBreakOrTab(final.Substring(0, finalEnd)))
+            {
+                int tailBackspaces = typed.Length - typedEnd;
+                string tail = final.Substring(finalEnd);
+                bool typeable = !ContainsLineBreakOrTab(tail) && tail.Length <= MaxDirectAppendChars;
+                if (tailBackspaces == 0)
+                {
+                    plan.Action = tail.Length == 0 ? ReconcileAction.ExactMatch
+                        : typeable ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
+                    if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = tail;
+                    else plan.PasteText = tail;
+                    plan.OverlayMessage = "Typed";
+                    return plan;
+                }
+                if (tailBackspaces <= MaxTailFixChars && typeable && !ContainsSurrogateOrCombiningMark(typed, typedEnd))
+                {
+                    plan.Action = ReconcileAction.TailPatch;
+                    plan.Backspaces = tailBackspaces;
+                    plan.TypeText = tail;
+                    plan.OverlayMessage = "Typed";
+                    return plan;
+                }
+            }
+
             plan.Action = ReconcileAction.DivergedClipboardOnly;
             plan.ClipboardText = final;
             plan.OverlayMessage = "Final text copied - Ctrl+Z to replace";
             return plan;
+        }
+
+        // Longest run of leading words that are equal apart from case and surrounding punctuation.
+        // The ends point just past the last agreeing word, its punctuation included.
+        internal static bool AlignWords(string typed, string final, out int typedEnd, out int finalEnd)
+        {
+            typedEnd = 0;
+            finalEnd = 0;
+            int t = 0, f = 0;
+            while (true)
+            {
+                string typedWord = NextWord(typed, ref t), finalWord = NextWord(final, ref f);
+                if (typedWord == null || finalWord == null
+                    || !String.Equals(typedWord, finalWord, StringComparison.OrdinalIgnoreCase)) break;
+                typedEnd = t;
+                finalEnd = f;
+            }
+            if (typedEnd == 0) return false;
+            // Typed "change" against a final "change.": the full stop still belongs to the tail.
+            int typedStart = WordStart(typed, typedEnd), finalStart = WordStart(final, finalEnd);
+            int typedLength = typedEnd - typedStart;
+            if (typedEnd == typed.Length && typedLength < finalEnd - finalStart
+                && String.CompareOrdinal(typed, typedStart, final, finalStart, typedLength) == 0)
+                finalEnd = finalStart + typedLength;
+            return true;
+        }
+
+        private static int WordStart(string text, int end)
+        {
+            while (end > 0 && !Char.IsWhiteSpace(text[end - 1])) end--;
+            return end;
+        }
+
+        // The next whitespace-separated word without its outer punctuation, or null at the end.
+        // Tokens that are only punctuation or symbols are returned as they are.
+        private static string NextWord(string text, ref int index)
+        {
+            while (index < text.Length && Char.IsWhiteSpace(text[index])) index++;
+            if (index >= text.Length) return null;
+            int start = index;
+            while (index < text.Length && !Char.IsWhiteSpace(text[index])) index++;
+            int first = start, last = index;
+            while (first < last && IsSentencePunctuation(text[first])) first++;
+            while (last > first && IsSentencePunctuation(text[last - 1])) last--;
+            return first < last ? text.Substring(first, last - first) : text.Substring(start, index - start);
+        }
+
+        private static bool IsSentencePunctuation(char c)
+        {
+            return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' || c == '"'
+                || c == '\u201C' || c == '\u201D' || c == '\u2026';
         }
 
         private static bool ContainsLineBreakOrTab(string text)

@@ -1441,7 +1441,8 @@ namespace Murmur.Tests.App
             Check(igpuNano.Allowed && igpuNano.WindowMs == 6000 && igpuNano.StrideMs == 1500 && igpuNano.FirstPreviewMs == 2500, "iGPU Nano: 6s/1.5s");
 
             LivePreviewProfile cpuNano = LivePreviewScheduler.SelectProfile(LocalModelTier.CohereNano, AsrBackend.Cpu, -1);
-            Check(cpuNano.Allowed && cpuNano.WindowMs == 5000 && cpuNano.StrideMs == 2000 && cpuNano.FirstPreviewMs == 2500, "CPU Nano: 5s/2.0s");
+            Check(cpuNano.Allowed && cpuNano.WindowMs == 5000 && cpuNano.StrideMs == 700 && cpuNano.FirstPreviewMs == 1100
+                && cpuNano.PollIntervalMs == 50 && cpuNano.TailStabilityMarginMs == 180, "CPU Nano: 5s/700ms, starts at 1.1 s");
 
             // Power guardrails with injectable IPowerStateProvider.
             FakePowerProvider power = new FakePowerProvider();
@@ -1507,6 +1508,25 @@ namespace Murmur.Tests.App
             calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 2
             calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 3 -> backoff
             Check(calibSched.CurrentStrideMs > strideBeforeMild, "3x mild drift backs off stride");
+
+            // A cheap first window must not make normal full windows look like a slowdown.
+            LivePreviewScheduler cpuSched = new LivePreviewScheduler(power, false);
+            Check(cpuSched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, -1, false, out reason), "CPU drift test start");
+            cpuSched.RecordObservation(90.0, 1100.0, true, false);
+            cpuSched.RecordObservation(120.0, 1800.0, true, false);
+            for (int i = 0; i < 12; i++) cpuSched.RecordObservation(300.0, 5000.0, true, false);
+            Check(!cpuSched.DisabledForTake && cpuSched.CurrentStrideMs == 1000, "normal full windows only pay the duty cooldown, stride=" + cpuSched.CurrentStrideMs);
+
+            // One CPU spike pays its cooldown, then the cadence and the skipped audio both recover.
+            LivePreviewScheduler spike = new LivePreviewScheduler(power, false);
+            Check(spike.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, -1, false, out reason), "spike test start");
+            Check(spike.PlanNext(10000, 9000, false, false).WindowStartMs == 7700, "normal CPU window keeps 1.3 s of context");
+            spike.RecordObservation(1200.0, 2300.0, true, false);
+            Check(!spike.PlanNext(13900, 9000, false, false).ShouldRun, "the spike still pays its 4 s cooldown");
+            PreviewWindowPlan afterSpike = spike.PlanNext(14600, 9000, false, false);
+            Check(afterSpike.ShouldRun && afterSpike.WindowStartMs == 7700, "a late decode reaches back to the commit frontier, start=" + afterSpike.WindowStartMs);
+            spike.RecordObservation(200.0, 6900.0, true, false);
+            Check(spike.CurrentStrideMs == 700 && !spike.DisabledForTake, "one cheap decode restores the cadence");
 
             // Sustained severe RTF drift (> 2.5x calibrated) disables after 2 updates.
             LivePreviewScheduler driftSched = new LivePreviewScheduler(power, false);
@@ -1576,7 +1596,7 @@ namespace Murmur.Tests.App
 
             if (Environment.GetEnvironmentVariable("MURMUR_LIVE_PREVIEW_ONLY") == "1")
             {
-                LivePreviewVulkanBenchmark(runtime, models, take);
+                LivePreviewBenchmark(runtime, models, take);
                 return;
             }
 
@@ -1647,7 +1667,7 @@ namespace Murmur.Tests.App
                 Check(outcome.Ok && outcome.Text.Length > 20, "live controller transcribe");
             }
 
-            LivePreviewVulkanBenchmark(runtime, models, take);
+            LivePreviewBenchmark(runtime, models, take);
 
             if (Environment.GetEnvironmentVariable("MURMUR_LIVE_VALIDATE") == "1")
             {
@@ -1667,11 +1687,13 @@ namespace Murmur.Tests.App
 
         // Replays a local WAV in real time and measures the live commit frontier, the number
         // of words/chars each decode commits, preview duty, and final decode time after key-up.
-        private static void LivePreviewVulkanBenchmark(string runtime, string models, float[] take)
+        private static void LivePreviewBenchmark(string runtime, string models, float[] take)
         {
             bool largeModel = Environment.GetEnvironmentVariable("MURMUR_LIVE_PREVIEW_2B") == "1";
             string modelId = largeModel ? "cohere-transcribe-2.0" : "cohere-transcribe-2.0-nano";
             string modelPath = Path.Combine(models, modelId, modelId + "-Q8_0.gguf");
+            if (!File.Exists(modelPath)) modelPath = Path.Combine(models, modelId + "-Q8_0", modelId + "-Q8_0.gguf"); // the app's own layout
+            AsrBackend backend = Environment.GetEnvironmentVariable("MURMUR_LIVE_PREVIEW_CPU") == "1" ? AsrBackend.Cpu : AsrBackend.Vulkan;
             LocalModelTier tier = largeModel ? LocalModelTier.Cohere2B : LocalModelTier.CohereNano;
             Check(File.Exists(modelPath), "live preview model exists: " + modelPath);
 
@@ -1682,13 +1704,13 @@ namespace Murmur.Tests.App
             {
                 AsrLoadRequest load = new AsrLoadRequest();
                 load.ModelPath = modelPath;
-                load.Backend = AsrBackend.Vulkan;
-                load.Threads = 6;
+                load.Backend = backend;
+                load.Threads = backend == AsrBackend.Cpu ? 0 : 6; // CPU: the app's own default
                 load.Style = AsrStyle.Clean;
                 load.MaxSystemRamPercent = 90;
                 AsrLoadResult loaded = client.Load(load);
-                Check(loaded.Ok && String.Equals(loaded.BackendUsed, "vulkan", StringComparison.OrdinalIgnoreCase),
-                    "live preview Vulkan load: " + loaded.Error + " " + loaded.Message);
+                Check(loaded.Ok && String.Equals(loaded.BackendUsed, backend == AsrBackend.Cpu ? "cpu" : "vulkan", StringComparison.OrdinalIgnoreCase),
+                    "live preview " + backend + " load: " + loaded.Error + " " + loaded.Message);
 
                 // Warm up once, then measure no-preview final baseline.
                 Check(client.Transcribe(take, null).Ok, "live preview warmup transcribe");
@@ -1701,7 +1723,7 @@ namespace Murmur.Tests.App
                 FakePowerProvider ac = new FakePowerProvider { Current = new PowerState { OnAc = true, BatteryPercent = 100, BatterySaver = false } };
                 LivePreviewScheduler scheduler = new LivePreviewScheduler(ac, false);
                 string why;
-                Check(scheduler.BeginTake(tier, AsrBackend.Vulkan, 6000, false, out why), "live preview scheduler begin: " + why);
+                Check(scheduler.BeginTake(tier, backend, 6000, false, out why), "live preview scheduler begin: " + why);
                 LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
 
                 long totalAudioMs = take.Length * 1000L / TranscribeRequest.SampleRate;
@@ -1800,6 +1822,11 @@ namespace Murmur.Tests.App
                 Console.WriteLine("LIVE PREVIEW FINAL DELAY: baseline={0:F0} ms, afterPreview={1:F0} ms, delta={2:+0;-0;0} ms (keyUpPreview={3})",
                     baseClock.ElapsedMilliseconds, finalClock.ElapsedMilliseconds, finalClock.ElapsedMilliseconds - baseClock.ElapsedMilliseconds,
                     keyUpPreview == null ? "none" : (keyUpPreview.Aborted ? "aborted" : keyUpPreview.Error.ToString()));
+                // What live typing has to repair after key-up: typed characters past the first difference.
+                int same = 0;
+                while (same < committer.CommittedText.Length && same < finalRes.Text.Length && committer.CommittedText[same] == finalRes.Text[same]) same++;
+                Console.WriteLine("LIVE PREVIEW RECONCILE: typed={0} backspaces={1} retype={2}",
+                    committer.CommittedText.Length, committer.CommittedText.Length - same, finalRes.Text.Length - same);
                 Console.WriteLine("LIVE PREVIEW COMMITTED: " + committer.CommittedText);
                 Console.WriteLine("LIVE PREVIEW TENTATIVE: " + committer.TentativeText);
                 Console.WriteLine("LIVE PREVIEW FINAL:     " + finalRes.Text);

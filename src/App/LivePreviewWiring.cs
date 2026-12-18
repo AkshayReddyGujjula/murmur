@@ -45,6 +45,8 @@ namespace Murmur.App
         private bool _liveTypingPasswordDetected;
         private bool _liveTypingUiaTimedOut;
         private bool _liveShownCaption;
+        private int _liveRunCount, _liveCommitCount;                 // timings for the per-take log line
+        private double _liveRunMsTotal, _liveLagMsTotal, _liveMaxSendMs;
 
         private void StartLocalLivePreview(int takeId)
         {
@@ -177,8 +179,15 @@ namespace Murmur.App
                 return;
             }
             if (!result.Ok) return;
+            _liveRunCount++;
+            _liveRunMsTotal += result.RunMs;
 
             LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs);
+            if (update.CommittedChanged)
+            {
+                _liveCommitCount++;
+                _liveLagMsTotal += Math.Max(0, _takeAudio.SampleCount * 1000L / TranscribeRequest.SampleRate - update.CommittedEndMs);
+            }
             ApplyLivePreviewUpdate(update);
         }
 
@@ -307,7 +316,9 @@ namespace Murmur.App
             string chunk = _liveTypeWord.Substring(_liveTypeOffset, runLength);
             bool partialInsert;
             string error;
+            Stopwatch sendWatch = Stopwatch.StartNew();
             LiveSendResult result = send(_liveTarget, 0, chunk, true, out partialInsert, out error);
+            _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
             if (result == LiveSendResult.Sent)
             {
                 _liveModifierWaitWatch = null;
@@ -381,6 +392,11 @@ namespace Murmur.App
         // record for final reconciliation. Returns committed text to display during final decoding.
         private string StopLocalLivePreviewForFinal()
         {
+            if (_liveRunCount > 0 && _liveScheduler != null)
+                _log.Info(String.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "Live preview timings: {0} decodes, avg {1:F0} ms, stride {2} ms, {3} commits, avg lag {4:F0} ms, slowest input {5:F0} ms.",
+                    _liveRunCount, _liveRunMsTotal / _liveRunCount, _liveScheduler.CurrentStrideMs, _liveCommitCount,
+                    _liveCommitCount > 0 ? _liveLagMsTotal / _liveCommitCount : 0, _liveMaxSendMs));
             StopLocalLivePreviewTimers();
             _liveTypeQueue.Clear();
             _liveHeldPrefixWords.Clear();
@@ -664,6 +680,8 @@ namespace Murmur.App
             _liveTypingPasswordDetected = false;
             _liveTypingUiaTimedOut = false;
             _liveShownCaption = false;
+            _liveRunCount = _liveCommitCount = 0;
+            _liveRunMsTotal = _liveLagMsTotal = _liveMaxSendMs = 0;
         }
 
         private void AbortLocalLivePreview()

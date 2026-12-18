@@ -1040,7 +1040,8 @@ App module; the caller passes paths, a hardware key and settings in. Test group 
 real worker, `--fake-worker <mode>` runs the real worker loop with a scripted engine).
 `MURMUR_LIVE_ASR=1` adds a live run against `D:\murmur-dev` (override with
 `MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`; `MURMUR_LIVE_VALIDATE=1` also
-runs the Vulkan validation). The real-time preview benchmark uses Nano on Vulkan.
+runs the Vulkan validation). The real-time preview benchmark uses Nano on Vulkan, or on the CPU with
+`MURMUR_LIVE_PREVIEW_CPU=1`; it also prints how much live typing would have to repair after key-up.
 Set `MURMUR_LIVE_PREVIEW_ONLY=1` to limit the live run to that benchmark or
 `MURMUR_LIVE_PREVIEW_2B=1` to benchmark Cohere 2B. The default runtime is
 `D:\murmur-dev\runtime-private\transcribe-cpp-0.6.0\transcribe-native-windows-x86_64-cpu-vulkan`.
@@ -1257,21 +1258,23 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `Cancel(previewId)`, a final `Transcribe`, or `Diarize` aborts any in-flight preview. At key-up,
   a take cancellation token also prevents queued preview requests from reaching the worker.
 - **Cadence & guardrails (`LivePreviewScheduler`).** Discrete Vulkan GPUs start at 1.1 s with a
-  5 s window, 550 ms stride, and 50 ms polling. Integrated Vulkan GPUs use a 6 s window and 1.5 s
-  stride. CPU with Nano, Parakeet, or Other uses a 5 s window and 2 s stride. These slower profiles
-  start at 2.5 s and poll every 250 ms. Cohere 2B on CPU has no live preview. Windowing keeps up to
-  1.3 s of committed audio for context on discrete Vulkan GPUs and 1 s on other profiles.
+  5 s window, 550 ms stride, and 50 ms polling. CPU with Nano, Parakeet, or Other is the same with a
+  700 ms stride. Integrated Vulkan GPUs use a 6 s window and 1.5 s stride, start at 2.5 s and poll
+  every 250 ms. Cohere 2B on CPU has no live preview. Windowing keeps up to 1.3 s of committed audio
+  for context on discrete Vulkan GPUs and CPU, and 1 s on integrated GPUs. When a decode starts more
+  than two strides late, the window may be twice as long so no uncommitted speech is skipped.
   Auto-off on battery (default), Windows Battery Saver
   (`SYSTEM_POWER_STATUS.SystemStatusFlag`), battery < 25%, or during meeting recordings. The next
-  decode waits long enough to keep the observed decode cost within 30% duty. After three low-cost
-  updates the stride can move back toward its normal cadence. RTF drift above 1.5× for three updates
-  raises the minimum stride by 50%. A 5 s stride cap triggers window reduction when further backoff
+  decode waits long enough to keep the observed decode cost within 30% duty, and one cheap decode
+  restores the normal cadence. Drift is measured against the slower of the calibrated and the
+  profile's nominal RTF, so cheap short first windows don't make full windows look slow. RTF drift
+  above 1.5× for three updates raises the minimum stride by 50%. A 5 s stride cap triggers window reduction when further backoff
   is needed. RTF drift above 2.5× for two updates or budget exhaustion disables preview for the
   rest of the take. Power state is injectable
   (`IPowerStateProvider`) for offline testing.
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with
-  seam deduplication. The live-edge stability margin is 180 ms on discrete Vulkan GPUs and
-  300 ms on other profiles. Standalone left-attaching punctuation tokens attach
+  seam deduplication. The live-edge stability margin is 180 ms on discrete Vulkan GPUs
+  and CPU, and 300 ms on integrated GPUs. Standalone left-attaching punctuation tokens attach
   to the preceding word in `PrepareWords`, and remaining punctuation-only tokens compare raw text so
   standalone punctuation never stalls agreement. Committed text is strictly append-only; tentative text
   is everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable
@@ -1301,7 +1304,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   replace the card, which fades out.
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), append-only, with a
-  25–110 ms word delay shortened for larger updates. Long words use runs of up to eight UTF-16
+  25–45 ms word delay shortened for larger updates. Long words use runs of up to eight UTF-16
   code units with a 25 ms delay between runs. It types complete surrogate pairs atomically (unpaired surrogates and control
   characters stripped), never sending Enter or Tab. Reuses every `AutoPaste` guard including COM UIA
   password detection (fresh at take start and final reconciliation, cached 250 ms during live bursts,
@@ -1327,7 +1330,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   fallback, and fallbacks route pure appends through `Deliver` or leave the clipboard untouched with a
   clear notice when `RestoreClipboardAfterPaste` is on); pure append > 64 chars or containing line
   breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`), hands the remainder to
-  `Deliver(..., origin, ..., hasLineBreakCommand)`; divergence > 24 chars, remainder > 64 chars with
+  `Deliver(..., origin, ..., hasLineBreakCommand)`; divergence > 24 chars is first
+  compared word by word ignoring case and outer punctuation (`AlignWords`): when the typed words agree
+  with the final ones, the typed punctuation stays and only the tail is finished. Otherwise, remainder > 64 chars with
   backspaces, unsafe surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss
   falls back to `DivergedClipboardOnly` (through `_clipboardRestore.TryWrite`). When text rules reduce a
   live-typed take to empty text, reconciliation runs against `""`: ≤ 24 safe chars with unchanged focus
