@@ -2057,14 +2057,18 @@ namespace Murmur.App.Ui
                             graphics.FillRectangle(brush, 0, display.Bottom, tabs.ClientSize.Width, tabs.ClientSize.Height - display.Bottom);
                     }
                     // Erase the native rows that sit outside the item rects: two rows
-                    // above the items, the highlight/shadow rows just inside the top
-                    // and bottom edges, and the white row above the page frame.
+                    // above the items and two columns left of them, the highlight/shadow
+                    // rows and columns just inside their edges, and the white row above
+                    // the page frame.
                     if (items.Count > 0)
                     {
                         int top = items[0].Y;
                         foreach (Rectangle item in items) if (item.Y < top) top = item.Y;
                         using (SolidBrush brush = new SolidBrush(Window))
+                        {
                             graphics.FillRectangle(brush, items[0].X, top - 2, Math.Max(0, lastRight - items[0].X), 2);
+                            graphics.FillRectangle(brush, items[0].X - 2, top - 2, 2, rowBottom - top + 2);
+                        }
                         for (int i = 0; i < items.Count; i++)
                         {
                             Rectangle item = items[i];
@@ -2075,6 +2079,8 @@ namespace Murmur.App.Ui
                                 {
                                     graphics.FillRectangle(brush, item.X + 1, item.Y + 1, item.Width - 2, 1);
                                     graphics.FillRectangle(brush, item.X + 1, item.Y + item.Height - 3, item.Width - 2, 2);
+                                    graphics.FillRectangle(brush, item.X + 1, item.Y + 1, 1, item.Height - 2);
+                                    graphics.FillRectangle(brush, item.Right - 2, item.Y + 1, 1, item.Height - 2);
                                 }
                             }
                         }

@@ -59,6 +59,7 @@ namespace Murmur.Tests.App
                 CheckAmpersandsAreShown();
                 CheckLongDialogTexts();
                 CheckIdleScrollBars();
+                CheckTabEdges();
                 CheckTrayIconConstruction();
                 CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
@@ -838,6 +839,41 @@ namespace Murmur.Tests.App
                             Check((drawn > 0) == (text == full), "a scroll bar is drawn only when there is something to scroll (" + text.Length + " characters, enabled " + enabled + ", " + drawn + " pixels)");
                         }
                     }
+            }
+        }
+
+        // Windows draws light edges just inside and left of the tabs; none may stay between them.
+        private static void CheckTabEdges()
+        {
+            using (Panel panel = new Panel { Size = new Size(400, 150) })
+            using (TabControl tabs = new TabControl { Dock = DockStyle.Fill })
+            {
+                foreach (string name in new[] { "Replacements", "Vocabulary", "Test" }) tabs.TabPages.Add(name);
+                panel.Controls.Add(tabs);
+                Theme.StyleTree(panel);
+                panel.CreateControl();
+                tabs.CreateControl();
+                for (int selected = 0; selected < tabs.TabCount; selected++)
+                {
+                    tabs.SelectedIndex = selected;
+                    using (Bitmap picture = new Bitmap(tabs.Width, tabs.Height))
+                    {
+                        using (Graphics graphics = Graphics.FromImage(picture))
+                        {
+                            IntPtr dc = graphics.GetHdc();
+                            SendMessage(tabs.Handle, 0x0317, dc, new IntPtr(4 | 8)); // WM_PRINT, the client area and its background
+                            graphics.ReleaseHdc(dc);
+                        }
+                        string light = "";
+                        for (int i = 0; i < tabs.TabCount; i++)
+                        {
+                            Rectangle tab = tabs.GetTabRect(i);
+                            foreach (int x in new[] { tab.X - 2, tab.X - 1, tab.X, tab.X + 1, tab.X + 2, tab.Right - 3, tab.Right - 2, tab.Right - 1 })
+                                if (x >= 0 && picture.GetPixel(x, tab.Y + tab.Height / 2).R > Theme.LineStrong.R) light += " " + i + ":" + (x - tab.X) + "/" + tab.Width + "=" + picture.GetPixel(x, tab.Y + tab.Height / 2).Name;
+                        }
+                        Check(light == "", "no light lines beside the tabs with tab " + selected + " open:" + light);
+                    }
+                }
             }
         }
 
