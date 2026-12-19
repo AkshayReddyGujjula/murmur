@@ -863,7 +863,11 @@ namespace Murmur.Tests.App
             Check(rig.Work.Count == 1, "no daily check during an update");
             rig = new Rig { Busy = "Finish the dictation first" };
             rig.Service.Tick();
-            Check(rig.Notices.Count == 1 && rig.Restarts == 0, "the daily check needs no idle Murmur: it only looks");
+            Check(rig.Notices.Count == 0 && rig.Service.MenuLabel == "Update to 0.4.0" && rig.Restarts == 0, "no daily notice during a dictation, but the menu knows");
+            rig.Busy = null;
+            rig.Now = rig.Now.AddDays(1);
+            rig.Service.Tick();
+            Check(rig.Notices.Count == 0, "the notice is not shown later either: the menu label carries it");
             rig = new Rig();
             rig.Host.Installed = false;
             rig.Service.Tick();

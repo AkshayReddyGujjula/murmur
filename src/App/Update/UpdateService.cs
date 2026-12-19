@@ -201,7 +201,7 @@ namespace Murmur.App.Update
                 return;
             }
             _host.Log("Daily update check: the latest release is " + latest.Text + ".");
-            if (Remember(latest) && !_updating)
+            if (Remember(latest) && !_updating && _host.Busy() == null)
                 _host.Notify("Murmur " + latest.Text + " is available", "To install it, click the Murmur icon and choose " + MenuLabel + ".");
         }
 
