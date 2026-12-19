@@ -413,23 +413,15 @@ namespace Murmur.App.Core
         }
     }
 
-    // Detects voice commands, snippets, and self-correction cues so live typing
-    // can pause and let the final TextPipeline resolve them.
+    // Finds voice commands and Anywhere snippets in raw live text exactly as the final pass does, and
+    // holds back trailing words that may still become one.
     public sealed class LiveTypingCommandGuard
     {
         private static readonly string[] CorrectionCues = { "sorry", "no wait", "wait no", "actually", "i mean" };
 
-        private struct GuardToken
-        {
-            public string Word;
-            public int Start;
-            public int End;
-        }
-
         private static readonly string[] TrailingFillers = { "um", "uh", "erm", "uhm", "er", "ah", "hmm" };
         private readonly List<string[]> phrases = new List<string[]>();
-        private readonly List<string[]> hardPhrases = new List<string[]>();
-        private readonly List<string[]> correctionPhrases = new List<string[]>();
+        private readonly VoiceCommandSet commands = VoiceCommandSet.Empty;
         private readonly bool holdTrailingFillers;
         private int maxPhraseWords;
 
@@ -437,13 +429,14 @@ namespace Murmur.App.Core
         {
             holdTrailingFillers = rules != null && !rules.Verbatim && rules.RemoveFillers;
             if (rules == null || rules.Verbatim) return;
+            commands = VoiceCommandSet.Build(rules.Bounded());
             if (rules.VoiceCommands != null)
             {
                 for (int i = 0; i < rules.VoiceCommands.Count; i++)
                 {
                     VoiceCommandRule rule = rules.VoiceCommands[i];
                     if (rule == null || !rule.Enabled || rule.Phrases == null) continue;
-                    for (int j = 0; j < rule.Phrases.Length; j++) AddHardPhrase(rule.Phrases[j]);
+                    for (int j = 0; j < rule.Phrases.Length; j++) AddPhrase(rule.Phrases[j]);
                 }
             }
             if (rules.Snippets != null)
@@ -451,12 +444,12 @@ namespace Murmur.App.Core
                 for (int i = 0; i < rules.Snippets.Count; i++)
                 {
                     SnippetRule snippet = rules.Snippets[i];
-                    if (snippet != null && snippet.Enabled && snippet.Anywhere) AddHardPhrase(snippet.Trigger);
+                    if (snippet != null && snippet.Enabled && snippet.Anywhere) AddPhrase(snippet.Trigger);
                 }
             }
             if (rules.FixSelfCorrections)
             {
-                for (int i = 0; i < CorrectionCues.Length; i++) AddCorrectionPhrase(CorrectionCues[i]);
+                for (int i = 0; i < CorrectionCues.Length; i++) AddPhrase(CorrectionCues[i]);
             }
         }
 
@@ -468,109 +461,10 @@ namespace Murmur.App.Core
             if (words.Count > maxPhraseWords) maxPhraseWords = words.Count;
         }
 
-        private void AddHardPhrase(string raw)
+        // Where the first command starts in raw text, or -1; see VoiceCommandSet.FindFirst.
+        internal int FindCommand(string text, out int end, out bool closed)
         {
-            AddPhrase(raw);
-            AddPhraseTo(hardPhrases, raw);
-        }
-
-        private void AddCorrectionPhrase(string raw)
-        {
-            AddPhrase(raw);
-            AddPhraseTo(correctionPhrases, raw);
-        }
-
-        private static void AddPhraseTo(List<string[]> list, string raw)
-        {
-            List<string> words = Tokenize(raw);
-            if (words.Count > 0) list.Add(words.ToArray());
-        }
-
-        public bool ContainsCommandOrCorrection(string text)
-        {
-            return ContainsAnyPhrase(phrases, text);
-        }
-
-        // Voice commands and Anywhere snippets only: casual words such as "actually",
-        // "sorry", "i mean", "no wait" and "wait no" never trigger this hard pause.
-        public bool ContainsHardCommand(string text)
-        {
-            return ContainsAnyPhrase(hardPhrases, text);
-        }
-
-        public bool ContainsHardCommandAcross(string committed, string tentative)
-        {
-            return ContainsHardCommand(LiveSpeculativePatcher.JoinParts(committed, tentative));
-        }
-
-        // Self-correction cues count only once a following word exists (not a trailing cue),
-        // and "actually" only counts in a correction-style comma/sentence frame, never as a
-        // casual adverb in tentative text (e.g. "this is actually good").
-        public bool ContainsActiveCorrection(string text)
-        {
-            if (correctionPhrases.Count == 0 || String.IsNullOrWhiteSpace(text)) return false;
-            List<GuardToken> tokens = TokenizeSpans(text);
-            if (tokens.Count < 2) return false;
-            for (int p = 0; p < correctionPhrases.Count; p++)
-            {
-                string[] target = correctionPhrases[p];
-                int limit = tokens.Count - target.Length;
-                for (int i = 0; i <= limit; i++)
-                {
-                    bool match = true;
-                    for (int j = 0; j < target.Length; j++)
-                    {
-                        if (!String.Equals(tokens[i + j].Word, target[j], StringComparison.Ordinal))
-                        {
-                            match = false;
-                            break;
-                        }
-                    }
-                    if (!match) continue;
-                    if (i + target.Length >= tokens.Count) continue; // trailing cue not active yet
-                    if (target.Length == 1 && String.Equals(target[0], "actually", StringComparison.Ordinal)
-                        && !IsFramedActually(text, tokens, i))
-                        continue;
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool ContainsAnyPhrase(List<string[]> list, string text)
-        {
-            if (list.Count == 0 || String.IsNullOrWhiteSpace(text)) return false;
-            List<string> words = Tokenize(text);
-            if (words.Count == 0) return false;
-            for (int p = 0; p < list.Count; p++)
-            {
-                string[] target = list[p];
-                int limit = words.Count - target.Length;
-                for (int i = 0; i <= limit; i++)
-                {
-                    bool match = true;
-                    for (int j = 0; j < target.Length; j++)
-                    {
-                        if (!String.Equals(words[i + j], target[j], StringComparison.Ordinal))
-                        {
-                            match = false;
-                            break;
-                        }
-                    }
-                    if (match) return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool IsFramedActually(string text, List<GuardToken> tokens, int tokenIndex)
-        {
-            if (tokenIndex <= 0) return false;
-            int p = tokens[tokenIndex].Start - 1;
-            while (p >= 0 && (text[p] == ' ' || text[p] == '\t')) p--;
-            if (p < 0) return false;
-            char c = text[p];
-            return c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':' || c == '\r' || c == '\n';
+            return commands.FindFirst(text, out end, out closed);
         }
 
         // True when the trailing tokens match ANY proper prefix of a multi-word voice command,
@@ -661,36 +555,6 @@ namespace Murmur.App.Core
                 }
             }
             if (word.Length > 0) result.Add(word.ToString());
-            return result;
-        }
-
-        private static List<GuardToken> TokenizeSpans(string text)
-        {
-            List<GuardToken> result = new List<GuardToken>();
-            if (String.IsNullOrEmpty(text)) return result;
-            StringBuilder word = new StringBuilder();
-            int wordStart = -1;
-            for (int i = 0; i < text.Length; i++)
-            {
-                char c = text[i];
-                if (Char.IsLetterOrDigit(c) || c == '\'')
-                {
-                    if (word.Length == 0) wordStart = i;
-                    word.Append(Char.ToLowerInvariant(c));
-                }
-                else if (c == '\u2019')
-                {
-                    if (word.Length == 0) wordStart = i;
-                    word.Append('\'');
-                }
-                else if (word.Length > 0)
-                {
-                    result.Add(new GuardToken { Word = word.ToString(), Start = wordStart, End = i });
-                    word.Length = 0;
-                    wordStart = -1;
-                }
-            }
-            if (word.Length > 0) result.Add(new GuardToken { Word = word.ToString(), Start = wordStart, End = text.Length });
             return result;
         }
     }

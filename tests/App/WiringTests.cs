@@ -64,6 +64,8 @@ namespace Murmur.Tests.App
                 OtherEditorOrCaretWaitsThenResumes();
                 TargetEditDivergesForGood();
                 CommandWhileAwayStopsCatchUp();
+                CommandWordsInSpeechKeepTyping();
+                SpokenCorrectionsTypeCorrected();
                 LeavingEarlyAndStoppingAway();
                 LateCaretProbeKeepsRecoveredContext();
                 CommittedOnlyResumesInsideAWord();
@@ -822,23 +824,118 @@ namespace Murmur.Tests.App
             {
                 using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
                 {
-                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(null));
-                    take.Say("hello", "");
-                    take.Leave();
-                    take.Say("hello one two scratch that", "");
-                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules)); // only the preflight sees it
-                    take.Return();
-                    Check(take.Flag("_liveTypingPausedForCommand") && take.Text == "hello", "the preflight finds the command before typing");
-                }
-                using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
-                {
                     Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
                     take.Say("hello", "");
                     take.Leave();
-                    take.Say("hello one two", "scratch that");
+                    take.Say("hello. One two. Scratch that.", "");
                     Check(take.Flag("_liveTypingPausedForCommand"), "an update while away finds the command too");
                     take.Return();
                     Check(take.Text == "hello", "and nothing is typed on return");
+                }
+            }
+        }
+
+        private static AwayHarness RulesTake(LiveTargetTier tier, bool speculative)
+        {
+            AwayHarness take = new AwayHarness(tier, speculative, true);
+            TextRules rules = new TextRules();
+            Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
+            Set(take.App, "_textPipeline", new TextPipeline(rules));
+            return take;
+        }
+
+        // The three ways live typing writes: verified, guarded, and committed words only.
+        private static readonly LiveTargetTier[] Tiers = { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly };
+
+        // Words of commands and corrections inside ordinary speech never end live typing.
+        private static void CommandWordsInSpeechKeepTyping()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string said in new[] { "Please send the file to Ann today", "We need a new line of products here", "I am sorry, I was late again",
+                    "I mean, it works for me now", "It is this, actually, that one there", "Send the report to Bob at noon" })
+                {
+                    using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                    {
+                        string[] words = said.Split(' ');
+                        // One word at a time, each first tentative and then committed.
+                        for (int i = 0; i <= words.Length; i++)
+                        {
+                            take.Say(String.Join(" ", words, 0, i), i < words.Length ? words[i] : "");
+                            take.TypeQueued();
+                        }
+                        Check(!take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible") && take.Text == said,
+                            tier + ": ordinary speech goes on [" + said + "] got [" + take.Text + "]");
+                    }
+                }
+
+                // A real command is never shown and waits for the final pass once it cannot change any more.
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                {
+                    take.Say("Buy milk.", "");
+                    take.TypeQueued();
+                    take.Say("Buy milk. New", "");
+                    take.Say("Buy milk. New", "line.");
+                    take.TypeQueued();
+                    Check(take.Text == "Buy milk." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a possible command is held back (" + take.Text + ")");
+                    take.Say("Buy milk. New line", "");
+                    take.Say("Buy milk. New line", "of");
+                    take.Say("Buy milk. New line of shoes", "");
+                    take.TypeQueued();
+                    Check(take.Text == "Buy milk. New line of shoes", tier + ": and typed when it was none (" + take.Text + ")");
+                    take.Say("Buy milk. New line of shoes. New line.", "");
+                    Check(take.Flag("_liveTypingPausedForCommand") && !take.Text.EndsWith("line.", StringComparison.Ordinal), tier + ": a certain command waits for the final pass");
+                }
+                // "Send" alone is a command only at the end of the take.
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                {
+                    take.Say("It is ready.", "");
+                    take.TypeQueued();
+                    take.Say("It is ready. Send.", "");
+                    take.TypeQueued();
+                    Check(take.Text == "It is ready." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a closing Send is held back");
+                    take.Say("It is ready. Send. Then we go", "");
+                    take.TypeQueued();
+                    Check(take.Text.StartsWith("It is ready. Send", StringComparison.Ordinal) && take.Text.EndsWith("we go", StringComparison.Ordinal), tier + ": and typed when more follows (" + take.Text + ")");
+                }
+            }
+        }
+
+        // "Tuesday, sorry, Wednesday": typed corrected where committed words may be replaced, and left
+        // to the final pass everywhere else, without a wrong word or a prefix break.
+        private static void SpokenCorrectionsTypeCorrected()
+        {
+            foreach (bool seam in new[] { false, true })
+            {
+                using (AwayHarness take = RulesTake(LiveTargetTier.TierA_Verified, true))
+                {
+                    take.Say("Meet on Tuesday", "");
+                    if (seam) take.Say("Meet on Tuesday", ", sorry, Wednesday");
+                    take.Say("Meet on Tuesday, sorry, Wednesday", "");
+                    take.Say("Meet on Tuesday, sorry, Wednesday at three", "o'clock");
+                    Check(take.Text == "Meet on Wednesday at three o'clock" && take.Recorded == take.Text, "a verified editor gets the corrected word (" + take.Text + ")");
+                }
+            }
+            using (AwayHarness take = RulesTake(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("Meet on", "Tuesday");
+                take.Say("Meet on", "Tuesday, sorry, Wednesday");
+                Check(take.Text == "Meet on Wednesday", "a guarded editor gets a tentative correction (" + take.Text + ")");
+            }
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly })
+            {
+                using (AwayHarness take = RulesTake(tier, tier == LiveTargetTier.TierB_Guarded))
+                {
+                    take.Say("Meet on Tuesday", "");
+                    take.TypeQueued();
+                    take.Say("Meet on Tuesday", ", sorry, Wednesday");
+                    Check(take.Text == "Meet on Tuesday" && !take.Flag("_liveTypingPausedForCommand"), tier + ": a correction of committed words is held back");
+                    take.Say("Meet on Tuesday, sorry, Wednesday at three", "");
+                    take.TypeQueued();
+                    Check(take.Text == "Meet on Tuesday" && take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible"),
+                        tier + ": and left to the final pass (" + take.Text + ")");
+                    ReconcilePlan plan = take.Finish("Meet on Wednesday at three.");
+                    Check(plan.Action == ReconcileAction.TailPatch && plan.Backspaces == 7 && plan.TypeText == "Wednesday at three.", tier + ": which replaces the word");
                 }
             }
         }

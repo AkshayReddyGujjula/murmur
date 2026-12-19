@@ -1788,12 +1788,15 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `FocusLostDeliverRemainder` auto-paste into the original window re-verifies the UIA caret tail right
   after `SwitchBack` before sending `Ctrl+V`. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
   detection live continuously through a pending final tail patch after take-end clears `takeActive`.
-- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
-  `Anywhere` snippets and self-corrections run only in the final `TextPipeline` pass. Live typing pauses for
-  the rest of the take when a hard voice-command/`Anywhere` snippet phrase appears anywhere in cleaned
-  committed or tentative text (including across the seam via `ContainsHardCommandAcross`), or an active
-  self-correction cue appears in cleaned committed text (cue must
-  be followed by another word; `"actually"` only after comma/sentence punctuation). It holds back trailing
+- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands
+  and `Anywhere` snippets are carried out only by the final `TextPipeline` pass, and live typing finds them in
+  the raw text with the same rule (`VoiceCommandSet.FindFirst`: a whole clause, so "please send the file" and
+  "a new line of products" are ordinary words). Text from a command on is held back; only a command whose
+  closing punctuation is in the committed text ends live typing until the final pass ("send" never does, it
+  counts only at the very end of a take). Spoken corrections use the final pass's own rule
+  (`TextPipeline.ApplyCorrections`): a Tier A editor gets the corrected words live; elsewhere a correction of
+  words already committed is held back and then left to the final pass, and every other "sorry", "I mean" or
+  "actually" is typed as spoken. The caption shows everything as spoken. Live typing also holds back trailing
   tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before `"that"`, `"my sign"`
   before `"my sign off"`) and trailing standalone fillers (`um/uh/erm/uhm/er/ah/hmm` when fillers are
   removed) until resolved; final passes reconcile cleanly.
