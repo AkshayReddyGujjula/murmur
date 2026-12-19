@@ -113,6 +113,7 @@ namespace Murmur.App
         private bool _livePauseSeen;              // the user paused, and has not touched the text since speaking on
         private int _liveWordsAtPause;            // how many words there were in that pause
         private long _liveEditKeyAtMs;            // when the last key that edits came; 0: none, or Enter since
+        private long _liveEditGapMs = -1;         // the longest time between two keys or clicks of this edit; -1: there is none
         private long _liveWentOnAtMs;             // when live typing went on after an edit or put the caret back; 0: never
         private int _liveTypedWhenWentOn;         // how much was typed then; -1: the caret was put back
         private bool _liveEditDisturbed;          // the user was not finished then: longer waits, and the caret stays, in this take
@@ -1592,6 +1593,7 @@ namespace Murmur.App
             _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
             if (result == LiveSendResult.Sent)
             {
+                _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true; // only now does the document depend on it
                 _liveModifierWaitWatch = null;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
@@ -1850,6 +1852,7 @@ namespace Murmur.App
             _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
             if (result == LiveSendResult.Sent)
             {
+                _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true;
                 _liveModifierWaitWatch = null;
                 _liveTypedBuilder.Append(chunk);
@@ -2575,6 +2578,8 @@ namespace Murmur.App
         {
             _liveCaretUnverified = true;
             _liveEnterLast = false;
+            long gap = PauseClockMs() - _liveTargetInputAtMs;
+            _liveEditGapMs = _liveEditGapMs < 0 || gap > LiveEditDisturbedMs ? 0 : Math.Max(_liveEditGapMs, gap);
             _liveTargetInputAtMs = PauseClockMs();
             _liveWordsAtRest = LiveWordCount();
             _liveCaretMoves = _liveCaretExcused = 0;
@@ -2623,7 +2628,13 @@ namespace Murmur.App
         private bool LiveEditGoesOn()
         {
             int wait = _liveEditDisturbed ? LiveEditDisturbedMs : _liveSpokeWhileEditing || !_livePauseSeen ? LiveEditWhileSpeakingMs : 0;
-            return _liveEditKeyAtMs > 0 && PauseClockMs() - _liveEditKeyAtMs < wait;
+            return _liveEditKeyAtMs > 0 && PauseClockMs() - _liveEditKeyAtMs < LiveEditWaitMs(wait);
+        }
+
+        // The next letter of a slow typist may take as long as the slowest one so far, and half as long again.
+        private long LiveEditWaitMs(int atLeast)
+        {
+            return Math.Min(LiveEditDisturbedMs, Math.Max(atLeast, _liveEditGapMs * 3 / 2));
         }
 
         private const int LiveEditWhileSpeakingMs = 2500, LiveEditDisturbedMs = 4000;
@@ -2649,7 +2660,7 @@ namespace Murmur.App
         private void ReturnLiveCaret(IntPtr focus, UiaTextTailResult tail, long generation)
         {
             if (_stopping || _liveCaretMoves > MaxCaretMoves || _liveEditDisturbed || !_liveHasLatestUpdate || !LiveUserSpeaksAgain()
-                || !MayReturnLiveCaret(tail, _liveSpokeWhileEditing ? LiveEditWhileSpeakingMs : LiveCaretReturnRestMs)) return;
+                || !MayReturnLiveCaret(tail, LiveEditWaitMs(_liveSpokeWhileEditing ? LiveEditWhileSpeakingMs : LiveCaretReturnRestMs))) return;
             if (++_liveCaretMoves > MaxCaretMoves)
             {
                 _log.Info("Live typing stays paused: the caret did not go back (tries=" + MaxCaretMoves + ").");
@@ -2706,7 +2717,7 @@ namespace Murmur.App
         }
 
         // The same box with nothing selected, a caret that is not in its place, and no key or click for a while.
-        private bool MayReturnLiveCaret(UiaTextTailResult tail, int restMs)
+        private bool MayReturnLiveCaret(UiaTextTailResult tail, long restMs)
         {
             return CanResumeAfterEdit && PauseClockMs() - _liveTargetInputAtMs >= restMs && tail.Supported && !tail.HasSelection && tail.TextAfter != null && !FollowsSameText(tail)
                 && UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId);
@@ -3150,6 +3161,7 @@ namespace Murmur.App
             _liveMaxSendMs = Math.Max(_liveMaxSendMs, sendWatch.Elapsed.TotalMilliseconds);
             if (result == LiveSendResult.Sent)
             {
+                _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveModifierWaitWatch = null;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
@@ -3755,6 +3767,7 @@ namespace Murmur.App
             _liveTextAfterReadAtMs = 0;
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
+            _liveEditGapMs = -1;
             _liveWordsAtRest = 0;
             _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;

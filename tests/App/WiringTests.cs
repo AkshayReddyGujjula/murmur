@@ -2043,7 +2043,7 @@ namespace Murmur.Tests.App
                                 take.PlaceCaret(6);
                             }
                             SpeakAgain(take, more);
-                            take.Poll(400);
+                            for (int i = 0; i < 7; i++) take.Poll(400); // the click came more than 2 s after the key
                             if (!take.Paused) { take.Drain(); take.TypeQueued(); }
                             Check(take.Text == "we walked to the old and then home", name + "and typing goes on there (" + take.Text + "|" + take.After + ")");
                         }
@@ -2436,7 +2436,7 @@ namespace Murmur.Tests.App
                                 Check(take.CaretMoves == 0 && take.Paused, name + "a pause alone moves nothing");
                                 words += 2;
                                 take.Say(FirstWords(all, words), "");
-                                for (int i = 0; i < 3; i++) take.Poll(400);
+                                for (int i = 0; i < 4; i++) take.Poll(400);
                                 take.Drain();
                                 Check(take.CaretMoves == 1 && take.Text == FirstWords(all, words).Replace("big", "new") && take.After == " Regards", name + "speaking again brings the words (" + take.Text + "|" + take.After + ")");
                                 continue;
@@ -2482,6 +2482,57 @@ namespace Murmur.Tests.App
                         take.Poll(30);
                         take.Poll(720);
                         Check(take.Paused == (how == "neither"), tier + ", " + how + ": 0.7 s are enough unless speech went on");
+                    }
+                }
+                // Silent while editing: 1.5 times the longest time between two keys, also when a check found the caret in its place
+                // between them, but at least as long as before and at most 4 s. After 4 s, or once words were typed, it is another edit.
+                foreach (string how in new[] { "end", "middle", "words between" })
+                foreach (int between in new[] { 300, 800, 1200, 2000, 2400, 3500, 4500 })
+                {
+                    bool middle = how == "middle", typed = how == "words between";
+                    if (typed && (between < 800 || between > 3200)) continue;
+                    using (AwayHarness take = EditTake(tier, "", middle ? " Regards" : ""))
+                    {
+                        string name = tier + ", " + how + ", silent, a key every " + between + " ms: ";
+                        Speak(take, "we went to the big ship");
+                        take.Quiet(1300);
+                        if (middle) take.PlaceCaret("we went to the big".Length);
+                        Press(take, '\b');
+                        StaySilent(take, between);
+                        if (typed)
+                        {
+                            Speak(take, "we went to the big ship and then");
+                            Check(!take.Paused && take.Text.EndsWith(" and then", StringComparison.Ordinal), name + "typed on (" + take.Text + ")");
+                            take.Now += 3200 - between; // not at once, so the edit was finished
+                            take.Quiet(1300);
+                        }
+                        Press(take, '\b');
+                        string text = take.Text;
+                        int wait = Math.Max(middle ? 1200 : 700, typed || between > 4000 ? 0 : Math.Min(4000, between * 3 / 2));
+                        take.Poll(100);
+                        take.Say(middle ? "we went to the big ship and then" : "we went to the big ship and then home again", "");
+                        for (int at = 200; at < wait; at += 100) take.Poll(100);
+                        Check(take.Paused && take.CaretMoves == 0 && take.Text == text, name + "not before " + wait + " ms (" + take.Text + ")");
+                        for (int i = 0; i < 4; i++) take.Poll(100);
+                        Check(middle ? take.CaretMoves == 1 : !take.Paused, name + "then at once");
+                    }
+                }
+                // Who starts to speak before a slow edit is finished finds no words between their letters.
+                foreach (int between in new[] { 800, 1200, 2000, 2400 })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", silent, a key every " + between + " ms, speaks before the last: ";
+                        int words = 7;
+                        Speak(take, FirstWords(all, words));
+                        take.Quiet(1300);
+                        foreach (char letter in "\b\b\b\bAnn") { Press(take, letter); if (letter != 'n' || !take.Text.EndsWith("Ann", StringComparison.Ordinal)) StaySilent(take, between); }
+                        SpeakOn(take, all, ref words, between);
+                        Press(take, 'a');
+                        Check(take.Text == "please share the big report to Anna", name + "only the user's letters (" + take.Text + ")");
+                        for (int i = 0; i < 10; i++) take.Poll(400);
+                        take.Drain();
+                        Check(take.Text == "please share the big report to Anna" + FirstWords(all, words).Substring("please share the big report to Mark".Length), name + "then the words follow (" + take.Text + ")");
                     }
                 }
                 // The same in the middle: a pause while the user still types does not call the caret.
@@ -2643,7 +2694,7 @@ namespace Murmur.Tests.App
                             if (how == "Ctrl+C") take.Key(0x43, AwayHarness.Ctrl);
                             moves = how == "one settled word" || how == "two uncertain words";
                         }
-                        for (int i = 0; i < 2; i++) take.Poll(400);
+                        for (int i = 0; i < 3; i++) take.Poll(400);
                         Check(take.CaretMoves == (moves ? 1 : 0), name + (moves ? "the caret goes back" : "the caret stays") + " (" + take.CaretMoves + ")");
                     }
                 }

@@ -1917,8 +1917,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   When the take ends in another window and the check after the switch back finds words missing, they are copied
   together with the rest (`WithLostWords`).
   **The longer wait after an edit** is 2.5 s when the user did not pause before the edit was over, or when a new word came between
-  its first and last key or click (a pause in that speech proves nothing). Nothing extra for who stops, edits and
-  goes on. When an editing key, caret key or click comes within 3 s after Murmur typed on after an edit or put the
+  its first and last key or click (a pause in that speech proves nothing). Nothing extra for who stops, edits quickly and
+  goes on. For slow keys it is at least 1.5 times the longest time between two keys or clicks of this edit, at most
+  4 s (`LiveEditWaitMs`, also for the caret return). A longer gap, or words typed by Murmur, begin another edit; a resume without words does not. When an editing key, caret key or click comes within 3 s after Murmur typed on after an edit or put the
   caret back, the user was not finished (`InputAfterResume`): for the rest of the take it waits 4 s and leaves the
   caret alone. A resume after which nothing was typed disturbed nobody and does not count.
   **The caret goes back by itself (`ReturnLiveCaret`), but edits always win.** Words alone never prove that an
@@ -1928,7 +1929,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   ever before in the take, as a last word may drop out in the silence and return), counted
   from 700 ms after the last key or click. The pause may begin before or during the edit; a key or click after
   the first new word needs a new one. The last key or click must be 1.2 s old, or 2.5 s when words came
-  during the edit. When a check then finds the
+  during the edit, or longer for slow keys (`LiveEditWaitMs`). When a check then finds the
   caret elsewhere in the same followed box with nothing selected, `UiaPasswordCheck.TryMoveCaret` looks for the end of
   the dictation on the reader's worker, off the UI thread, for at most 150 ms: counted back from the end of the
   box when the text after the dictation ran to it (`LiveSeal.CharsFromEnd`: a line the user has begun at the
