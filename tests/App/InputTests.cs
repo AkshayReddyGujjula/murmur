@@ -537,6 +537,11 @@ namespace Murmur.Tests.App
             ForeignInputInfo click = new ForeignInputInfo(ForeignInputKind.MouseButton, 0,
                 false, false, false, false, -1200, -80, 7);
             Check(click.MouseX == -1200 && click.MouseY == -80, "click preserves signed screen coordinates");
+            foreach (int vk in new[] { 0, 0x02 })
+                Check(ShortcutHook.OpensMenu(new ForeignInputInfo(ForeignInputKind.MouseButton, vk, false, false, false, false, 0, 0, 7)) == (vk == 0x02), "only the right button opens a menu");
+            Check(ShortcutHook.OpensMenu(new ForeignInputInfo(ForeignInputKind.Keyboard, 0x5D, false, false, false, false, 0, 0, 7))
+                && ShortcutHook.OpensMenu(new ForeignInputInfo(ForeignInputKind.Keyboard, 0x79, false, false, true, false, 0, 0, 7))
+                && !ShortcutHook.OpensMenu(new ForeignInputInfo(ForeignInputKind.Keyboard, 0x79, false, false, false, false, 0, 0, 7)), "the menu key and Shift+F10 do, F10 does not");
             Check(ShortcutHook.ClassifyForeignInput(click, IntPtr.Zero, away, away, true, true)
                 == ForeignInputDisposition.IgnoreAway, "click without a captured target is ignored");
             Check(ShortcutHook.ClassifyForeignInput(switches[0], IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, false, true)

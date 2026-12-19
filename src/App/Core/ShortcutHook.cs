@@ -449,7 +449,7 @@ namespace Murmur.App.Core
                         int mouseX = Marshal.ReadInt32(lParam, 0);
                         int mouseY = Marshal.ReadInt32(lParam, 4);
                         long generation = Interlocked.Increment(ref _foreignInputGeneration);
-                        QueueForeignInput(new ForeignInputInfo(ForeignInputKind.MouseButton, 0,
+                        QueueForeignInput(new ForeignInputInfo(ForeignInputKind.MouseButton, message == WM_RBUTTONDOWN ? VkRightButton : 0,
                             false, false, false, false, mouseX, mouseY, generation, foreground));
                     }
                     return CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -516,6 +516,14 @@ namespace Murmur.App.Core
             if (vk == 0x08 || vk == 0x2E) return true;
             if (key.Ctrl != key.Alt) return key.Ctrl && (vk == 0x58 || vk == 0x56 || vk == 0x59 || vk == 0x5A);
             return vk == 0x20 || (vk >= 0x30 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x6F) || (vk >= 0xBA && vk <= 0xE7);
+        }
+
+        private const int VkRightButton = 0x02;
+
+        // Right click, the menu key, Shift+F10.
+        internal static bool OpensMenu(ForeignInputInfo input)
+        {
+            return input.Kind == ForeignInputKind.MouseButton ? input.Vk == VkRightButton : input.Vk == 0x5D || (input.Vk == 0x79 && input.Shift);
         }
 
         internal static bool IsCaretKey(ForeignInputInfo key) { return key.Vk >= 0x21 && key.Vk <= 0x28; }

@@ -78,6 +78,7 @@ namespace Murmur.Tests.App
                 HarmlessKeyAtTheEnd();
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
+                NothingIsTypedIntoAnOpenMenu();
                 BoxesAsChromeReportsThem();
                 BoxThatHidesItsText();
                 WordsLostWhileLeaving();
@@ -603,7 +604,7 @@ namespace Murmur.Tests.App
                 DeliverInput();
             }
 
-            public void Click(IntPtr root, bool inClient)
+            public void Click(IntPtr root, bool inClient, bool right = false)
             {
                 clickRoot = root;
                 clickInClient = inClient;
@@ -611,7 +612,7 @@ namespace Murmur.Tests.App
                 try
                 {
                     for (int i = 0; i < 32; i++) Marshal.WriteByte(memory, i, 0);
-                    typeof(ShortcutHook).GetMethod("MouseCallback", Private).Invoke(Hook, new object[] { 0, new IntPtr(0x201), memory });
+                    typeof(ShortcutHook).GetMethod("MouseCallback", Private).Invoke(Hook, new object[] { 0, new IntPtr(right ? 0x204 : 0x201), memory });
                 }
                 finally { Marshal.FreeHGlobal(memory); }
                 DeliverInput();
@@ -1527,13 +1528,11 @@ namespace Murmur.Tests.App
                         take.Poll(30);
                         for (int i = 0; i < 4; i++) take.Poll(800);
                         Check(!take.Paused, name + "goes on");
-                        if (!sent) take.Say(all, "");
                         take.Leave();
                         take.Say(all, "");
                         string result;
                         if (stop) result = Final(take, all);
                         else { take.Return(); take.Drain(); result = take.Text; }
-                        if (result == "FocusLostDeliverRemainder" && !sent) continue; // a word was typed before: the delivery checks the caret
                         Check(result.EndsWith("ut keep it secret", StringComparison.Ordinal) && result.StartsWith(box, StringComparison.Ordinal) && result.IndexOf(">>", StringComparison.Ordinal) < 0, name + (stop ? "pasted" : "typed") + " [" + result + "]");
                     }
                 }
@@ -1694,6 +1693,13 @@ namespace Murmur.Tests.App
                     Call(take.App, "NoteLiveTargetAway");
                     Check(take.Flag("_liveTargetAway") == (front == GetDesktopWindow()), "only a window of another process is another app");
                 }
+                take.Foreground = window.Handle;
+                foreach (IntPtr clicked in new[] { GetDesktopWindow(), menu.Handle })
+                {
+                    Set(take.App, "_liveTargetClicks", 0);
+                    take.Click(clicked, false);
+                    Check(Get<int>(take.App, "_liveTargetClicks") == (clicked == menu.Handle ? 1 : 0), "a click in a menu of the target may be an edit, one in another app is none");
+                }
             }
             foreach (LiveTargetTier tier in Tiers)
             {
@@ -1751,6 +1757,62 @@ namespace Murmur.Tests.App
                     take.Edit("We went ", "to the big ship");
                     string end = Final(take, "We went to the big ship and then home.");
                     Check(end == "We went >> and then home." && !take.Flag("_liveTargetEdited"), tier + ": a click is no edit [" + end + "]");
+                }
+            }
+        }
+
+        // Letters typed while a menu is open choose its entries. The menu of a box opens with the right button, the menu
+        // key or Shift+F10 and closes with the next key or click, and what was chosen there may be an edit.
+        private static void NothingIsTypedIntoAnOpenMenu()
+        {
+            const string said = "please send the report to Mark", more = said + " and Ann";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { "", " Regards" })
+                foreach (string open in new[] { "right click", "menu key", "Shift+F10" })
+                foreach (string then in new[] { "Esc", "click back", "Undo", "Undo with the keys", "Paste", "other window", "stopped", "stopped after an edit" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", after))
+                    {
+                        string name = tier + ", " + after.Length + " after, " + open + ", " + then + ": ", text = said, all = more;
+                        Speak(take, said);
+                        if (then == "stopped after an edit")
+                        {
+                            take.Quiet(1300);
+                            take.Edit(text = "please send the report to ");
+                            PressAndWait(take, Back);
+                            Check(!take.Paused && take.Recorded == "", name + "nothing typed since");
+                        }
+                        if (open == "right click") take.Click(FakeTarget, true, true);
+                        else if (open == "menu key") take.Key(0x5D);
+                        else take.Key(0x79, 0x10);
+                        take.Say(all, "");
+                        for (int i = 0; i < 30; i++) take.Poll(100);
+                        Check(take.Paused && take.Text == text, name + "nothing is typed while it is open (" + take.Text + ")");
+                        if (then.StartsWith("stopped", StringComparison.Ordinal))
+                        {
+                            string end = Final(take, all + ".");
+                            Check(end == text + ">> and Ann." || end == text + ">>and Ann.", name + "nor at the end [" + end + "]");
+                            continue;
+                        }
+                        if (then == "Undo with the keys")
+                        {
+                            take.Key(0x28);
+                            for (int i = 0; i < 20; i++) take.Poll(100);
+                            Check(take.Paused && take.Text == said, name + "an arrow key stays in the menu");
+                        }
+                        if (then == "Esc") take.Key(0x1B);
+                        else if (then == "click back") take.Click(FakeTarget, true);
+                        else if (then == "Undo with the keys") take.Key(Enter);
+                        else if (then == "other window") { take.Leave(); take.Poll(400); take.Return(); }
+                        else take.Click(AwayHarness.Other, false);
+                        take.Poll(30);
+                        take.Poll(300);
+                        if (then.StartsWith("Undo", StringComparison.Ordinal)) take.Edit(text = "please send the report to"); // it takes the box a moment
+                        if (then == "Paste") take.Edit(text = said + " the list");
+                        for (int i = 0; i < 12; i++) { take.Poll(400); if (!take.Paused) take.Drain(); }
+                        Check(!take.Paused && take.Text == text + " and Ann" && take.After == after, name + "then it goes on behind what is there (" + take.Text + "|" + take.After + ")");
+                    }
                 }
             }
         }

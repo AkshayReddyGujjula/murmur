@@ -100,7 +100,8 @@ namespace Murmur.App
         private bool _liveSentByEnter;            // ... and the last key that could empty the box was Enter, pressed in this text
         private bool _liveEnterLast;              // ... and the very last key or click was Enter
         private bool _liveOnNewLine;              // the last seal was on a new line that the box does not report before the caret
-        private int _liveTargetClicks;            // ... and clicks in the target
+        private int _liveTargetClicks;            // ... and clicks in the target, or in a menu or other window of its process
+        private bool _liveMenuOpen;               // the last input opened a menu in the target: letters would go there
         private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
         private long _liveShownAtMs;              // and when it did so first
         private long _liveTargetInputAtMs;        // when the last such key or click came
@@ -2085,6 +2086,10 @@ namespace Murmur.App
             }
             ForeignInputDisposition disposition = ShortcutHook.ClassifyForeignInput(info, targetWindow, foreground,
                 clickRoot, inTargetClientRect, CanVerifyLiveCaret);
+            bool menuWasOpen = _liveMenuOpen;
+            bool inTarget = disposition == ForeignInputDisposition.DivergeTargetEdit || disposition == ForeignInputDisposition.VerifyOnTargetClick;
+            // The arrow keys only move about in it.
+            _liveMenuOpen = inTarget && (ShortcutHook.OpensMenu(info) || (menuWasOpen && ShortcutHook.IsCaretKey(info)));
             if (disposition == ForeignInputDisposition.DivergeTargetEdit)
             {
                 bool key = info.Kind == ForeignInputKind.Keyboard;
@@ -2111,6 +2116,8 @@ namespace Murmur.App
                 NoteInputInTarget(true);
                 _liveTargetClicks++;
             }
+            if (disposition == ForeignInputDisposition.PauseAway && clickRoot != targetWindow && IsOfTargetProcess(clickRoot)) _liveTargetClicks++; // Undo in a menu, perhaps
+            if (menuWasOpen && !inTarget) NoteInputInTarget(true);
             if (!usable) return; // the read at the end of the take decides
 
             // Clicking elsewhere without editing only waits for the caret to come back.
@@ -2118,6 +2125,11 @@ namespace Murmur.App
             {
                 NoteLiveTargetLeft();
                 EnterLiveTypingPendingClickVerify("Click");
+            }
+            else if (menuWasOpen)
+            {
+                NoteLiveTargetLeft();
+                EnterLiveTypingPendingClickVerify("Menu", true); // the box needs a moment, as after a key
             }
             else if (disposition == ForeignInputDisposition.PauseAway) EnterLiveTypingPauseAway("SwitchingAway");
             // Input away from the target that came before the last resume is settled already.
@@ -2147,8 +2159,13 @@ namespace Murmur.App
             if (_liveTargetAway || _liveTarget == null) return;
             IntPtr front = QueryLiveForeground();
             if (front == IntPtr.Zero || front == _liveTarget.WindowHandle) return;
-            uint process = TargetRestore.Native.ProcessOf(front);
-            _liveTargetAway = process == 0 || process != TargetRestore.Native.ProcessOf(_liveTarget.WindowHandle);
+            _liveTargetAway = !IsOfTargetProcess(front);
+        }
+
+        private bool IsOfTargetProcess(IntPtr window)
+        {
+            uint process = TargetRestore.Native.ProcessOf(window);
+            return process != 0 && process == TargetRestore.Native.ProcessOf(_liveTarget.WindowHandle);
         }
 
         private void EnterLiveTypingPendingClickVerify(string reason, bool afterKey = false)
@@ -2336,13 +2353,17 @@ namespace Murmur.App
             if (_liveTextAfterReadsLeft > 0 && inFront && !gate.IsPaused) ReadTextAfterFirstWords();
             bool wasPaused = gate.IsPaused;
             LiveResumeAction action = gate.EvaluateTick(PauseClockMs(), inFront, UnicodeTextInjector.IsModifierHeld(),
-                UnicodeTextInjector.IsMouseButtonHeld(), true, LiveEditGoesOn());
+                UnicodeTextInjector.IsMouseButtonHeld(), true, _liveMenuOpen || LiveEditGoesOn());
             if (!wasPaused)
             {
                 if (gate.IsPaused) EnterLiveTypingPauseAway();
                 return;
             }
-            if (!inFront) NoteLiveTargetAway();
+            if (!inFront)
+            {
+                NoteLiveTargetAway();
+                _liveMenuOpen = false; // it has closed
+            }
             if (action == LiveResumeAction.VerifyNow && !_liveCaretMoving) TryVerifyAndResumeLiveTyping(currentFocus);
             CheckLiveTypingWaiting();
         }
@@ -3008,7 +3029,7 @@ namespace Murmur.App
                 string reason;
                 UiaTextTailResult tail = new UiaTextTailResult();
                 int ignored;
-                LiveSendResult check = CheckLiveTarget(_liveTarget, false, false, out reason);
+                LiveSendResult check = _liveMenuOpen ? LiveSendResult.FocusLost : CheckLiveTarget(_liveTarget, false, false, out reason);
                 LiveCaretPlace place = check != LiveSendResult.Sent ? LiveCaretPlace.Elsewhere
                     : LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
                 if (place == LiveCaretPlace.Elsewhere && check == LiveSendResult.Sent) place = ReturnLiveCaretAtEnd(raw, ref tail);
@@ -3018,7 +3039,7 @@ namespace Murmur.App
                 bool atEnd = place == LiveCaretPlace.AfterEditedText;
                 if (!_liveTargetEdited && !atEnd && !LiveTakeSealed) return false; // only clicked
                 // With nothing typed since the edit there is no text to find the place by later.
-                bool noPlace = _liveTargetEdited || (_liveTypedBuilder.Length == 0 && (check == LiveSendResult.Sent ? place == LiveCaretPlace.Elsewhere : MayBeOtherConversation()));
+                bool noPlace = _liveTargetEdited || _liveMenuOpen || (_liveTypedBuilder.Length == 0 && (check == LiveSendResult.Sent ? place == LiveCaretPlace.Elsewhere : MayBeOtherConversation()));
                 if (atEnd || (noPlace && place != LiveCaretPlace.AfterTypedText))
                 {
                     bool found = SealLiveTake(atEnd ? tail.TailText : null, atEnd && IsOnUnreportedLine(tail));
@@ -3249,7 +3270,7 @@ namespace Murmur.App
             bool focusLost = _liveTypingFocusLost || (pausedAway && !CanVerifyLiveCaret);
             bool targetValid = false;
             bool targetPassword = _liveTypingPasswordDetected;
-            bool inputDiverged = _liveTypingDiverged;
+            bool inputDiverged = _liveTypingDiverged || _liveMenuOpen;
             if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = "NotChecked";
             if (!targetPassword && !focusLost && _liveTarget != null)
             {
@@ -3266,7 +3287,7 @@ namespace Murmur.App
             bool tailVerifiedByUia = false;
             int verifiedChars = -1;
             // Also after a stop or a late key: where the caret is now counts, not what happened before.
-            if (targetValid && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
+            if (targetValid && !_liveMenuOpen && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
             {
                 bool mayHaveMoved = LiveCaretMayHaveMoved || inputDiverged;
                 bool wide = mayHaveMoved || _liveTargetLeft;
@@ -3798,7 +3819,7 @@ namespace Murmur.App
             _liveTargetInputAtMs = 0;
             _liveEditGapMs = -1;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
+            _liveMenuOpen = _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             _livePauseHeardMs = _liveEditAudioMs = 0;

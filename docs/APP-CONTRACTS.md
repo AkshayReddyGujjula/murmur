@@ -1910,7 +1910,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   key held for over 1 s pauses the same way instead of ending live typing.
   Words sent just before the user switches away may never reach the box (`AfterLostWords`). When nothing was
   pressed in the target, at most one click brought the window back (any click counts as an edit when only
-  windows of the target's own process were in front: Undo can be chosen in its menu) and the text after the caret is unchanged, a
+  windows of the target's own process were in front or clicked: Undo can be chosen in its menu) and the text after the caret is unchanged, a
   box that shows exactly the typed text without its last part is believed: the record is cut to what is there
   (`DropLostWords`, `LiveSeal.ShownChars`) and the missing part is typed again by the usual catch-up, or by the
   last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late
@@ -1919,6 +1919,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
   When the take ends in another window and the check after the switch back finds words missing, they are copied
   together with the rest (`WithLostWords`).
+  **An open menu** takes letters as choices. After a right click in the target, the menu key or Shift+F10
+  (`ShortcutHook.OpensMenu`, `_liveMenuOpen`) live typing stays paused, and the box is not read, until the next key or click other than
+  an arrow key, or until the target loses the focus. A choice with the mouse is then treated like a key (700 ms, and
+  no words count as lost). When the take ends with the menu still open, the words are only offered.
   **The longer wait after an edit** is 2.5 s when the user did not pause before the edit was over, or when a new word came between
   its first and last key or click (a pause in that speech proves nothing). Nothing extra for who stops, edits quickly and
   goes on. For slow keys it is at least 1.5 times the longest time between two keys or clicks of this edit, at most
