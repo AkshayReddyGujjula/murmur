@@ -2018,7 +2018,13 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   Click at the end, then Ctrl+V", `LiveTypingMessages.MissingPartCopied`), whatever `RestoreClipboardAfterPaste` says. A
   lone full stop counts as nothing missing and leaves the clipboard alone. Only when the place cannot be
   found the whole text is copied ("Couldn't tell what is missing - copied the whole text",
-  `LiveTypingMessages.WholeTextCopied`). A password field or a failed copy points to "Paste last", never to
+  `LiveTypingMessages.WholeTextCopied`). The same happens when the typed text
+  has a hole (a live decode stalled and a line never arrived): the final text has at least six more words
+  (`LiveSeal.HoleWords`) than the typed one between two places where three words in a row are the same, or before
+  the first such place (`LeavesHole`), or six more of the typed words only come behind the place where the typed
+  text seems to end (that place is wrong then, and words would be typed twice). Other wording of about the same length is no hole, numbers and addresses count as the words they may
+  be said in, and the raw transcripts must show the hole too (`LiveSpeechHasHole`), so a snippet is none. In front
+  of an edit only the raw transcripts are compared. A password field or a failed copy points to "Paste last", never to
   Recent, which holds the whole text. "Paste last" (`PasteLastText`) gives the part that is not in the document yet,
   else what was said since the last edit, else the whole take; Recent always keeps the whole take. After a
   partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`), never half an

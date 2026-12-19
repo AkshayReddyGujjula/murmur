@@ -71,6 +71,7 @@ namespace Murmur.Tests.App
                 TestSpeculativeOverhangAndRebase();
                 TestReconciliationWordAlignment();
                 TestReconciliationSuffixAnchor();
+                TestHolesInTheTypedText();
                 TestSealedEndIsFound();
                 TestEvaluateEditable();
                 TestUiaElementTraits();
@@ -2010,6 +2011,78 @@ namespace Murmur.Tests.App
             shortened.Truncate(50);
             Check(shortened.TypedText == "we wal", "nothing is added");
             Check(LiveSeal.FindEnd("we went to the big ship", "we went") == 7, "a text that became shorter has nothing to follow");
+        }
+
+        // A run of words that never reached the box must not pass as a complete text; other wording must not raise the alarm.
+        private static void TestHolesInTheTypedText()
+        {
+            const string one = "We met the new customer this morning and showed them the plan for the summer",
+                two = "Then we had lunch at the old harbour", three = "Please send everyone the report about the budget before the end of this week and tell them that the work starts on Monday";
+            int same;
+            string lead = "";
+            for (int i = 0; i < 60; i++) lead += "on day " + i + " we walked " + (i * 7 % 60) + " miles ";
+            foreach (string tail in new[] { "", " and call Anna" })
+            foreach (bool focusLost in new[] { false, true })
+            foreach (bool diverged in new[] { false, true })
+            foreach (bool verified in new[] { false, true })
+            {
+                string name = " (" + tail + ", " + focusLost + ", " + diverged + ", " + verified + ")";
+                Func<string, string, bool> hole = delegate(string typed, string final)
+                {
+                    ReconcilePlan plan = LiveTypingReconciler.Plan(typed, final, focusLost, !focusLost, false, diverged, verified);
+                    if (plan.WholeText) return true;
+                    if (!LiveTypingReconciler.LeavesHole(plan, typed, final)) return false;
+                    LiveTypingReconciler.OfferWholeText(plan, final);
+                    CheckOffers(plan, final, true, "the whole text is offered");
+                    return true;
+                };
+                Check(hole(one + " " + three, one + ". " + two + ". " + three + tail), "eight words in the middle" + name);
+                Check(hole(one + " of the report " + three, one + " of the report " + two + ". " + three + tail), "behind a stretch that is the same" + name);
+                Check(hole(three, two + ". " + three + tail), "at the start" + name);
+                Check(hole(lead + one + " " + three, lead + one + ". " + two + ". " + three + tail), "in a long text" + name);
+                Check(hole(lead + one + " " + three.Replace("Monday", "Sunday"), lead + one + ". " + two + ". " + three + tail), "with another last word" + name);
+                Check(hole(one + " " + three.Replace("starts on Monday", "start"), one + ". " + two + ". " + three + tail), "with the last words missing" + name);
+                Check(hole(one + " " + lead + three, one + ". " + two + ". " + lead + three + tail), "long ago" + name);
+                Check(hole("The " + one + " " + three, one + ". " + two + ". " + three + tail), "behind another first word" + name);
+                foreach (string[] c in new[] {
+                    // typed | final: nothing is missing
+                    new[] { "went for a walk in town", "had some food by the sea" },
+                    new[] { "um we had lunch at uh the harbour", "we had lunch at the harbour" },
+                    new[] { "we had lunch at the harbour", "um we uh had um lunch at er the harbour" },
+                    new[] { "it costs 23 pounds", "it costs twenty three pounds" },
+                    new[] { "it costs twenty three pounds", "it costs 23 pounds" },
+                    new[] { "it costs 1,250 pounds", "it costs one thousand two hundred and fifty pounds" },
+                    new[] { "call 0207 555 1234 today", "call zero two zero seven five five five one two three four today" },
+                    new[] { "write to ann@example.com today", "write to ann at example dot com today" },
+                    new[] { "a well-known anymore", "a well known any more" },
+                    new[] { "we can not do it we can do it", "we cannot do it" },
+                    new[] { "we had five words less", "we had" },
+                    new[] { "we had two three words", "we had one two three four words there" },
+                })
+                {
+                    Check(!hole(one + " " + c[0] + " " + three, one + ". " + c[1] + ". " + three + tail), "other wording: " + c[1] + name);
+                    Check(!hole(c[0] + " " + lead + three, c[1] + " " + lead + three + tail), "other wording at the start: " + c[1] + name);
+                }
+                Check(!hole(one, one + ". " + two + ". " + three + tail), "a long missing end is no hole" + name);
+            }
+            // The limit: five words are still taken for other wording, six are not.
+            for (int words = 4; words < 8; words++)
+            {
+                string final = one + " " + String.Join(" ", two.Split(' '), 0, words) + " " + three;
+                Check(LiveSeal.MostSkippedWords(one + " " + three, final, out same) == words && LiveSeal.HasHole(one + " " + three, final, final.Length) == words >= 6, words + " words");
+            }
+            // Words that happen to stand in the hole as well, and a sentence that was said twice.
+            Check(LiveSeal.MostSkippedWords(one + " the end " + three, one + " the one of us who found this went to the end " + three, out same) == 9, "typed words in a hole count against it");
+            Check(LiveSeal.MostSkippedWords(one + " we had " + three, one + " we then took four had lunch at the harbour " + three, out same) == 7, "a short match does not split a hole");
+            string twice = one + " " + two + " " + one + " " + three;
+            Check(LiveSeal.HasHole(one + " " + three, twice, twice.Length), "the second of two equal sentences");
+            Check(!LiveSeal.HasHole("", "", 0) && !LiveSeal.HasHole("a b c d e f g", "", 0) && LiveSeal.HasHole("", "a b c d e f", 11), "empty texts");
+            // The same sentence said again behind the end of the typed text is no sign of a wrong end.
+            string again = one + " " + two + " " + two.Replace("old", "cold");
+            Check(!LiveSeal.HasHole(one + " " + two.Replace("old", "cold"), again, (one + " " + two).Length), "a sentence said again");
+            // With a short stretch behind the hole its end is not found, and the words would be there twice.
+            string near = one + " " + two + " please send everyone the report about the budget this week";
+            Check(LiveSeal.HasHole(one + " please send everyone the report about the budget this week", near, (one + " " + two + " please").Length), "an end that is too early");
         }
 
         private static void CheckOffers(ReconcilePlan plan, string text, bool whole, string name)

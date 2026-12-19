@@ -84,6 +84,7 @@ namespace Murmur.App
         private string _liveLastRawCommitted = "";
         private string _liveLastRawTentative = "";
         private string _liveTypedRaw = "";        // the newest raw text that typing could have come from
+        private string _liveFinalRaw;             // the transcript of the whole take, before the text rules
         private string _liveSealedRaw = "";       // raw text that is finished with; see LiveSeal
         private string _liveBoxUpToTyped;         // the box up to the last words typed before the last seal
         private string _liveTextAfterCaret;       // what followed the caret at the end of the dictation; null: never read
@@ -3023,6 +3024,7 @@ namespace Murmur.App
         private bool TryCutEditedTake(int id, string raw, out string rest)
         {
             rest = raw;
+            _liveFinalRaw = raw;
             if (id != _livePreviewTakeId || !(LiveTakeSealed || (LiveCaretMayHaveMoved && HasLiveTypedText()))) return false;
             _liveCaretProblem = "NotChecked";
             if (LiveCaretMayHaveMoved)
@@ -3056,6 +3058,7 @@ namespace Murmur.App
             else
             {
                 int end = LiveSeal.FindEnd(_liveSealedRaw, raw);
+                if (end > 0 && LiveSeal.HasHole(_liveSealedRaw, raw, end)) end = -1;
                 rest = end < 0 ? null : raw.Substring(end).Trim();
                 if (end >= 0) _liveCutInSentence = LiveSeal.IsInSentence(raw, end);
             }
@@ -3349,8 +3352,22 @@ namespace Murmur.App
             // verifiedChars caps destructive backspaces to the chars UIA actually verified.
             ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged, tailVerifiedByUia, verifiedChars);
             // Backspaces are only ever sent after a confirmed read. Without one the rest is added behind what is there.
-            return plan.Action == ReconcileAction.TailPatch && plan.Backspaces > 0 && final.Length > 0 && !tailVerifiedByUia && _liveTarget != null
-                ? LiveTypingReconciler.PlanAppend(typedText, final) : plan;
+            if (plan.Action == ReconcileAction.TailPatch && plan.Backspaces > 0 && final.Length > 0 && !tailVerifiedByUia && _liveTarget != null)
+                plan = LiveTypingReconciler.PlanAppend(typedText, final);
+            if (LiveTypingReconciler.LeavesHole(plan, typedText, final) && LiveSpeechHasHole())
+            {
+                _log.Info("Live typing passed over words in the middle of the take.");
+                LiveTypingReconciler.OfferWholeText(plan, final);
+            }
+            return plan;
+        }
+
+        // The same in what was heard: a snippet or rule that only the final pass applied also makes the text longer.
+        private bool LiveSpeechHasHole()
+        {
+            if (String.IsNullOrEmpty(_liveTypedRaw) || String.IsNullOrEmpty(_liveFinalRaw)) return true;
+            int end = LiveSeal.FindEnd(_liveTypedRaw, _liveFinalRaw, true);
+            return end < 0 || LiveSeal.HasHole(_liveTypedRaw, _liveFinalRaw, end);
         }
 
         // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
@@ -3813,6 +3830,7 @@ namespace Murmur.App
             _liveLastStableCommitted = "";
             _liveHasLatestUpdate = false;
             _liveLastRawCommitted = _liveLastRawTentative = _liveTypedRaw = _liveSealedRaw = "";
+            _liveFinalRaw = null;
             _liveTextAfterCaret = _liveEmptyTextAfter = _liveBoxUpToTyped = null;
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterReadAtMs = 0;

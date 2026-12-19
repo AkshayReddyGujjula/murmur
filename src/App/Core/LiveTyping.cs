@@ -491,6 +491,83 @@ namespace Murmur.App.Core
             return sameLast ? at : SkipWords(raw, rawEnd, end - 1);
         }
 
+        internal const int HoleWords = 6;
+        private const int HoleEdgeWords = 3;
+
+        // Whether final has a run of words before end, where typed is said to end, that typed simply passes over, so that
+        // someone's words are lost. Other wording is none: what counts is how many more words final has between two
+        // places where at least three words in a row are the same, or the beginning or the end. FindEnd does not look far
+        // behind a hole: when many more of the typed words only come after end, that end is wrong.
+        internal static bool HasHole(string typed, string final, int end)
+        {
+            int same, sameInAll;
+            if (MostSkippedWords(typed, final.Substring(0, end), out same) >= HoleWords) return true;
+            if (Words(final.Substring(end)).Length < HoleWords) return false;
+            MostSkippedWords(typed, final, out sameInAll);
+            return sameInAll - same >= HoleWords;
+        }
+
+        // sameWords: how many words both have, in order.
+        internal static int MostSkippedWords(string typed, string final, out int sameWords)
+        {
+            string[] a = Words(typed), b = Words(final);
+            int start = 0, aEnd = a.Length, bEnd = b.Length;
+            while (start < aEnd && start < bEnd && Bare(a[start]) == Bare(b[start])) start++;
+            while (aEnd > start && bEnd > start && Bare(a[aEnd - 1]) == Bare(b[bEnd - 1])) { aEnd--; bEnd--; }
+            int rows = aEnd - start, columns = bEnd - start;
+            for (int i = 0; i < a.Length; i++) a[i] = Bare(a[i]);
+            for (int i = 0; i < b.Length; i++) b[i] = Bare(b[i]);
+
+            // same[n]: the most words that the rest from i and n on can share, in order. passTyped: the way there
+            // leaves out the word of typed.
+            bool[][] passTyped = new bool[rows][];
+            int[] same = new int[columns + 1];
+            for (int i = rows - 1; i >= 0; i--)
+            {
+                bool[] pass = passTyped[i] = new bool[columns];
+                for (int n = columns - 1, below = 0; n >= 0; n--)
+                {
+                    int old = same[n];
+                    pass[n] = old >= same[n + 1];
+                    same[n] = a[start + i] == b[start + n] ? below + 1 : Math.Max(old, same[n + 1]);
+                    below = old;
+                }
+            }
+
+            sameWords = a.Length - rows + same[0];
+
+            int most = 0, skipped = 0, run = 0;
+            for (int i = 0, n = 0; i < rows || n < columns;)
+            {
+                if (i < rows && n < columns && a[start + i] == b[start + n])
+                {
+                    if (++run == HoleEdgeWords) { most = Math.Max(most, skipped); skipped = 0; }
+                    i++;
+                    n++;
+                    continue;
+                }
+                run = 0;
+                if (n == columns || (i < rows && passTyped[i][n])) skipped -= SpokenWords(a[start + i++]);
+                else if (HasLetterOrDigit(b[start + n++])) skipped++;
+            }
+            return Math.Max(most, skipped);
+        }
+
+        // "1,250" may be said in six words, "23" and "well-known" in two and "example.com" in three.
+        private static int SpokenWords(string word)
+        {
+            int words = HasLetterOrDigit(word) && !Char.IsDigit(word[0]) ? 1 : 0;
+            foreach (char c in word) words += Char.IsDigit(c) || c == '@' || c == '.' || c == '_' ? 2 : c == '-' || c == '/' ? 1 : 0;
+            return words;
+        }
+
+        private static bool HasLetterOrDigit(string word)
+        {
+            foreach (char c in word)
+                if (Char.IsLetterOrDigit(c)) return true;
+            return false;
+        }
+
         private static readonly char[] TellingChars = "0123456789'\u2019".ToCharArray();
 
         // The same word written differently, like "harbour" and "harbor" or "file" and "files". Never
@@ -1650,6 +1727,27 @@ namespace Murmur.App.Core
                 return plan;
 
             return PlanAppend(typed, final, maxDirectAppendChars);
+        }
+
+        // What stays typed passes over words in its middle or at the start (a live decode that stalled, say), so the
+        // text would not be complete behind it.
+        internal static bool LeavesHole(ReconcilePlan plan, string typed, string final)
+        {
+            if (!plan.PreservedEarlierWording) return false;
+            string rest = (plan.TypeText + plan.PasteText + plan.ClipboardText).TrimStart();
+            return final.EndsWith(rest, StringComparison.Ordinal)
+                && LiveSeal.HasHole(typed.Substring(0, typed.Length - plan.Backspaces), final, final.Length - rest.Length);
+        }
+
+        internal static void OfferWholeText(ReconcilePlan plan, string final)
+        {
+            plan.Action = ReconcileAction.DivergedClipboardOnly;
+            plan.Backspaces = 0;
+            plan.TypeText = plan.PasteText = "";
+            plan.PreservedEarlierWording = false;
+            plan.WholeText = true;
+            plan.ClipboardText = final;
+            plan.OverlayMessage = LiveTypingMessages.WholeTextCopied;
         }
 
         // What was typed stays as it is, and only what is missing after it goes in. Never a backspace.

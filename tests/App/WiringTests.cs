@@ -80,6 +80,7 @@ namespace Murmur.Tests.App
                 EditsMadeWithTheMouse();
                 NothingIsTypedIntoAnOpenMenu();
                 EscapeClosesTheMenuAndTheTakeGoesOn();
+                LinesThatNeverArrivedAreReported();
                 BoxesAsChromeReportsThem();
                 BoxThatHidesItsText();
                 WordsLostWhileLeaving();
@@ -1891,6 +1892,54 @@ namespace Murmur.Tests.App
                         Check(!take.Paused && take.Text == more, name + "live typing goes on (" + take.Text + ")");
                         take.Key(0x1B);
                         Check(!machine.TakeActive, name + "the second one cancels");
+                    }
+                }
+            }
+        }
+
+        // A live decode stalled and the window slid past a whole line: the take does not end as complete.
+        private static void LinesThatNeverArrivedAreReported()
+        {
+            const string one = "we met the new customer this morning and showed them the plan", two = "then we had lunch at the old harbour",
+                after = "please send everyone the report about the budget this week and tell them that the work starts on the first of March",
+                near = "please send everyone the report about the budget this week";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string how in new[] { "middle", "short rest", "short rest, late key", "start", "other window", "late key", "before an edit", "after an edit", "deleted by the user", "snippet", "rule", "rule on both sides", "scratch that" })
+                foreach (string tail in new[] { "", " and call Anna" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string three = how.StartsWith("short rest", StringComparison.Ordinal) ? near : after, name = tier + ", " + how + tail + ": ", final = one + " " + two + " " + three + tail;
+                        bool rule = how.StartsWith("rule", StringComparison.Ordinal);
+                        if (how == "snippet" || rule || how == "scratch that")
+                        {
+                            TextRules rules = new TextRules { UseVoiceCommands = how == "scratch that" };
+                            if (how == "snippet") rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Kind regards from all of us here at the old harbour", Anywhere = true });
+                            if (rule) rules.Replacements.Add(new ReplacementRule { From = "my sign off", To = "kind regards from all of us here at the old harbour" });
+                            Set(take.App, "_textPipeline", new TextPipeline(rules));
+                            final = how == "snippet" || rule ? one + ". My sign off. " + three + tail : one + ". " + three + tail + ". This is wrong. Scratch that.";
+                        }
+                        if (how != "start") Speak(take, one);
+                        if (how == "before an edit") Speak(take, one + " " + three);
+                        if (how == "before an edit" || how == "after an edit" || how == "deleted by the user")
+                        {
+                            if (how == "deleted by the user") Speak(take, one + " " + two);
+                            take.Quiet(1300);
+                            take.Edit(how == "before an edit" ? take.Text.Substring(0, take.Text.Length - 4) : how == "after an edit" ? one.Substring(0, one.Length - 4) : one + " ");
+                            PressAndWait(take, Back);
+                            Check(!take.Paused, name + "the edit is followed");
+                        }
+                        if (how == "deleted by the user") Speak(take, one + " " + two + " " + three);
+                        else if (how == "snippet" || rule) Speak(take, one + (how == "rule on both sides" ? ". My sign off. " : ". My sign of. ") + three);
+                        else if (how != "before an edit") Speak(take, (how == "start" ? "" : one + " ") + three);
+                        if (how.EndsWith("late key", StringComparison.Ordinal)) { take.Key(Back); take.TailTimesOut = true; }
+                        if (how == "other window") take.Foreground = AwayHarness.Other;
+                        string box = take.Text, end = Final(take, final);
+                        bool none = how == "deleted by the user" || how == "snippet" || rule || how == "scratch that";
+                        if (none) Check(end.IndexOf("??", StringComparison.Ordinal) < 0 && end.IndexOf(">>we met", StringComparison.OrdinalIgnoreCase) < 0 && end.IndexOf(">>then we", StringComparison.Ordinal) < 0, name + "no alarm [" + end + "]");
+                        else if (how == "short rest") Check(end == final, name + "a confirmed box is put right [" + end + "]");
+                        else Check(take.Text == box && (end == box + "??" || (end.StartsWith(box + ">>", StringComparison.Ordinal) && end.IndexOf("had lunch at the old harbour", StringComparison.Ordinal) > 0)), name + "the whole text is offered [" + end + "]");
                     }
                 }
             }
