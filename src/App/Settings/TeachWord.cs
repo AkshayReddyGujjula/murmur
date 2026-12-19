@@ -309,6 +309,7 @@ namespace Murmur.App.Settings
             _recordMode.Items.Add("Say it in a short phrase");
             _recordMode.SelectedIndex = 0;
             _recordMode.SelectedIndexChanged += delegate { UpdatePromptRow(); UpdateButtons(); };
+            _recordMode.Margin = new Padding(3, 3, 3, Px(8)); // the themed list ends up taller than the row was laid out for
             modeRow.Controls.Add(_recordMode);
             layout.Controls.Add(modeRow);
 

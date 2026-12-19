@@ -162,6 +162,7 @@ namespace Murmur.App
                     dialog.Font = font;
                     dialog.Disposed += delegate { font.Dispose(); };
                     message.Multiline = true; message.ReadOnly = true;
+                    message.BorderStyle = BorderStyle.None; // Windows draws this border white
                     message.TabStop = false; // focus (and Enter) goes to OK, not an all-selected text box
                     close.Text = "OK"; close.DialogResult = DialogResult.OK;
                     int closeHeight = Math.Max(28, font.Height + 10);
