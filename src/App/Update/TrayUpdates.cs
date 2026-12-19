@@ -139,6 +139,14 @@ namespace Murmur.App
                 _installProcess != null || AccountBusy(), _trayDialog != null, UpdateBusy.IsHeld);
         }
 
+        // A dictation or meeting started now would be cut off by the restart.
+        private bool RefusedForUpdate()
+        {
+            if (_updates == null || !_updates.Installing) return false;
+            if (_tray != null) _tray.Notify("Murmur is updating", "It restarts in a moment. Try again then.");
+            return true;
+        }
+
         // The files are swapped: quit as usual (this ends the speech worker), then Main starts the new version.
         private void RestartForUpdate()
         {

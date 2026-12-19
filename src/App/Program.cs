@@ -1628,6 +1628,7 @@ namespace Murmur.App
         private void OnHotkey()
         {
             // A refused press must leave the last take's pending delivery alone, so these come first.
+            if (RefusedForUpdate()) return;
             if (_overlayFailed)
             {
                 if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
@@ -3449,6 +3450,7 @@ namespace Murmur.App
         private void StartMeeting()
         {
             if (IsMeetingActive) return; // a prompt click and the shortcut can both ask for one
+            if (RefusedForUpdate()) return;
             if (_takeId != 0)
             {
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");

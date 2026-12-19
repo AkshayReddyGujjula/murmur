@@ -53,6 +53,8 @@ namespace Murmur.Tests.App
                 CheckDoubleClick();
                 CheckBusy();
                 CheckSwapFailures();
+                CheckKilled();
+                CheckNothingStartsDuringSwap();
                 CheckSwapWhileRunning();
                 CheckRestart();
                 CheckDaily();
@@ -444,42 +446,125 @@ namespace Murmur.Tests.App
 
         // ---- Swap ----
 
+        private const string Unchanged = "Murmur wasn't updated: Murmur couldn't replace its program file, so nothing was changed. Try again, or restart your PC first.";
+
         private static void CheckSwapFailures()
         {
-            foreach (string step in new[] { "write", "delete", "move old", "move new" })
+            foreach (string step in new[] { "write", "replace" })
             {
                 Rig rig = new Rig();
-                string failing = step, previous = Path.Combine(rig.Install, "Murmur.previous.exe"), next = Path.Combine(rig.Install, "Murmur.next.exe");
+                string failing = step;
                 UpdateInstaller installer = rig.Host.Installer;
                 Action<string, byte[]> write = installer.Write;
+                Action<string, string, string> replace = installer.Replace;
                 installer.Write = delegate(string path, byte[] bytes) { if (failing == "write") throw new IOException("disk full"); write(path, bytes); };
-                installer.Delete = delegate(string path) { if (failing == "delete") throw new UnauthorizedAccessException(); File.Delete(path); };
-                installer.Move = delegate(string from, string to)
-                {
-                    if (failing == "move old" && to == previous) throw new IOException("locked");
-                    if (failing == "move new" && from == next) throw new UnauthorizedAccessException();
-                    File.Move(from, to);
-                };
+                installer.Replace = delegate(string from, string to, string backup) { if (failing == "replace") throw new UnauthorizedAccessException(); replace(from, to, backup); };
                 rig.Service.UpdateNow();
-                Check(rig.OldInstalled && rig.Restarts == 0, "'" + step + "' fails: the old version stays installed and running");
-                Check(rig.Last == "Murmur wasn't updated: Murmur couldn't replace its program file, so nothing was changed. Try again, or restart your PC first.", "'" + step + "' fails: the notice");
+                Check(rig.OldInstalled && rig.Restarts == 0 && !rig.Service.Installing, "'" + step + "' fails: the old version stays installed and running");
+                Check(rig.Last == Unchanged, "'" + step + "' fails: the notice");
                 failing = "";
                 rig.Service.UpdateNow();
                 Check(rig.Installed == Convert.ToBase64String(release040) && rig.Restarts == 1, "'" + step + "' works at the next click");
             }
-            Rig broken = new Rig();
-            string installed = Path.Combine(broken.Install, "Murmur.exe"), kept = Path.Combine(broken.Install, "Murmur.previous.exe");
-            broken.Host.Installer.Move = delegate(string from, string to) { if (to == installed) throw new IOException("locked"); File.Move(from, to); };
-            broken.Service.UpdateNow();
-            Check(!File.Exists(installed) && File.ReadAllText(kept) == "old" && broken.Restarts == 0, "even a failed way back keeps the old version and its tray");
-            broken.Host.Installer.Move = File.Move;
-            broken.Service.UpdateNow();
-            Check(broken.Restarts == 1 && File.ReadAllText(kept) == "old" && broken.Installed == Convert.ToBase64String(release040), "the next click repairs that");
+
+            // Windows' documented halfway error: Murmur.exe became the backup, the new file did not move.
+            Rig halfway = new Rig();
+            string installed = Path.Combine(halfway.Install, "Murmur.exe"), kept = Path.Combine(halfway.Install, "Murmur.previous.exe");
+            Action<string, string, string> whole = halfway.Host.Installer.Replace;
+            Action<string, string, string> half = delegate(string from, string to, string backup) { if (File.Exists(to)) File.Move(to, backup); throw new IOException("halfway"); };
+            halfway.Host.Installer.Replace = half;
+            halfway.Service.UpdateNow();
+            Check(halfway.OldInstalled && halfway.Restarts == 0 && halfway.Last == Unchanged, "a replace that stops halfway is undone");
+            halfway.Host.Installer.Move = delegate(string from, string to) { if (from == kept) throw new IOException("locked"); File.Move(from, to); };
+            halfway.Service.UpdateNow();
+            Check(halfway.OldInstalled && File.ReadAllText(kept) == "old" && halfway.Last == Unchanged, "a locked backup is copied back");
+            File.Delete(kept);
+            halfway.Host.Installer.Move = delegate { throw new IOException("locked"); };
+            halfway.Service.UpdateNow();
+            Check(!File.Exists(installed) && File.ReadAllText(kept) == "old" && halfway.Restarts == 0, "even a failed way back keeps the old version and its tray");
+            Check(halfway.Last == "Murmur wasn't updated: Murmur's program file is missing. Choose Update Murmur again before you quit Murmur, or it won't start next time.", "and the notice doesn't say that nothing was changed");
+            halfway.Host.Installer.Move = File.Move;
+            halfway.Host.Installer.Replace = whole;
+            halfway.Service.UpdateNow();
+            Check(halfway.Restarts == 1 && File.ReadAllText(kept) == "old" && halfway.Installed == Convert.ToBase64String(release040), "the next click repairs that");
+            halfway.Host.Installer.Replace = half;
+            File.Delete(Path.Combine(halfway.Install, "Murmur.next.exe"));
+            halfway.Host.Installer.Restore();
+            Check(halfway.OldInstalled, "going back survives it too");
+
+            // Files held for longer than a moment. The budget is spent here without waiting.
             Rig scanned = new Rig();
-            int locked = 0;
-            scanned.Host.Installer.Move = delegate(string from, string to) { if (locked++ % 3 != 2) throw new IOException("scanner"); File.Move(from, to); };
+            int waited = 0;
+            FileStream scanner = null;
+            Action<string, byte[]> store = scanned.Host.Installer.Write;
+            scanned.Host.Installer.Write = delegate(string path, byte[] bytes) { store(path, bytes); scanner = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); };
+            scanned.Host.Installer.Sleep = delegate(int milliseconds) { waited += milliseconds; if (waited > 5000) scanner.Dispose(); };
             scanned.Service.UpdateNow();
-            Check(scanned.Restarts == 1 && locked == 6, "short locks by a virus scanner are waited out");
+            Check(scanned.Restarts == 1 && waited > 5000 && scanned.Installed == Convert.ToBase64String(release040), "a virus scanner may hold the new file for 5 seconds");
+            Rig held = new Rig();
+            waited = 0;
+            held.Host.Installer.Sleep = delegate(int milliseconds) { waited += milliseconds; };
+            using (new FileStream(Path.Combine(held.Install, "Murmur.exe"), FileMode.Open, FileAccess.Read, FileShare.Read)) held.Service.UpdateNow();
+            Check(held.OldInstalled && held.Last == Unchanged && waited > 8000 && waited < 15000, "a Murmur.exe that stays locked is given up on");
+        }
+
+        private sealed class KilledException : Exception { }
+
+        // The process dies (power cut, Task Manager) before or after any single file step: no clean-up
+        // runs, and Murmur.exe must be a whole version all the same.
+        private static void CheckKilled()
+        {
+            for (int kill = 0; kill < 8; kill++)
+                foreach (bool goingBack in new[] { false, true })
+                {
+                    string folder = Folder("killed"), exe = Path.Combine(folder, "Murmur.exe");
+                    File.WriteAllText(exe, "old");
+                    if (goingBack) new UpdateInstaller(folder).Install(Encoding.ASCII.GetBytes("new"));
+                    UpdateInstaller installer = new UpdateInstaller(folder) { Sleep = delegate { } };
+                    int at = 0, dying = kill;
+                    Action point = delegate { if (at++ == dying) throw new KilledException(); };
+                    Action<string, byte[]> write = installer.Write;
+                    Action<string, string, string> replace = installer.Replace;
+                    installer.Write = delegate(string path, byte[] bytes) { point(); write(path, bytes); point(); };
+                    installer.Replace = delegate(string from, string to, string backup) { point(); replace(from, to, backup); point(); };
+                    installer.Move = delegate { throw new InvalidOperationException("clean-up after a kill"); };
+                    bool killed = false;
+                    try { if (goingBack) installer.Restore(); else installer.Install(Encoding.ASCII.GetBytes("new")); }
+                    catch (KilledException) { killed = true; }
+                    string now = File.Exists(exe) ? File.ReadAllText(exe) : "missing";
+                    Check(now == "old" || now == "new", (goingBack ? "going back" : "update") + " killed at point " + kill + ": Murmur.exe is " + now);
+                    Check(killed == (kill < (goingBack ? 2 : 4)), "every step was cut off once");
+                }
+        }
+
+        // From the last busy check to the exit, a shortcut press must not start a take or a meeting.
+        private static void CheckNothingStartsDuringSwap()
+        {
+            Rig rig = new Rig { Deferred = true };
+            rig.Service.UpdateNow();
+            rig.Work.Dequeue()();       // lookup and download
+            Check(!rig.Service.Installing, "the download blocks nothing");
+            rig.Work.Dequeue()();       // Settings closed, last busy check
+            Check(rig.Service.Installing && rig.OldInstalled && rig.Work.Count == 1, "the swap runs in the background, with the flag set before it");
+
+            const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+            TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+            GC.SuppressFinalize(app);
+            typeof(TrayApp).GetField("_updates", Private).SetValue(app, rig.Service);
+            foreach (string press in new[] { "OnHotkey", "ToggleMeeting", "StartMeeting" }) typeof(TrayApp).GetMethod(press, Private).Invoke(app, null);
+            Check((int)typeof(TrayApp).GetField("_takeId", Private).GetValue(app) == 0 && typeof(TrayApp).GetField("_meeting", Private).GetValue(app) == null, "a press during the swap starts nothing");
+            rig.Drain();
+            Check(rig.Restarts == 1 && rig.Service.Installing, "nothing starts until the tray has quit");
+            typeof(TrayApp).GetField("_updates", Private).SetValue(app, new Rig().Service);
+            Check(!(bool)typeof(TrayApp).GetMethod("RefusedForUpdate", Private).Invoke(app, null), "without an update, presses work");
+
+            Rig denied = new Rig();
+            denied.Host.CloseSettings = delegate { throw new System.ComponentModel.Win32Exception(5); };
+            denied.Service.UpdateNow();
+            Check(denied.Last == "Murmur wasn't updated: Close the Murmur Settings window first, then update Murmur." && denied.OldInstalled && denied.Restarts == 0, "an error while closing Settings counts as still open");
+            denied.Host.CloseSettings = delegate { return true; };
+            denied.Service.UpdateNow();
+            Check(denied.Restarts == 1, "and the next click works");
         }
 
         private static void CheckSwapWhileRunning()
@@ -501,7 +586,7 @@ namespace Murmur.Tests.App
                     Check(EmbeddedVersion.Read(File.ReadAllBytes(exe)) == "0.4.0", "the new version is installed under a running tray and worker");
                     Check(File.ReadAllText(Path.Combine(folder, "data-location.txt")) == @"D:\elsewhere" && File.ReadAllText(Path.Combine(folder, "data", "settings.ini")) == "kept", "data beside the exe and data-location.txt are untouched");
                     bool refused = false;
-                    try { new UpdateInstaller(folder).Install(release050); } catch (UnauthorizedAccessException) { refused = true; }
+                    try { new UpdateInstaller(folder) { Sleep = delegate { } }.Install(release050); } catch (IOException) { refused = true; }
                     Check(refused && EmbeddedVersion.Read(File.ReadAllBytes(exe)) == "0.4.0", "a second update while the old one still runs changes nothing");
                 }
                 finally { tray.Kill(); worker.Kill(); tray.WaitForExit(); worker.WaitForExit(); }

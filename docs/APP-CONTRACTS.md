@@ -2042,11 +2042,14 @@ no access also opens the releases page. A second click while one runs starts not
 re-transcription, a meeting or its transcript, Claude install or sign-in, an open tray dialog, and work in
 Murmur's other processes. Those hold a named object (`Local\Murmur.Busy.Models|Files|Labels.<user SID>`,
 `UpdateBusy.Hold`) while they run; setup is recognised by its own mutex. New long-running work must do the same.
+From that last check until the tray has quit (`UpdateService.Installing`) the tray refuses new dictations and
+meetings. An error while closing Settings counts as still open.
 
-**Swap.** Windows allows a running exe to be renamed, so there is no helper process. `UpdateInstaller.Install`
-writes `Murmur.next.exe`, renames `Murmur.exe` to `Murmur.previous.exe` (the one backup, kept until the next
-update) and `Murmur.next.exe` to `Murmur.exe`; a failed step is undone and the tray just stays. The tray then quits as
-usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
+**Swap.** Windows allows a running exe to be replaced, so there is no helper process. `UpdateInstaller.Install`
+(background thread; locked files are retried for up to 9 s) writes `Murmur.next.exe`, then one `File.Replace` makes it
+`Murmur.exe` and the old file `Murmur.previous.exe` (the one backup, kept until the next update). `Murmur.exe` is never
+missing in between; should Windows stop halfway, the backup is put back. After a failure the tray just stays. The
+tray then quits as usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
 `Murmur.exe --updated`. The new tray sets the event `Local\Murmur.Updated.<user SID>` as the last step of its
 start and says "Updated to Murmur X". If it exits with an error or isn't up in 60 s, it is ended, the backup is put
 back and started with `--update-failed`, which says so. Later versions must keep both switches and the event. The

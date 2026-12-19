@@ -1043,7 +1043,7 @@ namespace Murmur.App.Settings
             Add(MakeButton("Update Murmur", delegate
             {
                 status.Text = SettingsIpc.Post(SettingsIpc.UpdateNow, IntPtr.Zero)
-                    ? "Murmur is checking now and shows the result near the clock. This window closes if it installs a new version."
+                    ? "Murmur shows the result near the clock. This window closes if it installs a new version."
                     : "Murmur isn't running. Start it, then try again.";
             }));
             status = Note("");
