@@ -320,7 +320,7 @@ namespace Murmur.App.Settings
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string runError = null;
-                try { RunQueueWorker(files, formats, outputFolder, settingsSnapshot, executable, dataDirectory, textRulesPath); }
+                try { using (UpdateBusy.Hold(UpdateBusy.Files)) RunQueueWorker(files, formats, outputFolder, settingsSnapshot, executable, dataDirectory, textRulesPath); }
                 catch (Exception error) { runError = error.Message; }
                 PostUi(delegate
                 {

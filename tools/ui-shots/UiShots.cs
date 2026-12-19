@@ -521,7 +521,7 @@ namespace Murmur.UiShots
                 items.Add(recent);
                 items.Add(TraySeparator());
                 items.Add(TrayEntry("Settings...", false, false));
-                items.Add(TrayEntry("Update Murmur...", false, false));
+                items.Add(TrayEntry("Update Murmur", false, false));
                 items.Add(TrayEntry("Run setup...", false, false));
                 TrayItem account = TrayEntry("Account", false, false);
                 account.Children.Add(TrayEntry("Sign in to Claude...", false, false));

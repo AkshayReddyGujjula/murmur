@@ -22,6 +22,15 @@ namespace Murmur.App
             return args != null && args.Length == 1 && args[0] == BackgroundSwitch;
         }
 
+        // Started by an update's last step (UpdateInstaller.Restart): a quiet launch that says how it went.
+        internal const string UpdatedSwitch = "--updated", UpdateFailedSwitch = "--update-failed";
+
+        public static bool IsAfterUpdate(string[] args)
+        {
+            return args != null && args.Length == 1
+                && (args[0] == UpdatedSwitch || args[0] == UpdateFailedSwitch);
+        }
+
         // The settings window: its own short-lived process, outside the tray's single-instance
         // mutex, self-install and startup checks. Exact and case-sensitive like --background.
         internal const string SettingsSwitch = "--settings";
@@ -86,7 +95,7 @@ namespace Murmur.App
 
         public static bool IsValidLaunch(string[] args)
         {
-            return args != null && (args.Length == 0 || IsBackground(args));
+            return args != null && (args.Length == 0 || IsBackground(args) || IsAfterUpdate(args));
         }
     }
 

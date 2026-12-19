@@ -148,11 +148,11 @@ Another app may already use Ctrl+Space. Click the Murmur icon, open **Shortcut**
 <details>
 <summary><strong>How do I update Murmur?</strong></summary>
 
-1. Click the Murmur icon and choose **Update Murmur…**. The newest release opens in your browser. Sign in to GitHub if it asks; a "404" page means your account has no access to this private repository.
-2. Download **Murmur-Setup.exe**.
-3. Click the Murmur icon and choose **Quit Murmur**, then double-click the file you downloaded.
+Click the Murmur icon and choose **Update Murmur**. Murmur downloads the newest release, replaces itself and restarts. Your settings and history are kept.
 
-Your settings and sign-in are kept. If you forget to quit first, Murmur will remind you.
+Murmur also looks for a new version once a day and shows one notice when there is one. It never installs without your click. You can turn this off in **Settings → About**.
+
+This needs the [GitHub CLI](https://cli.github.com) on your PC, signed in once with `gh auth login` to an account that can see this private repository. Without it, the button opens the releases page: download **Murmur-Setup.exe**, choose **Quit Murmur**, then double-click the file.
 
 </details>
 

@@ -1017,6 +1017,7 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
+| `Murmur.UpdateNow` | PostMessage | the same as clicking Update Murmur in the tray menu (see Updates); the tray shows the result |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 | `Murmur.OpenTeachWord` | PostMessage | opens the tray-hosted Teach a word dialog, reusing the single warm local worker |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
@@ -1124,7 +1125,7 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 load as the default.
 
 The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
-Settings…, Run setup…, Update Murmur… (Install Murmur X… once a check found X), Install Claude Code
+Settings…, Update Murmur (Update to X once a check found X), Run setup…, Install Claude Code
 (when missing), Account (sign in, first-time setup, restart Claude engine), Quit.
 
 ## First-run setup (`src/App/Setup/`, namespace `Murmur.App.Setup`)
@@ -2015,13 +2016,50 @@ Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT
 - **Lifecycle.** `Start()` spawns the thread; `Dispose()` stops it (bounded join) and every source unregisters
   its COM/registry callbacks and releases its objects on the detector thread (`LiveRegistrations` → 0).
 
-## Updates
+## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 
-The repository is private, so anonymous requests can't see its releases: Murmur never checks for,
-downloads or installs updates, and there is no signing key or update manifest. **Update Murmur…** in the
-tray menu and **Open the latest release** in Settings > About open `AboutPane.LatestReleaseUrl` in the
-browser; GitHub shows it to signed-in accounts with access. Running the downloaded `Murmur-Setup.exe`
-replaces the installed copy through `SelfInstall` (it asks to quit a running Murmur first) and keeps the data.
+Test file: `tests/App/UpdateTests.cs` (group `Update`). `TrayUpdates.cs` (namespace `Murmur.App`) is the
+wiring: the tray's half (`partial class TrayApp`), `UpdateBusy` and `UpdateRestart`. The other files use only
+`Core.AtomicFile` and `StartupArguments` from outside the module.
+
+**gh.** The repository is private, so Murmur asks the GitHub CLI already signed in on the PC (`GhCli`). Murmur
+never reads, passes, stores or logs a token, and makes no network call of its own for updates. `gh.exe` comes
+from PATH, then `Program Files\GitHub CLI`, `%LOCALAPPDATA%\Programs\GitHub CLI` and the WinGet links folder.
+It runs hidden without input, with prompts, its update notifier and its telemetry off, and is ended on timeout
+(lookup 30 s, download 5 min) or when the tray quits. Two commands only:
+- `gh api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name`
+- `gh release download v<X> -R github.com/AkshayReddyGujjula/murmur -p Murmur-Setup.exe -p Murmur-Setup.exe.sha256 -D <install>\updates --clobber`
+
+Exit code 4 or HTTP 401 = signed out, HTTP 404 = no access, connection errors = offline, anything else = failed
+check; a failed check never counts as up to date. Only codes are logged, not gh's text.
+
+**One click.** **Update Murmur** in the tray menu (**Update to X** once a newer X is known), or `Murmur.UpdateNow`
+from Settings > About: look up, compare (`ReleaseVersion`, numeric; only a plain `vX.Y.Z` newer than the embedded
+VERSION, never a downgrade), download, check the SHA-256 file and the file's embedded `Murmur.VERSION`
+(reflection-only, nothing runs), close the Settings window, swap, restart. No further question. These checks
+catch broken downloads; they are not a signature. Every outcome is one tray notice; a missing or signed-out gh or
+no access also opens the releases page. A second click while one runs starts nothing. Only
+`%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself; other copies open the releases page.
+
+**Busy.** Checked at the click, after the download and right before the swap: a dictation or its delivery, a
+re-transcription, a meeting or its transcript, Claude install or sign-in, an open tray dialog, and work in
+Murmur's other processes. Those hold a named object (`Local\Murmur.Busy.Models|Files|Labels.<user SID>`,
+`UpdateBusy.Hold`) while they run; setup is recognised by its own mutex. New long-running work must do the same.
+
+**Swap.** Windows allows a running exe to be renamed, so there is no helper process. `UpdateInstaller.Install`
+writes `Murmur.next.exe`, renames `Murmur.exe` to `Murmur.previous.exe` (the one backup, kept until the next
+update) and `Murmur.next.exe` to `Murmur.exe`; a failed step is undone and the tray just stays. The tray then quits as
+usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
+`Murmur.exe --updated`. The new tray sets the event `Local\Murmur.Updated.<user SID>` as the last step of its
+start and says "Updated to Murmur X". If it exits with an error or isn't up in 60 s, it is ended, the backup is put
+back and started with `--update-failed`, which says so. Later versions must keep both switches and the event. The
+data folder and `data-location.txt` are not touched.
+
+**Once a day.** `UpdateService.Tick` runs 3 minutes after start and then hourly, and asks GitHub at most once in 24
+hours, only to look. Offline is skipped until the next tick; other failures are only logged. One notice per new version.
+
+**`<data>\app\update.ini`**: `AutoCheck` (default 1; Settings > About > "Check for a new version once a day") and
+`AvailableVersion` (the newer version the user was already told about). Keys of older versions are dropped at the next save.
 
 **Publishing.** Push a tag `v<VERSION>`: `.github/workflows/release.yml` tests, runs `scripts/package.mjs` and
 creates the GitHub release with `Murmur-Setup.exe`, the ZIP and their SHA-256 files.

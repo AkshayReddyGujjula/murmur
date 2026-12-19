@@ -22,6 +22,7 @@ namespace Murmur.App.Settings
         internal const string OpenTeachWord = "Murmur.OpenTeachWord";
         internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
         internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
+        internal const string UpdateNow = "Murmur.UpdateNow";                 // the same as clicking Update Murmur in the tray menu
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this
         private const int SendTimeoutMs = 3000;
@@ -163,7 +164,7 @@ namespace Murmur.App.Settings
 
         private IntPtr _powerRegistration;
         private readonly uint _changed, _suspend, _resume, _delete, _clear, _setup, _statsReset;
-        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery;
+        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery, _updateNow;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
@@ -174,6 +175,7 @@ namespace Murmur.App.Settings
         public Action OpenTeachWord;
         public Action OpenCorrectionReview;
         public Action OpenBackupRecovery;
+        public Action UpdateNow;
         // Starting word for Teach a Word. The sender waits for the reply, so a handler that shows
         // a dialog must post it instead of opening it here.
         public Action<string> OpenTeachWordPrefill = null;
@@ -192,6 +194,7 @@ namespace Murmur.App.Settings
             _openTeachWord = SettingsIpc.Id(SettingsIpc.OpenTeachWord);
             _openCorrectionReview = SettingsIpc.Id(SettingsIpc.OpenCorrectionReview);
             _openBackupRecovery = SettingsIpc.Id(SettingsIpc.OpenBackupRecovery);
+            _updateNow = SettingsIpc.Id(SettingsIpc.UpdateNow);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -244,6 +247,7 @@ namespace Murmur.App.Settings
                 if (msg == _openTeachWord) { if (OpenTeachWord != null) OpenTeachWord(); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
                 if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
+                if (msg == _updateNow) { if (UpdateNow != null) UpdateNow(); return; }
             }
             base.WndProc(ref m);
         }
