@@ -5,18 +5,19 @@ using System.Threading;
 
 namespace Murmur.App.Update
 {
-    // Replaces the installed Murmur.exe while it runs. Windows lets a running program be renamed (its
-    // speech worker too), so no helper process is needed: the tray swaps the files and quits as usual,
-    // then Main starts the new version and goes back to the old one if the new tray doesn't come up.
+    // Replaces the installed Murmur.exe while it runs. Windows lets a running program be replaced this
+    // way (its speech worker too), so no helper process is needed: the tray swaps the files and quits as
+    // usual, then Main starts the new version and goes back to the old one if the new tray doesn't come up.
+    // File.Replace is one call into Windows, so no step of Murmur's own leaves Murmur.exe missing.
     internal sealed class UpdateInstaller
     {
         internal const int StartTimeoutMs = 60000;
-        private readonly string _exe, _next, _previous;
+        private readonly string _exe, _next, _previous, _copy;
 
         // Replaceable by tests, to fail one step at a time.
         internal Action<string, byte[]> Write = WriteThrough;
+        internal Action<string, string, string> Replace = delegate(string from, string to, string backup) { File.Replace(from, to, backup, true); };
         internal Action<string, string> Move = File.Move;
-        internal Action<string> Delete = File.Delete;
         internal Action<int> Sleep = Thread.Sleep;
 
         public UpdateInstaller(string folder)
@@ -24,32 +25,47 @@ namespace Murmur.App.Update
             _exe = Path.Combine(folder, "Murmur.exe");
             _next = Path.Combine(folder, "Murmur.next.exe");
             _previous = Path.Combine(folder, "Murmur.previous.exe");
+            _copy = Path.Combine(folder, "Murmur.copy.exe");
         }
 
-        // Throws when a step fails; Murmur.exe is then the old version again.
+        internal bool ExeExists { get { return File.Exists(_exe); } }
+
+        // Can take seconds. Throws when it fails; Murmur.exe is then still the old version.
         public void Install(byte[] bytes)
         {
-            // An earlier update could not even put the old version back: do that first.
-            if (!File.Exists(_exe) && File.Exists(_previous)) Retry(delegate { Move(_previous, _exe); });
             Retry(delegate { Write(_next, bytes); });
-            Retry(delegate { Delete(_previous); });
-            Retry(delegate { Move(_exe, _previous); });
-            try { Retry(delegate { Move(_next, _exe); }); }
-            catch (Exception)
+            Retry(delegate
             {
-                Retry(delegate { Move(_previous, _exe); });
-                throw;
-            }
+                try { Replace(_next, _exe, _previous); }
+                catch (Exception) { PutBack(); throw; }
+            });
         }
 
-        // Puts Murmur.previous.exe back.
+        // Puts the old version back, from a copy: Murmur.previous.exe is the running old tray itself here,
+        // and Windows does not let File.Replace move a running program into place.
         internal void Restore()
         {
-            Retry(delegate { Delete(_next); });
-            if (File.Exists(_exe)) Retry(delegate { Move(_exe, _next); });
-            Retry(delegate { Move(_previous, _exe); });
-            try { Delete(_next); }
+            Retry(delegate { Write(_copy, File.ReadAllBytes(_previous)); });
+            Action back = delegate { if (ExeExists) Replace(_copy, _exe, _next); else Move(_copy, _exe); };
+            try { Retry(back); }
+            catch (Exception)
+            {
+                if (ExeExists) throw;
+                back();
+            }
+            try { File.Delete(_next); }
             catch (Exception) { } // only a leftover; the next update overwrites it
+        }
+
+        // Windows documents one rare error where File.Replace stops halfway and Murmur.exe is missing.
+        private void PutBack()
+        {
+            if (ExeExists || !File.Exists(_previous)) return;
+            try { Move(_previous, _exe); return; }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            Write(_copy, File.ReadAllBytes(_previous)); // it can't be moved, so a copy takes its place
+            Move(_copy, _exe);
         }
 
         // Runs once the old tray is gone. `ready` is set by the new tray when it is up
@@ -105,15 +121,15 @@ namespace Murmur.App.Update
             }
         }
 
-        // Virus scanners hold new programs open for a moment.
+        // Virus scanners hold new programs open for a moment, sometimes seconds: up to 9 s in all.
         private void Retry(Action step)
         {
             for (int attempt = 0; ; attempt++)
             {
                 try { step(); return; }
-                catch (IOException) { if (attempt >= 4) throw; }
-                catch (UnauthorizedAccessException) { if (attempt >= 4) throw; }
-                Sleep(50 << attempt);
+                catch (IOException) { if (attempt >= 9) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= 9) throw; }
+                Sleep(Math.Min(50 << attempt, 2000));
             }
         }
     }

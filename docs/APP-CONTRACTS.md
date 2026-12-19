@@ -89,7 +89,7 @@ never block; all timers post into the inbox):
 1. **Start:** create session and terminal, feed `Output` into a `TerminalScreen(OwnedTerminal.TerminalColumns, OwnedTerminal.TerminalRows)`
    (reply callback writes back to the terminal), poll `ScreenParser.Read(screen.Snapshot())`
    every `PollMs`. Ready when Kind==Ready. NeedsSignIn -> Failed("Sign in needed — open the
-   tray menu and choose Sign in"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
+   tray menu and choose Account, then Sign in to Claude"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
    choose Sign in from the tray menu"), Faulted. Timeout -> Failed("Claude did not start"), Faulted.
    Never send Enter or any other key during startup.
 2. **BeginTake** while Ready: if ComposerText is non-empty, first discard it (export, ignore).
@@ -1082,7 +1082,7 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, Run setup again…, overlay position, alerts on the recording pill, keep history +
+**Panes.** General (autostart, Run setup again…, recording pill position, alerts on the pill, keep history +
 limit, clear history, recent problems with Copy and Clear, logs folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
@@ -1104,7 +1104,7 @@ with size and delete, .gguf import with progress and cancel, disabled download b
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
 right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
 average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
-from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections. A row caption, inline
+from the embedded `VERSION` resource, links, licenses note). Ctrl+Tab cycles sections. A row caption, inline
 suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
 is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
 problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
@@ -2002,7 +2002,7 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
-  (open `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
+  (Open transcript for `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
   download, progress and a toggle available after installation. **Label speakers** applies the same
   post-pass to a finished or recovered meeting that still has its system WAV and transcript.
 
@@ -2081,14 +2081,17 @@ no access also opens the releases page. A second click while one runs starts not
 re-transcription, a meeting or its transcript, Claude install or sign-in, an open tray dialog, and work in
 Murmur's other processes. Those hold a named object (`Local\Murmur.Busy.Models|Files|Labels.<user SID>`,
 `UpdateBusy.Hold`) while they run; setup is recognised by its own mutex. New long-running work must do the same.
+From that last check until the tray has quit (`UpdateService.Installing`) the tray refuses new dictations and
+meetings. An error while closing Settings counts as still open.
 
-**Swap.** Windows allows a running exe to be renamed, so there is no helper process. `UpdateInstaller.Install`
-writes `Murmur.next.exe`, renames `Murmur.exe` to `Murmur.previous.exe` (the one backup, kept until the next
-update) and `Murmur.next.exe` to `Murmur.exe`; a failed step is undone and the tray just stays. The tray then quits as
-usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
+**Swap.** Windows allows a running exe to be replaced, so there is no helper process. `UpdateInstaller.Install`
+(background thread; locked files are retried for up to 9 s) writes `Murmur.next.exe`, then one `File.Replace` makes it
+`Murmur.exe` and the old file `Murmur.previous.exe` (the one backup, kept until the next update). No step of
+Murmur's own leaves `Murmur.exe` missing. Windows documents one halfway error inside that call (1177); the backup is
+then put back. After a failure the tray just stays. The tray then quits as usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
 `Murmur.exe --updated`. The new tray sets the event `Local\Murmur.Updated.<user SID>` as the last step of its
 start and says "Updated to Murmur X". If it exits with an error or isn't up in 60 s, it is ended, the backup is put
-back and started with `--update-failed`, which says so. Later versions must keep both switches and the event. The
+back (from a copy: the old tray is still running from the backup) and started with `--update-failed`, which says so. Later versions must keep both switches and the event. The
 data folder and `data-location.txt` are not touched.
 
 **Once a day.** `UpdateService.Tick` runs 3 minutes after start and then hourly, and asks GitHub at most once in 24

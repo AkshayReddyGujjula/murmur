@@ -348,12 +348,20 @@ namespace Murmur.App.Ui
         internal static void PausedSign(Graphics g, float left, RectangleF shape, float scale, float opacity, OverlayDrawCache cache)
         {
             float bar = 2.5f * scale, height = 10f * scale, y = shape.Top + (shape.Height - height) / 2f;
-            cache.Brush.Color = Colour(Theme.Warning, opacity);
-            for (int i = 0; i < 2; i++)
+            GraphicsState saved = g.Save();
+            try
             {
-                Logo.FillRounded(cache.BarPath, new RectangleF(left + (i * 5f - 3f) * scale, y, bar, height), bar / 2f);
-                g.FillPath(cache.Brush, cache.BarPath);
+                // The sign fades while the pill still widens for it.
+                Logo.FillRounded(cache.PillPath, shape, shape.Height / 2f);
+                g.SetClip(cache.PillPath, CombineMode.Intersect);
+                cache.Brush.Color = Colour(Theme.Warning, opacity);
+                for (int i = 0; i < 2; i++)
+                {
+                    Logo.FillRounded(cache.BarPath, new RectangleF(left + (i * 5f - 3f) * scale, y, bar, height), bar / 2f);
+                    g.FillPath(cache.Brush, cache.BarPath);
+                }
             }
+            finally { g.Restore(saved); }
         }
 
         private static Color Mix(Color a, Color b, float t)

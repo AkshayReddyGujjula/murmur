@@ -238,7 +238,7 @@ namespace Murmur.App.Setup
             };
             logo.Margin = new Padding(0, Host.Px(4), 0, Host.Px(10));
             Add(logo);
-            Body("Press a shortcut, speak, and Murmur types what you said into the app you're using.");
+            Body("Press a shortcut, speak, and Murmur copies your words, ready to paste. It can also paste them for you if you turn that on.");
             Body("It transcribes with an offline speech model on this PC. Claude transcription is optional and stays off unless you turn it on.");
             Section("Privacy");
             Body("With the offline model, your voice never leaves this PC. Meetings and file transcription always stay on this PC.");
@@ -599,7 +599,7 @@ namespace Murmur.App.Setup
                         }, token);
                 }
                 catch (OperationCanceledException) { cancelled = true; }
-                catch (Exception error) { failure = error.Message; }
+                catch (Exception error) { failure = ModelDownloader.Describe(error); }
                 Host.PostUi(delegate
                 {
                     m.Busy = false;

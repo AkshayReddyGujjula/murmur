@@ -68,7 +68,7 @@ namespace Murmur.App.Settings
             {
                 Host.UpdateSettings(delegate(AppSettings s) { s.MeetingEchoDedup = on; });
             });
-            Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows a visible recording indicator whenever a meeting is active.");
+            Note("Meetings always use the local speech engine and never upload audio. Recording others may require their consent — Murmur shows the recording pill whenever a meeting is active.");
 
             BuildCaptureSection();
             Section("Meeting detection");
@@ -128,7 +128,7 @@ namespace Murmur.App.Settings
             _empty = NoteLabel("");
             Add(_empty);
 
-            _openTranscript = MakeButton("Open meeting.md", delegate { OpenSelectedTranscript(); });
+            _openTranscript = MakeButton("Open transcript", delegate { OpenSelectedTranscript(); });
             _openFolder = MakeButton("Open folder", delegate { OpenSelectedFolder(); });
             _delete = MakeButton("Delete", delegate { DeleteSelected(); });
             FlowLayoutPanel actions = Flow();
@@ -338,11 +338,11 @@ namespace Murmur.App.Settings
             string md = Path.Combine(s.FolderPath, MeetingPaths.MarkdownName);
             if (!File.Exists(md))
             {
-                Host.ShowError("meeting.md has not been generated for this meeting yet.");
+                Host.ShowError("This meeting has no transcript yet.");
                 return;
             }
             try { Process.Start(new ProcessStartInfo(md) { UseShellExecute = true }); }
-            catch (Exception ex) { Host.ShowError("Couldn't open meeting.md: " + ex.Message); }
+            catch (Exception ex) { Host.ShowError("Couldn't open the transcript: " + ex.Message); }
         }
 
         private void OpenSelectedFolder()

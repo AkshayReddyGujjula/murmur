@@ -22,6 +22,16 @@ namespace Murmur.App.Settings
         private readonly CorrectionLearner learner;
         private readonly string textRulesPath;
         private readonly Action onRulesSaved;
+        // The stock row is a little lower than its text at high display scaling.
+        private sealed class CorrectionList : CheckedListBox
+        {
+            public override int ItemHeight
+            {
+                get { return Math.Max(base.ItemHeight, TextRenderer.MeasureText("(g)", Font).Height + 2); }
+                set { }
+            }
+        }
+
         private readonly CheckedListBox list;
         private readonly Label status;
         private readonly Button saveSelected, dismissSelected, dismissAll;
@@ -56,7 +66,7 @@ namespace Murmur.App.Settings
                 Margin = new Padding(0, 0, 0, Px(8))
             });
 
-            list = new CheckedListBox { Width = width, IntegralHeight = false, CheckOnClick = true, AccessibleName = "Suggested word corrections" };
+            list = new CorrectionList { Width = width, IntegralHeight = false, HorizontalScrollbar = true, CheckOnClick = true, AccessibleName = "Suggested word corrections" };
             list.Height = list.ItemHeight * 8 + Px(6);
             list.SelectedIndexChanged += delegate { UpdateButtons(); };
             list.ItemCheck += delegate { Post(delegate { UpdateButtons(); }); };
@@ -99,18 +109,7 @@ namespace Murmur.App.Settings
 
         private int Px(int value)
         {
-            float dpi = 96f;
-            try
-            {
-                int deviceDpi = DeviceDpi;
-                if (deviceDpi > 0) dpi = deviceDpi;
-                else if (IsHandleCreated)
-                {
-                    using (Graphics graphics = Graphics.FromHwnd(Handle)) dpi = graphics.DpiX;
-                }
-            }
-            catch (Exception) { }
-            return (int)Math.Round(value * dpi / 96.0);
+            return (int)Math.Round(value * SettingsForm.SystemDpi() / 96.0);
         }
 
         private Button MakeButton(string text, EventHandler click)
@@ -151,6 +150,10 @@ namespace Murmur.App.Settings
                     list.SetItemChecked(entries.Count - 1, ShouldPrecheck(alias));
                 }
             }
+            // The list's own measure leaves out the check box.
+            int widest = 0;
+            foreach (object item in list.Items) widest = Math.Max(widest, TextRenderer.MeasureText((string)item, list.Font).Width);
+            list.HorizontalExtent = widest + list.ItemHeight + Px(4);
             if (entries.Count == 0)
                 SetStatus("No suggested word corrections yet. When you manually fix a misheard word after dictating, Murmur will offer to learn it here.", false);
             UpdateButtons();

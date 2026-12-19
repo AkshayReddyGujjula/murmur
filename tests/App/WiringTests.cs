@@ -89,6 +89,7 @@ namespace Murmur.Tests.App
                 PillAlertsReplaceTrayNotices();
                 PillAlertsOffIsTheOldWay();
                 PillAlertWordsMatchTheApp();
+                PillAlertWordsMatchTheSource();
                 InterruptedTailPatchKeepsTheText();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
@@ -3872,7 +3873,7 @@ namespace Murmur.Tests.App
                     List<string> notices = AlertRig(take, folder, false);
                     Set(take.App, "_takeLocal", true);
                     Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
-                    Check(notices.Count == 1 && notices[0].EndsWith(": Microphone could not be opened (error 2).", StringComparison.Ordinal)
+                    Check(notices.Count == 1 && notices[0] == "Microphone problem: " + TrayNotices.Microphone("Microphone could not be opened (error 2).")
                         && take.Overlay.AccessibleName == "Microphone could not be opened (error 2).", "a missing microphone: the old text and one notice");
                 }
             }
@@ -3892,6 +3893,58 @@ namespace Murmur.Tests.App
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
             foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
                 Check(Murmur.App.Ui.PillAlerts.Get(TrayApp.AlertFor(error)).IsError, "every engine error has a red alert: " + error);
+        }
+
+        // Reads the app's source: a result message without an alert, or an alert for a message that
+        // nothing shows any more, fails here. The build script runs the tests in the repository folder.
+        private static void PillAlertWordsMatchTheSource()
+        {
+            string[] normal = { "Copied", "Pasted", "Typed" };
+            // Reworded in the live-edit branch; drop this list once that is merged.
+            string[] announced = { "Copied the missing part", "Couldn't tell what is missing - copied the whole text" };
+            System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
+                @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|"
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))[^;{]*;");
+            System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
+            object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
+            List<string> used = new List<string>();
+            string wrong = "";
+            int messages = 0;
+            string root = Path.Combine(Environment.CurrentDirectory, "src", "App");
+            foreach (string folder in new[] { "", "Audio", "Core", "Engine", "Local" })
+                foreach (string file in Directory.GetFiles(Path.Combine(root, folder), "*.cs"))
+                    foreach (System.Text.RegularExpressions.Match statement in shown.Matches(File.ReadAllText(file, Encoding.UTF8)))
+                        foreach (System.Text.RegularExpressions.Match match in literal.Matches(statement.Value))
+                        {
+                            string text = System.Text.RegularExpressions.Regex.Unescape(match.Groups["text"].Value), done = statement.Groups["done"].Value;
+                            bool mapped = Array.IndexOf(normal, text) >= 0;
+                            for (int t = 0; t < 2; t++)
+                            {
+                                if (done == (t == 0 ? "false" : "true")) continue;
+                                string first = null;
+                                for (int i = 0; i < tables[t].Length; i += 2)
+                                {
+                                    string prefix = (string)tables[t][i];
+                                    // "... (error " + code: the rest is only known at run time.
+                                    if (match.Groups["more"].Success && prefix.StartsWith(text, StringComparison.Ordinal)) used.Add(prefix);
+                                    if (first == null && text.StartsWith(prefix, StringComparison.Ordinal)) first = prefix;
+                                }
+                                if (first != null) { mapped = true; used.Add(first); }
+                            }
+                            if (statement.Groups["other"].Success) continue; // not always shown
+                            messages++;
+                            if (!mapped) wrong += "\n  no alert for, in " + Path.GetFileName(file) + ": " + text;
+                        }
+            Check(messages > 60, "the messages were found (" + messages + ")");
+            foreach (object[] table in tables)
+                for (int i = 0; i < table.Length; i += 2)
+                    if (!used.Contains((string)table[i]) && Array.IndexOf(announced, (string)table[i]) < 0) wrong += "\n  never shown: " + table[i];
+            Check(wrong == "", "result messages and alerts differ:" + wrong);
+        }
+
+        private static object[] AlertTable(string name)
+        {
+            return (object[])typeof(Murmur.App.Ui.PillAlerts).GetField(name, BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
         }
 
         private static void SecondMeetingIsRefused()

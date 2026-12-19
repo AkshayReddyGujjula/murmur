@@ -392,12 +392,13 @@ namespace Murmur.App.Settings
                 if (result.Ok)
                 {
                     string primary = PrimaryOutput(result.OutputPaths);
+                    string done = result.Segments.Count == 0 ? "Done, no speech heard" : "Done";
                     PostUi(delegate
                     {
-                        SetItemStatus(path, "Done");
+                        SetItemStatus(path, done);
                         if (primary != null) _lastResultPath = primary;
                         _progress.Value = 1000;
-                        _status.Text = "Done: " + Path.GetFileName(path) + " (" + result.ChunkCount + (result.ChunkCount == 1 ? " chunk" : " chunks") + ", " + result.AudioSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s audio)";
+                        _status.Text = done + ": " + Path.GetFileName(path) + " (" + result.ChunkCount + (result.ChunkCount == 1 ? " chunk" : " chunks") + ", " + result.AudioSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s audio)";
                     });
                 }
                 else if (result.Status == FileTranscriptionStatus.Cancelled)

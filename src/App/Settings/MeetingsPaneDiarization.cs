@@ -77,7 +77,7 @@ namespace Murmur.App.Settings
                 if (!IsDisposed) _speakerDownloadStatus.Text = "";
             }
             catch (OperationCanceledException) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download cancelled. Select Download to resume."; }
-            catch (Exception error) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download failed. " + error.Message; }
+            catch (Exception error) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download failed. " + ModelDownloader.Describe(error); }
             finally
             {
                 _speakerDownload.Dispose();

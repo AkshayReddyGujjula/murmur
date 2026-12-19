@@ -1183,7 +1183,7 @@ namespace Murmur.Tests.App
 
         private static void EnginePromptSafetyTests()
         {
-            const string SignIn = "Sign in needed \u2014 open the tray menu and choose Sign in";
+            const string SignIn = "Sign in needed \u2014 open the tray menu and choose Account, then Sign in to Claude";
             const string Setup = "Claude needs one-time setup \u2014 open the tray menu and choose Account, then Run Claude first-time setup";
 
             using (Harness harness = new Harness(delegate { return ReadyScreen(""); }, null))
@@ -1324,7 +1324,7 @@ namespace Murmur.Tests.App
             {
                 harness.Engine.Warm();
                 Check(harness.WaitFailure(
-                    "Sign in needed \u2014 open the tray menu and choose Sign in", 3000),
+                    "Sign in needed \u2014 open the tray menu and choose Account, then Sign in to Claude", 3000),
                     "warm-only sign-in failure");
                 Thread.Sleep(100);
                 Check(harness.TakeFailureCount == 0, "warm-only failure has no take event");
@@ -1338,7 +1338,7 @@ namespace Murmur.Tests.App
                 Check(harness.WaitTakeFailure(pending, 3000),
                     "startup failure fails the pending take");
                 Check(harness.TakeFailureText(pending) ==
-                    "Sign in needed \u2014 open the tray menu and choose Sign in",
+                    "Sign in needed \u2014 open the tray menu and choose Account, then Sign in to Claude",
                     "pending take startup failure message");
                 Check(harness.CountTakeTerminalEvents(pending) == 1,
                     "pending take one terminal event");
@@ -1523,7 +1523,7 @@ namespace Murmur.Tests.App
                 terminal.SetScreen("Not logged in. Please run claude /login again.\n");
                 Check(harness.WaitTakeFailure(takeId, 2000), "sign-in during hold fails take");
                 Check(harness.TakeFailureText(takeId) ==
-                    "Sign in needed \u2014 open the tray menu and choose Sign in",
+                    "Sign in needed \u2014 open the tray menu and choose Account, then Sign in to Claude",
                     "sign-in hold guard message");
                 Check(harness.WaitState(EngineState.Faulted, 2000), "sign-in hold guard faults");
                 Check(terminal.IsDisposed, "sign-in hold guard disposes child");
@@ -1778,7 +1778,7 @@ namespace Murmur.Tests.App
                 harness.Engine.EndTake(takeId);
                 Check(harness.WaitTakeTranscript(takeId, 3000), "clear sign-in transcript");
                 Check(harness.WaitFailure(
-                    "Sign in needed \u2014 open the tray menu and choose Sign in", 2000),
+                    "Sign in needed \u2014 open the tray menu and choose Account, then Sign in to Claude", 2000),
                     "clear sign-in fails fast");
                 Check(harness.WaitState(EngineState.Faulted, 2000), "clear sign-in faults");
             }

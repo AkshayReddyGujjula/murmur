@@ -33,6 +33,10 @@ namespace Murmur.App.Update
         private DateTime _nextCheckUtc;
         private bool _updating;
 
+        // True from just before the files are swapped until the tray has quit (or the swap failed): the
+        // tray starts nothing new that the restart would cut off.
+        public bool Installing { get; private set; }
+
         public UpdateService(Host host)
         {
             _host = host;
@@ -99,7 +103,9 @@ namespace Murmur.App.Update
             if (IsBusy()) { _updating = false; return; } // something started during the download
             _host.Background(delegate
             {
-                bool closed = _host.CloseSettings();
+                bool closed = false; // an error counts as still open
+                try { closed = _host.CloseSettings(); }
+                catch (Exception error) { _host.Log("Update: could not close Settings (" + error.GetType().Name + ")."); }
                 _host.Post(delegate { Swap(latest, bytes, closed); });
             });
         }
@@ -113,16 +119,30 @@ namespace Murmur.App.Update
                 return;
             }
             if (IsBusy()) { _updating = false; return; }
-            try { _host.Installer.Install(bytes); }
-            catch (Exception error)
+            Installing = true;
+            _host.Background(delegate
+            {
+                Exception failure = null;
+                try { _host.Installer.Install(bytes); }
+                catch (Exception error) { failure = error; }
+                _host.Post(delegate { OnInstalled(latest, failure); });
+            });
+        }
+
+        private void OnInstalled(ReleaseVersion latest, Exception failure)
+        {
+            if (failure != null)
             {
                 _updating = false;
-                _host.Log("Update failed: could not replace Murmur.exe (" + error.GetType().Name + ").");
-                _host.Notify("Murmur wasn't updated", "Murmur couldn't replace its program file, so nothing was changed. Try again, or restart your PC first.");
+                Installing = false;
+                _host.Log("Update failed: could not replace Murmur.exe (" + failure.GetType().Name + ").");
+                _host.Notify("Murmur wasn't updated", _host.Installer.ExeExists
+                    ? "Murmur couldn't replace its program file, so nothing was changed. Try again, or restart your PC first."
+                    : "Murmur's program file is missing. Choose Update Murmur again before you quit Murmur, or it won't start next time.");
                 return;
             }
             _host.Log("Update: installed Murmur " + latest.Text + "; restarting.");
-            _host.Restart();   // _updating stays set: this tray is leaving
+            _host.Restart();   // _updating and Installing stay set: this tray is leaving
         }
 
         private bool IsBusy()

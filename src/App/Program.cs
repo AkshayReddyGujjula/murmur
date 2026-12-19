@@ -367,6 +367,24 @@ namespace Murmur.App
         }
     }
 
+    // Wording of the tray notices that add a next step to a reason.
+    internal static class TrayNotices
+    {
+        internal const string SaveFailed = "Murmur couldn't save a settings change, so it may be lost when Murmur closes. Details are in the logs folder.";
+
+        internal static string Microphone(string reason)
+        {
+            // One reason already tells the user to restart Murmur.
+            return reason.IndexOf("restart Murmur", StringComparison.Ordinal) >= 0 ? reason
+                : reason + " Check that it is connected and that Windows lets desktop apps use it.";
+        }
+
+        internal static string TakeFailed(string reason, bool canRetry)
+        {
+            return canRetry ? reason.TrimEnd('.') + ". To try again, choose Retry last take in the Murmur menu." : reason;
+        }
+    }
+
     // One crash-safe recording per take, from the press until its text is delivered. Sealing,
     // marking and deleting wait on the disk, so they run in order on a background lane; the UI
     // thread and the capture thread never wait for it.
@@ -470,11 +488,11 @@ namespace Murmur.App
             }
         }
 
-        // The take's explicit end. Only the first call for a take counts.
-        public void Complete(int takeId, bool deliveredCleanly, TakeBackupPolicy policy)
+        // The take's explicit end. Only the first call for a take counts. False: the take has no recording.
+        public bool Complete(int takeId, bool deliveredCleanly, TakeBackupPolicy policy)
         {
             Ticket ticket = Claim(takeId);
-            if (ticket == null) return;
+            if (ticket == null) return false;
             bool clean = deliveredCleanly && !ticket.Uncertain;
             _lane.Enqueue(delegate
             {
@@ -492,6 +510,7 @@ namespace Murmur.App
                     Log("Dictation backup for take " + takeId + " could not be " + (deleteNow ? "deleted" : "marked " + record.State) + ".");
                 if (_settled != null) _settled(record, clean);
             });
+            return true;
         }
 
         // The user cancelled: the recording is gone for good, sealed or not.
@@ -815,7 +834,7 @@ namespace Murmur.App
         private TakeBackupRecord _lastFailedBackup;
         private int _pendingDeliveryTakeId;   // a paste or tail patch of this take has not finished yet
         private int _backupWarnedTake;
-        private bool _backupWarningShown, _retryRunning;
+        private bool _backupWarningShown, _saveWarningShown, _retryRunning;
         private int _extraTranscriptions;     // Teach a word / backup recovery runs on _local
         private Form _trayDialog;
         private bool _dialogPausesShortcuts;  // a word is being taught
@@ -1058,7 +1077,7 @@ namespace Murmur.App
             if (!_hotkeyReady)
             {
                 _log.Info("Shortcut unavailable: " + ShortcutLabel());
-                if (background) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another shortcut from the Murmur menu.");
+                if (background) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Shortcuts.");
             }
             else if (background) _tray.Notify("Hold-to-talk unavailable", "Using " + ShortcutLabel() + " to start and stop.");
             if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
@@ -1490,7 +1509,7 @@ namespace Murmur.App
                 _hotkeyReady = _hotkeys.Register(FallbackBinding());
                 if (_settings.DictationShortcut.IsModifierOnly && _tray != null)
                     _tray.Notify("Hold-to-talk unavailable", _settings.DictationShortcut.Label + " needs hold-to-talk. Using " + FallbackBinding().Label + " instead.");
-                if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Choose another in Settings.");
+                if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Shortcuts.");
                 if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                     _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
                 if (!_settings.MeetingShortcut.IsEmpty && !_hotkeys.RegisterMeeting(_settings.MeetingShortcut))
@@ -1630,9 +1649,10 @@ namespace Murmur.App
         private void OnHotkey()
         {
             // A refused press must leave the last take's pending delivery alone, so these come first.
+            if (RefusedForUpdate()) return;
             if (_overlayFailed)
             {
-                if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
+                if (_tray != null) _tray.Notify("Recording pill unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
                 return;
             }
             if (_dialogPausesShortcuts && _takeId == 0)
@@ -1779,7 +1799,7 @@ namespace Murmur.App
             bool ends = !_stopping && _takeLocal && _takeAudio.SampleCount == 0;
             PillAlertText problem = PillAlerts.ForMessage(false, message);
             if (!ends && !AlertOnPill(problem == null ? PillAlert.MicStopped : problem.Alert))
-                NotifyTray("Voice indicator unavailable", message);
+                NotifyTray("Microphone problem", TrayNotices.Microphone(message));
             if (_stopping) return;
             if (_takeAudio.SampleCount > 0)
             {
@@ -1797,7 +1817,7 @@ namespace Murmur.App
             _rescueExpiresUtc = null;
             _lastResultNotice = message;
             _overlay.ShowMode(OverlayMode.Error, message);
-            NotifyUnlessOnPill("Voice indicator unavailable", message);
+            NotifyUnlessOnPill("Microphone problem", TrayNotices.Microphone(message));
             UnloadIfOnDemand();
             ScheduleIdleCheck();
         }
@@ -1978,8 +1998,8 @@ namespace Murmur.App
             _log.Info("Voice indicator unavailable: " + message);
             ClearQueuedStart();
             if (cancelled) CancelTake(true);
-            if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again.");
-            StartupFailure.ShowMessage("Murmur could not display the voice indicator.\r\n\r\n" +
+            if (_tray != null) _tray.Notify("Recording pill unavailable", "Restart Murmur before dictating again.");
+            StartupFailure.ShowMessage("Murmur could not display the recording pill.\r\n\r\n" +
                 (cancelled ? "The current take was cancelled.\r\n" : "") +
                 "Restart Murmur before dictating again.\r\n\r\n" + message);
         }
@@ -3253,11 +3273,12 @@ namespace Murmur.App
             if (id != _takeId) return;
             _lastResultNotice = message;
             EndTakeUi(false);
-            CompleteTakeBackupDelivery(id, false);
+            bool recorded = CompleteTakeBackupDelivery(id, false);
             _takeAudio.KeepForRescue(id);
             if (_takeAudio.HasRescueAudio) _rescueExpiresUtc = DateTime.UtcNow + TakeAudioBuffer.DefaultRescueRetention;
             _overlay.ShowResult(false, message);
-            if (message != "No speech heard") NotifyUnlessOnPill("Dictation failed", message);
+            // With a recording and audio in it, "Retry last take" appears in the menu (OnBackupSettled).
+            if (message != "No speech heard") NotifyUnlessOnPill("Dictation failed", TrayNotices.TakeFailed(message, recorded && _takeAudio.HasRescueAudio));
             UnloadIfOnDemand();
             ScheduleIdleCheck();
         }
@@ -3458,6 +3479,7 @@ namespace Murmur.App
         private void StartMeeting()
         {
             if (IsMeetingActive) return; // a prompt click and the shortcut can both ask for one
+            if (RefusedForUpdate()) return;
             if (_takeId != 0)
             {
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
@@ -3714,7 +3736,7 @@ namespace Murmur.App
                 _backupWarnedTake = take;
                 if (_backupWarningShown || _tray == null) return;
                 _backupWarningShown = true; // once per launch is enough to act on
-                _tray.Notify("Dictation backup problem", message);
+                _tray.Notify("Dictation backup problem", message + " Your dictated words are not affected.");
             });
         }
 
@@ -3753,9 +3775,9 @@ namespace Murmur.App
 
         // The explicit end of a take's delivery. deliveredCleanly: the whole text reached the
         // document or the clipboard; everything else keeps the recording for recovery.
-        private void CompleteTakeBackupDelivery(int takeId, bool deliveredCleanly)
+        private bool CompleteTakeBackupDelivery(int takeId, bool deliveredCleanly)
         {
-            if (_backups != null && takeId != 0) _backups.Complete(takeId, deliveredCleanly, _settings.TakeBackupPolicy);
+            return _backups != null && takeId != 0 && _backups.Complete(takeId, deliveredCleanly, _settings.TakeBackupPolicy);
         }
 
         // A paste or tail patch that was still waiting when something else took over never
@@ -4539,7 +4561,13 @@ namespace Murmur.App
         private void Save()
         {
             try { _settings.Save(_settingsPath); }
-            catch (Exception error) { _log.Error("Settings save failed.", error); }
+            catch (Exception error)
+            {
+                _log.Error("Settings save failed.", error);
+                if (_saveWarningShown || _tray == null) return;
+                _saveWarningShown = true; // once per launch
+                _tray.Notify("Settings not saved", TrayNotices.SaveFailed);
+            }
         }
 
         private static TrayItem Item(string text, Action click) { TrayItem item = new TrayItem(); item.Text = text; item.OnClick = click; return item; }

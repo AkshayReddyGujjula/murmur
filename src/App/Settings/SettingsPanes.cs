@@ -358,8 +358,8 @@ namespace Murmur.App.Settings
                 }
                 catch (Exception error) { Host.ShowError("Couldn't open setup: " + error.Message); }
             }));
-            Section("Voice indicator");
-            _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
+            Section("Recording pill");
+            _placement = Combo("Recording pill position", new string[] { "Bottom of the screen", "Top of the screen" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
             Row("Position", _placement);
             _pillAlerts = Check("Show alerts on the recording pill", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.PillAlerts = on; }); });
@@ -664,7 +664,7 @@ namespace Murmur.App.Settings
         // audio in memory only (no backup files at all).
         internal static readonly TakeBackupPolicy[] BackupPolicyOrder = { TakeBackupPolicy.ArchiveAll, TakeBackupPolicy.FailuresOnly, TakeBackupPolicy.Off };
         internal static readonly string[] BackupPolicyLabels = {
-            "Keep all dictations for 3 days (rolling archive)",
+            "Keep all dictations (rolling archive)",
             "Failed and interrupted takes only",
             "Off (keep audio in memory only)" };
 
@@ -754,7 +754,7 @@ namespace Murmur.App.Settings
             Section("Claude lifetime");
             _always = Radio("Always ready", EngineMode.AlwaysReady);
             Add(_always);
-            Note("Starts instantly. Claude stays loaded and uses about 380 MB while idle.");
+            Note("Starts instantly. Claude stays loaded and uses memory while idle.");
             _sleep = Radio("Sleep after", EngineMode.UnloadWhenIdle);
             _minutes = Number("Minutes idle before Claude sleeps", 1, 240, 5, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.IdleUnloadMinutes = value; }); });
             FlowLayoutPanel sleepRow = Flow();
@@ -797,7 +797,7 @@ namespace Murmur.App.Settings
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalStyle = (LocalStyleMode)index; }); });
             Row("Style", _style);
             Note("Verbatim in Text also makes the local engine verbatim.");
-            _adaptiveMicDsp = Check("Adaptive microphone cleanup (high-pass filter & auto-leveling)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AdaptiveMicDsp = on; }); });
+            _adaptiveMicDsp = Check("Adaptive microphone cleanup (high-pass filter and auto-leveling)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AdaptiveMicDsp = on; }); });
             _livePreview = Combo("Live preview (offline mode)",
                 new string[] { "Off", "Caption pill", "Type live into the app", "Both" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); SetLivePreviewEnabled((LivePreviewMode)index); });
@@ -814,9 +814,9 @@ namespace Murmur.App.Settings
             _backupPolicy.Width = Host.Px(340);
             Row("Backup recordings", _backupPolicy);
             _backupRetentionDays = Number("Backup retention in days", 1, 30, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.TakeBackupRetentionDays = value; }); });
-            _backupRetentionInline = Inline("days (auto-deleted permanently, bypassing Recycle Bin)");
+            _backupRetentionInline = Inline("days");
             _backupRetentionCaption = RowCaption(Row("Keep backups for", _backupRetentionDays, _backupRetentionInline));
-            Note("Backups are stored as plain WAVs in a private folder accessible only to your Windows account (and administrators). Pressing Esc to cancel permanently deletes that recording.");
+            Note("Older backups are deleted for good, not moved to the Recycle Bin. Backups are stored as plain WAVs in a private folder accessible only to your Windows account (and administrators). Pressing Esc to cancel permanently deletes that recording.");
             Add(MakeButton("Recover backups…", delegate
             {
                 if (SettingsIpc.Post(SettingsIpc.OpenBackupRecovery, IntPtr.Zero)) return;
@@ -1102,14 +1102,14 @@ namespace Murmur.App.Settings
             Add(MakeButton("Update Murmur", delegate
             {
                 status.Text = SettingsIpc.Post(SettingsIpc.UpdateNow, IntPtr.Zero)
-                    ? "Murmur is checking now and shows the result near the clock. This window closes if it installs a new version."
+                    ? "Murmur shows the result near the clock. This window closes if it installs a new version."
                     : "Murmur isn't running. Start it, then try again.";
             }));
             status = Note("");
-            Section("Licences");
+            Section("Licenses");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +
-                 "Speech models you import keep their own licences.");
+                 "Speech models you import keep their own licenses.");
         }
 
         private LinkLabel Link(string text, string url)

@@ -11,7 +11,7 @@ namespace Murmur.App.Ui
         MicSilent, MicMuted, MeetingOtherSideSilent,
         // Red: it failed.
         NoSpeech, NoText, NothingToPaste, PasswordBox, CouldntCopy, ClipboardChanged, TypedTextLeft,
-        WindowChangedRecent, WindowChangedPasteLast, TypingUnfinishedRecent, TypingUnfinishedPasteLast, LastWordsUnplaced,
+        WindowChangedRecent, WindowChangedPasteLast, TypingUnfinishedRecent, TypingUnfinishedPasteLast,
         TranscriptionFailed, TranscriptionTimeout, TranscriptionMemory, TranscriptionModel, RetryFailed, DictationFailed,
         MicNotStarted, MicMissing, MicStopped,
         NoModel, EngineNotReady, ClaudeMissing, ClaudeSignIn, ClaudeSetup, ClaudeSignInOpen, ClaudeFailed,
@@ -82,7 +82,6 @@ namespace Murmur.App.Ui
                 case PillAlert.WindowChangedPasteLast: return "Window changed, use Paste last";
                 case PillAlert.TypingUnfinishedRecent: return "Couldn't finish typing, copy it from Recent";
                 case PillAlert.TypingUnfinishedPasteLast: return "Couldn't finish typing, use Paste last";
-                case PillAlert.LastWordsUnplaced: return "Couldn't place the last words, see Recent";
                 case PillAlert.TranscriptionFailed: return "Transcription failed, try again";
                 case PillAlert.TranscriptionTimeout: return "Transcription took too long, try again";
                 case PillAlert.TranscriptionMemory: return "Not enough memory, close some apps and retry";
@@ -130,9 +129,9 @@ namespace Murmur.App.Ui
             "Focus changed", PillAlert.WindowChangedRecent,
             "Couldn't finish typing - use Paste last", PillAlert.TypingUnfinishedPasteLast,
             "Couldn't finish typing", PillAlert.TypingUnfinishedRecent,
-            "Couldn't place the last words", PillAlert.LastWordsUnplaced,
             "Local transcription failed", PillAlert.TranscriptionFailed,
             "Couldn't retry the last take", PillAlert.RetryFailed,
+            "No audio was captured", PillAlert.MicNotStarted,
             "Microphone could not be opened (error 2)", PillAlert.MicMissing, // MMSYSERR_BADDEVICEID: no input device
             "Microphone could not be opened", PillAlert.MicNotStarted,
             "Microphone did not start", PillAlert.MicNotStarted,
@@ -144,6 +143,7 @@ namespace Murmur.App.Ui
             "Claude Code not found", PillAlert.ClaudeMissing,
             "Claude ", PillAlert.ClaudeFailed,
             "Dictation did not finish", PillAlert.ClaudeFailed,
+            "Murmur engine error", PillAlert.ClaudeFailed,
             "Could not export the transcript", PillAlert.ClaudeFailed,
             "No local model installed", PillAlert.NoModel,
             "Local engine ", PillAlert.EngineNotReady,

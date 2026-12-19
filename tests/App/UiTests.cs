@@ -1688,6 +1688,14 @@ namespace Murmur.Tests.App
             }
         }
 
+        private static int SolidPixels(Bitmap frame, int left)
+        {
+            int count = 0;
+            for (int x = left; x < frame.Width; x++)
+                for (int y = 0; y < frame.Height; y++) if (frame.GetPixel(x, y).A > 0) count++;
+            return count;
+        }
+
         private static void CheckPausedSign()
         {
             foreach (float scale in new[] { 1f, 1.75f })
@@ -1702,9 +1710,17 @@ namespace Murmur.Tests.App
                     rig.Window.SetLiveTypingPaused(false);
                     rig.Run(1);
                     Check(rig.Pill.Width == stock && rig.Window.AccessibleName == "", "and leaves nothing behind");
+                    Action inside = delegate
+                    {
+                        Check(SolidPixels(rig.Presenter.Frame, (int)Math.Ceiling(rig.Pill.Right) + 1) == 0, "the bars never stand outside the pill");
+                    };
+                    rig.Window.SetLiveTypingPaused(true);
+                    rig.Run(1, inside);
+                    Check(Math.Abs(rig.Pill.Width - stock - 18f * scale) < 0.01f, "a longer one adds 18 pixels");
+                    rig.Window.SetLiveTypingPaused(false);
+                    rig.Run(1, inside);
                     rig.Window.SetLiveTypingPaused(true);
                     rig.Run(1);
-                    Check(Math.Abs(rig.Pill.Width - stock - 18f * scale) < 0.01f, "a longer one adds 18 pixels");
                     int edge = (int)(rig.Pill.Left + stock - 4f * scale);
                     Check(WarningPixels(rig.Presenter.Frame, edge, rig.Window.Width) >= (int)(30 * scale * scale) && WarningPixels(rig.Presenter.Frame, 0, edge) == 0,
                         "for two amber bars right of the waveform");
