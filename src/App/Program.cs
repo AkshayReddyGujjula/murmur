@@ -2404,12 +2404,14 @@ namespace Murmur.App
                 {
                     // The check belongs to the attempt that sends, so the stop shortcut's keys come first.
                     if (UnicodeTextInjector.IsModifierHeld() && elapsed.ElapsedMilliseconds < AutoPasteDelivery.ReleaseAfterMilliseconds) return;
-                    LiveRemainderCheck caret = VerifyLiveRemainderTarget(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle),
-                        expectedTypedTail, editorRuntimeId);
+                    UiaTextTailResult tail;
+                    LiveRemainderCheck caret = CheckLiveRemainderTarget(target.WindowHandle, AutoPaste.FocusOf(target.WindowHandle),
+                        expectedTypedTail, editorRuntimeId, out tail);
                     if (caret != LiveRemainderCheck.Verified)
                     {
                         if (caret == LiveRemainderCheck.Unknown && ++unreadableCarets < MaxUnreadableCarets) return;
-                        RefuseUnverifiedRemainder(takeId, deliveredText, previous, target.WindowHandle, caret, expectedTypedTail.Length);
+                        RefuseUnverifiedRemainder(takeId, WithLostWords(deliveredText, expectedTypedTail, editorRuntimeId, tail),
+                            previous, target.WindowHandle, caret, expectedTypedTail.Length);
                         return;
                     }
                 }

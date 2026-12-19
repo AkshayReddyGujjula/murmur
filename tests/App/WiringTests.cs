@@ -3447,11 +3447,13 @@ namespace Murmur.Tests.App
             const string refused = MissingCopied;
             using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
             {
-                foreach (string state in new[] { "verified", "late", "moved", "selection", "timeout", "unchecked" })
+                foreach (string state in new[] { "verified", "late", "moved", "selection", "timeout", "unchecked", "words lost", "words lost, other editor" })
                 {
                     using (AwayHarness take = VerifiedTake())
                     {
-                        take.Document.Append(state == "moved" ? "hello world moved" : "hello world");
+                        bool lost = state.StartsWith("words lost", StringComparison.Ordinal);
+                        take.Document.Append(state == "moved" ? "hello world moved" : lost ? "hello wo" : "hello world");
+                        if (state == "words lost, other editor") take.EditorId = "42.9";
                         take.Selection = state == "selection";
                         take.TailTimesOut = state == "timeout" || state == "late";
                         take.Modifier = state == "verified"; // the stop shortcut's keys are still down
@@ -3486,7 +3488,7 @@ namespace Murmur.Tests.App
                         bool goesOn = state == "verified" || state == "late" || state == "unchecked";
                         Check(notice != null && (notice == refused) == !goesOn,
                             state + ": the paste " + (goesOn ? "reaches its own guards" : "is refused") + " (got " + notice + ")");
-                        Check(goesOn || Copied[Copied.Count - 1] == " again", state + ": the missing part is left on the clipboard");
+                        Check(goesOn || Copied[Copied.Count - 1] == (state == "words lost" ? "rld again" : " again"), state + ": the missing part is left on the clipboard");
                         Check(Get<int>(take.App, "_pendingDeliveryTakeId") == 0, state + ": the delivery is settled");
                         Check(take.TailReads == (state == "timeout" ? 4 : state == "late" ? 2 : state == "unchecked" ? 0 : 1),
                             state + ": reads are bounded (got " + take.TailReads + ")");

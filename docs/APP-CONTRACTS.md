@@ -1907,6 +1907,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (at take end, where nobody comes back to look, it is watched for 900 ms),
   and the match must be at least 16 characters or the whole box, and possible in one place only. Keys, further
   clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
+  When the take ends in another window and the check after the switch back finds words missing, they are copied
+  together with the rest (`WithLostWords`).
   **The caret goes back by itself (`ReturnLiveCaret`), but edits always win.** Words alone never prove that an
   edit is over. The user must have paused and speak again (`LiveUserSpeaksAgain`): the recognizer looked at 1.2 s
   of audio after the last new word without another one (`NoteLiveWords`, measured in `LiveAgreementUpdate.HeardMs`

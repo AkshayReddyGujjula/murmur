@@ -3549,8 +3549,16 @@ namespace Murmur.App
         // Unknown: the editor could not be read (it may still be getting the focus).
         internal static LiveRemainderCheck VerifyLiveRemainderTarget(IntPtr window, IntPtr focus, string expectedTypedTail, string editorRuntimeId)
         {
+            UiaTextTailResult ignored;
+            return CheckLiveRemainderTarget(window, focus, expectedTypedTail, editorRuntimeId, out ignored);
+        }
+
+        private static LiveRemainderCheck CheckLiveRemainderTarget(IntPtr window, IntPtr focus, string expectedTypedTail, string editorRuntimeId,
+            out UiaTextTailResult tail)
+        {
+            tail = new UiaTextTailResult();
             if (window == IntPtr.Zero || expectedTypedTail == null) return LiveRemainderCheck.Unknown;
-            UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, TailProbeChars(expectedTypedTail), 100, false, expectedTypedTail.Length == 0);
+            tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, TailProbeChars(expectedTypedTail), 100, false, expectedTypedTail.Length == 0);
             if (tail.IsPassword) return LiveRemainderCheck.Mismatch;
             if (expectedTypedTail.Length == 0)
             {
@@ -3564,6 +3572,14 @@ namespace Murmur.App
             VerifyLiveTail(expectedTypedTail, tail, editorRuntimeId, out verified, out diverged, out verifiedChars);
             if (diverged) return LiveRemainderCheck.Mismatch;
             return verified && !tail.HasSelection ? LiveRemainderCheck.Verified : LiveRemainderCheck.Unknown;
+        }
+
+        // The last words typed before the user left may never have arrived: then they are missing as well.
+        private static string WithLostWords(string remainder, string typedText, string editorRuntimeId, UiaTextTailResult tail)
+        {
+            int shown = tail.Supported && !tail.HasSelection && tail.IdentityVerified && UiaPasswordCheck.EditorIdentityMatches(editorRuntimeId, tail.ElementRuntimeId)
+                ? LiveSeal.ShownChars("", typedText, tail.TailText) : -1;
+            return shown > 0 ? typedText.Substring(shown) + remainder : remainder;
         }
 
         // The remainder is on the clipboard already but must not be pasted: it stays there for the user.
