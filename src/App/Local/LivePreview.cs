@@ -523,6 +523,8 @@ namespace Murmur.App.Local
             hasRealWordTimestamps &= usedRawWords;
             bool realPause = pauseDetected && hasRealWordTimestamps;
             List<AsrWord> uncommitted = FilterAfterCommitted(hypothesis);
+            int known = CountCommittedByText(hypothesis, hypothesis.Count - uncommitted.Count, windowStartMs, windowEndMs);
+            if (known != hypothesis.Count - uncommitted.Count) uncommitted = hypothesis.GetRange(known, hypothesis.Count - known);
 
             // Exclude trailing words that end within the stability margin of the live audio edge
             // from being committed yet; they remain visible in the tentative span.
@@ -541,11 +543,18 @@ namespace Murmur.App.Local
                 common++;
             }
 
+            // A number changes while it is being said ("six", "six hundred and", "680"): it waits for the word after it,
+            // or for 1 s of silence.
+            int agreed = common;
+            bool ended = realPause && common > 0 && common == uncommitted.Count
+                && windowEndMs - uncommitted[common - 1].EndMs >= 1000;
+            while (!ended && common > 0 && IsPartOfNumber(uncommitted, common - 1)) common--;
+
             bool forced = false;
             if (common == 0 && maxWindowMs > 0 && windowEndMs - committedEndMs >= maxWindowMs && committableCount > 0)
             {
                 // Window hit W_max with no 2-step agreement: force-commit the stable prefix so the window slides.
-                common = committableCount;
+                common = agreed > 0 ? agreed : committableCount;
                 forced = true;
             }
 
@@ -685,6 +694,51 @@ namespace Murmur.App.Local
             terminal = text.Substring(end);
         }
 
+        // The number of words at the start of the hypothesis that are already committed. Word times are wrong
+        // next to a pause: the last old word can move into the silence (and would be typed twice), the first
+        // new ones can move before it (and would never be typed). So where the word times show a pause at the
+        // split, the split that fits the text of the committed words best wins over the one by time.
+        private int CountCommittedByText(List<AsrWord> words, int byTime, long windowStartMs, long windowEndMs)
+        {
+            // The committed words in this window, by the times they were committed with.
+            int first = committed.Count;
+            while (first > 0 && committed[first - 1].EndMs > windowStartMs + 150) first--;
+            if (first == committed.Count) return byTime;
+
+            // Edit distance between those words and each start of the hypothesis, 10 per word. Committed times
+            // can be too early as well, so up to 12 words before them may take part, at 1 per word: enough
+            // to leave words really said twice to the nearest match.
+            int start = Math.Max(0, first - 12);
+            int[] cost = new int[words.Count + 1];
+            for (int n = 0; n <= words.Count; n++) cost[n] = first - start + 10 * n;
+            for (int c = start; c < committed.Count; c++)
+            {
+                int diagonal = cost[0];
+                cost[0] = c < first ? first - c - 1 : 10 * (c + 1 - first);
+                for (int n = 1; n <= words.Count; n++)
+                {
+                    int change = diagonal + (TokensAgree(committed[c].Text, words[n - 1].Text) ? 0 : 10);
+                    diagonal = cost[n];
+                    cost[n] = Math.Min(change, Math.Min(cost[n], cost[n - 1]) + 10);
+                }
+            }
+            int best = byTime;
+            for (int n = 0; n <= words.Count; n++)
+                if (cost[n] < cost[best] || (cost[n] == cost[best] && Math.Abs(n - byTime) < Math.Abs(best - byTime))) best = n;
+            if (best == byTime) return byTime;
+
+            for (int n = Math.Max(0, Math.Min(best, byTime) - 1); n <= Math.Min(words.Count, Math.Max(best, byTime) + 1); n++)
+            {
+                long from = n == 0 ? windowStartMs : words[n - 1].EndMs;
+                long to = n == words.Count ? windowEndMs : words[n].StartMs;
+                if (to - from < SpeechPauseDetector.PauseMsForPreview) continue;
+                // New words that stand before the pause were said after it.
+                for (int i = best; i < n; i++) words[i].StartMs = words[i].EndMs = to;
+                return best;
+            }
+            return byTime;
+        }
+
         private List<AsrWord> FilterAfterCommitted(List<AsrWord> words)
         {
             List<AsrWord> result = new List<AsrWord>(words.Count);
@@ -701,9 +755,11 @@ namespace Murmur.App.Local
                 if (mid <= committedEndMs - SeamToleranceMs) continue;
                 if (w.EndMs <= committedEndMs + 20) continue;
                 // Exact seam duplicates only: a dot-extension ("Next." -> "Next.js") is kept intact,
-                // since dropping it would lose the ".js" suffix.
+                // since dropping it would lose the ".js" suffix. After the committed word itself it is
+                // a word really said twice ("very very").
                 if (!skippedSeamDup && result.Count == 0 && lastCommittedNormalized.Length > 0
                     && w.StartMs <= committedEndMs + 150
+                    && (i == 0 || NormalizeWord(words[i - 1].Text) != lastCommittedNormalized)
                     && String.Equals(NormalizeWord(w.Text), lastCommittedNormalized, StringComparison.Ordinal))
                 {
                     skippedSeamDup = true;
@@ -774,6 +830,19 @@ namespace Murmur.App.Local
                 }
             }
             return list;
+        }
+
+        private static readonly HashSet<string> NumberWords = new HashSet<string>(("one two three four five six seven eight nine ten "
+            + "eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy "
+            + "eighty ninety hundred thousand million billion point pounds pence dollars euros cents percent").Split(' '), StringComparer.Ordinal);
+
+        private static bool IsPartOfNumber(List<AsrWord> words, int index)
+        {
+            string word = NormalizeWord(words[index].Text);
+            if (word == "and") return index > 0 && IsPartOfNumber(words, index - 1);
+            for (int i = 0; i < word.Length; i++)
+                if (Char.IsDigit(word[i])) return true;
+            return Array.TrueForAll(word.Split('-'), NumberWords.Contains);
         }
 
         private static bool TokensAgree(string prevText, string curText)

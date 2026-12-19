@@ -1720,9 +1720,9 @@ namespace Murmur.Tests.App
             Check(tailU2.CommittedText == "hello" && tailU2.TentativeText == "world", "300 ms live-edge word stays tentative");
 
             LocalAgreementCommitter fast = new LocalAgreementCommitter(180);
-            AsrWord[] fastWords = { Word(120, 380, "one"), Word(400, 950, "two") };
+            AsrWord[] fastWords = { Word(120, 380, "red"), Word(400, 950, "blue") };
             Check(!fast.Update(fastWords, null, 0, 1100, 5000).CommittedChanged, "fast preview still needs two observations");
-            Check(fast.Update(fastWords, null, 0, 1150, 5000).CommittedText == "one two", "shorter GPU margin commits an agreed word sooner");
+            Check(fast.Update(fastWords, null, 0, 1150, 5000).CommittedText == "red blue", "shorter GPU margin commits an agreed word sooner");
 
             // Forced commit when window hits W_max with non-agreeing hypotheses so rolling window slides.
             LocalAgreementCommitter forced = new LocalAgreementCommitter();
@@ -1732,9 +1732,9 @@ namespace Murmur.Tests.App
 
             // Fallback when model returns text without word timestamps.
             LocalAgreementCommitter noTs = new LocalAgreementCommitter();
-            noTs.Update(null, "one two three", 0, 3000, 10000);
-            LiveAgreementUpdate noTs2 = noTs.Update(null, "one two three four", 0, 4200, 10000);
-            Check(noTs2.CommittedText.StartsWith("one two", StringComparison.Ordinal), "fallback text without timestamps still commits");
+            noTs.Update(null, "red blue green", 0, 3000, 10000);
+            LiveAgreementUpdate noTs2 = noTs.Update(null, "red blue green white", 0, 4200, 10000);
+            Check(noTs2.CommittedText.StartsWith("red blue", StringComparison.Ordinal), "fallback text without timestamps still commits");
 
             // Standalone punctuation tokens must not stall LocalAgreement-2.
             LocalAgreementCommitter punct = new LocalAgreementCommitter();
@@ -1816,6 +1816,62 @@ namespace Murmur.Tests.App
             dotted.Update(dottedWords, null, 0, 1600, 4500);
             Check(dotted.Update(dottedWords, null, 0, 1700, 4500).CommittedText == "Use Node.js 2.0 e.g. U.S. docs...",
                 "internal dots, abbreviations and ellipses are lexical text");
+
+            // Word times as Cohere 2B gives them next to a pause (invented sentences, real decodes).
+            LocalAgreementCommitter late = new LocalAgreementCommitter(320);
+            AsrWord[] three = { Word(3330, 3620, "before"), Word(3620, 3900, "half"), Word(3910, 4260, "past"), Word(4260, 4620, "three.") };
+            late.Update(three, null, 2610, 4960, 4500);
+            Check(late.Update(three, null, 2610, 5070, 4500).CommittedText == "before half past three", "the words before the pause are committed");
+            late.Update(new[] { Word(3620, 3910, "Half"), Word(3930, 4260, "past"), Word(5050, 5130, "three.") }, null, 3620, 6510, 4500);
+            LiveAgreementUpdate again = late.Update(new[] { Word(3620, 3910, "Half"), Word(3930, 4260, "past"), Word(5050, 5130, "three."),
+                Word(6580, 6660, "I"), Word(6660, 6870, "am.") }, null, 3620, 6870, 4500);
+            Check(again.LatestHypothesisText.Replace(".", "") == "before half past three I am", "the last word before a pause that moves into the silence is not new: " + again.LatestHypothesisText);
+
+            LocalAgreementCommitter early = new LocalAgreementCommitter(320);
+            AsrWord[] door = { Word(2510, 2750, "not"), Word(2750, 2840, "the"), Word(2840, 3130, "right"), Word(3140, 3510, "door.") };
+            early.Update(door, null, 2510, 4200, 4500);
+            early.Update(door, null, 2510, 4560, 4500);
+            early.Update(new[] { Word(2510, 2750, "Not"), Word(2750, 2830, "the"), Word(2830, 3080, "right"), Word(3080, 3140, "door."),
+                Word(3140, 3500, "It"), Word(5520, 5620, "was"), Word(5780, 6000, "very.") }, null, 2510, 6000, 4500);
+            LiveAgreementUpdate kept = early.Update(new[] { Word(2860, 3100, "Right"), Word(3140, 3250, "door."), Word(3250, 3500, "It"),
+                Word(5500, 5650, "was"), Word(5850, 6220, "very.") }, null, 2860, 6360, 4500);
+            Check(kept.LatestHypothesisText.Replace(".", "") == "not the right door It was very", "the first word after a pause that moves before it is not lost: " + kept.LatestHypothesisText);
+
+            // Really said twice across the pause: the second one is new.
+            LocalAgreementCommitter twice = new LocalAgreementCommitter(320);
+            AsrWord[] no = { Word(500, 650, "I"), Word(650, 950, "said"), Word(960, 1300, "no.") };
+            twice.Update(no, null, 0, 1700, 4500);
+            twice.Update(no, null, 0, 2000, 4500);
+            Check(twice.Update(new[] { Word(650, 950, "Said"), Word(960, 1300, "no."), Word(3300, 3600, "No"), Word(3650, 3900, "wait.") },
+                null, 300, 4000, 4500).LatestHypothesisText.Replace(".", "") == "I said no No wait", "a word repeated after the pause is kept");
+
+            // Without a pause the times decide, whatever the text looks like.
+            LocalAgreementCommitter close = new LocalAgreementCommitter(320);
+            AsrWord[] was = { Word(500, 700, "it"), Word(700, 900, "was"), Word(900, 1200, "very") };
+            close.Update(was, null, 0, 1600, 4500);
+            close.Update(was, null, 0, 1700, 4500);
+            Check(close.Update(new[] { Word(500, 700, "it"), Word(700, 900, "was"), Word(900, 1200, "very"), Word(1250, 1550, "very"), Word(1560, 1990, "cold") },
+                null, 0, 2000, 4500).TentativeText == "very cold", "a word said twice without a pause is kept");
+
+            // A number waits for the word after it: "one" becomes "112" while it is being said.
+            LocalAgreementCommitter number = new LocalAgreementCommitter(320);
+            number.Update(new[] { Word(270, 450, "had"), Word(450, 850, "counted"), Word(850, 1050, "one") }, null, 50, 1400, 4500);
+            Check(number.Update(new[] { Word(270, 450, "had"), Word(450, 850, "counted"), Word(850, 1050, "one"), Word(1050, 1400, "hundred") },
+                null, 50, 1520, 4500).CommittedText == "had counted", "an agreed number stays tentative until the next word is agreed: " + number.CommittedText + " | " + number.TentativeText);
+            AsrWord[] visitors = { Word(270, 450, "had"), Word(450, 850, "counted"), Word(850, 1940, "112"), Word(1940, 2240, "visitors") };
+            number.Update(visitors, null, 50, 2300, 4500);
+            Check(number.Update(visitors, null, 50, 2600, 4500).CommittedText == "had counted 112 visitors", "the number is committed once, as it was heard last");
+            LocalAgreementCommitter price = new LocalAgreementCommitter(320);
+            AsrWord[] ticket = { Word(60, 370, "was"), Word(370, 860, "sixteen"), Word(870, 1260, "pounds"), Word(1260, 1650, "forty.") };
+            price.Update(ticket, null, 0, 2000, 4500);
+            Check(price.Update(ticket, null, 0, 2300, 4500).CommittedText == "was", "an amount is one number: \"16.40\" may still replace it");
+            Check(price.Update(ticket, null, 0, 2400, 4500, true, true).CommittedText == "was", "a short pause does not end an amount");
+            price.Update(ticket, null, 0, 2700, 4500, true, true);
+            Check(price.CommittedText == "was sixteen pounds forty.", "1 s of silence ends it: " + price.CommittedText);
+            LocalAgreementCommitter lastNumber = new LocalAgreementCommitter(320);
+            AsrWord[] seven = { Word(100, 300, "seven"), Word(300, 600, "thirty.") };
+            lastNumber.Update(seven, null, 0, 4400, 4500);
+            Check(lastNumber.Update(seven, null, 0, 4600, 4500).CommittedText.StartsWith("seven thirty", StringComparison.Ordinal), "a number at the window limit is committed all the same");
         }
 
         private static float[] SpeechWithGap(int samples, int gapStart, int gapEnd)
