@@ -88,7 +88,7 @@ namespace Murmur.App.Update
                 Restore();
                 log("Put the previous version back.");
             }
-            catch (Exception error) { log("Could not put the previous version back (" + error.GetType().Name + "). It is " + _previous + "."); }
+            catch (Exception error) { log("Could not put the previous version back (" + error.GetType().Name + "). It is " + Path.GetFileName(_previous) + "."); }
             try { using (Start(StartupArguments.UpdateFailedSwitch)) { } }
             catch (Exception error) { log("Could not restart Murmur (" + error.GetType().Name + ")."); }
             return false;

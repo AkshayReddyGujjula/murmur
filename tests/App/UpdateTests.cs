@@ -93,6 +93,17 @@ namespace Murmur.Tests.App
                     Console.Error.Write(new string('e', 400000));
                     Console.Out.Write(new string('o', 400000));
                     return 3;
+                case "warn": // warnings go to stderr and must not hide the answer on stdout
+                    Console.Error.Write("warning: something odd happened\n");
+                    Console.Out.Write("v0.4.0\n");
+                    return 0;
+                case "notice": // gh's own "a new version of gh" notice, on stderr
+                    Console.Error.Write("A new version of gh is available: v2.99.0\nTo upgrade, run: gh upgrade\n");
+                    Console.Out.Write("v0.4.0\n");
+                    return 0;
+                case "ansi": // a gh that colours its answer anyway
+                    Console.Out.Write("\u001b[32mv0.4.0\u001b[0m\n");
+                    return 0;
                 case "hang":
                     Thread.Sleep(60000);
                     return 0;
@@ -216,6 +227,16 @@ namespace Murmur.Tests.App
 
         private static GhResult Error(int code, string text) { return new GhResult { ExitCode = code, Error = text }; }
 
+        // A download that writes the setup file and, unless hashFile is null, a checksum file.
+        private static GhResult WriteDownload(string arguments, byte[] exe, string hashFile)
+        {
+            string folder = arguments.Substring(arguments.IndexOf('"') + 1);
+            folder = folder.Substring(0, folder.IndexOf('"'));
+            File.WriteAllBytes(Path.Combine(folder, "Murmur-Setup.exe"), exe);
+            if (hashFile != null) File.WriteAllText(Path.Combine(folder, "Murmur-Setup.exe.sha256"), hashFile);
+            return new GhResult();
+        }
+
         // ---- Versions ----
 
         private static bool Newer(string candidate, string current)
@@ -237,12 +258,22 @@ namespace Murmur.Tests.App
         private static void CheckFindGh()
         {
             string one = Folder("path"), two = Folder("programs");
-            File.WriteAllText(Path.Combine(two, "gh.exe"), "");
+            File.WriteAllText(Path.Combine(two, "gh.exe"), "x");
             Check(GhCli.Find(one + ";;relative;\"" + two + "\"", new string[0]) == Path.Combine(two, "gh.exe"), "gh.exe from a quoted PATH entry");
             Check(GhCli.Find(one, new[] { two }) == Path.Combine(two, "gh.exe"), "gh.exe from an install folder");
             Check(GhCli.Find(null, new[] { one }) == null && GhCli.Find("bad|<path;.", new[] { one }) == null, "no gh.exe anywhere");
-            File.WriteAllText(Path.Combine(one, "gh.exe"), "");
+            File.WriteAllText(Path.Combine(one, "gh.exe"), "x");
             Check(GhCli.Find(one, new[] { two }) == Path.Combine(one, "gh.exe"), "PATH comes first");
+            string links = Folder("links"), real = Folder("realgh");
+            File.WriteAllText(Path.Combine(links, "gh.exe"), ""); // links (WinGet) and app aliases have length 0 themselves
+            File.WriteAllText(Path.Combine(real, "gh.exe"), "x");
+            Check(GhCli.Find(links + ";" + real, new string[0]) == Path.Combine(links, "gh.exe"), "a gh.exe that is a link is used");
+            Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", real);
+            Check(GhCli.Find("%MURMUR_TEST_GH_DIR%", new string[0]) == Path.Combine(real, "gh.exe"), "a PATH entry holding a %variable% is expanded");
+            Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", null);
+            string[] usual = GhCli.InstallFolders();
+            Check(Array.IndexOf(usual, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "scoop", "shims")) >= 0, "Scoop's shims are an install folder");
+            Check(Array.IndexOf(usual, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "chocolatey", "bin")) >= 0, "Chocolatey's bin is an install folder");
         }
 
         private static void CheckGhProcess()
@@ -273,6 +304,17 @@ namespace Murmur.Tests.App
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "echo");
                 GhResult result = cli.Run("api \"a b\" c", 20000);
                 Check(result.Ok && result.Output.Replace("\r", "") == "api|a b|c\n11false no input", "gh gets its arguments, quiet settings and no input: " + result.Output);
+                foreach (string mode in new[] { "warn", "notice" })
+                {
+                    Environment.SetEnvironmentVariable("MURMUR_TEST_GH", mode);
+                    result = cli.Run("x", 20000);
+                    Check(result.Ok && result.Output.Replace("\r", "").Trim() == "v0.4.0" && result.Error.Length > 0, "gh's " + mode + " on stderr does not hide its answer");
+                    Check(new Releases(cli.Run).Latest().Text == "0.4.0", "the version is still read when gh prints a " + mode);
+                }
+                Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "ansi");
+                result = cli.Run("x", 20000);
+                Check(result.Ok && result.Output.IndexOf('\u001b') >= 0, "the coloured answer arrived");
+                Check(new Releases(cli.Run).Latest().Text == "0.4.0", "a coloured tag is still read as the version");
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "flood");
                 result = cli.Run("x", 20000);
                 Check(!result.Ok && result.ExitCode == 3 && result.Output.Length == 400000 && result.Error.Length == 400000, "large output on both pipes does not block");
@@ -317,6 +359,7 @@ namespace Murmur.Tests.App
         private static void CheckLookup()
         {
             Check(LookupFailure(new GhResult { Output = "v0.2.1\n" }) == null, "a normal answer");
+            Check(LookupFailure(new GhResult { Output = "\u001b[32mv0.2.1\u001b[0m\r\n" }) == null, "a coloured answer");
             Check(LookupFailure(new GhResult { Missing = true }) == UpdateFailure.GhMissing, "gh missing");
             Check(LookupFailure(new GhResult { TimedOut = true }) == UpdateFailure.TimedOut, "timeout");
             Check(LookupFailure(Error(4, "To get started with GitHub CLI, please run:  gh auth login")) == UpdateFailure.SignedOut, "signed out");
@@ -325,8 +368,12 @@ namespace Murmur.Tests.App
             Check(LookupFailure(Error(1, "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com")) == UpdateFailure.Offline, "offline");
             Check(LookupFailure(Error(1, "Get \"https://api.github.com/\": proxyconnect tcp: dial tcp 127.0.0.1:9: connectex: No connection could be made")) == UpdateFailure.Offline, "proxy down");
             Check(LookupFailure(Error(1, "gh: Server Error (HTTP 502)")) == UpdateFailure.CheckFailed, "GitHub trouble");
+            Check(LookupFailure(Error(1, "Error: unknown flag: --jq")) == UpdateFailure.GhTooOld, "an old gh that lacks --jq");
+            Check(LookupFailure(Error(1, "unknown command \"api\" for \"gh\"")) == UpdateFailure.GhTooOld, "a very old gh without the api command");
             foreach (string tag in new[] { "", "null", "0.4.0", "v0.4", "v0.4.0-beta.1", "v0.4.0\nv0.5.0" })
                 Check(LookupFailure(new GhResult { Output = tag }) == UpdateFailure.CheckFailed, "unusable tag '" + tag + "' is a failed check");
+            foreach (string json in new[] { "{\"tag_name\":", "{\"message\":\"Not Found\"}\n", "{\"tag_name\":\"v0.4.0\"}\n" })
+                Check(LookupFailure(new GhResult { Output = json }) == UpdateFailure.CheckFailed, "broken or unextracted JSON is a failed check, never up to date: '" + json + "'");
         }
 
         private static void CheckDownload()
@@ -335,6 +382,31 @@ namespace Murmur.Tests.App
             Check(EmbeddedVersion.Read(Encoding.ASCII.GetBytes("<html>")) == null && EmbeddedVersion.Read(File.ReadAllBytes(Self)) == null, "no embedded version");
             // In the real tray the running program and the download are both called Murmur.
             Check(EmbeddedVersion.Read(BuildRelease("0.6.0", Assembly.GetExecutingAssembly().GetName().Name)) == "0.6.0", "a download with the running program's own assembly name");
+            // A download folder that cannot be created (its parent is a file) fails cleanly.
+            string notdir = Path.Combine(Folder("notdir"), "file.txt");
+            File.WriteAllText(notdir, "x");
+            try
+            {
+                new Releases(delegate(string a, int t) { return new GhResult(); }).Download(ReleaseVersion.Parse("0.4.0"), Path.Combine(notdir, "updates"));
+                Check(false, "an unwritable download folder");
+            }
+            catch (UpdateException error) { Check(error.Failure == UpdateFailure.DownloadFailed, "an unwritable download folder is a failed download"); }
+
+            // Leftovers of an earlier attempt where the download folder belongs: a plain file,
+            // and a folder holding a read-only file. Neither must block the next download.
+            Releases download = new Releases(delegate(string a, int t) { return WriteDownload(a, release040, Releases.Sha256(release040) + "  Murmur-Setup.exe\n"); });
+            string clash = Path.Combine(Folder("dl"), "updates");
+            File.WriteAllText(clash, "leftover");
+            Check(Releases.Sha256(download.Download(ReleaseVersion.Parse("0.4.0"), clash)) == Releases.Sha256(release040), "a leftover file where the download folder belongs is cleared");
+            Check(!Directory.Exists(clash), "and the download folder is removed afterwards");
+            clash = Path.Combine(Folder("dl"), "updates");
+            Directory.CreateDirectory(clash);
+            string junk = Path.Combine(clash, "junk.txt");
+            File.WriteAllText(junk, "leftover");
+            File.SetAttributes(junk, FileAttributes.ReadOnly);
+            Check(Releases.Sha256(download.Download(ReleaseVersion.Parse("0.4.0"), clash)) == Releases.Sha256(release040), "read-only leftovers in the download folder are cleared");
+            Check(!Directory.Exists(clash), "and removed afterwards");
+
             Rig rig = new Rig();
             rig.Service.UpdateNow();
             Check(rig.Commands.Count == 2 && rig.Commands[0] == "api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name", "the lookup command");
@@ -364,16 +436,50 @@ namespace Murmur.Tests.App
             Fails(new Rig { Lookup = new GhResult { Missing = true } }, "isn't installed on this PC", 1);
             Fails(new Rig { Lookup = Error(4, "gh auth login") }, "isn't signed in on this PC", 1);
             Fails(new Rig { Lookup = Error(1, "gh: Not Found (HTTP 404)") }, "can't see Murmur's releases", 1);
+            Fails(new Rig { Lookup = Error(1, "Error: unknown flag: --jq") }, "too old to update Murmur", 1);
+            Fails(new Rig { Download = Error(1, "Error: unknown flag: --clobber") }, "too old to update Murmur", 1);
             Fails(new Rig { Lookup = Error(1, "error connecting to api.github.com") }, "couldn't reach GitHub", 0);
             Fails(new Rig { Lookup = new GhResult { TimedOut = true } }, "took too long", 0);
             Fails(new Rig { Lookup = Error(1, "gh: Server Error (HTTP 500)") }, "couldn't check for a new version", 0);
             Fails(new Rig { Download = new GhResult { TimedOut = true } }, "took too long", 0);
+            Fails(new Rig { Download = Error(1, "gh: Bad credentials (HTTP 401)") }, "isn't signed in", 1); // the sign-in expired during the download
             Fails(new Rig { Download = Error(1, "no assets match the file pattern") }, "couldn't be downloaded", 0);
+            Fails(new Rig { Download = Error(1, "write Murmur-Setup.exe: no space left on device") }, "couldn't be downloaded", 0);
+            Fails(new Rig { Tag = "0.4.0" }, "couldn't check for a new version", 0); // a tag without "v"
+            byte[] cut = new byte[release040.Length / 2];
+            Array.Copy(release040, cut, cut.Length);
+            Fails(new Rig { Exe = cut }, "damaged or wrong", 0); // cut in half, but with its own correct checksum
+            byte[] release010 = BuildRelease("0.10.0");
+            rig = new Rig("0.9.0") { Tag = "v0.10.0", Exe = release010 };
+            rig.Service.UpdateNow();
+            Check(rig.Installed == Convert.ToBase64String(release010) && rig.Restarts == 1, "0.10.0 is newer than 0.9.0 at the click");
+            rig = new Rig("0.10.0") { Tag = "v0.9.0" };
+            rig.Service.UpdateNow();
+            Check(rig.Last == "Murmur is up to date: You have the newest version, 0.10.0." && rig.OldInstalled, "0.9.0 is not offered to 0.10.0");
             Fails(new Rig { Download = new GhResult() }, "couldn't be downloaded", 0); // success, but no file
             Fails(new Rig { Hash = new string('0', 64) }, "damaged or wrong", 0);
             Fails(new Rig { Hash = "" }, "damaged or wrong", 0);
             Fails(new Rig { Exe = release050 }, "damaged or wrong", 0);
             Fails(new Rig { Exe = Encoding.ASCII.GetBytes("<html>") }, "damaged or wrong", 0);
+
+            Rig noHash = new Rig();
+            noHash.Host.Releases = new Releases(delegate(string a, int t)
+            {
+                noHash.Commands.Add(a);
+                if (a.StartsWith("api ", StringComparison.Ordinal)) return new GhResult { Output = "v0.4.0\n" };
+                return WriteDownload(a, release040, null); // the exe arrived, its checksum did not
+            });
+            Fails(noHash, "damaged or wrong", 0);
+
+            Rig tabHash = new Rig();
+            tabHash.Host.Releases = new Releases(delegate(string a, int t)
+            {
+                tabHash.Commands.Add(a);
+                if (a.StartsWith("api ", StringComparison.Ordinal)) return new GhResult { Output = "v0.4.0\n" };
+                return WriteDownload(a, release040, Releases.Sha256(release040) + "\tMurmur-Setup.exe\n");
+            });
+            tabHash.Service.UpdateNow();
+            Check(tabHash.Installed == Convert.ToBase64String(release040) && tabHash.Restarts == 1, "a tab-separated checksum is read");
             Fails(new Rig { SettingsClose = false }, "Close the Murmur Settings window first", 0);
 
             rig = new Rig { Lookup = Error(1, "ghp_SECRET someone@example.com (HTTP 403)") };
@@ -581,7 +687,7 @@ namespace Murmur.Tests.App
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
             GC.SuppressFinalize(app);
             typeof(TrayApp).GetField("_updates", Private).SetValue(app, rig.Service);
-            foreach (string press in new[] { "OnHotkey", "ToggleMeeting", "StartMeeting" }) typeof(TrayApp).GetMethod(press, Private).Invoke(app, null);
+            foreach (string press in new[] { "OnHotkey", "ToggleMeeting", "StartMeeting", "PasteLast" }) typeof(TrayApp).GetMethod(press, Private).Invoke(app, null);
             Check((int)typeof(TrayApp).GetField("_takeId", Private).GetValue(app) == 0 && typeof(TrayApp).GetField("_meeting", Private).GetValue(app) == null, "a press during the swap starts nothing");
             rig.Drain();
             Check(rig.Restarts == 1 && rig.Service.Installing, "nothing starts until the tray has quit");
@@ -638,6 +744,22 @@ namespace Murmur.Tests.App
             Check(Restarted("crash", true, 20000) == "--updated,--update-failed", "a new version that crashes is undone");
             Check(Restarted("hang", true, 1500) == "--updated,--update-failed", "a new version that never comes up is ended and undone");
             Check(Restarted("not a program", true, 20000) == "--update-failed", "a new version Windows can't start is undone");
+
+            // When even putting the old version back fails, the log names the backup file only:
+            // the full path carries the Windows user name.
+            string folder = Folder("restore-log"), exe = Path.Combine(folder, "Murmur.exe");
+            byte[] old = File.ReadAllBytes(Self), next = Append(old, 7);
+            File.WriteAllBytes(exe, old);
+            Environment.SetEnvironmentVariable("MURMUR_TEST_START", "crash");
+            List<string> restoreLog = new List<string>();
+            UpdateInstaller installer = new UpdateInstaller(folder) { Sleep = delegate { } };
+            installer.Install(next);
+            installer.Write = delegate(string path, byte[] bytes) { throw new IOException("disk full"); };
+            using (EventWaitHandle ready = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\Murmur.Test." + Guid.NewGuid().ToString("N")))
+                Check(!installer.Restart(ready, 20000, restoreLog.Add), "a failed restore is reported");
+            string restoreText = String.Join("\n", restoreLog);
+            Check(restoreText.Contains("Murmur.previous.exe"), "the restore failure names the backup file: " + restoreText);
+            Check(!restoreText.Contains(folder), "the restore failure does not log the install folder: " + restoreText);
         }
 
         // Runs the real last step with stand-ins; returns how Murmur.exe was started, in order.
@@ -741,7 +863,27 @@ namespace Murmur.Tests.App
             Check(rig.Work.Count == 1, "no daily check during an update");
             rig = new Rig { Busy = "Finish the dictation first" };
             rig.Service.Tick();
-            Check(rig.Notices.Count == 1 && rig.Restarts == 0, "the daily check needs no idle Murmur: it only looks");
+            Check(rig.Notices.Count == 0 && rig.Service.MenuLabel == "Update to 0.4.0" && rig.Restarts == 0, "no daily notice during a dictation, but the menu knows");
+            rig.Now = rig.Now.AddHours(1);
+            rig.Service.Tick();
+            Check(rig.Notices.Count == 0, "still none an hour later in a meeting");
+            rig.Start();
+            rig.Busy = null;
+            rig.Service.Tick();
+            Check(rig.Notices.Count == 1 && rig.Last.StartsWith("Murmur 0.4.0 is available", StringComparison.Ordinal), "told when Murmur is free again, also after a restart");
+            rig.Busy = "Finish the dictation first";
+            rig.Now = rig.Now.AddDays(1);
+            rig.Service.Tick();
+            rig.Busy = null;
+            rig.Now = rig.Now.AddHours(1);
+            rig.Service.Tick();
+            Check(rig.Notices.Count == 1 && rig.Commands.Count == 4, "once, and then only checked daily again");
+            rig = new Rig { Busy = "Finish the dictation first" };
+            rig.Service.Tick();
+            rig.Busy = null;
+            rig.Now = rig.Now.AddHours(1);
+            rig.Service.Tick();
+            Check(rig.Notices.Count == 1, "told at the next hourly tick");
             rig = new Rig();
             rig.Host.Installed = false;
             rig.Service.Tick();

@@ -2157,6 +2157,7 @@ namespace Murmur.App
         // history is off) goes through the same copy and auto-paste rules as a take.
         private void PasteLast()
         {
+            if (RefusedForUpdate()) return;
             if (_takeId != 0 || _overlayFailed) return;
             CancelPendingPaste();
             string text = PasteLastText();

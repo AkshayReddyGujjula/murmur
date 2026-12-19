@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace Murmur.App.Update
 {
-    internal enum UpdateFailure { GhMissing, SignedOut, NoAccess, Offline, TimedOut, CheckFailed, DownloadFailed, BadDownload }
+    internal enum UpdateFailure { GhMissing, SignedOut, NoAccess, GhTooOld, Offline, TimedOut, CheckFailed, DownloadFailed, BadDownload }
 
     internal sealed class UpdateException : Exception
     {
@@ -64,7 +64,7 @@ namespace Murmur.App.Update
         {
             GhResult result = _gh("api --hostname github.com repos/" + Repository + "/releases/latest --jq .tag_name", LookupTimeoutMs);
             if (!result.Ok) throw Failed(result, UpdateFailure.CheckFailed);
-            string tag = result.Output.Trim();
+            string tag = WithoutColours(result.Output).Trim();
             ReleaseVersion version = tag.StartsWith("v", StringComparison.Ordinal) ? ReleaseVersion.Parse(tag.Substring(1)) : null;
             if (version == null || !version.IsPlain) throw new UpdateException(UpdateFailure.CheckFailed, "the latest release has no plain vX.Y.Z tag");
             return version;
@@ -76,13 +76,18 @@ namespace Murmur.App.Update
         {
             try
             {
-                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                ClearFolder(folder);
                 Directory.CreateDirectory(folder);
                 GhResult result = _gh("release download v" + version.Text + " -R github.com/" + Repository +
                     " -p " + SetupName + " -p " + HashName + " -D \"" + folder + "\" --clobber", DownloadTimeoutMs);
                 if (!result.Ok) throw Failed(result, UpdateFailure.DownloadFailed);
                 byte[] bytes = File.ReadAllBytes(Path.Combine(folder, SetupName));
-                string expected = File.ReadAllText(Path.Combine(folder, HashName)).Trim().Split(' ')[0];
+                string hashText;
+                try { hashText = File.ReadAllText(Path.Combine(folder, HashName)); }
+                catch (IOException error) { throw new UpdateException(UpdateFailure.BadDownload, "the checksum couldn't be read (" + error.GetType().Name + ")"); }
+                catch (UnauthorizedAccessException error) { throw new UpdateException(UpdateFailure.BadDownload, "the checksum couldn't be read (" + error.GetType().Name + ")"); }
+                string[] fields = hashText.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                string expected = fields.Length == 0 ? "" : fields[0];
                 if (!String.Equals(expected, Sha256(bytes), StringComparison.OrdinalIgnoreCase))
                     throw new UpdateException(UpdateFailure.BadDownload, "the file doesn't match its SHA-256");
                 string embedded = EmbeddedVersion.Read(bytes);
@@ -94,9 +99,25 @@ namespace Murmur.App.Update
             catch (UnauthorizedAccessException error) { throw new UpdateException(UpdateFailure.DownloadFailed, error.GetType().Name); }
             finally
             {
-                try { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+                try { ClearFolder(folder); }
                 catch (Exception) { } // the next download empties it
             }
+        }
+
+        // Empties Murmur's own download folder, including what an earlier attempt left behind:
+        // a plain file in its place, or read-only files a scanner or a killed download left.
+        private static void ClearFolder(string folder)
+        {
+            if (File.Exists(folder)) File.Delete(folder);
+            if (!Directory.Exists(folder)) return;
+            foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+            {
+                try { File.SetAttributes(file, FileAttributes.Normal); }
+                catch (Exception) { } // locked or already gone: the delete below reports it
+            }
+            try { File.SetAttributes(folder, FileAttributes.Normal); }
+            catch (Exception) { }
+            Directory.Delete(folder, true);
         }
 
         internal static string Sha256(byte[] bytes)
@@ -110,14 +131,23 @@ namespace Murmur.App.Update
         {
             if (result.Missing) return new UpdateException(UpdateFailure.GhMissing, "gh.exe not found");
             if (result.TimedOut) return new UpdateException(UpdateFailure.TimedOut, "gh did not finish in time");
-            Match http = Regex.Match(result.Error, @"HTTP ([0-9]{3})");
+            string error = WithoutColours(result.Error);
+            Match http = Regex.Match(error, @"HTTP ([0-9]{3})");
             string status = http.Success ? http.Groups[1].Value : "";
             string detail = "gh exit code " + result.ExitCode + (http.Success ? ", HTTP " + status : "");
             if (result.ExitCode == 4 || status == "401") return new UpdateException(UpdateFailure.SignedOut, detail);
             if (status == "404") return new UpdateException(UpdateFailure.NoAccess, detail);
-            if (!http.Success && Regex.IsMatch(result.Error, "error connecting|dial tcp|no such host|proxyconnect|tls|timeout|connection|network", RegexOptions.IgnoreCase))
+            if (!http.Success && Regex.IsMatch(error, "unknown flag|unknown shorthand flag|unknown command", RegexOptions.IgnoreCase))
+                return new UpdateException(UpdateFailure.GhTooOld, detail);
+            if (!http.Success && Regex.IsMatch(error, "error connecting|dial tcp|no such host|proxyconnect|tls|timeout|connection|network", RegexOptions.IgnoreCase))
                 return new UpdateException(UpdateFailure.Offline, detail);
             return new UpdateException(other, detail);
+        }
+
+        // A gh that colours its output anyway must not hide the tag or the error codes.
+        private static string WithoutColours(string text)
+        {
+            return Regex.Replace(text ?? "", "\u001B\\[[0-9;:]*[A-Za-z]", "");
         }
     }
 

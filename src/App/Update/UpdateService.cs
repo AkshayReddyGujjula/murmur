@@ -29,7 +29,8 @@ namespace Murmur.App.Update
 
         private readonly Host _host;
         private readonly ReleaseVersion _current;
-        private ReleaseVersion _available;         // the newer version the user knows about, or null
+        private ReleaseVersion _available;         // the newer version the menu offers, or null
+        private string _told = "";                 // the newer version the user was told about, as in update.ini
         private DateTime _nextCheckUtc;
         private bool _updating;
 
@@ -42,7 +43,7 @@ namespace Murmur.App.Update
             _host = host;
             _current = ReleaseVersion.Parse(host.CurrentVersion);
             ReleaseVersion known = ReleaseVersion.Parse(UpdateState.Load(host.StatePath).AvailableVersion);
-            if (_current != null && known != null && known.IsNewerThan(_current)) _available = known;
+            if (_current != null && known != null && known.IsNewerThan(_current)) { _available = known; _told = known.Text; }
         }
 
         public string MenuLabel { get { return _available == null ? "Update Murmur" : "Update to " + _available.Text; } }
@@ -89,7 +90,7 @@ namespace Murmur.App.Update
                 _updating = false;
                 _host.Log("Update failed: " + failure.Failure + ", " + failure.Message + ".");
                 _host.Notify("Murmur wasn't updated", Describe(failure.Failure));
-                if (failure.Failure == UpdateFailure.GhMissing || failure.Failure == UpdateFailure.SignedOut || failure.Failure == UpdateFailure.NoAccess)
+                if (failure.Failure == UpdateFailure.GhMissing || failure.Failure == UpdateFailure.SignedOut || failure.Failure == UpdateFailure.NoAccess || failure.Failure == UpdateFailure.GhTooOld)
                     _host.OpenReleases();
                 return;
             }
@@ -161,6 +162,7 @@ namespace Murmur.App.Update
                 case UpdateFailure.GhMissing: return "Updating needs the GitHub CLI (gh), which isn't installed on this PC. The releases page is open in your browser.";
                 case UpdateFailure.SignedOut: return "The GitHub CLI (gh) isn't signed in on this PC: run \"gh auth login\" once. The releases page is open in your browser.";
                 case UpdateFailure.NoAccess: return "The GitHub account signed in to gh on this PC can't see Murmur's releases. The releases page is open in your browser.";
+                case UpdateFailure.GhTooOld: return "The GitHub CLI (gh) on this PC is too old to update Murmur: update gh, then try again. The releases page is open in your browser.";
                 case UpdateFailure.Offline: return "Murmur couldn't reach GitHub. Check your internet connection, then try again.";
                 case UpdateFailure.TimedOut: return "GitHub took too long to answer. Try again in a moment.";
                 case UpdateFailure.DownloadFailed: return "The new version couldn't be downloaded. Try again later.";
@@ -200,6 +202,12 @@ namespace Murmur.App.Update
                 return;
             }
             _host.Log("Daily update check: the latest release is " + latest.Text + ".");
+            if (!_updating && latest.IsNewerThan(_current) && latest.Text != _told && _host.Busy() != null)
+            {
+                _available = latest; // the menu offers it now; the first tick that finds Murmur free tells the user
+                _nextCheckUtc = _host.UtcNow();
+                return;
+            }
             if (Remember(latest) && !_updating)
                 _host.Notify("Murmur " + latest.Text + " is available", "To install it, click the Murmur icon and choose " + MenuLabel + ".");
         }
@@ -208,10 +216,10 @@ namespace Murmur.App.Update
         // a newer version is seen, also across restarts.
         private bool Remember(ReleaseVersion latest)
         {
-            string before = _available == null ? "" : _available.Text;
             _available = latest.IsNewerThan(_current) ? latest : null;
             string now = _available == null ? "" : _available.Text;
-            if (now == before) return false;
+            if (now == _told) return false;
+            _told = now;
             UpdateState.Change(_host.StatePath, delegate(UpdateState state) { state.AvailableVersion = now; });
             return now.Length > 0;
         }
