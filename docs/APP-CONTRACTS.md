@@ -2244,7 +2244,7 @@ meetings. An error while closing Settings counts as still open.
 **Swap.** Windows allows a running exe to be replaced, so there is no helper process. `UpdateInstaller.Install`
 (background thread; locked files are retried for up to 9 s) writes `Murmur.next.exe`, then one `File.Replace` makes it
 `Murmur.exe` and the old file `Murmur.previous.exe` (the one backup, kept until the next update). No step of
-Murmur's own leaves `Murmur.exe` missing. Windows documents one halfway error inside that call (1177); the backup is
+Murmur's own leaves `Murmur.exe` missing, but inside that call it is, for about 1 ms: a start in that moment fails, and a second click works. Windows documents one halfway error inside that call (1177); the backup is
 then put back. After a failure the tray just stays. The tray then quits as usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
 `Murmur.exe --updated`. The new tray sets the event `Local\Murmur.Updated.<user SID>` as the last step of its
 start and says "Updated to Murmur X". If it exits with an error or isn't up in 60 s, it is ended, the backup is put
