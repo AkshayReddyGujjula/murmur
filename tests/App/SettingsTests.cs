@@ -334,7 +334,8 @@ namespace Murmur.Tests.App
         {
             string folder = Path.Combine(Path.GetTempPath(), "murmur-small-screen-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
-            Rectangle screen = new Rectangle(0, 0, 1500, 900);
+            // Smaller than any real screen: Windows itself allows no window much larger than that one.
+            Rectangle screen = new Rectangle(0, 0, 1000, 700);
             SettingsForm.WorkAreaOverride = delegate { return screen; };
             try
             {
@@ -361,10 +362,10 @@ namespace Murmur.Tests.App
                     scaling(192);
                     fits("at 200%");
                     Check(form.Height == screen.Height, "and takes the whole height");
-                    screen = new Rectangle(0, 0, 1366, 700);
+                    screen = new Rectangle(0, 0, 950, 600);
                     typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
                     fits("on a lower screen with the same scaling");
-                    screen = new Rectangle(0, 0, 1500, 900);
+                    screen = new Rectangle(0, 0, 1000, 700);
                     scaling(96);
                     Check(form.Size == normal, "back at 100% it has its normal size: " + form.Size);
                     form.Size = new Size(normal.Width + 50, normal.Height + 40);
