@@ -687,7 +687,7 @@ namespace Murmur.Tests.App
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
             GC.SuppressFinalize(app);
             typeof(TrayApp).GetField("_updates", Private).SetValue(app, rig.Service);
-            foreach (string press in new[] { "OnHotkey", "ToggleMeeting", "StartMeeting" }) typeof(TrayApp).GetMethod(press, Private).Invoke(app, null);
+            foreach (string press in new[] { "OnHotkey", "ToggleMeeting", "StartMeeting", "PasteLast" }) typeof(TrayApp).GetMethod(press, Private).Invoke(app, null);
             Check((int)typeof(TrayApp).GetField("_takeId", Private).GetValue(app) == 0 && typeof(TrayApp).GetField("_meeting", Private).GetValue(app) == null, "a press during the swap starts nothing");
             rig.Drain();
             Check(rig.Restarts == 1 && rig.Service.Installing, "nothing starts until the tray has quit");
