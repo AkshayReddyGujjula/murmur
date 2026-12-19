@@ -52,6 +52,13 @@ namespace Murmur.App.Settings
         private readonly SolidBrush _sidebarBrush = new SolidBrush(Sidebar);
         internal Font HeadingFont, SectionFont, NoteFont;
 
+        // For layout before a window exists.
+        internal static int SystemDpi()
+        {
+            try { return (int)GetDpiForSystem(); }
+            catch (EntryPointNotFoundException) { return 96; }
+        }
+
         public SettingsForm(string dataDirectory) : this(dataDirectory, null) { }
 
         public SettingsForm(string dataDirectory, string initialPaneName)
@@ -64,7 +71,7 @@ namespace Murmur.App.Settings
             ExecutablePath = Assembly.GetExecutingAssembly().Location;
             Current = AppSettings.Load(SettingsPath);
             _settingsStamp = Stamp(SettingsPath);
-            try { _systemDpi = _dpi = (int)GetDpiForSystem(); } catch (EntryPointNotFoundException) { }
+            _systemDpi = _dpi = SystemDpi();
 
             Text = SettingsProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);

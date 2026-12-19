@@ -23,6 +23,9 @@ namespace Murmur.App
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr window, string subApp, string subIds);
+
         private static void Darken(Form dialog)
         {
             dialog.BackColor = DarkWindow;
@@ -158,14 +161,36 @@ namespace Murmur.App
                     Font font = DialogFont();
                     dialog.Font = font;
                     dialog.Disposed += delegate { font.Dispose(); };
-                    message.Text = text; message.Multiline = true; message.ReadOnly = true;
+                    message.Multiline = true; message.ReadOnly = true;
+                    message.BorderStyle = BorderStyle.None; // Windows draws this border white
                     message.TabStop = false; // focus (and Enter) goes to OK, not an all-selected text box
-                    message.ScrollBars = ScrollBars.Vertical;
-                    message.SetBounds(16, 16, 488, 170);
                     close.Text = "OK"; close.DialogResult = DialogResult.OK;
                     int closeHeight = Math.Max(28, font.Height + 10);
-                    close.SetBounds(424, 198, 80, closeHeight);
-                    dialog.ClientSize = new System.Drawing.Size(520, 198 + closeHeight + 14);
+                    // As high as the text, in whole lines; it only scrolls when the screen is too small.
+                    const int width = 488, frame = 8;
+                    dialog.ClientSize = new System.Drawing.Size(520, 100);
+                    int titleBar = dialog.Height - dialog.ClientSize.Height;
+                    int room = Screen.FromPoint(Control.MousePosition).WorkingArea.Height - titleBar - (16 + 12 + closeHeight + 14);
+                    message.HandleCreated += delegate
+                    {
+                        try { SetWindowTheme(message.Handle, "DarkMode_Explorer", null); }
+                        catch (DllNotFoundException) { }
+                        catch (EntryPointNotFoundException) { }
+                    };
+                    message.Font = font;
+                    message.Text = (text ?? "").TrimEnd();
+                    message.SetBounds(16, 16, width, 100);
+                    message.CreateControl(); // the box itself says where its lines break
+                    int lines = message.GetLineFromCharIndex(message.TextLength) + 1;
+                    int lineHeight = lines < 2 ? font.Height
+                        : message.GetPositionFromCharIndex(message.GetFirstCharIndexFromLine(1)).Y - message.GetPositionFromCharIndex(0).Y;
+                    if (lineHeight <= 0) lineHeight = font.Height;
+                    int visible = Math.Max(1, Math.Min(lines, (room - frame) / lineHeight));
+                    message.ScrollBars = visible < lines ? ScrollBars.Vertical : ScrollBars.None;
+                    message.Height = visible * lineHeight + frame;
+                    int closeY = message.Bottom + 12;
+                    close.SetBounds(424, closeY, 80, closeHeight);
+                    dialog.ClientSize = new System.Drawing.Size(520, closeY + closeHeight + 14);
                     dialog.Controls.Add(message); dialog.Controls.Add(close);
                     Darken(dialog);
                     dialog.AcceptButton = close; dialog.CancelButton = close;
@@ -203,7 +228,7 @@ namespace Murmur.App
                     int clientWidth = Math.Max(520, acceptWidth + declineWidth + 8 + 32);
                     int labelWidth = clientWidth - 32;
                     int labelHeight = TextRenderer.MeasureText(text ?? "", font,
-                        new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+                        new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
                     int buttonHeight = Math.Max(30, font.Height + 12);
                     // The font grows with display scaling, so only the screen limits the text.
                     dialog.ClientSize = new System.Drawing.Size(clientWidth, 100);
@@ -212,7 +237,7 @@ namespace Murmur.App
                     labelHeight = Math.Max(font.Height, Math.Min(labelHeight, room));
                     int buttonsY = 16 + labelHeight + 12;
                     dialog.ClientSize = new System.Drawing.Size(clientWidth, buttonsY + buttonHeight + 16);
-                    message.Text = text;
+                    message.UseMnemonic = false; message.Text = text;
                     message.SetBounds(16, 16, labelWidth, labelHeight);
                     accept.Text = yes; accept.DialogResult = DialogResult.Yes;
                     accept.SetBounds(clientWidth - 16 - declineWidth - 8 - acceptWidth, buttonsY, acceptWidth, buttonHeight);

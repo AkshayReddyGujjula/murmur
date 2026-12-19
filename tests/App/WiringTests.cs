@@ -98,6 +98,10 @@ namespace Murmur.Tests.App
                 QueuedStartIsUsedOnce();
                 QueuedTakeReadsTheCaretLater();
                 SecondMeetingIsRefused();
+                PillAlertsReplaceTrayNotices();
+                PillAlertsOffIsTheOldWay();
+                PillAlertWordsMatchTheApp();
+                PillAlertWordsMatchTheSource();
                 InterruptedTailPatchKeepsTheText();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
@@ -106,6 +110,7 @@ namespace Murmur.Tests.App
                 PreviewSurvivesWorkerHiccups();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
+                PasteLastInTheTrayMenu();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
                 Console.WriteLine("PASS: live typing pauses while the target is away, resumes after a verified return, catches up exactly once and still refuses edits, passwords and moved carets.");
                 Console.WriteLine("PASS: locking, sleeping and the 15-minute cap keep what was said; the next take waits for the last one to settle; worker hiccups are retried; only editable elements get live typing.");
@@ -4727,6 +4732,227 @@ namespace Murmur.Tests.App
             }
         }
 
+        // The tray app with the real alert wiring; notices that would reach the tray are collected.
+        private static List<string> AlertRig(TakeHarness take, string folder, bool on)
+        {
+            List<string> notices = new List<string>();
+            take.Settings.PillAlerts = on;
+            take.App.TrayNoticeForTests = delegate(string title, string text) { notices.Add(title + ": " + text); };
+            Set(take.App, "_dataDir", folder);
+            take.Overlay.Explain = (Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>)Delegate.CreateDelegate(
+                typeof(Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>), take.App, typeof(TrayApp).GetMethod("ExplainResult", Private));
+            return notices;
+        }
+
+        private static string TempFolder()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-alerts-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        private static void PillAlertsReplaceTrayNotices()
+        {
+            string folder = TempFolder();
+            try
+            {
+                const string secret = @"C:\Users\someone\private model";
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_lastAsrError", AsrError.WorkerCrashed);
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: " + secret);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: Transcription failed, try again", "the pill says why");
+                    Check(notices.Count == 0, "and there is no tray notice for the same thing");
+                    Check(Get<string>(take.App, "_lastResultNotice").EndsWith(secret, StringComparison.Ordinal), "the tray menu keeps the full reason");
+                    List<Problem> problems = ProblemLog.Read(ProblemLog.PathIn(folder));
+                    Check(problems.Count == 1 && problems[0].Text == "Transcription failed, try again (WorkerCrashed)", "the list has the fixed text and the code");
+                    Check(take.Log.Contains("Alert TranscriptionFailed: Transcription failed, try again (WorkerCrashed)"), "so has the log");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    take.Speak(1);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && notices.Count == 0, "1 min left shows on the pill only");
+                    Set(take.App, "_recordedAlertUtc", DateTime.UtcNow.AddSeconds(-5));
+                    Call(take.App, "ShowRecordingPill");
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "putting it back does not list it again");
+                    Call(take.App, "NotifyUnlessOnPill", "Other", "something the pill does not say");
+                    Check(notices.Count == 1, "an alert about something else does not swallow a tray notice");
+                    notices.Clear();
+                    Call(take.App, "OnNoMicSound", 4, false);
+                    Check(!take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.MicSilent), "another take's microphone is ignored");
+                    Call(take.App, "OnNoMicSound", 5, false);
+                    Check(take.Overlay.AccessibleName == "Murmur: No sound from your microphone, is it muted?" && !take.Flag("_stopping"), "a silent microphone is reported and the take goes on");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    Check(take.Overlay.AccessibleName == "Murmur: Microphone is muted, turn it on in Windows", "muted in Windows says so");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: Click back into your text to continue", "other code shows an alert with one call");
+                    take.App.EndAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left", "and ends it");
+                    Call(take.App, "OnMicError", 5, "Microphone stopped delivering audio.");
+                    Check(take.Flag("_stopping") && take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Working
+                        && take.Overlay.AccessibleName == "Murmur: Microphone stopped, check it's connected" && notices.Count == 0, "a stopped microphone is explained while the take finishes");
+                    take.WaitForTakeEnd();
+                    Check(take.Overlay.AccessibleName.StartsWith("Murmur: ", StringComparison.Ordinal) && notices.Count == 0, "the failure after it is on the pill as well (got " + take.Overlay.AccessibleName + ")");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 6, "each is listed once (" + ProblemLog.Read(ProblemLog.PathIn(folder)).Count + ")");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: No microphone found, connect one" && notices.Count == 0,
+                        "a missing microphone ends the take with its reason");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "listed once");
+
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyUnknown;
+                    decision.Chord = PasteChord.CtrlShiftV;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Done && notices.Count == 0 && take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.Copied), "copied but not pasted is explained");
+
+                    // Nothing on screen to stretch: the tray notice comes instead.
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Hidden, "");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(notices.Count == 1 && notices[0] == "Murmur: Live typing stopped, keep talking", "a hidden pill falls back to the tray");
+                    Set(take.App, "_overlayFailed", true);
+                    Set(take.App, "_takeId", 5);
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Hidden && !take.Overlay.AlertShowing, "a broken pill stays away");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Murmur.App.Meetings.MeetingSession meeting =
+                        (Murmur.App.Meetings.MeetingSession)FormatterServices.GetUninitializedObject(typeof(Murmur.App.Meetings.MeetingSession));
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("stateLock", Private).SetValue(meeting, new object());
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("state", Private).SetValue(meeting, Murmur.App.Meetings.MeetingSessionState.Recording);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Meeting, "01:02");
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    Check(!take.Overlay.AlertShowing, "an old meeting is ignored");
+                    Set(take.App, "_meeting", meeting);
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    take.Overlay.UpdateMeetingCaption("01:03");
+                    Check(take.Overlay.AccessibleName == "Murmur: Can't hear the others, check your sound output" && notices.Count == 0, "a silent other side is shown beside the clock");
+                    Set(take.App, "_meeting", null);
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void PillAlertsOffIsTheOldWay()
+        {
+            string folder = TempFolder();
+            try
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left" && !take.Overlay.AlertShowing, "the old warning on the pill");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(!take.Overlay.AlertShowing && notices.Count == 0, "what is new is only written down");
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: out of luck");
+                    Check(take.Overlay.AccessibleName == "Local transcription failed: out of luck" && !take.Overlay.AlertShowing, "a plain red X");
+                    Check(notices.Count == 1 && notices[0] == "Dictation failed: Local transcription failed: out of luck", "and the reason in a tray notice");
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyElevated;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null);
+                    Check(notices.Count == 2 && notices[1].StartsWith("Transcript copied: Windows blocks automatic paste", StringComparison.Ordinal) && !take.Overlay.AlertShowing, "so is a skipped paste");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 5, "the list is kept either way");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(notices.Count == 1 && notices[0] == "Microphone problem: " + TrayNotices.Microphone("Microphone could not be opened (error 2).")
+                        && take.Overlay.AccessibleName == "Microphone could not be opened (error 2).", "a missing microphone: the old text and one notice");
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        // The sentences the app really uses must all reach an alert, also after someone rewords them.
+        private static void PillAlertWordsMatchTheApp()
+        {
+            foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
+                MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
+                "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
+            Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
+                && Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone stopped delivering audio.").Alert == Murmur.App.Ui.PillAlert.MicStopped, "a stuck microphone needs a restart, not a cable");
+            foreach (string part in new[] { LiveTypingMessages.ClipboardChanged, LiveTypingMessages.CopyFailed, LiveTypingMessages.PasswordField })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(false, part).Text.IndexOf("use Paste last", StringComparison.Ordinal) > 0, "Recent holds the whole text, so a missing part comes from Paste last: " + part);
+            foreach (string copied in new[] { LiveTypingMessages.MissingPartCopied, LiveTypingMessages.WholeTextCopied, "Copied - press Ctrl+V to paste",
+                "Copied - this app runs as administrator; press Ctrl+V", "Copied - not pasted into a password field" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
+            foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
+                Check(Murmur.App.Ui.PillAlerts.Get(TrayApp.AlertFor(error)).IsError, "every engine error has a red alert: " + error);
+        }
+
+        // Reads the app's source: a result message without an alert, or an alert for a message that
+        // nothing shows any more, fails here. The build script runs the tests in the repository folder.
+        private static void PillAlertWordsMatchTheSource()
+        {
+            string[] normal = { "Copied", "Pasted", "Typed", "Ctrl+V" }; // the last one is CopiedNotice's shortcut
+            System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
+                @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|public const string (" + LiveMessageNames() + @") =|"
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
+            System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
+            object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
+            List<string> used = new List<string>();
+            string wrong = "";
+            int messages = 0;
+            string root = Path.Combine(Environment.CurrentDirectory, "src", "App");
+            foreach (string folder in new[] { "", "Audio", "Core", "Engine", "Local" })
+                foreach (string file in Directory.GetFiles(Path.Combine(root, folder), "*.cs"))
+                    foreach (System.Text.RegularExpressions.Match statement in shown.Matches(File.ReadAllText(file, Encoding.UTF8)))
+                        foreach (System.Text.RegularExpressions.Match match in literal.Matches(statement.Value))
+                        {
+                            string text = System.Text.RegularExpressions.Regex.Unescape(match.Groups["text"].Value), done = statement.Groups["done"].Value;
+                            bool mapped = Array.IndexOf(normal, text) >= 0;
+                            for (int t = 0; t < 2; t++)
+                            {
+                                if (done == (t == 0 ? "false" : "true")) continue;
+                                string first = null;
+                                for (int i = 0; i < tables[t].Length; i += 2)
+                                {
+                                    string prefix = (string)tables[t][i];
+                                    // "... (error " + code: the rest is only known at run time.
+                                    if (match.Groups["more"].Success && prefix.StartsWith(text, StringComparison.Ordinal)) used.Add(prefix);
+                                    if (first == null && text.StartsWith(prefix, StringComparison.Ordinal)) first = prefix;
+                                }
+                                if (first != null) { mapped = true; used.Add(first); }
+                            }
+                            if (statement.Groups["other"].Success) continue; // not always shown
+                            messages++;
+                            if (!mapped) wrong += "\n  no alert for, in " + Path.GetFileName(file) + ": " + text;
+                        }
+            Check(messages > 60, "the messages were found (" + messages + ")");
+            foreach (object[] table in tables)
+                for (int i = 0; i < table.Length; i += 2)
+                    if (!used.Contains((string)table[i])) wrong += "\n  never shown: " + table[i];
+            Check(wrong == "", "result messages and alerts differ:" + wrong);
+        }
+
+        private static string LiveMessageNames()
+        {
+            return String.Join("|", Array.ConvertAll(typeof(LiveTypingMessages).GetFields(), delegate(FieldInfo field) { return field.Name; }));
+        }
+
+        private static object[] AlertTable(string name)
+        {
+            return (object[])typeof(Murmur.App.Ui.PillAlerts).GetField(name, BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+        }
+
         private static void SecondMeetingIsRefused()
         {
             using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
@@ -5107,6 +5333,122 @@ namespace Murmur.Tests.App
         }
 
         // Keeps the clipboard busy, so a test can take the copy path without changing the user's clipboard.
+        private static void WithBusyClipboard(Action run)
+        {
+            using (System.Threading.ManualResetEvent opened = new System.Threading.ManualResetEvent(false))
+            using (System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false))
+            {
+                bool busy = false;
+                Thread holder = new Thread(delegate()
+                {
+                    using (Control window = new Control())
+                    {
+                        window.CreateControl();
+                        for (int i = 0; i < 100 && !busy; i++)
+                        {
+                            busy = ClipboardWriter.OpenClipboard(window.Handle);
+                            if (!busy) Thread.Sleep(20);
+                        }
+                        opened.Set();
+                        done.WaitOne();
+                        if (busy) ClipboardWriter.CloseClipboard();
+                    }
+                });
+                holder.IsBackground = true;
+                holder.SetApartmentState(System.Threading.ApartmentState.STA);
+                holder.Start();
+                try
+                {
+                    opened.WaitOne();
+                    Check(busy, "the clipboard can be reserved for the test");
+                    run();
+                }
+                finally
+                {
+                    done.Set();
+                    holder.Join();
+                }
+            }
+        }
+
+        private sealed class FakeFront : IWindowApi
+        {
+            public IntPtr Front = new IntPtr(0x600); // the taskbar
+            public int Activations;
+            public IntPtr Foreground() { return Front; }
+            public bool Exists(IntPtr window) { return true; }
+            public uint ProcessOf(IntPtr window) { return 10; }
+            public long ProcessStart(uint processId) { return 1000; }
+            public IntPtr FocusOf(IntPtr window) { return new IntPtr(0x501); }
+            public bool IsHung(IntPtr window) { return false; }
+            public bool IsMinimized(IntPtr window) { return false; }
+            public void Unminimize(IntPtr window) { }
+            public void Activate(IntPtr window, IntPtr focus) { Activations++; Front = window; }
+            public void Wait(int milliseconds) { }
+        }
+
+        private static void PasteLastInTheTrayMenu()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_takeId", 0);
+                take.Settings.KeepHistory = false;
+                Func<Murmur.App.Ui.TrayItem> item = delegate
+                {
+                    List<Murmur.App.Ui.TrayItem> menu = (List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu");
+                    int recent = menu.FindIndex(delegate(Murmur.App.Ui.TrayItem i) { return i.Text == "Recent"; });
+                    return menu[recent + 1];
+                };
+                Check(item().Text == "Paste last dictation   " + take.Settings.PasteLastShortcut.Label, "Paste last is right under Recent, with its shortcut");
+                Check(!item().Enabled, "greyed out while there is nothing to paste");
+                Set(take.App, "_lastTranscript", "the last words");
+                Check(item().Enabled, "available once there is a transcript");
+                Set(take.App, "_takeId", 5);
+                Check(!item().Enabled, "greyed out during a take");
+                Set(take.App, "_takeId", 0);
+                take.Settings.PasteLastShortcut = ShortcutBinding.None;
+                Check(item().Text == "Paste last dictation", "no shortcut, no shortcut text");
+
+                Func<bool> micLine = delegate
+                {
+                    return ((List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu")).Exists(
+                        delegate(Murmur.App.Ui.TrayItem i) { return i.IsHeader && i.Text == "Microphone: Headset (WH-1000XM5)"; });
+                };
+                Check(!micLine() && TrayApp.MicHeader(null) == null && TrayApp.MicHeader(" ") == null, "no microphone line without a name");
+                Set(take.App, "_micName", "Headset (WH-1000XM5)");
+                Check(micLine(), "the menu names the microphone");
+                string shortened = TrayApp.MicHeader("Microphone Array (Intel\u00ae Smart Sound Technology for Digital Microphones)");
+                Check(shortened == "Microphone: Microphone Array (Intel\u00ae Smar\u2026", "a long name is shortened (got \"" + shortened + "\")");
+
+                // "Start dictation" goes back to the user's window first; "Stop dictation" moves nothing.
+                FakeFront windows = new FakeFront();
+                FrontWindow front = new FrontWindow(windows, delegate { return "AppWindow"; }, 99, null);
+                front.Note(new IntPtr(0x500));
+                Set(take.App, "_front", front);
+                Set(take.App, "_overlayFailed", true); // so no take really starts
+                Func<string, bool> offers = delegate(string text)
+                {
+                    return ((List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu")).Exists(delegate(Murmur.App.Ui.TrayItem i) { return i.Text == text; });
+                };
+                Check(offers("Start dictation") && !offers("Stop dictation"), "the menu offers to start");
+                Call(take.App, "StartFromMenu");
+                Check(windows.Activations == 1 && windows.Front == new IntPtr(0x500), "a start from the menu brings the user's window back");
+                windows.Front = new IntPtr(0x600);
+                Set(take.App, "_takeId", 5);
+                Check(offers("Stop dictation") && !offers("Start dictation"), "the menu offers to stop");
+                Call(take.App, "StartFromMenu"); // a take began while the menu was open
+                Check(windows.Activations == 1 && windows.Front == new IntPtr(0x600), "stopping moves no window");
+                Set(take.App, "_takeId", 0);
+                Set(take.App, "_overlayFailed", false);
+                Set(take.App, "_front", null);
+
+                // No window was in front: the text is copied, never pasted somewhere else.
+                WithBusyClipboard(delegate { Call(take.App, "PasteLastFromMenu"); });
+                Check(Get<string>(take.App, "_lastResultNotice") == "Couldn't copy - open Recent to try again", "a failed copy says so");
+                Check(Get<Timer>(take.App, "_pasteTimer") == null && take.Log.IndexOf("the last words", StringComparison.Ordinal) < 0, "nothing is pasted or logged");
+            }
+        }
+
         private static void DivergedTakeIsStillLearnedFrom()
         {
             foreach (string editorId in new[] { "421.7", null })

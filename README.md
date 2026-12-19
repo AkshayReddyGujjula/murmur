@@ -60,7 +60,7 @@ That's it. Everything after setup works offline.
 ## How to use
 
 1. Click into any text box: an email, a document, a chat.
-2. Press **Ctrl+Space**.
+2. Press and release **Ctrl+Space**.
 3. Wait for the little black pill with moving bars to appear, then speak.
 4. Press **Ctrl+Space** again when you're done.
 5. Press **Ctrl+V** to paste your words.
@@ -71,13 +71,23 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | --- | --- |
 | **Ctrl+Space** | Start a take. Speak once the bars appear. |
 | **Ctrl+Space** again | Finish, finalize and copy the transcript. |
+| Hold **Ctrl+Space** | Speak while you hold it. Letting go finishes. |
 | **Esc** while recording | Cancel and discard the take. |
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
-| **Red X** | The take or delivery failed. The tray menu keeps the explanation. |
+| **A message on the pill** | Something went wrong. It says what happened and what to do. |
 | **Recent** in the tray menu | Copy a previous transcript again. |
+| **Paste last dictation** in the tray menu, or **Ctrl+Alt+V** | Paste the last transcript into the window you were in. |
 | **Quit Murmur** | Close Murmur (and its owned Claude child, if you turned Claude on). |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.
+
+### Good to know
+
+- **See your words as you speak.** They appear on the pill. To have them typed straight into the app, choose that during setup or in **Settings → Engine → Live preview**. A PC that is too slow for it shows the words when you finish.
+- **Edit while you dictate.** When your words are typed live, you can fix something in between: make the change, put the cursor back at the end of your text and keep talking. Murmur leaves your edit alone. In an app whose text box Murmur can't read, live typing stops at your first key press. If Murmur can't add the rest by itself, it copies it for you to paste.
+- **Voice commands are off at first.** Turn on **Use voice commands and spoken corrections** in **Settings → Text** to say "new line", "new paragraph", "scratch that" or "press enter", and to correct yourself out loud.
+- **Something went wrong?** **Settings → General** lists the recent problems. The list never holds your words.
+- **Which microphone?** The Murmur menu shows its name. Murmur follows the one chosen in Windows.
 
 ## macOS
 
@@ -134,35 +144,38 @@ If it asks you to sign in, use **Account → Sign in to Claude...** in the same 
 
 Open Windows **Settings › Privacy & security › Microphone**. Turn on **Microphone access** and **Let desktop apps access your microphone**. Then try again.
 
-Also check that the right microphone is chosen in **Settings › System › Sound**.
+The Murmur menu shows which microphone is used. Choose another one in Windows **Settings › System › Sound**.
 
 </details>
 
 <details>
 <summary><strong>Ctrl+Space doesn't work (shortcut in use)</strong></summary>
 
-Another app may already use Ctrl+Space. Click the Murmur icon, open **Shortcut**, and pick a different one, such as **Ctrl+Shift+Space**.
+Another app may already use Ctrl+Space. Click the Murmur icon, open **Settings → Shortcuts**, and pick a different one, such as **Ctrl+Shift+Space**.
 
 </details>
 
 <details>
 <summary><strong>How do I update Murmur?</strong></summary>
 
-1. Click the Murmur icon and choose **Update Murmur…**. The newest release opens in your browser. Sign in to GitHub if it asks; a "404" page means your account has no access to this private repository.
-2. Download **Murmur-Setup.exe**.
-3. Click the Murmur icon and choose **Quit Murmur**, then double-click the file you downloaded.
+Click the Murmur icon and choose **Update Murmur**. Murmur downloads the newest release, replaces itself and restarts. Your settings and history are kept.
 
-Your settings and sign-in are kept. If you forget to quit first, Murmur will remind you.
+Murmur also looks for a new version once a day and shows one notice when there is one. It never installs without your click. You can turn this off in **Settings → About**.
+
+This needs the [GitHub CLI](https://cli.github.com) on your PC, signed in once with `gh auth login` to an account that can see this private repository.
+
+Without it, or when you come from version 0.3.0 or older, update by hand: download **Murmur-Setup.exe** from the [releases page](https://github.com/AkshayReddyGujjula/murmur/releases/latest), choose **Quit Murmur**, then double-click the file.
 
 </details>
 
 <details>
 <summary><strong>How do I uninstall Murmur?</strong></summary>
 
-1. Click the Murmur icon. Under **Options**, turn off **Start with Windows** if it is on.
+1. Click the Murmur icon, open **Settings → General**, and turn off **Start Murmur when you sign in to Windows** if it is on.
 2. Choose **Quit Murmur**.
-3. Press **Windows key + R**, type `%LOCALAPPDATA%`, and press Enter. In the folder that opens, delete the **Murmur** folder. This also removes Murmur's settings, history and sign-in.
+3. Press **Windows key + R**, type `%LOCALAPPDATA%`, and press Enter. In the folder that opens, open the **Murmur** folder. If it has a file called `data-location.txt`, that file names the folder that holds your Murmur data. Delete that folder too, after checking that nothing else is in it. Then delete the **Murmur** folder. This removes Murmur's settings, history, dictation backups, offline models and sign-in.
 4. Remove the Start menu shortcut: press **Windows key + R**, type `shell:programs`, press Enter, and delete **Murmur**.
+5. Delete these yourself if you don't want to keep them: your meetings in **Documents\Murmur Meetings** (or the folder you chose in **Settings → Meetings**), and the models folder if you chose your own in **Settings → Models**.
 
 If you turned Claude on, Claude Code is a separate program and stays installed.
 
@@ -188,42 +201,50 @@ By default, transcription runs on your PC with an offline speech model ([transcr
 - `Murmur-Setup.exe` is the app itself. When started from anywhere other than `%LOCALAPPDATA%\Murmur`, it copies itself to `%LOCALAPPDATA%\Murmur\Murmur.exe`, creates a Start menu shortcut and starts the installed copy. No administrator access, PowerShell or Node.js is needed. Existing Murmur data is preserved during updates.
 - Each release also has a ZIP containing the same `Murmur.exe`, an `Install.ps1` alternative installer (`.\Install.ps1 -Launch`), a readme and checksums. SHA-256 files are published beside each download.
 - Murmur is unsigned beta software, which is why SmartScreen warns about it. Some development environments label build files as Low integrity, which blocks tray registration and automatic input; installing writes a fresh copy into your normal user app directory and does not change system security settings.
-- Startup failures show a diagnostic file location. Use **Open logs folder** in the tray menu to find it.
+- Startup failures show a diagnostic file location. **Settings → General → Open logs folder** opens the folder with Murmur's logs.
 
 </details>
 
 <details>
 <summary><strong>Automatic paste and destination</strong></summary>
 
-Turn on **Auto paste** in the main tray menu. It is off by default. Murmur sends **Ctrl+V**, without pressing Enter, once the transcript is copied. If shortcut modifiers are still held, it briefly waits for release.
+Turn on **Auto paste** in the tray menu, or **Paste automatically** in **Settings → Paste**. It is off by default. Murmur pastes with **Ctrl+V** (or the terminal's own paste keys in a terminal) once the transcript is copied. It doesn't press Enter unless you turn that on. If shortcut modifiers are still held, it briefly waits for release.
 
-Under **Options → Paste destination**, choose:
+In **Settings → Paste**, **If I switch windows** decides what happens when you change windows while Murmur is finishing:
 
-- **Window focused when transcription finishes**: paste into the currently focused application. This is the default.
-- **Window where dictation started**: paste only if that original window is still focused.
+- **Paste where I started**: Murmur switches back to the window where you started dictating, pastes, and returns you to the window you were in. The window must still be open and responding, and not minimized unless you allow that. This is the default.
+- **Paste where I am now**: paste into the window you are in when the text is ready.
+- **Just copy**: if you switched, the text is only copied.
 
-A focus or clipboard change before delivery cancels automatic paste. If the clipboard still contains the transcript, you can paste manually. Otherwise, recover it from **Recent**. Windows may block injected input into elevated applications.
+If Murmur can't paste safely, or the clipboard changes first, it doesn't paste. If the clipboard still contains the transcript, you can paste manually. Otherwise, recover it from **Recent**. Windows may block injected input into elevated applications.
 
 </details>
 
 <details>
 <summary><strong>Shortcuts, engine modes and other options</strong></summary>
 
+All of these are in **Settings**.
+
 | Setting | Choices |
 | --- | --- |
-| Shortcut | Ctrl+Space, Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space |
+| Dictation shortcut | Ctrl+Space (default), Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space, Right Ctrl, Right Alt, or your own |
+| Shortcut mode | Hybrid (default on a new install: tap to start and stop, or hold while you speak), Hold to talk, or Press to start and stop |
+| Paste last transcript | Ctrl+Alt+V (default), your own, or none |
+| Start or stop a meeting recording | Ctrl+Alt+M (default), your own, or none |
 | Transcriber | Local only (default), or opt-in Claude only / Auto (Claude first, local fallback) |
-| Claude engine (opt-in Claude mode) | Always ready, sleep after 15 minutes idle, or start on demand |
-| Overlay | Bottom or top of the screen |
+| Claude engine (opt-in Claude mode) | Always ready, sleep after a set idle time (default, 60 minutes), or start on demand |
+| Live preview (offline) | On the pill (default), typed live into the app, both, or off |
+| Recording pill | Bottom or top of the screen; alerts on (default) or off |
+| Voice commands and spoken corrections | Off (default) or on |
 | Feedback | Silent visual indicators, Esc cancellation, Windows animation preference |
 | History | Keep recent transcripts or disable history |
-| Startup | Start with Windows |
+| Startup | Start Murmur when you sign in to Windows |
 
 In opt-in Claude mode, **Always ready** keeps the Claude child resident for quicker starts. Sleeping or starting on demand reduces idle memory, with a startup delay on the next take. Preferences survive restarts.
 
 Feedback is visual only. Murmur plays no start, stop or error chimes; its tray notifications request silent delivery, and diagnostic dialogs have no alert sound.
 
-The overlay is click-through and never takes keyboard focus. Its 27 separated bars respond to audio with smooth motion; strong peaks can reach close to the pill's edges. The visual meter does not change transcription accuracy.
+The recording pill is click-through and never takes keyboard focus. Its 27 separated bars respond to audio with smooth motion; strong peaks can reach close to the pill's edges. The visual meter does not change transcription accuracy.
 
 </details>
 
@@ -249,13 +270,15 @@ The microphone meter is a visual aid. The overlay timer stops while hidden, rend
 <summary><strong>Privacy and data</strong></summary>
 
 - **Audio:** by default, audio is transcribed on your PC and never uploaded. Only in opt-in Claude mode does Claude Code send dictation audio to Anthropic for transcription; [Claude's documentation](https://code.claude.com/docs/en/voice-dictation) explains its requirements and data handling.
+- **Dictation backups:** Murmur keeps a recording of each dictation for 3 days, in case something goes wrong. These are plain, unencrypted WAV files in a folder that only your Windows account and administrators can open. Pressing **Esc** deletes that take's recording. Change the days or turn backups off in **Settings → Engine → Backup recordings**.
+- **Meetings:** recordings and transcripts are ordinary files in `Documents\Murmur Meetings`. Audio older than 7 days moves to the Recycle Bin; transcripts stay until you delete them. Change the days or the folder in **Settings → Meetings**.
 - **Claude sessions (opt-in Claude mode only):** Murmur uses a separate profile. It does not read or copy your existing Claude credentials or operate your other Claude sessions.
-- **Clipboard:** completed text is copied to the Windows clipboard. Optional auto-paste sends Ctrl+V to the selected foreground window.
-- **Recent history:** encrypted with Windows DPAPI for your Windows user. You can disable or clear it from the tray menu.
-- **Logs:** lifecycle events and errors, without transcript text.
+- **Clipboard:** completed text is copied to the Windows clipboard. Optional auto paste puts it into the window chosen in **Settings → Paste**.
+- **Recent history:** encrypted with Windows DPAPI for your Windows user. Clear it under **Recent** in the tray menu, or turn it off in **Settings → General**.
+- **Logs and recent problems:** lifecycle events and errors, without transcript text.
 - **Downloads:** release files contain the application, installer, readme and checksums. They contain no profile, sign-in, settings, history or logs.
 
-Fresh installs store data in `%LOCALAPPDATA%\Murmur\data`. An existing installation may use a data folder recorded in `%LOCALAPPDATA%\Murmur\data-location.txt`. Use **Open logs folder** in the menu to find its active app-data folder.
+Fresh installs store data in `%LOCALAPPDATA%\Murmur\data`. An existing installation may use a data folder recorded in `%LOCALAPPDATA%\Murmur\data-location.txt`. Use **Settings → General → Open logs folder** to find its active app-data folder.
 
 </details>
 
@@ -294,7 +317,7 @@ For details, see [module contracts](docs/APP-CONTRACTS.md), [manual acceptance c
 
 ### Beta status
 
-The current implementation has **492 engine assertions**, **389 UI checks**, and startup, audio, clipboard-guard and handoff coverage. One existing link/reparse fixture is skipped when link creation is unavailable. The macOS build has **87 XCTest tests**; one opt-in live-Claude test is skipped by default. These are offline checks, not an accuracy benchmark.
+Every build runs offline checks of the engine, windows, audio, typing, pasting and updating. They are not an accuracy benchmark, and they use no real microphone or account. The macOS build has its own XCTest suite.
 
 Short and 2+ minute live dictation and the desktop flow have been exercised. Recognition accuracy depends on the chosen engine and model and the recording environment. Continuous 5–7 minute capture, actual frame pacing and end-to-end latency improvements are not guaranteed. The integration depends on Claude's terminal behavior and may need updates when its CLI changes.
 

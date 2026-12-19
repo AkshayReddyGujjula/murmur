@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Local;
 using Murmur.App.Ui;
+using Murmur.App.Update;
 
 namespace Murmur.App.Settings
 {
@@ -324,7 +327,10 @@ namespace Murmur.App.Settings
 
     internal sealed class GeneralPane : SettingsPane
     {
-        private CheckBox _autostart, _keepHistory;
+        private CheckBox _autostart, _keepHistory, _pillAlerts;
+        private ListView _problems;
+        private Button _copyProblems, _clearProblems;
+        private Label _noProblems;
         private ComboBox _placement;
         private NumericUpDown _limit;
         private Label _limitCaption, _limitInline;
@@ -352,10 +358,12 @@ namespace Murmur.App.Settings
                 }
                 catch (Exception error) { Host.ShowError("Couldn't open setup: " + error.Message); }
             }));
-            Section("Voice indicator");
-            _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
+            Section("Recording pill");
+            _placement = Combo("Recording pill position", new string[] { "Bottom of the screen", "Top of the screen" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
             Row("Position", _placement);
+            _pillAlerts = Check("Show alerts on the recording pill", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.PillAlerts = on; }); });
+            Note("The pill opens to say what went wrong and what to do. When off, a failed take shows a red X and the reason is in the tray menu.");
             Section("History");
             _keepHistory = Check("Keep recent transcripts (encrypted, on this PC only)", delegate(bool on)
             {
@@ -380,8 +388,58 @@ namespace Murmur.App.Settings
             });
             Add(_clear);
             Section("Troubleshooting");
-            Add(MakeButton("Open logs folder", delegate { Host.OpenFolder(Host.DataDirectory); }));
-            Note("Logs never contain what you said.");
+            Label caption = Add(new Label { Text = "Recent problems", AutoSize = true, ForeColor = SettingsForm.Ink });
+            caption.Margin = new Padding(0, 0, 0, Host.Px(3));
+            _problems = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Height = Host.Px(150), AccessibleName = "Recent problems", HeaderStyle = ColumnHeaderStyle.Nonclickable };
+            _problems.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            _problems.Columns.Add("When", Host.Px(120));
+            _problems.Columns.Add("What happened", Host.Px(400));
+            _problems.ClientSizeChanged += delegate { _problems.Columns[1].Width = Math.Max(Host.Px(200), _problems.ClientSize.Width - _problems.Columns[0].Width); };
+            Add(_problems);
+            _noProblems = NoteLabel("No problems so far.");
+            Add(_noProblems);
+            _copyProblems = MakeButton("Copy", delegate { CopyProblems(); });
+            _clearProblems = MakeButton("Clear", delegate
+            {
+                if (ProblemLog.Clear(ProblemsPath)) Host.ShowSaved("Cleared");
+                else Host.ShowError("Couldn't clear the list.");
+                ReloadProblems();
+            });
+            FlowLayoutPanel actions = Flow();
+            actions.Controls.Add(_copyProblems);
+            actions.Controls.Add(_clearProblems);
+            actions.Controls.Add(MakeButton("Open logs folder", delegate { Host.OpenFolder(Host.DataDirectory); }));
+            Add(actions);
+            Note("The list and the logs never contain what you said.");
+        }
+
+        private string ProblemsPath { get { return ProblemLog.PathIn(Host.DataDirectory); } }
+
+        private void ReloadProblems()
+        {
+            _problems.BeginUpdate();
+            _problems.Items.Clear();
+            foreach (Problem problem in ProblemLog.Read(ProblemsPath))
+                _problems.Items.Add(new ListViewItem(new string[] { problem.TimeUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture), problem.Text }));
+            _problems.EndUpdate();
+            bool any = _problems.Items.Count > 0;
+            _problems.Visible = any;
+            _noProblems.Visible = !any;
+            _copyProblems.Enabled = _clearProblems.Enabled = any;
+        }
+
+        private void CopyProblems()
+        {
+            string error;
+            if (ClipboardWriter.TrySetText(ProblemsText(_problems), Host.Current.PrivateClipboard, out error)) Host.ShowSaved("Copied");
+            else Host.ShowError("Couldn't copy: " + error);
+        }
+
+        internal static string ProblemsText(ListView list)
+        {
+            StringBuilder text = new StringBuilder();
+            foreach (ListViewItem item in list.Items) text.AppendLine(item.Text + "\t" + item.SubItems[1].Text);
+            return text.ToString();
         }
 
         public override void Reload()
@@ -391,6 +449,8 @@ namespace Murmur.App.Settings
             try { autostart = Autostart.IsEnabled(); } catch (Exception) { autostart = false; }
             _autostart.Checked = autostart;
             Select(_placement, s.Placement == OverlayPlacement.TopCenter ? 1 : 0);
+            _pillAlerts.Checked = s.PillAlerts;
+            ReloadProblems();
             _keepHistory.Checked = s.KeepHistory;
             SetNumber(_limit, s.HistoryLimit);
             SetHistoryLimitEnabled(s.KeepHistory);
@@ -604,7 +664,7 @@ namespace Murmur.App.Settings
         // audio in memory only (no backup files at all).
         internal static readonly TakeBackupPolicy[] BackupPolicyOrder = { TakeBackupPolicy.ArchiveAll, TakeBackupPolicy.FailuresOnly, TakeBackupPolicy.Off };
         internal static readonly string[] BackupPolicyLabels = {
-            "Keep all dictations for 3 days (rolling archive)",
+            "Keep all dictations (rolling archive)",
             "Failed and interrupted takes only",
             "Off (keep audio in memory only)" };
 
@@ -694,7 +754,7 @@ namespace Murmur.App.Settings
             Section("Claude lifetime");
             _always = Radio("Always ready", EngineMode.AlwaysReady);
             Add(_always);
-            Note("Starts instantly. Claude stays loaded and uses about 380 MB while idle.");
+            Note("Starts instantly. Claude stays loaded and uses memory while idle.");
             _sleep = Radio("Sleep after", EngineMode.UnloadWhenIdle);
             _minutes = Number("Minutes idle before Claude sleeps", 1, 240, 5, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.IdleUnloadMinutes = value; }); });
             FlowLayoutPanel sleepRow = Flow();
@@ -737,7 +797,7 @@ namespace Murmur.App.Settings
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LocalStyle = (LocalStyleMode)index; }); });
             Row("Style", _style);
             Note("Verbatim in Text also makes the local engine verbatim.");
-            _adaptiveMicDsp = Check("Adaptive microphone cleanup (high-pass filter & auto-leveling)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AdaptiveMicDsp = on; }); });
+            _adaptiveMicDsp = Check("Adaptive microphone cleanup (high-pass filter and auto-leveling)", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.AdaptiveMicDsp = on; }); });
             _livePreview = Combo("Live preview (offline mode)",
                 new string[] { "Off", "Caption pill", "Type live into the app", "Both" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); SetLivePreviewEnabled((LivePreviewMode)index); });
@@ -754,9 +814,9 @@ namespace Murmur.App.Settings
             _backupPolicy.Width = Host.Px(340);
             Row("Backup recordings", _backupPolicy);
             _backupRetentionDays = Number("Backup retention in days", 1, 30, 1, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.TakeBackupRetentionDays = value; }); });
-            _backupRetentionInline = Inline("days (auto-deleted permanently, bypassing Recycle Bin)");
+            _backupRetentionInline = Inline("days");
             _backupRetentionCaption = RowCaption(Row("Keep backups for", _backupRetentionDays, _backupRetentionInline));
-            Note("Backups are stored as plain WAVs in a private folder accessible only to your Windows account (and administrators). Pressing Esc to cancel permanently deletes that recording.");
+            Note("Older backups are deleted for good, not moved to the Recycle Bin. Backups are stored as plain WAVs in a private folder accessible only to your Windows account (and administrators). Pressing Esc to cancel permanently deletes that recording.");
             Add(MakeButton("Recover backups…", delegate
             {
                 if (SettingsIpc.Post(SettingsIpc.OpenBackupRecovery, IntPtr.Zero)) return;
@@ -1010,6 +1070,9 @@ namespace Murmur.App.Settings
         internal const string RepositoryUrl = "https://github.com/AkshayReddyGujjula/murmur";
         internal const string LatestReleaseUrl = RepositoryUrl + "/releases/latest";
 
+        private CheckBox _autoCheck;
+        private string UpdateIni { get { return Path.Combine(Host.DataDirectory, "update.ini"); } }
+
         public AboutPane(SettingsForm host) : base(host) { }
 
         public override void Build()
@@ -1030,12 +1093,23 @@ namespace Murmur.App.Settings
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
             Section("Updates");
-            Note("Download the newest Murmur-Setup.exe from GitHub (sign in with an account that has access), quit Murmur, then run it. Your settings and history are kept.");
-            Add(Link("Open the latest release", LatestReleaseUrl));
-            Section("Licences");
+            _autoCheck = Check("Check for a new version once a day", delegate(bool on)
+            {
+                if (UpdateState.Change(UpdateIni, delegate(UpdateState state) { state.AutoCheck = on; })) Host.ShowSaved();
+                else Host.ShowError("Couldn't save the setting.");
+            });
+            Label status = null;
+            Add(MakeButton("Update Murmur", delegate
+            {
+                status.Text = SettingsIpc.Post(SettingsIpc.UpdateNow, IntPtr.Zero)
+                    ? "Murmur shows the result near the clock. This window closes if it installs a new version."
+                    : "Murmur isn't running. Start it, then try again.";
+            }));
+            status = Note("");
+            Section("Licenses");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +
-                 "Speech models you import keep their own licences.");
+                 "Speech models you import keep their own licenses.");
         }
 
         private LinkLabel Link(string text, string url)
@@ -1059,6 +1133,6 @@ namespace Murmur.App.Settings
             catch (Exception) { return "(development build)"; }
         }
 
-        public override void Reload() { }
+        public override void Reload() { _autoCheck.Checked = UpdateState.Load(UpdateIni).AutoCheck; }
     }
 }

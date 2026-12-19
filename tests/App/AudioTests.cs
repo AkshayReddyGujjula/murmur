@@ -3493,6 +3493,47 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A muted microphone is reported once, after 3 s of exact zeros; one heard once never is.
+        private static void TestSilentStart()
+        {
+            byte[] zeros = new byte[1920], quiet = new byte[1920];
+            quiet[1000] = 1;
+            SilentStartDetector detector = new SilentStartDetector();
+            int reports = 0, at = -1;
+            for (int i = 1; i <= 1000; i++)
+                if (detector.Feed(i % 2 == 0 ? null : zeros, 1920, true, 480, 48000)) { reports++; at = i; }
+            Check(reports == 1 && at >= 300 && at <= 301, "3 s of zeros are reported once (" + reports + " at " + at + ")");
+            detector = new SilentStartDetector();
+            Check(!detector.Feed(quiet, 1920, false, 480, 48000), "the faintest sound counts as a working microphone");
+            for (int i = 0; i < 1000; i++) Check(!detector.Feed(zeros, 1920, true, 480, 48000), "also when a noise gate closes after it");
+            detector = new SilentStartDetector();
+            byte[] negativeZero = new byte[1920];
+            for (int i = 3; i < negativeZero.Length; i += 4) negativeZero[i] = 0x80;
+            bool told = false;
+            for (int i = 0; i < 301; i++) told |= detector.Feed(negativeZero, 1920, true, 480, 48000);
+            Check(told, "minus zero is silence too");
+
+            foreach (bool heard in new[] { false, true })
+            {
+                FakeWasapiCapture fake = NewMono48Capture("silent-start");
+                TakeAudioBuffer buffer = new TakeAudioBuffer();
+                buffer.Begin(1);
+                int noSound = 0, errors = 0;
+                MicLevelMeter meter = new MicLevelMeter(delegate { return fake; }, null, buffer, delegate { return Environment.TickCount; });
+                meter.NoSound += delegate(bool muted) { if (!muted) Interlocked.Increment(ref noSound); };
+                meter.Error += delegate { Interlocked.Increment(ref errors); };
+                try
+                {
+                    if (heard) fake.EnqueuePacket(quiet, 480, false);
+                    for (int i = 0; i < 400; i++) fake.EnqueuePacket(zeros, 480, i % 2 == 0);
+                    meter.Start();
+                    WaitUntil(delegate { return buffer.SampleCount >= 400 * 160 - 200; }, "the silent packets are read");
+                    Check(noSound == (heard ? 0 : 1) && errors == 0 && meter.IsRunning, heard ? "a microphone that was heard is fine" : "the take is told once and goes on");
+                }
+                finally { meter.Dispose(); }
+            }
+        }
+
         private static byte[] MakeMono48Packet(int frames, out float[] input)
         {
             input = new float[frames];
@@ -3915,6 +3956,7 @@ namespace Murmur.Tests.App
         {
             try
             {
+                TestSilentStart();
                 byte[] silence = new byte[1024];
                 float silenceRms = LevelMath.Rms16(silence, silence.Length);
                 Check(silenceRms == 0f, "silence rms is 0, got " + silenceRms);

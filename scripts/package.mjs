@@ -25,10 +25,11 @@ The easiest download is Murmur-Setup.exe from the releases page below. It is the
 same app as Murmur.exe in this ZIP.
 
 WHAT YOU NEED
-Windows 10 or 11 (64-bit), a microphone, internet access, and a Claude.ai account.
-Voice dictation needs a Claude.ai account sign-in; an API key alone does not work.
-Murmur uses Claude Code. If it is missing, Murmur offers to install it for you
-(expected at %USERPROFILE%\\.local\\bin\\claude.exe).
+Windows 10 or 11 (64-bit), a microphone, and internet access once to download the
+offline speech model. No account is needed: your speech is transcribed on your PC.
+
+Claude Code is an optional extra, off by default. To use it, turn it on in
+Settings > Engine and accept the warning. It needs a Claude.ai account.
 
 INSTALL
 1. Extract this entire ZIP to a folder.
@@ -36,12 +37,8 @@ INSTALL
    click More info, then Run anyway. Murmur is unsigned beta software.
    Murmur copies itself to %LOCALAPPDATA%\\Murmur, adds a Start menu shortcut
    and starts. No administrator access is needed.
-3. If asked, choose Install Claude Code (or Not now, then later use
-   Install Claude Code... in the tray menu). Then sign in to your Claude.ai
-   account in the browser that opens. If the browser shows a code, copy it,
-   click the small Murmur sign-in window, right-click to paste, press Enter.
-   The window closes and Murmur says "You're all set!". This is Murmur's own
-   sign-in.
+3. Follow the setup window. Keep Local only selected, check your microphone and
+   download the offline speech model.
 4. Click a text field, press Ctrl+Space, wait for the bars, and speak.
    Press Ctrl+Space again to finish. Ctrl+V pastes the result.
    Turn on Auto paste in the tray menu to paste automatically. Esc cancels.
@@ -49,24 +46,31 @@ INSTALL
 Alternative: open PowerShell in the extracted folder and run
    .\\Install.ps1 -Launch
 
-To update, choose Update Murmur... in the tray menu (or open the releases page below),
-sign in to GitHub and download the newest Murmur-Setup.exe. Quit Murmur, then run it.
+To update, choose Update Murmur in the tray menu: Murmur downloads the newest release,
+replaces itself and restarts. It also looks for a new version once a day and tells you
+once; turn this off in Settings > About. Updating needs the GitHub CLI (gh), signed in
+on this PC. Without it, download Murmur-Setup.exe from the releases page below, quit
+Murmur and run it.
 Updates preserve existing Murmur data and sign-in. Fresh installs store data
 under %LOCALAPPDATA%\\Murmur\\data. This ZIP contains no account or transcript data.
 
-If Murmur says Claude needs one-time setup, open the tray menu > Account >
-Run Claude first-time setup. Answer its questions; for the folder question
-choose "Yes, I trust this folder" (press Down, then Enter). When the window
-shows an empty box to type in, just close it.
+Only if you turned Claude on: when Murmur says Claude needs one-time setup, open the
+tray menu > Account > Run Claude first-time setup. Answer its questions; for the
+folder question choose "Yes, I trust this folder" (press Down, then Enter). When the
+window shows an empty box to type in, just close it.
 
 PRIVACY AND LIMITS
-Claude Code transcribes audio through Anthropic, not locally. Murmur uses its own
-Claude profile. It never submits the transcript as an agent prompt or presses Enter.
-It writes the result to the Windows clipboard. Recent history is encrypted for
+By default your voice never leaves your PC. Only if you turn Claude on does Claude
+Code send dictation audio to Anthropic. Murmur uses its own Claude profile and never
+submits the transcript as a prompt.
+Murmur writes the result to the Windows clipboard. Recent history is encrypted for
 your Windows user. No transcript text is written to Murmur's log.
+Murmur keeps a recording of each dictation for 3 days as a plain WAV file that only
+your Windows account and administrators can open. Change this in Settings > Engine.
+Meeting audio is kept for 7 days. Change this in Settings > Meetings.
 The animated waveform is a visual meter; it does not change recognition quality.
-Long recordings and end-to-end latency are not guaranteed. Claude CLI changes can
-affect compatibility. Windows can block automatic paste into elevated applications.
+Long recordings and end-to-end latency are not guaranteed. Windows can block
+automatic paste into elevated applications.
 
 SOURCE, HELP AND UPDATES
 https://github.com/AkshayReddyGujjula/murmur

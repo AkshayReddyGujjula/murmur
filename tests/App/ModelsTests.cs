@@ -545,6 +545,10 @@ namespace Murmur.Tests.App
                     "stalled transfer fails after retry budget");
                 Check(error.Message.IndexOf("stall", StringComparison.OrdinalIgnoreCase) >= 0 && server.Requests.Count == 4,
                     "stall error and three retries");
+                Check(ModelDownloader.Describe(error) == error.Message + " Check your internet connection and try again.",
+                    "a lost connection says what to do");
+                Check(ModelDownloader.Describe(new IOException("Not enough free space on C:.")) == "Not enough free space on C:.",
+                    "a full disk does not blame the internet connection");
                 Check(new FileInfo(PartialPath(store)).Length == Cut && store.ListInstalled().Count == 0
                     && store.GetDiskUsage() == Cut, "stalled transfer retains partial bytes and disk usage");
             }

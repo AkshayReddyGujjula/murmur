@@ -15,12 +15,15 @@ namespace Murmur.App.Settings
     internal static class SettingsProgram
     {
         internal const string WindowTitle = "Murmur Settings";
+        private static string MutexName { get { return "Local\\Murmur.Settings." + Program.UserKey(); } }
 
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("shcore.dll")] private static extern int SetProcessDpiAwareness(int value);
         [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
+        [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -41,7 +44,7 @@ namespace Murmur.App.Settings
             {
                 dataDirectory = Path.Combine(AppDataLocation.Root, "app");
                 bool owned;
-                using (Mutex single = new Mutex(true, "Local\\Murmur.Settings." + Program.UserKey(), out owned))
+                using (Mutex single = new Mutex(true, MutexName, out owned))
                 {
                     if (!owned)
                     {
@@ -105,27 +108,9 @@ namespace Murmur.App.Settings
         // The setup wizard uses this too, with its own title.
         internal static void FocusExisting(string windowTitle)
         {
-            string name = Process.GetCurrentProcess().ProcessName;
             for (int attempt = 0; attempt < 20; attempt++)
             {
-                IntPtr found = IntPtr.Zero;
-                EnumWindows(delegate(IntPtr window, IntPtr data)
-                {
-                    if (!IsWindowVisible(window)) return true;
-                    StringBuilder title = new StringBuilder(64);
-                    GetWindowText(window, title, title.Capacity);
-                    if (title.ToString() != windowTitle) return true;
-                    uint pid;
-                    GetWindowThreadProcessId(window, out pid);
-                    try
-                    {
-                        using (Process owner = Process.GetProcessById((int)pid))
-                            if (String.Equals(owner.ProcessName, name, StringComparison.OrdinalIgnoreCase)) { found = window; return false; }
-                    }
-                    catch (ArgumentException) { }
-                    catch (InvalidOperationException) { }
-                    return true;
-                }, IntPtr.Zero);
+                IntPtr found = FindExisting(windowTitle);
                 if (found != IntPtr.Zero)
                 {
                     if (IsIconic(found)) ShowWindow(found, 9); // SW_RESTORE
@@ -134,6 +119,51 @@ namespace Murmur.App.Settings
                 }
                 Thread.Sleep(100);
             }
+        }
+
+        private static IntPtr FindExisting(string windowTitle)
+        {
+            string name = Process.GetCurrentProcess().ProcessName;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr window, IntPtr data)
+            {
+                if (!IsWindowVisible(window)) return true;
+                StringBuilder title = new StringBuilder(64);
+                GetWindowText(window, title, title.Capacity);
+                if (title.ToString() != windowTitle) return true;
+                uint pid;
+                GetWindowThreadProcessId(window, out pid);
+                try
+                {
+                    using (Process owner = Process.GetProcessById((int)pid))
+                        if (String.Equals(owner.ProcessName, name, StringComparison.OrdinalIgnoreCase)) { found = window; return false; }
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        // Before an update: an old Settings window would save settings.ini without keys the new
+        // version adds. False when the window is still open (it is showing a dialog, or won't close).
+        internal static bool CloseOpenWindow() { return CloseOpenWindow(WindowTitle, MutexName, 10000); }
+
+        internal static bool CloseOpenWindow(string windowTitle, string mutexName, int timeoutMs)
+        {
+            bool asked = false;
+            for (int waited = 0; UpdateBusy.IsHeld(mutexName); waited += 100)
+            {
+                if (waited >= timeoutMs) return false;
+                IntPtr window = asked ? IntPtr.Zero : FindExisting(windowTitle);
+                if (window != IntPtr.Zero)
+                {
+                    if (!IsWindowEnabled(window)) return false;
+                    asked = PostMessage(window, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                }
+                Thread.Sleep(100);
+            }
+            return true;
         }
     }
 }

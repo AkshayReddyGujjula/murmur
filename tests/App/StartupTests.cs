@@ -129,7 +129,7 @@ namespace Murmur.Tests.App
                 backups.Complete(3, true, TakeBackupPolicy.ArchiveAll);
                 Check(backups.WaitIdle(8000) && StateOf(recorder, root, 3) == TakeBackupState.Completed, "ArchiveAll keeps a delivered take as Completed");
                 Check(recorder.ListBackups(root)[0].SampleCount == 1600, "the sealed recording holds exactly the take's audio");
-                backups.Complete(3, false, TakeBackupPolicy.ArchiveAll);
+                Check(!backups.Complete(3, false, TakeBackupPolicy.ArchiveAll), "a take without a recording of its own says so");
                 Check(backups.WaitIdle(8000) && StateOf(recorder, root, 3) == TakeBackupState.Completed, "only the first outcome of a take counts");
 
                 // Failures only: deleted after a clean delivery, kept after anything else.
@@ -137,7 +137,11 @@ namespace Murmur.Tests.App
                 backups.Complete(4, true, TakeBackupPolicy.FailuresOnly);
                 Check(backups.WaitIdle(8000) && StateOf(recorder, root, 4) == null && FilesIn(root) == 2, "FailuresOnly deletes a delivered take");
                 Record(backups, 5, 1600);
-                backups.Complete(5, false, TakeBackupPolicy.FailuresOnly);
+                Check(backups.Complete(5, false, TakeBackupPolicy.FailuresOnly), "a failed take has a recording to retry");
+                Check(TrayNotices.TakeFailed("Model not loaded.", true) == "Model not loaded. To try again, choose Retry last take in the Murmur menu."
+                    && TrayNotices.TakeFailed("Model not loaded.", false) == "Model not loaded.", "the failure notice offers a retry only when there is one");
+                Check(TrayNotices.Microphone("Microphone could not be opened.").StartsWith("Microphone could not be opened. Check ", StringComparison.Ordinal)
+                    && !TrayNotices.Microphone("It failed; restart Murmur before trying again.").Contains("Check "), "a microphone notice has one next step");
                 Record(backups, 6, 1600);
                 backups.MarkUncertain(6);
                 backups.Complete(6, true, TakeBackupPolicy.FailuresOnly);
@@ -217,6 +221,7 @@ namespace Murmur.Tests.App
                     AppSettings settings = new AppSettings();
                     settings.ModelsDirectory = Path.Combine(root, "models");
                     settings.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly;
+                    settings.PillAlerts = false; // the full messages; WiringTests covers the alerts
                     TakeAudioBuffer audio = new TakeAudioBuffer();
                     TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
                     Set(app, "_log", new AppLog(Path.Combine(root, "log.txt")));

@@ -89,7 +89,7 @@ never block; all timers post into the inbox):
 1. **Start:** create session and terminal, feed `Output` into a `TerminalScreen(OwnedTerminal.TerminalColumns, OwnedTerminal.TerminalRows)`
    (reply callback writes back to the terminal), poll `ScreenParser.Read(screen.Snapshot())`
    every `PollMs`. Ready when Kind==Ready. NeedsSignIn -> Failed("Sign in needed — open the
-   tray menu and choose Sign in"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
+   tray menu and choose Account, then Sign in to Claude"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
    choose Sign in from the tray menu"), Faulted. Timeout -> Failed("Claude did not start"), Faulted.
    Never send Enter or any other key during startup.
 2. **BeginTake** while Ready: if ComposerText is non-empty, first discard it (export, ignore).
@@ -141,6 +141,7 @@ public sealed class AppSettings {
     public EngineMode Engine = EngineMode.UnloadWhenIdle;
     public int IdleUnloadMinutes = 60;          // clamp 1..240
     public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
+    public bool PillAlerts = true;              // Settings > General > Show alerts on the recording pill (read live)
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
@@ -343,7 +344,11 @@ replace that session's clipboard. Neither test mode sends input.
   paste". A one-time `PasteTargetChosen=True` migration moves pre-0.2 files that had `PasteInto=CurrentWindow`
   without `PasteTargetChosen` to `OriginalWindow`, while preserving any explicit `ReturnToPreviousWindow`
   value in the file; once saved with `PasteTargetChosen=True`, explicit choices (including `CurrentWindow`)
-  are kept. Paste last always targets the current window.
+  are kept. Paste last always targets the current window. "Paste last dictation" in the tray menu first
+  brings back the window the user was in before the menu (`FrontWindow`: a foreground event hook that
+  skips Murmur, the taskbar and other shell windows) and then runs the same Paste last. If that window
+  is gone, hidden, does not come back or ends up with nothing focused, or the desktop was in front, the text is only copied.
+  "Start dictation" in the tray menu brings the window back the same way; without one it starts anyway.
 - **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
   process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
   answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless
@@ -421,7 +426,8 @@ replace that session's clipboard. Neither test mode sends input.
   and never an Enter.
 - **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
   clipboard-only state with the chord to press, or the password or clipboard-changed state. The
-  pre-copy password refusal also raises a tray notification when the overlay is unavailable.
+  pre-copy password refusal also raises a tray notification when the overlay is unavailable. With
+  `PillAlerts` on, the pill says it instead and no tray notice is raised (see "Pill alerts").
 
 Existing INI files use Always ready and 15 minutes when those engine settings are absent or invalid.
 Murmur reloads `text-rules.json` by modification time (through `TextRulesReader`) and processes completed
@@ -758,6 +764,8 @@ public sealed class MicLevelMeter : IDisposable {
     public event Action<string> Error;    // device open failure / invalidation; never throws from Start
     public event Action<string> Diagnostic;
     public event Action ClippingDetected;
+    public event Action<bool> NoSound;    // once per take: every raw sample of its first 3 s was exactly zero
+                                          // (SilentStartDetector); true = muted in Windows. Capture goes on
     public event Action CaptureStarted;   // first published packet/buffer, not device open
     public bool IsRunning { get; }
     public bool EnableDsp { get; set; }   // default true: smart downmix + MicAudioProcessor before resampling
@@ -810,12 +818,19 @@ public sealed class OverlayWindow : Form {
     public void ShowMode(OverlayMode mode, string text); // UI thread. Recording: red dot + ~24 live bars,
                                                   // ~132x36. Starting: three pulsing dots. Working: shimmer
                                                   // dots. Done: check + text (e.g. "Copied"), hides after 1.1 s.
-                                                  // Error: red text, width fits text (max 420), hides after 3.5 s.
+                                                  // Error: red text, width fits text (max the work area), hides
+                                                  // after 3.5 s.
     public void ShowResult(bool copied, string description, string finalCaption = null); // Done/Error; a Done with
                                                   // finalCaption keeps the caption card showing the final text
     public void SetRecordingWarning(string warning); // Recording only, UI thread: short warning right of the
                                                   // waveform (e.g. "1 min left"); ""/null removes it; pill widens;
-                                                  // the next ShowMode/ShowResult clears it
+                                                  // the next ShowMode/ShowResult clears it (PillAlerts off only)
+    public Func<OverlayMode, string, bool, PillAlertText> Explain { get; set; } // asked by ShowResult and
+                                                  // ShowMode(Error); null = the plain result
+    public bool ShowAlert(PillAlertText alert);   // UI thread. False: the pill is not on screen, use the tray
+    public void EndAlert(PillAlert alert);        // ends one that stays, e.g. LiveTypingWaiting
+    public void SetLiveTypingPaused(bool paused); // Recording only, UI thread: two amber bars right of the waveform
+                                                  // after 0.4 s (132 -> 150 px); the end of the recording clears it
     public void SetLiveCaption(string committed, string tentative, int previewStrideMs); // Recording only: offline
                                                   // live caption card under the stock pill ("" + "" drops it)
     public void FreezeLiveCaptionForFinal(string committed); // key-up: Working dots; committed text stays in the
@@ -837,6 +852,29 @@ public sealed class TrayIcon : IDisposable {
     // 10.75pt Segoe UI). Headers render dimmed (Muted) and non-clickable.
 }
 ```
+
+### Pill alerts (`src/App/Ui/PillAlerts.cs`, `PillAlertLayer.cs`, `src/App/AlertWiring.cs`)
+
+The pill stretches sideways to say what went wrong and what to do, and springs back. Motion and pixels:
+`docs/OVERLAY-MOTION-2026-11-03.md`.
+
+- **Use it.** `TrayApp.ShowAlert(PillAlert.X)` and `EndAlert(PillAlert.X)` (UI thread). `ShowAlert` writes the
+  alert down, shows it on the pill, and falls back to a tray notice when the pill is not on screen. A caller
+  with its own tray notice uses `AlertOnPill`: false means "show yours". Never both for one event.
+- **Texts.** Every text is in `PillAlerts.Get`: what happened, then what to do. Amber needs the user, red has
+  failed. `PillAlerts.ForMessage` maps the sentences that already go to `ShowResult` / `ShowMode(Error)`, so
+  those callers need no change; a failed take whose sentence is unknown gets `DictationFailed`. Launch hints
+  that carry the shortcut ("... not found - ...") keep their own text.
+- **One at a time.** A newer alert replaces the old one, but a warning waits behind an error. An alert lasts
+  4-7 s by length. `OneMinuteLeft` and `LiveTypingWaiting` stay until they are no longer true, and come back
+  after a newer alert has been read. The end of a recording drops both. A result waits for the alert on it.
+- **Switch off** (`PillAlerts=false`): a plain result, "1 min left" through `SetRecordingWarning`, and the tray
+  notices. Alerts that have no such notice are only written down.
+- **Recent problems** (`Core/ProblemLog.cs`). Every alert goes to the log and to `problems.txt` in the app data
+  folder: UTC time, tab, the fixed text with an `AsrError` name at most. Never a transcript, window title, file
+  content, vocabulary or the original message. Settings > General > Troubleshooting shows the last 20 with Copy
+  and Clear. Both processes write it, so a line is appended and readers skip what they cannot parse.
+- **Screen readers.** `AccessibleName` is "Murmur: <alert>", or "Murmur recording, live typing paused".
 
 ### Theme (`src/App/Ui/Theme.cs`, namespace `Murmur.App.Ui`)
 
@@ -1025,6 +1063,7 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
+| `Murmur.UpdateNow` | PostMessage | the same as clicking Update Murmur in the tray menu (see Updates); the tray shows the result |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
 | `Murmur.OpenTeachWord` | PostMessage | opens the tray-hosted Teach a word dialog, reusing the single warm local worker |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
@@ -1055,8 +1094,8 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, Run setup again…, overlay position, keep history + limit, clear history, logs
-folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
+**Panes.** General (autostart, Run setup again…, recording pill position, alerts on the pill, keep history +
+limit, clear history, recent problems with Copy and Clear, logs folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
 Auto / Claude only / Local only with a one-line explanation; Claude lifetime with idle minutes 1–240;
@@ -1078,7 +1117,7 @@ with size and delete, .gguf import with progress and cancel, disabled download b
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
 right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
 average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
-from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections. A row caption, inline
+from the embedded `VERSION` resource, links, licenses note). Ctrl+Tab cycles sections. A row caption, inline
 suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
 is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
 problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
@@ -1132,8 +1171,9 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 `ModelPaths.DefaultRoot(AppDataLocation.Root)` = `<data>\models`. Relative or multi-line values
 load as the default.
 
-The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
-Settings…, Run setup…, Update Murmur… (Install Murmur X… once a check found X), Install Claude Code
+The tray menu keeps only: status headers (one names the microphone Murmur records from, read in the
+background and shown from the last answer), Start/Stop/Cancel dictation, Auto paste, Recent, Paste last dictation,
+Settings…, Update Murmur (Update to X once a check found X), Run setup…, Install Claude Code
 (when missing), Account (sign in, first-time setup, restart Claude engine), Quit.
 
 ## First-run setup (`src/App/Setup/`, namespace `Murmur.App.Setup`)
@@ -1198,15 +1238,16 @@ switched on without the consent tick):
    creates and deletes a test file, and removes folders it created. The tray's consent text with a
    required tick (sets `MeetingConsentAcknowledged`), and the meeting shortcut.
 7. Try it: saves the choices first so the tray uses them; a multi-line box; ✓ when text arrives in one
-   change of at least two characters (auto paste or Ctrl+V; typing adds one at a time). Auto paste and
-   Paste into are saved as they change.
+   change of at least two characters (auto paste or Ctrl+V; typing adds one at a time) or is typed live
+   (`Keys.Packet`). Auto paste and Paste into are saved as they change, and so is "Show my words" while
+   you speak (`LivePreview`; hidden for Claude only, which sends no words before the end).
 8. Finish: Start with Windows (default on for a first run, else the current state), a ✓/✗ summary with
    Fix links to the page, Open Settings, Done.
 
 **Saving.** `SetupChoices` holds the wizard's fields and a baseline; `ApplyTo` writes only fields that
 differ from the baseline over a freshly loaded settings.ini (so tray menu or Settings changes made
 meanwhile survive), `AppSettings.Save` writes atomically, the baseline moves, and `Murmur.SettingsChanged`
-is posted. Saves happen on entering Try it, for its paste options, after a model download, and on Done
+is posted. Saves happen on entering Try it, for its options, after a model download, and on Done
 (which also sets `SetupCompleted=True` and calls `Autostart.Set`). Skipping meetings never withdraws an
 earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsDiff` ignores them).
 
@@ -1553,8 +1594,8 @@ controller; Program wires them.
   the overlay shows Working. Failures keep the audio for rescue (10 min) and show "Local transcription
   failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
   diarizing pass).
-- **15-minute cap.** At 14 min the recording pill shows `SetRecordingWarning("1 min left")` (re-applied
-  after any `ShowMode(Recording)`) and the tray notes to pause at 15 min until recording shows again. At
+- **15-minute cap.** At 14 min the recording pill shows the alert `OneMinuteLeft`. With pill alerts off it shows
+  `SetRecordingWarning("1 min left")` (both re-applied after any `ShowMode(Recording)`) and only then the tray notes to pause at 15 min until recording shows again. At
   15 min, if speech is still present (take activity: a speech frame with under 10 s of trailing silence,
   or the latest running-preview Silero verdict hears speech with under 10 s of trailing silence) and the
   session is unlocked on the default-input desktop, the take finishes with a "· continued at 15 min" note
@@ -1732,6 +1773,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   without a caption (e.g. "Copied - press Ctrl+V to paste") and errors replace the card, which fades out.
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), never sending Enter or Tab.
+  Windows 11 Notepad (focused class `RichEditD2DPT`) garbles such bursts, so after the same checks it gets the edit
+  as `EM_SETSEL`/`EM_REPLACESEL` messages (`NotepadTyping.cs`); no answer within 200 ms counts as a partial send.
   Reuses every `AutoPaste` guard including COM UIA password detection (fresh at take start and final
   reconciliation, cached 250 ms during live bursts, 150 ms timeout so a hung UIA provider stops live typing
   and delivers via normal paste with existing guards): refuses terminals, password fields, elevated targets
@@ -1996,9 +2039,11 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   worker and overlay pill never conflict.
 - **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
   the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
-  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged. A failed WAV
+  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged and
+  `OtherSideSilent` is raised once (pill alert `MeetingOtherSideSilent`). A failed WAV
   write during capture (disk full) is caught per block, warned once per meeting ("Meeting audio could not
-  be saved. Check free disk space."), and that block is dropped from chunking; capture continues.
+  be saved. Check free disk space.", pill alert `MeetingAudioNotSaved`), and that block is dropped from
+  chunking; capture continues.
 - **Record only one app** (test group `AppLoopback`, `tests/App/AppLoopbackTests.cs`). Settings
   `MeetingCaptureAppOnly` (default false = all system audio) and `MeetingCaptureApp` (bare exe file name,
   remembered even while off). When on, `TrayApp.ConfigureMeetingCapture` (`src/App/MeetingCaptureWiring.cs`)
@@ -2036,7 +2081,7 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
-  (open `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
+  (Open transcript for `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
   download, progress and a toggle available after installation. **Label speakers** applies the same
   post-pass to a finished or recovered meeting that still has its system WAV and transcript.
 
@@ -2086,13 +2131,53 @@ Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT
 - **Lifecycle.** `Start()` spawns the thread; `Dispose()` stops it (bounded join) and every source unregisters
   its COM/registry callbacks and releases its objects on the detector thread (`LiveRegistrations` → 0).
 
-## Updates
+## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 
-The repository is private, so anonymous requests can't see its releases: Murmur never checks for,
-downloads or installs updates, and there is no signing key or update manifest. **Update Murmur…** in the
-tray menu and **Open the latest release** in Settings > About open `AboutPane.LatestReleaseUrl` in the
-browser; GitHub shows it to signed-in accounts with access. Running the downloaded `Murmur-Setup.exe`
-replaces the installed copy through `SelfInstall` (it asks to quit a running Murmur first) and keeps the data.
+Test file: `tests/App/UpdateTests.cs` (group `Update`). `TrayUpdates.cs` (namespace `Murmur.App`) is the
+wiring: the tray's half (`partial class TrayApp`), `UpdateBusy` and `UpdateRestart`. The other files use only
+`Core.AtomicFile` and `StartupArguments` from outside the module.
+
+**gh.** The repository is private, so Murmur asks the GitHub CLI already signed in on the PC (`GhCli`). Murmur
+never reads, passes, stores or logs a token, and makes no network call of its own for updates. `gh.exe` comes
+from PATH, then `Program Files\GitHub CLI`, `%LOCALAPPDATA%\Programs\GitHub CLI` and the WinGet links folder.
+It runs hidden without input, with prompts, its update notifier and its telemetry off, and is ended on timeout
+(lookup 30 s, download 5 min) or when the tray quits. Two commands only:
+- `gh api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name`
+- `gh release download v<X> -R github.com/AkshayReddyGujjula/murmur -p Murmur-Setup.exe -p Murmur-Setup.exe.sha256 -D <install>\updates --clobber`
+
+Exit code 4 or HTTP 401 = signed out, HTTP 404 = no access, connection errors = offline, anything else = failed
+check; a failed check never counts as up to date. Only codes are logged, not gh's text.
+
+**One click.** **Update Murmur** in the tray menu (**Update to X** once a newer X is known), or `Murmur.UpdateNow`
+from Settings > About: look up, compare (`ReleaseVersion`, numeric; only a plain `vX.Y.Z` newer than the embedded
+VERSION, never a downgrade), download, check the SHA-256 file and the file's embedded `Murmur.VERSION`
+(reflection-only, nothing runs), close the Settings window, swap, restart. No further question. These checks
+catch broken downloads; they are not a signature. Every outcome is one tray notice; a missing or signed-out gh or
+no access also opens the releases page. A second click while one runs starts nothing. Only
+`%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself; other copies open the releases page.
+
+**Busy.** Checked at the click, after the download and right before the swap: a dictation or its delivery, a
+re-transcription, a meeting or its transcript, Claude install or sign-in, an open tray dialog, and work in
+Murmur's other processes. Those hold a named object (`Local\Murmur.Busy.Models|Files|Labels.<user SID>`,
+`UpdateBusy.Hold`) while they run; setup is recognised by its own mutex. New long-running work must do the same.
+From that last check until the tray has quit (`UpdateService.Installing`) the tray refuses new dictations and
+meetings. An error while closing Settings counts as still open.
+
+**Swap.** Windows allows a running exe to be replaced, so there is no helper process. `UpdateInstaller.Install`
+(background thread; locked files are retried for up to 9 s) writes `Murmur.next.exe`, then one `File.Replace` makes it
+`Murmur.exe` and the old file `Murmur.previous.exe` (the one backup, kept until the next update). No step of
+Murmur's own leaves `Murmur.exe` missing. Windows documents one halfway error inside that call (1177); the backup is
+then put back. After a failure the tray just stays. The tray then quits as usual, which ends the speech worker and frees the mutex, and `Main` (`UpdateRestart.Finish`) starts
+`Murmur.exe --updated`. The new tray sets the event `Local\Murmur.Updated.<user SID>` as the last step of its
+start and says "Updated to Murmur X". If it exits with an error or isn't up in 60 s, it is ended, the backup is put
+back (from a copy: the old tray is still running from the backup) and started with `--update-failed`, which says so. Later versions must keep both switches and the event. The
+data folder and `data-location.txt` are not touched.
+
+**Once a day.** `UpdateService.Tick` runs 3 minutes after start and then hourly, and asks GitHub at most once in 24
+hours, only to look. Offline is skipped until the next tick; other failures are only logged. One notice per new version.
+
+**`<data>\app\update.ini`**: `AutoCheck` (default 1; Settings > About > "Check for a new version once a day") and
+`AvailableVersion` (the newer version the user was already told about). Keys of older versions are dropped at the next save.
 
 **Publishing.** Push a tag `v<VERSION>`: `.github/workflows/release.yml` tests, runs `scripts/package.mjs` and
 creates the GitHub release with `Murmur-Setup.exe`, the ZIP and their SHA-256 files.

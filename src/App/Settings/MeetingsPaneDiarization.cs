@@ -73,11 +73,11 @@ namespace Murmur.App.Settings
             });
             try
             {
-                await Task.Run(delegate { MeetingDiarization.Download(root, ((IProgress<ModelDownloadProgress>)progress).Report, token); });
+                await Task.Run(delegate { using (UpdateBusy.Hold(UpdateBusy.Models)) MeetingDiarization.Download(root, ((IProgress<ModelDownloadProgress>)progress).Report, token); });
                 if (!IsDisposed) _speakerDownloadStatus.Text = "";
             }
             catch (OperationCanceledException) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download cancelled. Select Download to resume."; }
-            catch (Exception error) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download failed. " + error.Message; }
+            catch (Exception error) { if (!IsDisposed) _speakerDownloadStatus.Text = "Download failed. " + ModelDownloader.Describe(error); }
             finally
             {
                 _speakerDownload.Dispose();
@@ -97,7 +97,7 @@ namespace Murmur.App.Settings
             string dataDirectory = Host.DataDirectory, executable = Host.ExecutablePath;
             try
             {
-                string status = await Task.Run(delegate { return MeetingDiarization.LabelExisting(meeting, settings, dataDirectory, executable); });
+                string status = await Task.Run(delegate { using (UpdateBusy.Hold(UpdateBusy.Labels)) return MeetingDiarization.LabelExisting(meeting, settings, dataDirectory, executable); });
                 if (!IsDisposed) Host.ShowSaved(status);
             }
             catch (Exception error)

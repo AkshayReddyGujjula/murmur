@@ -48,6 +48,7 @@ namespace Murmur.Tests.App
                 TestRulesReader(baseDir);
                 Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload keeps last good rules.");
                 TestTargetRestore();
+                TestFrontWindow();
                 TestPasteIntoSettings(baseDir);
                 Console.WriteLine("PASS: paste into the original window: restore, guards, return, copy-only fallbacks, settings.");
                 TestLiveTypingGuardsAndFocusStop();
@@ -65,6 +66,7 @@ namespace Murmur.Tests.App
                 TestWindowTitleAndExtendedTail();
                 TestLiveTypingReviewFindings();
                 TestLiveSendTargetRecheck();
+                TestNotepadTyping();
                 TestLiveCaretSpacing();
                 TestSpeculativeOverhangAndRebase();
                 TestReconciliationWordAlignment();
@@ -756,6 +758,60 @@ namespace Murmur.Tests.App
         private static PasteDecision Inject(IntPtr window)
         {
             return AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000 });
+        }
+
+        // Paste last from the tray menu goes to the window the user was in before the menu.
+        private static void TestFrontWindow()
+        {
+            FakeWindows api = Desktop();
+            IntPtr taskbar = new IntPtr(0x300), desktop = new IntPtr(0x301), own = new IntPtr(0x302);
+            api.Add(taskbar, 30, 3000, IntPtr.Zero);
+            api.Add(desktop, 30, 3000, IntPtr.Zero);
+            api.Add(own, 99, 9000, IntPtr.Zero);
+            IntPtr hidden = IntPtr.Zero;
+            Func<IntPtr, string> classOf = delegate(IntPtr w) { return w == hidden ? null : w == taskbar ? "Shell_TrayWnd" : w == desktop ? "Progman" : "AppWindow"; };
+            int shellOpened = 0;
+            FrontWindow front = new FrontWindow(api, classOf, 99, delegate { shellOpened++; });
+            string why;
+            Check(!front.TryBringBack(false, out why) && why != null && api.Activations == 0, "with no window known nothing is brought back");
+            front.Note(Browser);
+            front.Note(Editor);
+            front.Note(taskbar);
+            front.Note(own);
+            front.Note(IntPtr.Zero);
+            Check(front.Last.Window == Editor && front.Last.ProcessId == 10 && front.Last.ProcessStart == 1000, "the taskbar and Murmur's own menu do not replace the window");
+            Check(shellOpened == 1, "the way to the taskbar is reported once");
+            api.Front = taskbar;
+            Check(front.TryBringBack(false, out why) && api.Front == Editor && api.FocusOf(Editor) == EditorBox, "the window comes back with its own focus");
+
+            api.Front = taskbar;
+            api.Windows[Editor].Focus = IntPtr.Zero;
+            Check(!front.TryBringBack(false, out why) && why == "nothing in the window has the focus.", "a window where nothing gets the focus gets no paste");
+            api.Windows[Editor].Focus = EditorBox;
+            api.Front = taskbar;
+            hidden = Editor;
+            Check(!front.TryBringBack(false, out why) && api.Front == taskbar, "a window that went into the background for good gets no paste");
+            hidden = Browser;
+            front.Note(Browser);
+            Check(front.Last.Window == Editor, "a window that is hidden again does not count");
+            hidden = IntPtr.Zero;
+            api.LockForeground = true;
+            Check(!front.TryBringBack(false, out why) && api.Front == taskbar, "a window that does not come back gets no paste");
+            api.LockForeground = false;
+            api.Windows[Editor].Minimized = true;
+            Check(!front.TryBringBack(false, out why) && front.TryBringBack(true, out why), "a minimized window follows the setting");
+            api.Starts[10] = 5555;
+            Check(!front.TryBringBack(false, out why), "a restarted app is another window");
+            api.Windows.Remove(Editor);
+            Check(!front.TryBringBack(false, out why), "a closed window gets no paste");
+
+            front.Note(Browser);
+            front.Note(desktop);
+            Check(front.Last == null && !front.TryBringBack(false, out why), "on the desktop there is no window to paste into");
+            foreach (string shell in new[] { "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow" })
+                Check(FrontWindow.KindOf(shell) == FrontWindow.Kind.Shell, shell + " is passed through on the way to the icon");
+            Check(FrontWindow.KindOf("CabinetWClass") == FrontWindow.Kind.App && FrontWindow.KindOf("") == FrontWindow.Kind.App, "Explorer folders and unknown windows count as apps");
+            using (FrontWindow real = new FrontWindow(null)) Check(real.Start(), "Windows accepts the hook");
         }
 
         private static void TestTargetRestore()
@@ -2841,6 +2897,98 @@ namespace Murmur.Tests.App
                 UnicodeTextInjector.ForegroundWindowOverride = null;
                 UnicodeTextInjector.FocusOfOverride = null;
                 UnicodeTextInjector.SendInputOverride = null;
+            }
+        }
+
+        // Windows 11 Notepad's edit box gets messages instead of SendInput, after the same checks.
+        private static void TestNotepadTyping()
+        {
+            IntPtr win = new IntPtr(0x8101), box = new IntPtr(0x8102);
+            PasteDecision inject = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            LiveTypingTarget target = new LiveTypingTarget(win, box, inject, "notepad.exe", "Notepad");
+            string content = "one tow", className = "RichEditD2DPT", error;
+            int from = 7, to = 7, keys = 0;
+            uint failing = 0;
+            IntPtr focus = box;
+            bool partial = false, abort = false;
+            List<uint> messages = new List<uint>();
+            Action afterRead = null;
+            try
+            {
+                UnicodeTextInjector.SendInputOverride = delegate(int count) { keys++; return (uint)count; };
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return false; };
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return win; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return focus; };
+                NotepadTyping.ClassNameOverride = delegate(IntPtr window) { return window == box ? className : ""; };
+                NotepadTyping.SenderOverride = delegate(IntPtr window, uint message, ref int start, ref int end, string text)
+                {
+                    Check(window == box, "only the focused box gets messages");
+                    messages.Add(message);
+                    if (message == failing) return false;
+                    if (message == NotepadTyping.EmGetSel)
+                    {
+                        start = from;
+                        end = to;
+                        if (afterRead != null) afterRead();
+                    }
+                    else if (message == NotepadTyping.EmSetSel) { from = start; to = end; }
+                    else
+                    {
+                        content = content.Substring(0, from) + text + content.Substring(to);
+                        from = to = from + text.Length;
+                    }
+                    return true;
+                };
+                Func<int, string, LiveSendResult> send = delegate(int backspaces, string text)
+                {
+                    messages.Clear();
+                    return UnicodeTextInjector.TrySendGuarded(target, backspaces, text, false, out partial, out error, delegate { return abort; });
+                };
+
+                Check(send(2, "wo \u201Cthr\u00EBe\u201D \uD83D\uDE00\r\n") == LiveSendResult.Sent && content == "one two \u201Cthr\u00EBe\u201D \uD83D\uDE00" && from == content.Length,
+                    "Notepad: the last characters are replaced, without line breaks");
+                Check(send(0, "!") == LiveSendResult.Sent && content.EndsWith("\uD83D\uDE00!", StringComparison.Ordinal) && messages.Count == 2, "Notepad: text is added at the caret");
+                Check(send(1, "") == LiveSendResult.Sent && content.EndsWith("\uDE00", StringComparison.Ordinal), "Notepad: backspaces alone");
+                string before = content;
+
+                from = 0;
+                Check(send(1, "x") == LiveSendResult.InputFailed && messages.Count == 1, "Notepad: a selection is not replaced by backspaces");
+                from = to = 2;
+                Check(send(3, "x") == LiveSendResult.InputFailed && messages.Count == 1, "Notepad: never more than what is before the caret");
+                from = to = content.Length;
+                foreach (uint message in new[] { NotepadTyping.EmGetSel, NotepadTyping.EmSetSel, NotepadTyping.EmReplaceSel })
+                {
+                    failing = message;
+                    from = to = content.Length;
+                    Check(send(2, "x") == LiveSendResult.InputFailed && messages[messages.Count - 1] == message, "Notepad: nothing is sent after a failed message");
+                    Check(partial == (message == NotepadTyping.EmReplaceSel), "Notepad: only an unanswered insert counts as a partial send");
+                }
+                failing = 0;
+                from = to = content.Length;
+
+                abort = true;
+                Check(send(0, "x") == LiveSendResult.Aborted && messages.Count == 0, "Notepad: the checks run before any message");
+                abort = false;
+                afterRead = delegate { focus = new IntPtr(0x8103); };
+                Check(send(1, "x") == LiveSendResult.TargetChanged && messages.Count == 1, "Notepad: a dialog that opens meanwhile stops the edit");
+                afterRead = null;
+                focus = box;
+                Check(content == before && keys == 0, "Notepad: SendInput is never used");
+                className = "RICHEDIT50W";
+                Check(send(1, "x") == LiveSendResult.Sent && messages.Count == 0 && keys == 1, "every other box still gets SendInput");
+            }
+            finally
+            {
+                UnicodeTextInjector.SendInputOverride = null;
+                UnicodeTextInjector.ModifierHeldOverride = null;
+                UnicodeTextInjector.ForegroundWindowOverride = null;
+                UnicodeTextInjector.FocusOfOverride = null;
+                NotepadTyping.ClassNameOverride = null;
+                NotepadTyping.SenderOverride = null;
             }
         }
 

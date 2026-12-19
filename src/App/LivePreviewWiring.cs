@@ -3099,7 +3099,7 @@ namespace Murmur.App
             string missing = LiveTypingReconciler.MissingPart(typedText, finalText) ?? finalText;
             _unplacedText = LiveTypingReconciler.HasWords(missing) ? missing : null;
             _lastResultNotice = LiveTypingMessages.PasswordField;
-            _overlay.ShowResult(false, "Not pasted into a password field");
+            _overlay.ShowResult(false, _lastResultNotice);
         }
 
         // The one end for every take whose last words the document does not hold: they go on the clipboard

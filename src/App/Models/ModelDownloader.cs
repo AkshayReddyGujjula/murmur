@@ -328,6 +328,20 @@ namespace Murmur.App.Models
             return Int64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number);
         }
 
+        // The message for the user. A lost or missing connection also says what to do; a full disk,
+        // a server error reply or a damaged file has another cause.
+        internal static string Describe(Exception error)
+        {
+            bool connection = false;
+            for (Exception cause = error; cause != null; cause = cause.InnerException)
+            {
+                var web = cause as WebException;
+                if (web != null && web.Status == WebExceptionStatus.ProtocolError) return error.Message;
+                connection |= web != null || cause is RetryableDownloadException;
+            }
+            return connection ? error.Message + " Check your internet connection and try again." : error.Message;
+        }
+
         private sealed class RetryableDownloadException : IOException
         {
             internal RetryableDownloadException(string message, Exception inner = null) : base(message, inner) { }

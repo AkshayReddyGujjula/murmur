@@ -2198,7 +2198,7 @@ namespace Murmur.App.Core
             };
             uint sentInputs;
             bool aborted;
-            if (TrySendRawCore(backspaces, text, abortCheck, out sentInputs, out error, out aborted))
+            if (TrySendRawCore(backspaces, text, abortCheck, out sentInputs, out error, out aborted, target.FocusHandle))
                 return LiveSendResult.Sent;
             if (targetChanged)
             {
@@ -2320,7 +2320,7 @@ namespace Murmur.App.Core
         }
 
         private static bool TrySendRawCore(int backspaces, string text, Func<bool> shouldAbort,
-            out uint sentInputs, out string error, out bool aborted)
+            out uint sentInputs, out string error, out bool aborted, IntPtr focus = default(IntPtr))
         {
             error = null;
             sentInputs = 0;
@@ -2356,7 +2356,9 @@ namespace Murmur.App.Core
                     return false;
                 }
                 Func<int, uint> sendOverride = SendInputOverride;
-                sentInputs = sendOverride != null
+                sentInputs = NotepadTyping.Handles(focus)
+                    ? NotepadTyping.Send(focus, backspaces, SanitizeForTyping(text), inputs.Length, delegate { return TrySendAborted(shouldAbort); })
+                    : sendOverride != null
                     ? sendOverride(inputs.Length)
                     : SendInput((uint)inputs.Length, inputs, InputStructSize);
                 LastSentInputs = (int)sentInputs;
