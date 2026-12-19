@@ -1792,6 +1792,7 @@ namespace Murmur.App
         {
             _overlay.ShowMode(OverlayMode.Recording, "");
             if (_takeApproachingCapWarning && !AlertOnPill(PillAlert.OneMinuteLeft, true)) _overlay.SetRecordingWarning(CapWarning);
+            PutBackLiveTypingSigns();
         }
 
         // The microphone failed, disconnected or never delivered audio. What was said until then is

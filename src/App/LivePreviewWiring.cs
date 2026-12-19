@@ -7,6 +7,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Murmur.App.Audio;
 using Murmur.App.Core;
+using Murmur.App.Ui;
 using Murmur.App.Local;
 
 namespace Murmur.App
@@ -101,6 +102,10 @@ namespace Murmur.App
         private int _liveWordsAtRest;             // how many words were recognized until then
         private int _liveCaretMoves;              // tries to put the caret back since then
         private bool _liveCaretMoving;            // one is on its way
+        private bool _livePauseShown;             // the pill shows the paused bars
+        private bool _liveWaitingShown;           // ... and asks for a click back into the text
+        private bool _liveStopShown;              // ... and has said that live typing ended
+        private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
         private Func<long> _livePauseClockOverride;
@@ -1858,6 +1863,7 @@ namespace Murmur.App
                     _liveRunCount, _liveRunMsTotal / _liveRunCount, _liveScheduler.CurrentStrideMs, _liveCommitCount,
                     _liveCommitCount > 0 ? _liveLagMsTotal / _liveCommitCount : 0, _liveMaxSendMs));
             if (_livePreviewTimer != null) _livePreviewTimer.Stop();
+            ShowLiveTypingPaused(false);
             // Catching up ends here, so the typed record is exact for the final pass.
             StopLiveCatchUpTimer();
             _liveStreamingSealed = true;
@@ -2079,9 +2085,12 @@ namespace Murmur.App
             _liveModifierWaitWatch = null;
         }
 
-        // Every pause, stop, resume and fallback logs a fixed reason code and counts, never any text.
+        // Every pause, stop, resume and fallback logs a fixed reason code and counts, never any text. The three
+        // Note... methods are the only places where live typing pauses, goes on and ends for the take, so the
+        // pill follows them.
         private void NoteLiveTypingPaused(string reason, string message)
         {
+            ShowLiveTypingPaused(true);
             if (_livePausedAwayLogged) return;
             _livePausedAwayLogged = true;
             _liveCaretProblem = null;
@@ -2091,6 +2100,55 @@ namespace Murmur.App
         private void NoteLiveTypingStopped(string reason, string message)
         {
             if (_log != null) _log.Info("Live typing stopped (reason=" + reason + ", typed=" + _liveTypedBuilder.Length + "): " + message);
+            ShowLiveTypingPaused(false);
+            // Only while the user speaks on, and expects more words in a text that has some.
+            if (_stopping || _liveStopShown || _liveTypingPasswordDetected || !HasLiveTypedText()) return;
+            _liveStopShown = true;
+            ShowAlert(PillAlert.LiveTypingStopped);
+        }
+
+        private void NoteLiveTypingResumed(LiveCaretPlace place)
+        {
+            _livePausedAwayLogged = false;
+            _liveCaretProblem = null;
+            _log.Info("Live typing resumed (reason=" + place + "); catching up.");
+            ShowLiveTypingPaused(false);
+        }
+
+        // Bars on the pill for every pause. The end of a pause also ends the request to click.
+        private void ShowLiveTypingPaused(bool paused)
+        {
+            _livePauseShown = paused;
+            if (_overlay != null) _overlay.SetLiveTypingPaused(paused);
+            if (!paused) ShowLiveTypingWaiting(false);
+        }
+
+        private void ShowLiveTypingWaiting(bool waiting)
+        {
+            if (!waiting) _liveWaitingSinceMs = -1;
+            if (waiting == _liveWaitingShown) return;
+            _liveWaitingShown = waiting;
+            if (waiting) ShowAlert(PillAlert.LiveTypingWaiting);
+            else EndAlert(PillAlert.LiveTypingWaiting);
+        }
+
+        private const int LiveWaitingAlertMs = 3000;
+
+        // Asks for a click only when one helps: the user is back in the window and speaks, and for three
+        // seconds the caret was neither found at the end of the dictation nor put back there.
+        private void CheckLiveTypingWaiting()
+        {
+            if (!PauseGate.IsPaused || !IsLiveTypingUsable() || !CanVerifyLiveCaret || LiveWordCount() <= _liveWordsAtRest
+                || QueryLiveForeground() != _liveTarget.WindowHandle) ShowLiveTypingWaiting(false);
+            else if (_liveWaitingSinceMs < 0) _liveWaitingSinceMs = PauseClockMs();
+            else if (PauseClockMs() - _liveWaitingSinceMs >= LiveWaitingAlertMs) ShowLiveTypingWaiting(true);
+        }
+
+        // Another message on the pill has wiped them off.
+        private void PutBackLiveTypingSigns()
+        {
+            if (_livePauseShown) _overlay.SetLiveTypingPaused(true);
+            if (_liveWaitingShown) AlertOnPill(PillAlert.LiveTypingWaiting, true);
         }
 
         // Once per reason, not for every check of the same pause.
@@ -2204,6 +2262,7 @@ namespace Murmur.App
                 return;
             }
             if (action == LiveResumeAction.VerifyNow && !_liveCaretMoving) TryVerifyAndResumeLiveTyping(currentFocus);
+            CheckLiveTypingWaiting();
         }
 
         private const int MaxTextAfterReads = 3;
@@ -2401,10 +2460,8 @@ namespace Murmur.App
             // Events still queued are classified as usual: an edit in the target ends live typing.
             _liveLastClassifiedForeignGeneration = Math.Max(_liveLastClassifiedForeignGeneration, candidateGen);
             gate.CompleteResume(candidateGen);
-            _livePausedAwayLogged = false;
             _liveCaretUnverified = false;
-            _log.Info("Live typing resumed (reason=" + place + "); catching up.");
-            _liveCaretProblem = null;
+            NoteLiveTypingResumed(place);
             BeginLiveCatchUpFlush(candidateGen, verifiedChars);
         }
 
@@ -3445,7 +3502,8 @@ namespace Murmur.App
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
             _liveCaretMoving = false;
-            _livePausedAwayLogged = false;
+            ShowLiveTypingPaused(false);
+            _livePausedAwayLogged = _liveStopShown = false;
             _liveTakeStartForeignGeneration = 0;
             _liveLastClassifiedForeignGeneration = 0;
             _liveCaretUnverified = false;

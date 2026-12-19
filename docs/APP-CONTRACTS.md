@@ -868,6 +868,13 @@ The pill stretches sideways to say what went wrong and what to do, and springs b
 - **One at a time.** A newer alert replaces the old one, but a warning waits behind an error. An alert lasts
   4-7 s by length. `OneMinuteLeft` and `LiveTypingWaiting` stay until they are no longer true, and come back
   after a newer alert has been read. The end of a recording drops both. A result waits for the alert on it.
+- **Live typing on the pill** (`NoteLiveTypingPaused`, `NoteLiveTypingResumed`, `NoteLiveTypingStopped` in
+  `LivePreviewWiring.cs`, the only places where it pauses, goes on and ends for a take). The bars
+  (`SetLiveTypingPaused`) show for every pause. `LiveTypingWaiting` shows only when a click helps: the window is
+  in front, new words wait, the box is one whose caret can be confirmed, and for 3 s the caret was neither
+  found nor put back; it ends with any of these, so in another window only the bars are left. `LiveTypingStopped`
+  shows once per take when live typing ends while the user goes on speaking, never before the first live
+  word, for a password box or after the take was stopped. `ShowRecordingPill` puts bars and request back.
 - **Switch off** (`PillAlerts=false`): a plain result, "1 min left" through `SetRecordingWarning`, and the tray
   notices. Alerts that have no such notice are only written down.
 - **Recent problems** (`Core/ProblemLog.cs`). Every alert goes to the log and to `problems.txt` in the app data

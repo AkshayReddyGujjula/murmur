@@ -80,6 +80,7 @@ namespace Murmur.Tests.App
                 CaretGoesBack();
                 CaretStaysWhenInDoubt();
                 CaretWaitsForTheUser();
+                PillFollowsLiveTyping();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
                 EveryEndingKeepsTheTextOnce();
@@ -1851,6 +1852,150 @@ namespace Murmur.Tests.App
                             take.Drain();
                             Check(take.Text == more + " before dark" && take.After == after, name + "a new click starts anew (" + take.Text + "|" + take.After + ")");
                         }
+                    }
+                }
+            }
+        }
+
+        private static string Signs(AwayHarness take)
+        {
+            Murmur.App.Ui.OverlayWindow pill = Get<Murmur.App.Ui.OverlayWindow>(take.App, "_overlay");
+            bool bars = (bool)typeof(Murmur.App.Ui.OverlayWindow).GetField("livePaused", Private).GetValue(pill);
+            return (bars ? "bars " : "") + (pill.HasAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting) ? "click " : "") + (pill.HasAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped) ? "stopped" : "");
+        }
+
+        // Bars for every pause, "Click back" only when a click helps, "Live typing stopped" once and only in the
+        // middle of a text.
+        private static void PillFollowsLiveTyping()
+        {
+            const string said = "we walked to the old harbour this morning", more = said + " and then home";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string what in new[] { "click at the end", "edit", "away", "stuck, then click", "stuck, then away", "stuck, then key", "stuck, take ends", "stuck, take is dropped", "stuck, other message", "stuck, box not known",
+                    "nothing said", "key in an unreadable box", "stopped twice", "stop before words", "password", "stop at the end" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", " Regards"))
+                    using (Murmur.App.Ui.OverlayWindow pill = new Murmur.App.Ui.OverlayWindow())
+                    {
+                        string name = tier + ", " + what + ": ";
+                        Set(take.App, "_overlay", pill);
+                        List<string> notices = new List<string>();
+                        take.App.TrayNoticeForTests = delegate(string title, string text) { notices.Add(text); };
+                        pill.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                        if (what != "stop before words") Speak(take, said);
+                        Check(Signs(take) == "", name + "a plain pill while typing");
+                        if (what.StartsWith("stuck", StringComparison.Ordinal) || what == "nothing said")
+                        {
+                            take.Select = delegate { return false; };
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret(20);
+                            Check(Signs(take) == "bars ", name + "paused");
+                            take.Poll(30);
+                            take.Poll(800);
+                            if (what == "stuck, box not known")
+                            {
+                                Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Custom", null));
+                                Set(take.App, "_liveTargetTier", LiveTargetTier.TierC_CommittedOnly);
+                            }
+                            if (what != "nothing said") take.Say(more, "");
+                            take.Poll(400);
+                            for (int i = 0; i < 7; i++) take.Poll(400);
+                            Check(Signs(take) == "bars ", name + "no request before three seconds (" + Signs(take) + ")");
+                            take.Poll(400);
+                            take.Poll(400);
+                            bool helps = what != "nothing said" && what != "stuck, box not known";
+                            Check(Signs(take) == (helps ? "bars click " : "bars "), name + "then the pill asks for a click, if one helps (" + Signs(take) + ")");
+                            for (int i = 0; i < 5; i++) take.Poll(400);
+                            Check(Count(take.Log, "Alert LiveTypingWaiting") == (helps ? 1 : 0), name + "asked once");
+                            if (what == "stuck, then click")
+                            {
+                                take.Click(FakeTarget, true);
+                                take.PlaceCaret(said.Length);
+                                take.Poll(30);
+                                Check(Signs(take) == "bars ", name + "the click ends it");
+                                take.Poll(150);
+                                Check(!take.Paused && Signs(take) == "", name + "and typing goes on (" + Signs(take) + ")");
+                            }
+                            if (what == "stuck, then away")
+                            {
+                                take.Foreground = AwayHarness.Other;
+                                take.Poll(400);
+                                for (int i = 0; i < 10; i++) take.Poll(400);
+                                Check(Signs(take) == "bars ", name + "in another window only the bars");
+                                take.Foreground = FakeTarget;
+                                take.Poll(400);
+                                Check(Signs(take) == "bars ", name + "not at once after the return");
+                                for (int i = 0; i < 8; i++) take.Poll(400);
+                                Check(Signs(take) == "bars click ", name + "but after three seconds again");
+                            }
+                            if (what == "stuck, then key")
+                            {
+                                Set(take.App, "_liveTextAfterCaret", null);
+                                take.Key(Back);
+                                Check(Signs(take) == "stopped", name + "the end of live typing takes its place (" + Signs(take) + ")");
+                            }
+                            if (what == "stuck, take ends")
+                            {
+                                take.Finish(more);
+                                Check(Signs(take) == "", name + "gone with the take");
+                            }
+                            if (what == "stuck, take is dropped")
+                            {
+                                Call(take.App, "ClearLiveTakeState");
+                                Check(Signs(take) == "", name + "gone with the take");
+                            }
+                            if (what == "stuck, other message")
+                            {
+                                pill.ShowMode(Murmur.App.Ui.OverlayMode.Working, "");
+                                Check(Signs(take) == "", name + "another message wipes them off");
+                                Set(take.App, "_recordedAlertUtc", DateTime.UtcNow.AddSeconds(-5));
+                                Call(take.App, "ShowRecordingPill");
+                                Check(Signs(take) == "bars click " && Count(take.Log, "Alert LiveTypingWaiting") == 1, name + "and they come back, listed once (" + Signs(take) + ")");
+                            }
+                        }
+                        else if (what == "click at the end")
+                        {
+                            take.Click(FakeTarget, true);
+                            Check(Signs(take) == "bars ", name + "paused");
+                            take.Poll(30);
+                            take.Poll(150);
+                            Check(!take.Paused && Signs(take) == "", name + "and on");
+                        }
+                        else if (what == "edit")
+                        {
+                            take.Key(Back);
+                            take.Document.Length -= 8;
+                            Check(Signs(take) == "bars ", name + "paused");
+                            SpeakAgain(take, more);
+                            Check(!take.Paused && Signs(take) == "", name + "and on (" + Signs(take) + ")");
+                        }
+                        else if (what == "away")
+                        {
+                            take.Leave();
+                            Check(Signs(take) == "bars ", name + "paused");
+                            take.Say(more, "");
+                            for (int i = 0; i < 12; i++) take.Poll(400);
+                            Check(Signs(take) == "bars ", name + "only the bars, however long");
+                            take.Return();
+                            Check(!take.Paused && Signs(take) == "", name + "and on");
+                        }
+                        else
+                        {
+                            Set(take.App, "_liveTextAfterCaret", null);
+                            if (what == "stop at the end") Set(take.App, "_stopping", true);
+                            if (what == "password") Call(take.App, "StopLiveTypingForPassword");
+                            else take.Key(Back);
+                            bool shown = what == "key in an unreadable box" || what == "stopped twice";
+                            Check(Signs(take) == (shown ? "stopped" : ""), name + "said only while there is more to come (" + Signs(take) + ")");
+                            if (what == "stopped twice")
+                            {
+                                Set(take.App, "_recordedAlertUtc", DateTime.UtcNow.AddSeconds(-5));
+                                pill.ShowMode(Murmur.App.Ui.OverlayMode.Starting, "");
+                                Call(take.App, "NoteLiveTypingStopped", "Key", "again");
+                                Check(Count(take.Log, "Alert LiveTypingStopped") == 1, name + "once in a take");
+                            }
+                        }
+                        Check(notices.Count == 0, name + "no tray notice beside the pill");
                     }
                 }
             }
