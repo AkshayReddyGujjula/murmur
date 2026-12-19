@@ -1742,7 +1742,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   epoch.
 - **Speculative pause pre-finalization.** On a ≥ 400 ms trailing-silence pause of a 1.5–20 s take (not
   streaming), one speculative full `TranscribeInt16` per pause epoch runs on a pool thread (single-flight;
-  never alongside background chunk decode). At key-up a completed successful run is adopted (0 ms); an
+  never alongside background chunk decode). It must not cost live words, whose decodes are refused while it runs: none
+  starts while the last one, cancelled or not, still holds the engine, after one that took longer than 1.2 s
+  (`SlowPauseDecodeMs`) there is none for the rest of the take, and none in a take whose model was not ready when the
+  take outgrew the live window (`StartedLate`). At key-up a completed successful run is adopted (0 ms); an
   in-flight run is awaited up to `ComputeSpeculativeAdoptWaitMs` (clamp 1500–4500 ms of 3 × lastDecodeMs,
   else 1000 + 50 ms/s) only when no sound follows the speculative sample count; otherwise it is cancelled and
   the authoritative final runs.

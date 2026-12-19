@@ -84,6 +84,7 @@ namespace Murmur.App.Local
         private string disabledReason = "";
         private int backoffSteps;
         private bool lateStart;   // the engine was not ready when the take outgrew the window: catch up from the start
+        public bool StartedLate { get; private set; }   // stays on for the take
         private long lastWindowEndMs;
         private long silentUpToMs;   // while catching up: nothing was said before this
 
@@ -272,7 +273,7 @@ namespace Murmur.App.Local
             // Decodes were tried, none has come back, and the take is already longer than the window (the model
             // was still loading). Until what is not committed fits the normal window again, no window slides past it;
             // for a few decodes only, or silence after the first words would make every window longer.
-            if (calibrationCount == 0 && lastTriggeredAudioMs > 0 && totalAudioMs > currentWindowMs) lateStart = true;
+            if (calibrationCount == 0 && lastTriggeredAudioMs > 0 && totalAudioMs > currentWindowMs) lateStart = StartedLate = true;
             else if (totalAudioMs - committedEndMs <= currentWindowMs || calibrationCount >= CatchUpDecodes) lateStart = false;
 
             long startMs = committedEndMs > profile.OverlapMs ? committedEndMs - profile.OverlapMs : 0;
@@ -454,7 +455,7 @@ namespace Murmur.App.Local
             disabledForTake = false;
             disabledReason = "";
             backoffSteps = 0;
-            lateStart = false;
+            lateStart = StartedLate = false;
             lastWindowEndMs = silentUpToMs = 0;
         }
 

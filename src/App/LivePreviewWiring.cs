@@ -142,6 +142,7 @@ namespace Murmur.App
         private double _liveStreamRunMsTotal;
         private object _speculativeLock = new object();
         private SpeculativeFinalRun _speculativeFinal;
+        private SpeculativeFinalRun _lastPauseDecode;   // also after it was cancelled: it may still hold the engine
         private int _speculativePauseEpoch;
         private int _speculativeAttemptedEpoch = -1;
         private LiveStreamTakeState _liveStreamState;
@@ -234,6 +235,7 @@ namespace Murmur.App
             public volatile LocalOutcome Outcome;
             public volatile bool Completed;
             public volatile bool Cancelled;
+            public volatile bool Slow;
             public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
 
             public SpeculativeFinalRun(int takeId, int sampleCount, int pauseEpoch)
@@ -336,7 +338,7 @@ namespace Murmur.App
             ResetCachedChunkState();
             lock (SpeculativeLock())
             {
-                _speculativeFinal = null;
+                _speculativeFinal = _lastPauseDecode = null;
                 _speculativePauseEpoch = 0;
                 _speculativeAttemptedEpoch = -1;
             }
@@ -851,6 +853,10 @@ namespace Murmur.App
             }
         }
 
+        private const int SlowPauseDecodeMs = 1200;
+
+        // A pause decode only saves a moment at key-up, but the live decodes are refused while it runs. So there is none
+        // while the last one, cancelled or not, still runs, none after a slow one, and none when the engine was late.
         private void MaybeStartSpeculativeFinal(int takeId, int totalSamplesAtPlan, bool speculativePause,
             string[] vocabulary, LocalTranscriber local)
         {
@@ -860,10 +866,16 @@ namespace Murmur.App
             if (_livePreviewTakeId != takeId) return;
             CancellationTokenSource cancellation = _livePreviewCancellation;
             if (cancellation == null || cancellation.IsCancellationRequested) return;
-            int epoch;
-            lock (SpeculativeLock()) epoch = _speculativePauseEpoch;
-            SpeculativeFinalRun run = ClaimSpeculativeFinal(takeId, totalSamplesAtPlan, epoch);
-            if (run == null) return;
+            LivePreviewScheduler scheduler = _liveScheduler;
+            if (scheduler != null && scheduler.StartedLate) return;
+            SpeculativeFinalRun run;
+            lock (SpeculativeLock())
+            {
+                if (_lastPauseDecode != null && (!_lastPauseDecode.Completed || _lastPauseDecode.Slow)) return;
+                run = ClaimSpeculativeFinal(takeId, totalSamplesAtPlan, _speculativePauseEpoch);
+                if (run == null) return;
+                _lastPauseDecode = run;
+            }
             string[] vocabularySnapshot = vocabulary;
             int sampleCount = totalSamplesAtPlan;
             ThreadPool.QueueUserWorkItem(delegate
@@ -877,6 +889,7 @@ namespace Murmur.App
                     }
                     else
                     {
+                        Stopwatch watch = Stopwatch.StartNew();
                         try
                         {
                             Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, 0, sampleCount);
@@ -892,6 +905,8 @@ namespace Murmur.App
                             outcome.Error = AsrError.RunFailed;
                             outcome.Message = error.GetType().Name;
                         }
+                        run.Slow = watch.ElapsedMilliseconds > SlowPauseDecodeMs;
+                        if (run.Slow) _log.Info("Pause decode held the engine for " + watch.ElapsedMilliseconds + " ms; no more of them in take " + takeId + ".");
                     }
                     run.Outcome = outcome;
                     if (outcome != null && outcome.RunMs > 0) _liveLastDecodeMs = outcome.RunMs;
@@ -3897,7 +3912,7 @@ namespace Murmur.App
             lock (SpeculativeLock())
             {
                 speculativeRun = _speculativeFinal;
-                _speculativeFinal = null;
+                _speculativeFinal = _lastPauseDecode = null;
                 _speculativePauseEpoch = 0;
                 _speculativeAttemptedEpoch = -1;
             }

@@ -126,6 +126,7 @@ namespace Murmur.Tests.App
                 SleepingChromiumAppIsAskedAgain();
                 PowerAndTeachMessagesReachTheTray();
                 PreviewSurvivesWorkerHiccups();
+                SlowPauseDecodesDoNotCostLiveWords();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7084,6 +7085,104 @@ namespace Murmur.Tests.App
                 loadedKey.SetValue(take.Local, "model");
                 Call(take.App, "OnStreamPreviewResult", 5, state, 16000, StreamUpdateResult.Failure(1, AsrError.WorkerCrashed, "test"));
                 Check(LoadedKey(take.Local) == null && take.Flag("_liveStreamingFailed") && !take.Flag("_liveStreamingWanted"), "a crashed stream reloads the model and falls back");
+            }
+        }
+
+        // The decode of the whole take that starts in a pause: the live decodes are refused while it holds the engine.
+        private static void SlowPauseDecodesDoNotCostLiveWords()
+        {
+            FieldInfo gate = typeof(LocalTranscriber).GetField("gate", Private);
+            foreach (string how in new[] { "quick", "slow", "slow, speech goes on", "still running", "late engine" })
+            {
+                using (AwayHarness take = VerifiedTake())
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                {
+                    LivePreviewScheduler scheduler = StartedScheduler();
+                    Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                    audio.Begin(5);
+                    short[] tone = MakeWave3Tone(16000 * 5);
+                    audio.Append(tone, 0, tone.Length);
+                    Set(take.App, "_takeAudio", audio);
+                    Set(take.App, "_localLock", new object());
+                    Set(take.App, "_local", local);
+                    Set(take.App, "_localConfigured", true);
+                    Set(take.App, "_takeLocal", true);
+                    Set(take.App, "_livePreviewCancellation", new System.Threading.CancellationTokenSource());
+                    Set(take.App, "_speculativeLock", new object());
+                    Set(take.App, "_speculativeAttemptedEpoch", -1);
+                    Set(take.App, "_cachedChunkLock", new object());
+                    Set(take.App, "_liveScheduler", scheduler);
+                    Set(take.App, "_liveCommitter", new LocalAgreementCommitter(scheduler.TailStabilityMarginMs));
+                    ulong revision = 0;
+                    Action<int, int> hear = delegate(int at, int count)
+                    {
+                        PreviewWindowPlan plan = scheduler.PlanNext(at, 0, false, false);
+                        Check(plan.ShouldRun, how + ": a live decode is planned at " + at);
+                        List<AsrWord> words = new List<AsrWord>();
+                        for (int i = 0; i < count; i++) words.Add(new AsrWord { Text = "word" + (char)('a' + i), StartMs = i * 400, EndMs = i * 400 + 300 });
+                        Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, new AsrPreviewResult { Id = 1, Revision = ++revision,
+                            WindowStartMs = plan.WindowStartMs, AudioMs = at, RunMs = 100, Text = "", Words = words.ToArray() });
+                        take.TypeQueued();
+                    };
+                    Func<object> pause = delegate
+                    {
+                        Call(take.App, "MaybeStartSpeculativeFinal", 5, 16000 * 5, true, new string[0], local);
+                        return Get<object>(take.App, "_speculativeFinal");
+                    };
+                    Action<object> finished = delegate(object run) { Check(((System.Threading.ManualResetEventSlim)run.GetType().GetField("Done").GetValue(run)).Wait(5000), how + ": the pause decode ends"); };
+
+                    if (how == "late engine")
+                    {
+                        scheduler.PlanNext(600, 0, false, false);
+                        scheduler.PlanNext(6000, 0, false, false);
+                        Check(scheduler.StartedLate && pause() == null, "no pause decode while the live text catches up");
+                        for (int i = 0; i < 8; i++) scheduler.RecordObservation(100, 3000, true, false);
+                        scheduler.PlanNext(12000, 11000, false, false);
+                        Check(pause() == null && Call(take.App, "TakeSpeculativeFinalRun") == null, "nor later in that take, and key-up waits for nothing");
+                        Check(scheduler.StartedLate, "the take stays a late one");
+                        string reason;
+                        scheduler.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 12000, false, out reason);
+                        Check(!scheduler.StartedLate && pause() != null, "the next take has them again");
+                        finished(pause());
+                        continue;
+                    }
+
+                    hear(1200, 3);
+                    object held = gate.GetValue(local), first, second;
+                    System.Threading.Monitor.Enter(held);   // the engine is busy for as long as this is held
+                    try
+                    {
+                        first = pause();
+                        Check(first != null, how + ": the first pause starts a decode");
+                        if (how != "quick") System.Threading.Thread.Sleep(700); // it has begun by now
+                        if (how == "slow, speech goes on" || how == "still running") Call(take.App, "NoteSpeechResumedAfterPause");
+                        if (how == "still running") Check(pause() == null, "no second decode waits behind the one that still runs");
+                        else if (how != "quick") Thread.Sleep(800);
+                    }
+                    finally { System.Threading.Monitor.Exit(held); }
+                    finished(first);
+                    if (how == "slow")
+                    {
+                        // Key-up in this very pause: what a slow decode found is still used.
+                        first.GetType().GetField("Outcome").SetValue(first, new LocalOutcome { Ok = true, Text = "all of it" });
+                        object[] adopt = { first, null };
+                        Check(Object.ReferenceEquals(Get<object>(take.App, "_speculativeFinal"), first)
+                            && (bool)typeof(TrayApp).GetMethod("TryAdoptSpeculativeFinal", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, adopt), "a slow decode is still adopted");
+                    }
+                    if (how == "quick" || how == "slow") Call(take.App, "NoteSpeechResumedAfterPause");
+                    second = pause();
+                    bool quick = how == "quick" || how == "still running";
+                    Check((second != null) == quick, how + ": the next pause starts " + (quick ? "one again" : "none"));
+                    if (second != null) finished(second);
+                    hear(2600, 6);
+                    hear(4000, 9);
+                    Check(take.Text.StartsWith("worda wordb wordc wordd worde wordf", StringComparison.Ordinal), how + ": the live text goes on [" + take.Text + "]");
+                    if (!quick) Check(Call(take.App, "TakeSpeculativeFinalRun") == null, how + ": key-up waits for nothing");
+                    Check(Final(take, "worda wordb wordc wordd worde wordf wordg wordh wordi wordj") == "worda wordb wordc wordd worde wordf wordg wordh wordi wordj", how + ": the final text is complete");
+                    if (quick) continue;
+                    Call(take.App, "ClearLiveTakeState");
+                    Check(Get<object>(take.App, "_lastPauseDecode") == null, how + ": the next take starts fresh");
+                }
             }
         }
 
