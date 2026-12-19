@@ -90,7 +90,7 @@ namespace Murmur.App.Update
                     process.Start();
                     _running.Add(process);
                 }
-                process.StandardInput.Close();
+                process.StandardInput.Close(); // in a UTF-8 console .NET has already sent a byte order mark; gh reads no input
                 // Both pipes are drained at once, so a full one can never block gh.
                 Task<string> output = process.StandardOutput.ReadToEndAsync(), error = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(timeoutMs))
