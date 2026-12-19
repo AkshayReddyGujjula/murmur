@@ -16,6 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # The notes below have a "What's new" part: write it for each release.
       - name: Check tag matches VERSION
         shell: pwsh
         run: |
@@ -44,6 +45,16 @@ jobs:
           $notes = @"
           Murmur $env:VERSION for Windows 10 and 11 (64-bit). This is beta software.
 
+          ## What's new in 0.4.0
+
+          - **Edit while you dictate.** With your words typed live into the app, fix something, go back to the end of your text and keep talking. Murmur leaves your edit alone.
+          - **The pill says what went wrong** and what to do. **Settings > General** lists recent problems.
+          - **Update with one click** from the Murmur menu (see below).
+          - **Paste last dictation** and the name of your microphone are in the Murmur menu.
+          - **Voice commands are off at first**: "new line", "scratch that" and spoken corrections are typed as you say them. Turn them on in **Settings > Text**.
+          - **Dictation backups:** Murmur keeps a recording of each dictation for 3 days, on your PC only. Change this in **Settings > Engine**.
+          - Setup asks how to show your words while you speak, and the windows are clearer on scaled displays.
+
           ## Install in 3 steps
 
           1. Download **Murmur-Setup.exe** below.
@@ -52,7 +63,7 @@ jobs:
 
           Then click into any text box, press **Ctrl+Space**, speak, press **Ctrl+Space** again, and paste with **Ctrl+V**.
 
-          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC. From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe. Your settings are kept. Murmur also looks for a new version once a day and tells you once.
+          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC. **From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe.** Your settings are kept. Murmur also looks for a new version once a day and tells you once.
 
           Murmur transcribes on your PC with an offline speech model by default: your voice stays on your computer and no account is needed. Transcribing with Claude Code is opt-in only (Settings > Engine), because Anthropic's terms may not allow that automated use of Claude Code. Updating from 0.2.x moves installs that used Claude to the offline model, with a one-time notice. Murmur is not affiliated with Anthropic.
 

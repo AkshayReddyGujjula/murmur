@@ -74,12 +74,20 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | Hold **Ctrl+Space** | Speak while you hold it. Letting go finishes. |
 | **Esc** while recording | Cancel and discard the take. |
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
-| **Red X** | The take or delivery failed. The tray menu keeps the explanation. |
+| **A message on the pill** | Something went wrong. It says what happened and what to do. |
 | **Recent** in the tray menu | Copy a previous transcript again. |
-| **Paste last dictation** in the tray menu | Paste the last transcript into the window you were in. |
+| **Paste last dictation** in the tray menu, or **Ctrl+Alt+V** | Paste the last transcript into the window you were in. |
 | **Quit Murmur** | Close Murmur (and its owned Claude child, if you turned Claude on). |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.
+
+### Good to know
+
+- **See your words as you speak.** They appear on the pill. To have them typed straight into the app, choose that during setup or in **Settings → Engine → Live preview**. A PC that is too slow for it shows the words when you finish.
+- **Edit while you dictate.** When your words are typed live, you can fix something in between: make the change, put the cursor back at the end of your text and keep talking. Murmur leaves your edit alone. In an app whose text box Murmur can't read, live typing stops at your first key press. If Murmur can't add the rest by itself, it copies it for you to paste.
+- **Voice commands are off at first.** Turn on **Use voice commands and spoken corrections** in **Settings → Text** to say "new line", "new paragraph", "scratch that" or "press enter", and to correct yourself out loud.
+- **Something went wrong?** **Settings → General** lists the recent problems. The list never holds your words.
+- **Which microphone?** The Murmur menu shows its name. Murmur follows the one chosen in Windows.
 
 ## macOS
 
@@ -136,7 +144,7 @@ If it asks you to sign in, use **Account → Sign in to Claude...** in the same 
 
 Open Windows **Settings › Privacy & security › Microphone**. Turn on **Microphone access** and **Let desktop apps access your microphone**. Then try again.
 
-Also check that the right microphone is chosen in **Settings › System › Sound**.
+The Murmur menu shows which microphone is used. Choose another one in Windows **Settings › System › Sound**.
 
 </details>
 
@@ -154,7 +162,9 @@ Click the Murmur icon and choose **Update Murmur**. Murmur downloads the newest 
 
 Murmur also looks for a new version once a day and shows one notice when there is one. It never installs without your click. You can turn this off in **Settings → About**.
 
-This needs the [GitHub CLI](https://cli.github.com) on your PC, signed in once with `gh auth login` to an account that can see this private repository. Without it, the button opens the releases page: download **Murmur-Setup.exe**, choose **Quit Murmur**, then double-click the file.
+This needs the [GitHub CLI](https://cli.github.com) on your PC, signed in once with `gh auth login` to an account that can see this private repository.
+
+Without it, or when you come from version 0.3.0 or older, update by hand: download **Murmur-Setup.exe** from the [releases page](https://github.com/AkshayReddyGujjula/murmur/releases/latest), choose **Quit Murmur**, then double-click the file.
 
 </details>
 
@@ -223,7 +233,9 @@ All of these are in **Settings**.
 | Start or stop a meeting recording | Ctrl+Alt+M (default), your own, or none |
 | Transcriber | Local only (default), or opt-in Claude only / Auto (Claude first, local fallback) |
 | Claude engine (opt-in Claude mode) | Always ready, sleep after a set idle time (default, 60 minutes), or start on demand |
-| Recording pill | Bottom or top of the screen |
+| Live preview (offline) | On the pill (default), typed live into the app, both, or off |
+| Recording pill | Bottom or top of the screen; alerts on (default) or off |
+| Voice commands and spoken corrections | Off (default) or on |
 | Feedback | Silent visual indicators, Esc cancellation, Windows animation preference |
 | History | Keep recent transcripts or disable history |
 | Startup | Start Murmur when you sign in to Windows |
@@ -263,7 +275,7 @@ The microphone meter is a visual aid. The overlay timer stops while hidden, rend
 - **Claude sessions (opt-in Claude mode only):** Murmur uses a separate profile. It does not read or copy your existing Claude credentials or operate your other Claude sessions.
 - **Clipboard:** completed text is copied to the Windows clipboard. Optional auto paste puts it into the window chosen in **Settings → Paste**.
 - **Recent history:** encrypted with Windows DPAPI for your Windows user. Clear it under **Recent** in the tray menu, or turn it off in **Settings → General**.
-- **Logs:** lifecycle events and errors, without transcript text.
+- **Logs and recent problems:** lifecycle events and errors, without transcript text.
 - **Downloads:** release files contain the application, installer, readme and checksums. They contain no profile, sign-in, settings, history or logs.
 
 Fresh installs store data in `%LOCALAPPDATA%\Murmur\data`. An existing installation may use a data folder recorded in `%LOCALAPPDATA%\Murmur\data-location.txt`. Use **Settings → General → Open logs folder** to find its active app-data folder.
@@ -305,7 +317,7 @@ For details, see [module contracts](docs/APP-CONTRACTS.md), [manual acceptance c
 
 ### Beta status
 
-The current implementation has **492 engine assertions**, **389 UI checks**, and startup, audio, clipboard-guard and handoff coverage. One existing link/reparse fixture is skipped when link creation is unavailable. The macOS build has **87 XCTest tests**; one opt-in live-Claude test is skipped by default. These are offline checks, not an accuracy benchmark.
+Every build runs offline checks of the engine, windows, audio, typing, pasting and updating. They are not an accuracy benchmark, and they use no real microphone or account. The macOS build has its own XCTest suite.
 
 Short and 2+ minute live dictation and the desktop flow have been exercised. Recognition accuracy depends on the chosen engine and model and the recording environment. Continuous 5–7 minute capture, actual frame pacing and end-to-end latency improvements are not guaranteed. The integration depends on Claude's terminal behavior and may need updates when its CLI changes.
 

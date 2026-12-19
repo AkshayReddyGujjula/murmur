@@ -40,11 +40,18 @@ not current instructions to block approved releases or change user permissions.
   its `.sha256` are published beside the ZIP. Never package data, profiles,
   history, logs or credentials.
 
+## Releasing
+
+`VERSION` is the only place the version is kept; the build embeds it. Pushing a tag `v<VERSION>` runs
+`.github/workflows/release.yml`, which publishes the files and the release page. Write the "What's new"
+part of its notes for each release. The updater (`src/App/Update`) needs a plain `vX.Y.Z` tag,
+`Murmur-Setup.exe` and `Murmur-Setup.exe.sha256` on the release marked Latest. Versions up to 0.3.0
+cannot update themselves to it.
+
 ## Verification
 
 The release preparation reruns the complete offline suite, the native ConPTY smoke
-regression, build and ZIP manifest/checksum checks. The suite includes 492 engine
-assertions, 389 UI checks and 66 startup checks. One existing reparse fixture may
+regression, build and ZIP manifest/checksum checks. One existing reparse fixture may
 be skipped when link creation is unavailable.
 
 Claude Code 2.1.326 changed how a long prompt scrolls: the top border reads
