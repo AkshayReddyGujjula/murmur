@@ -76,7 +76,7 @@ namespace Murmur.App.Update
         {
             try
             {
-                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                ClearFolder(folder);
                 Directory.CreateDirectory(folder);
                 GhResult result = _gh("release download v" + version.Text + " -R github.com/" + Repository +
                     " -p " + SetupName + " -p " + HashName + " -D \"" + folder + "\" --clobber", DownloadTimeoutMs);
@@ -99,9 +99,25 @@ namespace Murmur.App.Update
             catch (UnauthorizedAccessException error) { throw new UpdateException(UpdateFailure.DownloadFailed, error.GetType().Name); }
             finally
             {
-                try { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+                try { ClearFolder(folder); }
                 catch (Exception) { } // the next download empties it
             }
+        }
+
+        // Empties Murmur's own download folder, including what an earlier attempt left behind:
+        // a plain file in its place, or read-only files a scanner or a killed download left.
+        private static void ClearFolder(string folder)
+        {
+            if (File.Exists(folder)) File.Delete(folder);
+            if (!Directory.Exists(folder)) return;
+            foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+            {
+                try { File.SetAttributes(file, FileAttributes.Normal); }
+                catch (Exception) { } // locked or already gone: the delete below reports it
+            }
+            try { File.SetAttributes(folder, FileAttributes.Normal); }
+            catch (Exception) { }
+            Directory.Delete(folder, true);
         }
 
         internal static string Sha256(byte[] bytes)

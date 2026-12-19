@@ -382,6 +382,21 @@ namespace Murmur.Tests.App
             }
             catch (UpdateException error) { Check(error.Failure == UpdateFailure.DownloadFailed, "an unwritable download folder is a failed download"); }
 
+            // Leftovers of an earlier attempt where the download folder belongs: a plain file,
+            // and a folder holding a read-only file. Neither must block the next download.
+            Releases download = new Releases(delegate(string a, int t) { return WriteDownload(a, release040, Releases.Sha256(release040) + "  Murmur-Setup.exe\n"); });
+            string clash = Path.Combine(Folder("dl"), "updates");
+            File.WriteAllText(clash, "leftover");
+            Check(Releases.Sha256(download.Download(ReleaseVersion.Parse("0.4.0"), clash)) == Releases.Sha256(release040), "a leftover file where the download folder belongs is cleared");
+            Check(!Directory.Exists(clash), "and the download folder is removed afterwards");
+            clash = Path.Combine(Folder("dl"), "updates");
+            Directory.CreateDirectory(clash);
+            string junk = Path.Combine(clash, "junk.txt");
+            File.WriteAllText(junk, "leftover");
+            File.SetAttributes(junk, FileAttributes.ReadOnly);
+            Check(Releases.Sha256(download.Download(ReleaseVersion.Parse("0.4.0"), clash)) == Releases.Sha256(release040), "read-only leftovers in the download folder are cleared");
+            Check(!Directory.Exists(clash), "and removed afterwards");
+
             Rig rig = new Rig();
             rig.Service.UpdateNow();
             Check(rig.Commands.Count == 2 && rig.Commands[0] == "api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name", "the lookup command");
