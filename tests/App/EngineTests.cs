@@ -2396,6 +2396,9 @@ namespace Murmur.Tests.App
         private sealed class FakeTerminal : ITerminalHost
         {
             private readonly object _gate = new object();
+            // A test ends the hold with "holding = false; SetScreen(...)" while the engine thread may be in
+            // OnSpace. One at a time, or OnSpace puts the listening screen back after the test's own.
+            private readonly object _screenOrder = new object();
             private readonly List<string> _writes = new List<string>();
             private string _screen;
             private bool _disposed;
@@ -2442,14 +2445,17 @@ namespace Murmur.Tests.App
             {
                 Action<string> handler;
                 string value = screen == null ? "" : screen;
-                lock (_gate)
+                lock (_screenOrder)
                 {
-                    _screen = value;
-                    handler = Output;
-                }
-                if (handler != null)
-                {
-                    handler(Decorate(value));
+                    lock (_gate)
+                    {
+                        _screen = value;
+                        handler = Output;
+                    }
+                    if (handler != null)
+                    {
+                        handler(Decorate(value));
+                    }
                 }
             }
 
@@ -2543,7 +2549,7 @@ namespace Murmur.Tests.App
                 }
                 if (space != null)
                 {
-                    space();
+                    lock (_screenOrder) space();
                 }
                 return true;
             }

@@ -1436,10 +1436,15 @@ namespace Murmur.Tests.App
                 Area = area;
                 Window = new OverlayWindow(Presenter);
                 Window.UseTestDisplay(area, scale, delegate { return Clock; });
+                Animate(true);
                 Window.Fault += delegate(string message) { throw new Exception("overlay fault: " + message); };
             }
 
-            public void Animate(bool on) { Field("animate").SetValue(Window, on); }
+            public void Animate(bool on)
+            {
+                Window.AnimationsForTests = on; // for every mode from now on
+                Field("animate").SetValue(Window, on);
+            }
             public static FieldInfo Field(string name) { return typeof(OverlayWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic); }
             public PillAlertLayer Alerts { get { return (PillAlertLayer)Field("alerts").GetValue(Window); } }
             public double Breath { get { return (double)Field("breath").GetValue(Window); } }
@@ -1462,7 +1467,6 @@ namespace Murmur.Tests.App
             public void Record()
             {
                 Window.ShowMode(OverlayMode.Recording, "");
-                Animate(true);
                 Run(1);
             }
 
@@ -1818,6 +1822,15 @@ namespace Murmur.Tests.App
                 rig.Window.SetLiveTypingPaused(true);
                 rig.Run(0.5);
                 Check(Math.Abs(rig.Pill.Width - stock - 31.5f) < 0.01f, "so does the paused sign");
+
+                // A failed take: the red X and its reason come together and go together.
+                rig.Window.Explain = delegate(OverlayMode mode, string text, bool ended) { return PillAlerts.ForMessage(mode == OverlayMode.Done, text); };
+                rig.Window.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
+                open = rig.Pill.Width;
+                Check(open > rig.Target + 200f && rig.Alerts.Opacity(rig.Clock, false) == 1f, "a failed take says why at once");
+                rig.Run(PillAlerts.Get(PillAlert.CouldntCopy).Seconds - 0.1, delegate { Check(rig.Window.Mode == OverlayMode.Error && rig.Pill.Width == open, "for its whole time, without moving"); });
+                rig.Run(0.2);
+                Check(rig.Window.Mode == OverlayMode.Hidden, "and then the pill is gone");
             }
         }
     }
