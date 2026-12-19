@@ -1570,6 +1570,13 @@ namespace Murmur.Tests.App
                         bool space = how == "Enter ignored" || (how == "Enter, then back" && after == "");
                         if (how == "Enter, then back" && after != "") continue; // what follows has changed: it depends on the rest
                         Check(first.StartsWith(space ? " " : "Then", StringComparison.Ordinal), name + (space ? "a space" : "no space") + " [" + first + "]");
+                        if (how != "Enter") continue;
+                        // The first letter makes the paragraph a real one, and an edit in it is followed.
+                        take.Edit(said + "\nThen call ", after);
+                        PressAndWait(take, Back);
+                        Check(!take.Paused, name + "an edit there");
+                        Speak(take, more + " and Bob");
+                        Check(take.Text == said + "\nThen call and Bob", name + "and the words after it (" + take.Text + ")");
                     }
                 }
             }

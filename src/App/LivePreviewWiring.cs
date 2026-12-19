@@ -2532,7 +2532,8 @@ namespace Murmur.App
                 KeepPausedForCaret(true);
                 return;
             }
-            if (tail.TextAfter != null) _liveTextAfterCaret = IsEmptyBox(tail) ? "" : tail.TextAfter; // a label goes with the first letter
+            // An empty paragraph is reported behind the caret only until its first letter.
+            if (tail.TextAfter != null && !(_liveOnNewLine && _liveTypedBuilder.Length == 0)) _liveTextAfterCaret = IsEmptyBox(tail) ? "" : tail.TextAfter; // a label goes with the first letter
             if (_liveEditKeyAtMs > 0 || _liveCaretMoves > 0)
             {
                 _liveWentOnAtMs = PauseClockMs();
