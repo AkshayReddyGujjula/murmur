@@ -50,6 +50,7 @@ namespace Murmur.Tests.App
                 CheckHardwareMapping();
                 CheckTeachWord();
                 CheckWave2Settings();
+                CheckCorrectionReviewExample();
                 CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
                 CheckPaneHelpers();
@@ -322,6 +323,22 @@ namespace Murmur.Tests.App
                 && EnginePane.BackupPolicyIndex(TakeBackupPolicy.Off) == 2 && EnginePane.BackupPolicyLabels.Length == 3, "backup policy picker order");
             Check(BackupRecoveryDialog.FormatDuration(65000) == "1:05" && BackupRecoveryDialog.FormatDuration(0) == "0:00"
                 && BackupRecoveryDialog.FormatSize(512) == "512 B" && BackupRecoveryDialog.FormatSize(2048).Contains("KB"), "backup list formatting");
+        }
+
+        private static void CheckCorrectionReviewExample()
+        {
+            CorrectionLearner learner = new CorrectionLearner();
+            for (int i = 0; i < 2; i++) learner.ObserveEdit("please open kubernates now", "please open Kubernetes now");
+            using (CorrectionReviewDialog dialog = new CorrectionReviewDialog(learner, null, null))
+            {
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                Label example = (Label)typeof(CorrectionReviewDialog).GetField("example", flags).GetValue(dialog);
+                // Visible itself is false for everything in a window that is not shown.
+                Func<bool> shown = delegate { return (bool)typeof(Control).GetMethod("GetState", flags).Invoke(example, new object[] { 2 }); };
+                Check(shown() && example.Text.StartsWith("For example, ", StringComparison.Ordinal), "suggestions come with an example");
+                typeof(CorrectionReviewDialog).GetMethod("DismissAll", flags).Invoke(dialog, null);
+                Check(!shown(), "an empty list does not");
+            }
         }
 
         private static void CheckCorrectionReviewAliasCap()

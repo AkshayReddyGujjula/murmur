@@ -33,7 +33,7 @@ namespace Murmur.App.Settings
         }
 
         private readonly CheckedListBox list;
-        private readonly Label status;
+        private readonly Label example, status;
         private readonly Button saveSelected, dismissSelected, dismissAll;
         private readonly List<AliasEntry> entries = new List<AliasEntry>();
 
@@ -71,13 +71,15 @@ namespace Murmur.App.Settings
             list.SelectedIndexChanged += delegate { UpdateButtons(); };
             list.ItemCheck += delegate { Post(delegate { UpdateButtons(); }); };
             layout.Controls.Add(list);
-            layout.Controls.Add(new Label
+            example = new Label
             {
-                Text = "\"mama\" → Murmur means Murmur would write Murmur whenever it hears mama.",
+                Text = "For example, \"mama\" → Murmur means Murmur would write Murmur whenever it hears mama.",
                 AutoSize = true,
+                MaximumSize = new Size(width, 0),
                 ForeColor = SettingsForm.Muted,
                 Margin = new Padding(0, Px(4), 0, Px(2))
-            });
+            };
+            layout.Controls.Add(example);
 
             status = new Label { AutoSize = true, MaximumSize = new Size(width, 0), ForeColor = SettingsForm.Muted, Margin = new Padding(0, Px(4), 0, Px(6)) };
             status.AccessibleRole = AccessibleRole.StatusBar;
@@ -154,6 +156,7 @@ namespace Murmur.App.Settings
             int widest = 0;
             foreach (object item in list.Items) widest = Math.Max(widest, TextRenderer.MeasureText((string)item, list.Font).Width);
             list.HorizontalExtent = widest + list.ItemHeight + Px(4);
+            example.Visible = entries.Count > 0;
             if (entries.Count == 0)
                 SetStatus("No suggested word corrections yet. When you manually fix a misheard word after dictating, Murmur will offer to learn it here.", false);
             UpdateButtons();
