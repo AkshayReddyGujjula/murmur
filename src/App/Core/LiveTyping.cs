@@ -527,11 +527,12 @@ namespace Murmur.App.Core
             holdTrailingFillers = rules != null && !rules.Verbatim && rules.RemoveFillers;
             if (rules == null || rules.Verbatim) return;
             commands = VoiceCommandSet.Build(rules.Bounded());
-            if (rules.VoiceCommands != null)
+            List<VoiceCommandRule> voiceCommands = rules.ActiveVoiceCommands;
+            if (voiceCommands != null)
             {
-                for (int i = 0; i < rules.VoiceCommands.Count; i++)
+                for (int i = 0; i < voiceCommands.Count; i++)
                 {
-                    VoiceCommandRule rule = rules.VoiceCommands[i];
+                    VoiceCommandRule rule = voiceCommands[i];
                     if (rule == null || !rule.Enabled || rule.Phrases == null) continue;
                     for (int j = 0; j < rule.Phrases.Length; j++) AddPhrase(rule.Phrases[j]);
                 }
@@ -544,7 +545,7 @@ namespace Murmur.App.Core
                     if (snippet != null && snippet.Enabled && snippet.Anywhere) AddPhrase(snippet.Trigger);
                 }
             }
-            if (rules.FixSelfCorrections)
+            if (rules.ActiveSelfCorrections)
             {
                 for (int i = 0; i < CorrectionCues.Length; i++) AddPhrase(CorrectionCues[i]);
             }

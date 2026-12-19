@@ -97,9 +97,9 @@ namespace Murmur.App.Core
         {
             VoiceCommandSet set = new VoiceCommandSet();
             set.skipFillers = rules.RemoveFillers;
-            if (rules.VoiceCommands != null)
+            if (rules.ActiveVoiceCommands != null)
             {
-                foreach (VoiceCommandRule rule in rules.VoiceCommands)
+                foreach (VoiceCommandRule rule in rules.ActiveVoiceCommands)
                 {
                     if (rule == null || !rule.Enabled || rule.Phrases == null) continue;
                     Action action = rule.Command == VoiceCommand.NewLine ? Action.NewLine

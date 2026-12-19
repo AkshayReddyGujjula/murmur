@@ -55,6 +55,7 @@ namespace Murmur.Tests.App
                 TestTextPipelineEquivalence();
                 TestTextEvaluation();
                 TestVoiceCommands();
+                TestVoiceCommandSwitch(baseDir);
                 TestVoiceCommandRules(baseDir);
                 TestVocabularyTeaching();
                 Console.WriteLine("PASS: text rules, transcript cleanup, fuzzy vocabulary and bounded JSON persistence.");
@@ -1174,7 +1175,7 @@ namespace Murmur.Tests.App
 
         private static void TestTextSelfCorrections()
         {
-            TextRules rules = new TextRules();
+            TextRules rules = new TextRules { UseVoiceCommands = true };
             TextPipeline pipeline = new TextPipeline(rules);
             Check(pipeline.Apply("ship it on Tuesday, sorry, Wednesday") == "ship it on Wednesday", "self-correction with weekday names");
             Check(pipeline.Apply("set it to 4096, no, 8192") == "set it to 8192", "self-correction with integers");
@@ -1346,7 +1347,7 @@ namespace Murmur.Tests.App
             string verbatim = EvaluationLine(evaluation, "## Verbatim reference");
             string reference = EvaluationLine(evaluation, "## Clean reference");
             string checklist = EvaluationLine(evaluation, "## Term checklist");
-            TextRules rules = new TextRules();
+            TextRules rules = new TextRules { UseVoiceCommands = true };
             foreach (string term in checklist.Split(new string[] { ", " }, StringSplitOptions.None))
                 rules.Vocabulary.Add(new VocabularyRule { Term = term });
             Check(rules.Vocabulary.Count == 22, "eval vocabulary includes the 22 checklist terms");
@@ -1418,7 +1419,7 @@ namespace Murmur.Tests.App
 
         private static void TestVoiceCommands()
         {
-            TextPipeline p = new TextPipeline(new TextRules());
+            TextPipeline p = new TextPipeline(new TextRules { UseVoiceCommands = true });
             string nl = "\r\n";
             Check(Say(p, "The end. New paragraph. Next part.") == "The end." + nl + nl + "Next part.", "new paragraph between sentences");
             Check(Say(p, "Dear Bob, new line, thanks for the update.") == "Dear Bob" + nl + "thanks for the update.", "new line between commas drops the dangling comma");
@@ -1486,7 +1487,7 @@ namespace Murmur.Tests.App
             Check(p.Apply("No commands here.", out enter) == "No commands here." && !enter, "no command, no Enter");
 
             // Custom phrases: snippets that also work inside a dictation
-            TextRules custom = new TextRules();
+            TextRules custom = new TextRules { UseVoiceCommands = true };
             custom.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "Thanks," + nl + "Alex", Anywhere = true });
             custom.Snippets.Add(new SnippetRule { Trigger = "line feed", Text = "one\ntwo", Anywhere = true });
             custom.Snippets.Add(new SnippetRule { Trigger = "whole only", Text = "WHOLE" });
@@ -1499,15 +1500,15 @@ namespace Murmur.Tests.App
             Check(Say(c, "Whole only.") == "WHOLE", "ordinary snippet still works alone");
 
             // Disabled and edited commands
-            TextRules edited = new TextRules();
+            TextRules edited = new TextRules { UseVoiceCommands = true };
             edited.VoiceCommands[(int)VoiceCommand.NewLine].Enabled = false;
             edited.VoiceCommands[(int)VoiceCommand.ScratchThat].Phrases = new[] { "delete that" };
             TextPipeline e = new TextPipeline(edited);
             Check(Say(e, "A. New line. B.") == "A. New line. B.", "a disabled command is text");
             Check(Say(e, "A. Scratch that. B.") == "A. Scratch that. B." && Say(e, "A. Delete that. B.") == "B.", "edited trigger phrases");
-            Check(Say(new TextPipeline(new TextRules { Verbatim = true }), "A. New line. B.") == "A. New line. B.", "verbatim skips commands");
+            Check(Say(new TextPipeline(new TextRules { UseVoiceCommands = true, Verbatim = true }), "A. New line. B.") == "A. New line. B.", "verbatim skips commands");
             Check(Say(p, "Hello. Um new line uh. World") == "Hello." + nl + "World" &&
-                  Say(new TextPipeline(new TextRules { RemoveFillers = false }), "Hello. Um new line. World") == "Hello. Um new line. World",
+                  Say(new TextPipeline(new TextRules { UseVoiceCommands = true, RemoveFillers = false }), "Hello. Um new line. World") == "Hello. Um new line. World",
                 "fillers are only skipped when filler removal is on");
 
             // Meetings never act on commands.
@@ -1548,6 +1549,38 @@ namespace Murmur.Tests.App
 
             TextRules meeting = Murmur.App.Core.TextRules.Load(path);
             Check(meeting.VoiceCommands[0].Enabled, "loaded rules have commands on");
+        }
+
+        // One switch for voice commands and spoken corrections: off unless the user turned it on.
+        private static void TestVoiceCommandSwitch(string baseDir)
+        {
+            string[] spoken = { "Buy milk. New line. Buy bread.", "Hello. New paragraph. Bye.", "That was wrong. Scratch that.", "Looks good to me. Send.",
+                "Looks good. Press Enter.", "Scratch that.", "Send.", "I am sorry, I was late.", "ship it on Tuesday, no, Wednesday", "set it to 4096, sorry, 8192" };
+            bool enter, lineBreak;
+            TextRules old;
+            string error;
+            // An installation from before the switch: everything else in its file still counts.
+            Check(TextRules.TryParse("{\"FixSelfCorrections\":true,\"Replacements\":[{\"From\":\"milk\",\"To\":\"oat milk\"}],\"Snippets\":[{\"Trigger\":\"my sign off\",\"Text\":\"Best\",\"Anywhere\":true}],"
+                + "\"VoiceCommands\":[{\"Command\":\"PressEnter\",\"Phrases\":[\"submit\"],\"Enabled\":true}]}", out old, out error), "old rules file reads");
+            Check(!new TextRules().UseVoiceCommands && !old.UseVoiceCommands, "voice commands are off by default and for an old rules file");
+            foreach (string text in spoken)
+            {
+                Check(new TextPipeline(new TextRules()).Apply(text, out enter, out lineBreak) == text && !enter && !lineBreak, "off types it as spoken: " + text);
+                Check(new TextPipeline(old).Apply(text, out enter, out lineBreak) == text.Replace("milk", "oat milk") && !enter && !lineBreak, "an old rules file types it as spoken: " + text);
+            }
+            Check(new TextPipeline(old).Apply("Um, thanks. My sign off.") == "thanks. Best" || new TextPipeline(old).Apply("Um, thanks. My sign off.") == "Thanks. Best", "snippets and fillers do not depend on the switch");
+            // The table and the corrections setting keep their values through a save while off.
+            string path = Path.Combine(baseDir, "voice-switch.json");
+            old.FixSelfCorrections = false;
+            old.Save(path);
+            TextRules loaded = TextRules.Load(path);
+            Check(!loaded.UseVoiceCommands && !loaded.FixSelfCorrections && loaded.VoiceCommands[(int)VoiceCommand.PressEnter].Phrases[0] == "submit", "saved values survive while off");
+            loaded.UseVoiceCommands = loaded.FixSelfCorrections = true;
+            loaded.Save(path);
+            loaded = TextRules.Load(path);
+            Check(loaded.UseVoiceCommands, "the switch is saved");
+            TextPipeline on = new TextPipeline(loaded);
+            Check(on.Apply("Hello. New line. Bye. Submit.", out enter) == "Hello.\r\nBye." && enter && on.Apply("ship it on Tuesday, no, Wednesday") == "ship it on Wednesday", "on brings both back");
         }
 
         private static void TestVocabularyTeaching()

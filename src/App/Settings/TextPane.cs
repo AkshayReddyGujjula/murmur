@@ -14,7 +14,8 @@ namespace Murmur.App.Settings
     // saved until they are fixed, so a half-typed row can never silently drop a saved one.
     internal sealed class TextPane : SettingsPane
     {
-        private CheckBox _verbatim, _fillers, _corrections, _fuzzy, _technical;
+        private CheckBox _verbatim, _fillers, _voiceCommands, _corrections, _fuzzy, _technical;
+        private Button _resetCommands;
         private ComboBox _punctuationMode;
         private CheckBox _caretAware, _contextVocab, _autoLearn;
 
@@ -44,7 +45,6 @@ namespace Murmur.App.Settings
             Section("Clean-up");
             _verbatim = Check("Verbatim: keep exactly what was heard (skips every rule below)", delegate { Save(); });
             _fillers = Check("Remove fillers and stutters (um, uh, repeated words)", delegate { Save(); });
-            _corrections = Check("Fix self-corrections (\"on Tuesday, no, Wednesday\" becomes \"on Wednesday\")", delegate { Save(); });
             _fuzzy = Check("Match vocabulary terms that sound alike", delegate { Save(); });
             _technical = Check("Format technical text (\"localhost 3000\" becomes \"localhost:3000\", spoken email addresses)", delegate { Save(); });
             _punctuationMode = Combo("Punctuation", PunctuationLabels, delegate(int index)
@@ -107,11 +107,14 @@ namespace Murmur.App.Settings
             Add(MakeButton("Open rules file", delegate { OpenRulesFile(); }));
 
             Section("Voice commands");
-            Note("Say a command as its own sentence (or between commas) and Murmur acts on it instead of typing it. " +
+            _voiceCommands = Check("Use voice commands and spoken corrections", delegate { ShowVoiceCommandsState(); Save(); });
+            Note("Off: everything you say is typed as ordinary words, also \"new line\", \"scratch that\", \"send\" or \"sorry\". " +
+                 "On: say a command as its own sentence (or between commas) and Murmur acts on it instead of typing it. " +
                  "For example, \"Thanks for the update. New paragraph. See you Monday.\" puts a blank line between the sentences, " +
                  "while \"I need a new line of code\" is typed as said. \"Scratch that\" removes your previous sentence. " +
                  "\"Press Enter\" works only as the last thing you say, after an automatic paste, and never in terminals. " +
                  "Clear a Say cell or untick On to remove a trigger (for example send).");
+            _corrections = Check("Fix self-corrections (\"on Tuesday, no, Wednesday\" becomes \"on Wednesday\")", delegate { Save(); });
             _commands = Grid("Voice commands", new string[] { "Command", "Say (separate with ;)" });
             _commands.Dock = DockStyle.None;
             _commands.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
@@ -123,7 +126,7 @@ namespace Murmur.App.Settings
             _commands.Margin = new Padding(0, Host.Px(2), Host.Px(4), Host.Px(4));
             Add(_commands);
             FlowLayoutPanel commandButtons = Flow();
-            commandButtons.Controls.Add(MakeButton("Reset to defaults", delegate { ResetCommands(); }));
+            commandButtons.Controls.Add(_resetCommands = MakeButton("Reset to defaults", delegate { ResetCommands(); }));
             commandButtons.Controls.Add(MakeButton("Your own phrases…", delegate { _tabs.SelectedTab = _snippetsPage; ScrollControlIntoView(_tabs); _snippets.Focus(); }));
             Add(commandButtons);
         }
@@ -232,6 +235,7 @@ namespace Murmur.App.Settings
             {
                 _verbatim.Checked = rules.Verbatim;
                 _fillers.Checked = rules.RemoveFillers;
+                _voiceCommands.Checked = rules.UseVoiceCommands;
                 _corrections.Checked = rules.FixSelfCorrections;
                 _fuzzy.Checked = rules.FuzzyVocabulary;
                 _technical.Checked = rules.FormatTechnicalText;
@@ -243,6 +247,7 @@ namespace Murmur.App.Settings
                 _snippets.Rows.Clear();
                 foreach (SnippetRule rule in rules.Snippets) _snippets.Rows.Add(rule.Trigger, rule.Text, rule.Enabled, rule.Anywhere);
                 FillCommands(rules.VoiceCommands);
+                ShowVoiceCommandsState();
             }
             finally { Host.Loading = loading; }
             _invalid = false;
@@ -309,6 +314,7 @@ namespace Murmur.App.Settings
             rules.FormatTechnicalText = _technical.Checked;
             rules.Verbatim = _verbatim.Checked;
             rules.RemoveFillers = _fillers.Checked;
+            rules.UseVoiceCommands = _voiceCommands.Checked;
             rules.FixSelfCorrections = _corrections.Checked;
             rules.FuzzyVocabulary = _fuzzy.Checked;
             foreach (DataGridViewRow row in Rows(_replacements))
@@ -407,6 +413,16 @@ namespace Murmur.App.Settings
                 _testOut.Text = enter ? output + "\r\n[then presses Enter]" : output;
             }
             catch (Exception error) { _testOut.Text = "Couldn't run the rules: " + error.Message; }
+        }
+
+        // Their saved values stay visible, but they only count while the switch is on.
+        private void ShowVoiceCommandsState()
+        {
+            bool on = _voiceCommands.Checked;
+            _corrections.Enabled = _commands.Enabled = _resetCommands.Enabled = on;
+            // On the rows: the theme sets the table's own colours again after the pane is loaded.
+            foreach (DataGridViewRow row in _commands.Rows)
+                row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = on ? SettingsForm.Ink : SettingsForm.Muted;
         }
 
         private void FillCommands(List<VoiceCommandRule> commands)

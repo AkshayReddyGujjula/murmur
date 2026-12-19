@@ -183,7 +183,8 @@ public sealed class AppSettings {
 public sealed class TextRules {
     public bool Verbatim = false;
     public bool RemoveFillers = true;
-    public bool FixSelfCorrections = true;
+    public bool UseVoiceCommands = false;      // the one switch for VoiceCommands and FixSelfCorrections; missing in JSON = off
+    public bool FixSelfCorrections = true;     // counts only with UseVoiceCommands
     public bool FuzzyVocabulary = true;
     public bool FormatTechnicalText = true;
     public PunctuationMode PunctuationMode = Balanced; // missing in JSON defaults to Balanced
@@ -455,7 +456,13 @@ or at the end of the take. Protected text keeps its punctuation. Cleanup can als
 repeated words and two- or three-word phrases across whitespace or a comma, and hyphenated stutters
 with a matching prefix. Allowlisted doubles such as `that, that` keep both words.
 
-`FixSelfCorrections` runs independently of `RemoveFillers`. It requires two items of the same kind
+**`UseVoiceCommands`** (off by default, also for rules files without the key) is the one switch for New line,
+New paragraph, Scratch that, Press Enter and spoken self-corrections. While it is off those words are ordinary
+text, live and final. The saved `VoiceCommands` and `FixSelfCorrections` keep their values; the pipeline and the
+live guard read them only through `TextRules.ActiveVoiceCommands` / `ActiveSelfCorrections`. Snippets (also
+`Anywhere`), replacements, vocabulary, fillers and punctuation do not depend on it.
+
+With it on, `FixSelfCorrections` runs independently of `RemoveFillers`. It requires two items of the same kind
 (weekdays, months, capitalized names of up to three words, or numbers) and accepts cues between
 commas. The `sorry` cue preserves ordinary apologies after openers such as `well` and `thanks`
 and after sentence-initial names. A period or exclamation before `Sorry,`, `No,` or `I mean,`, or
@@ -464,7 +471,7 @@ reply. A standalone weekday such as `Tuesday. Sorry, Wednesday.` can be correcte
 sentence break. Standalone integers are eligible for correction. Structured numeric text and
 quoted or code spans stay protected.
 
-**Voice commands** run first, on the raw take (after the Verbatim check and the whole-take snippet
+**Voice commands** (with `UseVoiceCommands` on) run first, on the raw take (after the Verbatim check and the whole-take snippet
 check). A trigger phrase counts only as a whole clause: bounded by the start or end of the take, a line
 break, or `. ! ? ; ,` followed by whitespace. Matching ignores case, outer punctuation and hyphens; with
 `RemoveFillers` it also ignores standalone fillers (um, uh, erm, uhm, er, ah, hmm) around the phrase. A
@@ -1064,7 +1071,8 @@ spacing/capitalization, context vocabulary and auto-learn correction suggestions
 opening `CorrectionReviewDialog` via tray IPC; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
 column (`Anywhere`); vocabulary CSV import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting,
 merged by term; Add word… and Teach a word…; a live Test tab that also notes "then presses Enter"; open the
-rules file; Voice commands grid with phrases separated by `;`, on/off, Reset to defaults and a link to
+rules file; a "Use voice commands and spoken corrections" checkbox, off by default, with the self-corrections toggle and the
+Voice commands grid greyed out under it while it is off; the grid has phrases separated by `;`, on/off, Reset to defaults and a link to
 Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, installed list
 with size and delete, .gguf import with progress and cancel, disabled download button,
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
@@ -1811,7 +1819,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   learning compares only that part. Text around the caret stays in memory for the take, is never logged and
   never read from a password box; reads made while typing do not ask for the text after the caret. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
-- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands
+- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** With
+  `UseVoiceCommands` off (the default) no command or cue is looked for, so none can hold or stop live typing;
+  only `Anywhere` snippets and trailing fillers are. With it on: voice commands
   and `Anywhere` snippets are carried out only by the final `TextPipeline` pass, and live typing finds them in
   the raw text with the same rule (`VoiceCommandSet.FindFirst`: a whole clause, so "please send the file" and
   "a new line of products" are ordinary words). Text from a command on is held back; only a command whose

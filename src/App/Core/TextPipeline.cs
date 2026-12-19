@@ -44,11 +44,14 @@ namespace Murmur.App.Core
             "Replacements example: {\"From\":\"murmur app\",\"To\":\"Murmur\",\"Enabled\":true}",
             "Vocabulary example: {\"Term\":\"PyTorch\",\"SoundsLike\":[\"pie torch\"],\"Enabled\":true}",
             "Snippets example: {\"Trigger\":\"my signature\",\"Text\":\"Thanks,\\nAlex\",\"Enabled\":true,\"Anywhere\":false}",
-            "VoiceCommands: NewLine, NewParagraph, ScratchThat and PressEnter, each with its Phrases. A command works only when said as its own sentence or clause."
+            "VoiceCommands: NewLine, NewParagraph, ScratchThat and PressEnter, each with its Phrases. They and FixSelfCorrections count only with UseVoiceCommands true. A command works only when said as its own sentence or clause."
         };
 
         public bool Verbatim;
         public bool RemoveFillers = true;
+        // The one switch for voice commands and spoken corrections, off unless the user turns it on.
+        // While it is off VoiceCommands and FixSelfCorrections only keep their saved values.
+        public bool UseVoiceCommands;
         public bool FixSelfCorrections = true;
         public bool FuzzyVocabulary = true;
         public bool FormatTechnicalText = true;
@@ -57,6 +60,10 @@ namespace Murmur.App.Core
         public List<VocabularyRule> Vocabulary = new List<VocabularyRule>();
         public List<SnippetRule> Snippets = new List<SnippetRule>();
         public List<VoiceCommandRule> VoiceCommands = VoiceCommandRule.CreateDefaults();
+
+        // What the pipeline and the live guard act on.
+        internal List<VoiceCommandRule> ActiveVoiceCommands { get { return UseVoiceCommands ? VoiceCommands : null; } }
+        internal bool ActiveSelfCorrections { get { return UseVoiceCommands && FixSelfCorrections; } }
 
         public static TextRules Load(string path, AppLog log = null)
         {
@@ -123,6 +130,7 @@ namespace Murmur.App.Core
             json.AppendLine("],");
             json.Append("  \"Verbatim\": ").Append(rules.Verbatim ? "true" : "false").AppendLine(",");
             json.Append("  \"RemoveFillers\": ").Append(rules.RemoveFillers ? "true" : "false").AppendLine(",");
+            json.Append("  \"UseVoiceCommands\": ").Append(rules.UseVoiceCommands ? "true" : "false").AppendLine(",");
             json.Append("  \"FixSelfCorrections\": ").Append(rules.FixSelfCorrections ? "true" : "false").AppendLine(",");
             json.Append("  \"FuzzyVocabulary\": ").Append(rules.FuzzyVocabulary ? "true" : "false").AppendLine(",");
             json.Append("  \"FormatTechnicalText\": ").Append(rules.FormatTechnicalText ? "true" : "false").AppendLine(",");
@@ -288,7 +296,7 @@ namespace Murmur.App.Core
         {
             TextRules rules = new TextRules {
                 Verbatim = Verbatim, RemoveFillers = RemoveFillers,
-                FixSelfCorrections = FixSelfCorrections, FuzzyVocabulary = FuzzyVocabulary,
+                UseVoiceCommands = UseVoiceCommands, FixSelfCorrections = FixSelfCorrections, FuzzyVocabulary = FuzzyVocabulary,
                 FormatTechnicalText = FormatTechnicalText, PunctuationMode = PunctuationMode
             };
             if (!Enum.IsDefined(typeof(PunctuationMode), rules.PunctuationMode))
@@ -423,6 +431,8 @@ namespace Murmur.App.Core
                         rules.Verbatim = ReadBool();
                     else if (string.Equals(key, "RemoveFillers", StringComparison.OrdinalIgnoreCase))
                         rules.RemoveFillers = ReadBool();
+                    else if (string.Equals(key, "UseVoiceCommands", StringComparison.OrdinalIgnoreCase))
+                        rules.UseVoiceCommands = ReadBool();
                     else if (string.Equals(key, "FixSelfCorrections", StringComparison.OrdinalIgnoreCase))
                         rules.FixSelfCorrections = ReadBool();
                     else if (string.Equals(key, "FuzzyVocabulary", StringComparison.OrdinalIgnoreCase))
@@ -1398,7 +1408,7 @@ namespace Murmur.App.Core
             commands = VoiceCommandSet.Build(rules);
             verbatim = rules.Verbatim;
             removeFillers = rules.RemoveFillers;
-            fixSelfCorrections = rules.FixSelfCorrections;
+            fixSelfCorrections = rules.ActiveSelfCorrections;
             formatTechnicalText = rules.FormatTechnicalText;
             punctuationMode = Enum.IsDefined(typeof(PunctuationMode), rules.PunctuationMode)
                 ? rules.PunctuationMode : PunctuationMode.Balanced;

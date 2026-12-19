@@ -90,9 +90,9 @@ namespace Murmur.App
         {
             TextRules safe = new TextRules();
             safe.RemoveFillers = false;
-            safe.FixSelfCorrections = false;
+            safe.FixSelfCorrections = false; // and UseVoiceCommands stays off: no "new line" or "scratch that" in meetings
             safe.Snippets = new List<SnippetRule>();
-            foreach (VoiceCommandRule command in safe.VoiceCommands) command.Enabled = false; // no "new line" or "scratch that" in meetings
+            foreach (VoiceCommandRule command in safe.VoiceCommands) command.Enabled = false;
             if (source == null) return safe;
 
             safe.Verbatim = source.Verbatim;

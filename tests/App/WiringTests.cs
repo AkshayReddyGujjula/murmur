@@ -66,6 +66,7 @@ namespace Murmur.Tests.App
                 CommandWhileAwayStopsCatchUp();
                 CommandWordsInSpeechKeepTyping();
                 SpokenCorrectionsTypeCorrected();
+                VoiceCommandsOffTypeEverything();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
@@ -836,6 +837,7 @@ namespace Murmur.Tests.App
             scratch.Enabled = true;
             scratch.Phrases = new[] { "scratch that" };
             rules.VoiceCommands = new List<VoiceCommandRule>(new[] { scratch });
+            rules.UseVoiceCommands = true;
             foreach (bool speculative in new[] { true, false })
             {
                 using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
@@ -1322,10 +1324,10 @@ namespace Murmur.Tests.App
             foreach (string file in new[] { historyPath, historyPath + ".json" }) try { File.Delete(file); } catch (IOException) { }
         }
 
-        private static AwayHarness RulesTake(LiveTargetTier tier, bool speculative)
+        private static AwayHarness RulesTake(LiveTargetTier tier, bool speculative, bool voiceCommands = false)
         {
             AwayHarness take = new AwayHarness(tier, speculative, true);
-            TextRules rules = new TextRules();
+            TextRules rules = new TextRules { UseVoiceCommands = voiceCommands };
             Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
             Set(take.App, "_textPipeline", new TextPipeline(rules));
             return take;
@@ -1342,7 +1344,7 @@ namespace Murmur.Tests.App
                 foreach (string said in new[] { "Please send the file to Ann today", "We need a new line of products here", "I am sorry, I was late again",
                     "I mean, it works for me now", "It is this, actually, that one there", "Send the report to Bob at noon" })
                 {
-                    using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                    using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly, true))
                     {
                         string[] words = said.Split(' ');
                         // One word at a time, each first tentative and then committed.
@@ -1357,7 +1359,7 @@ namespace Murmur.Tests.App
                 }
 
                 // A real command is never shown and waits for the final pass once it cannot change any more.
-                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly, true))
                 {
                     take.Say("Buy milk.", "");
                     take.TypeQueued();
@@ -1374,7 +1376,7 @@ namespace Murmur.Tests.App
                     Check(take.Flag("_liveTypingPausedForCommand") && !take.Text.EndsWith("line.", StringComparison.Ordinal), tier + ": a certain command waits for the final pass");
                 }
                 // "Send" alone is a command only at the end of the take.
-                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly, true))
                 {
                     take.Say("It is ready.", "");
                     take.TypeQueued();
@@ -1394,7 +1396,7 @@ namespace Murmur.Tests.App
         {
             foreach (bool seam in new[] { false, true })
             {
-                using (AwayHarness take = RulesTake(LiveTargetTier.TierA_Verified, true))
+                using (AwayHarness take = RulesTake(LiveTargetTier.TierA_Verified, true, true))
                 {
                     take.Say("Meet on Tuesday", "");
                     if (seam) take.Say("Meet on Tuesday", ", sorry, Wednesday");
@@ -1403,7 +1405,7 @@ namespace Murmur.Tests.App
                     Check(take.Text == "Meet on Wednesday at three o'clock" && take.Recorded == take.Text, "a verified editor gets the corrected word (" + take.Text + ")");
                 }
             }
-            using (AwayHarness take = RulesTake(LiveTargetTier.TierB_Guarded, true))
+            using (AwayHarness take = RulesTake(LiveTargetTier.TierB_Guarded, true, true))
             {
                 take.Say("Meet on", "Tuesday");
                 take.Say("Meet on", "Tuesday, sorry, Wednesday");
@@ -1411,7 +1413,7 @@ namespace Murmur.Tests.App
             }
             foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly })
             {
-                using (AwayHarness take = RulesTake(tier, tier == LiveTargetTier.TierB_Guarded))
+                using (AwayHarness take = RulesTake(tier, tier == LiveTargetTier.TierB_Guarded, true))
                 {
                     take.Say("Meet on Tuesday", "");
                     take.TypeQueued();
@@ -1423,6 +1425,34 @@ namespace Murmur.Tests.App
                         tier + ": and left to the final pass (" + take.Text + ")");
                     ReconcilePlan plan = take.Finish("Meet on Wednesday at three.");
                     Check(plan.Action == ReconcileAction.TailPatch && plan.Backspaces == 7 && plan.TypeText == "Wednesday at three.", tier + ": which replaces the word");
+                }
+            }
+        }
+
+        // The switch is off by default: every command and cue is ordinary speech, live and at the end.
+        private static void VoiceCommandsOffTypeEverything()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string said in new[] { "Buy milk. New line. Buy bread.", "Buy milk. New paragraph. Buy bread.", "That was wrong. Scratch that.", "It is ready. Send.",
+                    "It is ready. Press enter.", "Scratch that.", "Send.", "I am sorry, I was late.", "Meet on Tuesday, no, Wednesday.", "Meet on Tuesday, sorry, Wednesday at three.", "I mean, actually, it works." })
+                {
+                    using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                    {
+                        string[] words = said.Split(' ');
+                        for (int i = 0; i <= words.Length; i++)
+                        {
+                            take.Say(String.Join(" ", words, 0, i), i < words.Length ? words[i] : "");
+                            take.TypeQueued();
+                            // Nothing is held back either: a tentative word shows at once.
+                            if (tier != LiveTargetTier.TierC_CommittedOnly && i < words.Length)
+                                Check(take.Text.TrimEnd(',') == String.Join(" ", words, 0, i + 1).TrimEnd(','), tier + ": no word waits (" + take.Text + ")");
+                        }
+                        Check(take.Text == said && !take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible"), tier + ": typed as spoken (" + take.Text + ")");
+                        bool enter, lineBreak;
+                        string final = Get<TextPipeline>(take.App, "_textPipeline").Apply(said, out enter, out lineBreak);
+                        Check(final == said && !enter && !lineBreak && take.Finish(final).Action == ReconcileAction.ExactMatch, tier + ": and the final text is the same (" + final + ")");
+                    }
                 }
             }
         }

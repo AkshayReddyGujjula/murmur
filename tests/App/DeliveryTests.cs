@@ -1192,7 +1192,7 @@ namespace Murmur.Tests.App
 
         private static void TestLiveTypingCommandGuardAndUnicode()
         {
-            TextRules rules = new TextRules();
+            TextRules rules = new TextRules { UseVoiceCommands = true };
             rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
             LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
 
@@ -1227,7 +1227,7 @@ namespace Murmur.Tests.App
         // Live typing and the final pass must agree on what a command is.
         private static void TestLiveTypingFindsCommandsLikeFinalPass()
         {
-            TextRules rules = new TextRules();
+            TextRules rules = new TextRules { UseVoiceCommands = true };
             rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
             LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
             TextPipeline pipeline = new TextPipeline(rules);
@@ -1254,6 +1254,14 @@ namespace Murmur.Tests.App
             Check(pipeline.ApplyCorrections("Meet on Tuesday, sorry, Wednesday at three") == "Meet on Wednesday at three", "a correction as in the final pass");
             rules.FixSelfCorrections = false;
             Check(new TextPipeline(rules).ApplyCorrections("Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday", "corrections switched off");
+            rules.FixSelfCorrections = true;
+            rules.UseVoiceCommands = false;
+            LiveTypingCommandGuard off = new LiveTypingCommandGuard(rules);
+            Check(off.FindCommand("Buy milk. New line. Scratch that.", out end, out closed) < 0 && off.TrailingCommandPrefixWordCount("please scratch") == 0
+                && off.TrailingCommandPrefixWordCount("well I") == 0 && new TextPipeline(rules).ApplyCorrections("Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday",
+                "with voice commands off there is nothing to look for");
+            Check(off.FindCommand("thanks. My sign off.", out end, out closed) == 7 && off.TrailingCommandPrefixWordCount("thanks my") == 1, "snippets do not depend on the switch");
+            rules.UseVoiceCommands = true;
             rules.Verbatim = true;
             Check(new LiveTypingCommandGuard(rules).FindCommand("Scratch that.", out end, out closed) < 0, "verbatim takes have no commands");
         }

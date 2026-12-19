@@ -54,6 +54,7 @@ namespace Murmur.Tests.App
                 CheckFilesDefaults();
                 CheckPaneHelpers();
                 CheckTextPaneUnsavedRows();
+                CheckTextPaneVoiceCommandSwitch();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -127,16 +128,58 @@ namespace Murmur.Tests.App
         }
 
         // The host is never constructed: its constructor points at the real rules file and opens a pane.
-        private static void CheckTextPaneUnsavedRows()
+        private static SettingsForm NewPaneHost(string rulesPath)
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
             SettingsForm host = (SettingsForm)FormatterServices.GetUninitializedObject(typeof(SettingsForm));
             GC.SuppressFinalize(host);
             typeof(SettingsForm).GetField("_dpi", flags).SetValue(host, 96);
-            typeof(SettingsForm).GetField("TextRulesPath", flags).SetValue(host,
-                Path.Combine(Path.GetTempPath(), "murmur-no-rules-" + Guid.NewGuid().ToString("N") + ".json"));
+            typeof(SettingsForm).GetField("TextRulesPath", flags).SetValue(host, rulesPath);
             host.Loading = true; // nothing is saved and no running app is notified
             host.Current = new AppSettings { CaretAwareInsertion = false };
+            return host;
+        }
+
+        private static void CheckTextPaneVoiceCommandSwitch()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            string path = Path.Combine(Path.GetTempPath(), "murmur-voice-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                foreach (bool on in new[] { false, true })
+                {
+                    TextRules saved = new TextRules { UseVoiceCommands = on, FixSelfCorrections = true };
+                    saved.VoiceCommands[0].Phrases = new[] { "break here" };
+                    saved.Save(path);
+                    using (TextPane pane = new TextPane(NewPaneHost(path)))
+                    {
+                        pane.Build();
+                        pane.Reload();
+                        Theme.StyleTree(pane); // as the window does after loading a pane
+                        CheckBox box = (CheckBox)typeof(TextPane).GetField("_voiceCommands", flags).GetValue(pane);
+                        CheckBox corrections = (CheckBox)typeof(TextPane).GetField("_corrections", flags).GetValue(pane);
+                        DataGridView commands = (DataGridView)typeof(TextPane).GetField("_commands", flags).GetValue(pane);
+                        Check(box.Text == "Use voice commands and spoken corrections" && box.Checked == on, "the voice command switch shows the saved value");
+                        Check(corrections.Enabled == on && commands.Enabled == on && corrections.Checked, "its settings are greyed out while it is off and keep their values");
+                        foreach (DataGridViewRow row in commands.Rows)
+                            Check(row.Cells[1].InheritedStyle.ForeColor == (on ? SettingsForm.Ink : SettingsForm.Muted), "every command row looks greyed out");
+                        object[] collected = { null };
+                        TextRules rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
+                        Check(rules.UseVoiceCommands == on && rules.FixSelfCorrections && rules.VoiceCommands[0].Phrases[0] == "break here", "and all of it is saved as shown");
+                        box.Checked = !on;
+                        typeof(TextPane).GetMethod("ShowVoiceCommandsState", flags).Invoke(pane, null);
+                        rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
+                        Check(rules.UseVoiceCommands == !on && commands.Enabled == !on, "a click on the switch is saved");
+                    }
+                }
+            }
+            finally { File.Delete(path); }
+        }
+
+        private static void CheckTextPaneUnsavedRows()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            SettingsForm host = NewPaneHost(Path.Combine(Path.GetTempPath(), "murmur-no-rules-" + Guid.NewGuid().ToString("N") + ".json"));
             using (TextPane pane = new TextPane(host))
             {
                 pane.Build();
