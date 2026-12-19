@@ -768,7 +768,9 @@ namespace Murmur.App
         private DateTime _lastActivityUtc = DateTime.UtcNow;
         private Process _accountProcess;
         private string _takeWholeText;   // everything said in a take the user edited, for Recent and the statistics; else null
-        private string _editedTakeWhole, _editedTakeRest; // such a take as Recent holds it, and what "Paste last" pastes of it
+        // What "Paste last" pastes instead of the newest take in Recent (_lastTakeWhole): the part that is
+        // not in the document, or after an edit or a sent message what was said since. Null: the whole take.
+        private string _lastTakeWhole, _editedTakeRest, _unplacedText;
         private string _lastTranscript; // in-memory fallback when copying fails and history is off
         // Local engine (Phase 5). Local takes get ids from LocalTakeIdBase so they never match an
         // engine id. _takeLocal: the active take runs (or now continues) on the local engine;
@@ -2030,8 +2032,9 @@ namespace Murmur.App
             // Caret-aware formatting (Astra Q10): the same formatting live typing applied to
             // everything it typed, so the live prefix and this final text stay aligned.
             text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
-            _editedTakeWhole = _takeWholeText;
-            _editedTakeRest = text;
+            _lastTakeWhole = _takeWholeText ?? text;
+            _editedTakeRest = edited ? text : null;
+            _unplacedText = null;
             if (edited && (rest == null || (_liveTypedBuilder.Length == 0 && !DeliveryRules.HasDeliverableText(text, hasLineBreakCommand))))
             {
                 FinishEditedTake(id, rest != null);
@@ -2083,8 +2086,8 @@ namespace Murmur.App
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try
             {
-                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId, expectedBefore,
-                    edited ? text : null);
+                if (edited) _unplacedText = text;
+                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId, expectedBefore);
             }
             finally
             {
@@ -2115,9 +2118,13 @@ namespace Murmur.App
             string transcript = _takeWholeText;
             RecordTakeStats(transcript);
             EndTakeUi(false);
-            CompleteTakeBackupDelivery(id, placed);
-            _lastResultNotice = placed ? null : "Couldn't place the last words - copy them from Recent";
-            _overlay.ShowResult(placed, _lastResultNotice ?? "Typed");
+            _lastResultNotice = null;
+            if (placed)
+            {
+                CompleteTakeBackupDelivery(id, true);
+                _overlay.ShowResult(true, "Typed");
+            }
+            else LeaveTextToUser(id, transcript, true, "Edited", 0);
             if (_settings.KeepHistory) EnsureHistory().Add(transcript);
             else _lastTranscript = transcript;
             _takeAudio.Discard();
@@ -2147,8 +2154,7 @@ namespace Murmur.App
                 if (items.Count > 0) text = items[0].Text;
             }
             else text = _lastTranscript;
-            // After an edit or a sent message only what was said since; Recent keeps the whole take.
-            return text != null && text == _editedTakeWhole ? _editedTakeRest : text;
+            return text != null && text == _lastTakeWhole ? _unplacedText ?? _editedTakeRest ?? text : text;
         }
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
@@ -2156,10 +2162,10 @@ namespace Murmur.App
         // takeId: the take this text belongs to (0 = none); its backup is settled when the
         // delivery has really ended, which for a paste is later than this call.
         // expectedTypedTail: text typed live that this text continues. A paste into the original
-        // window is sent only while the caret there still follows it; otherwise fallbackFullText
-        // (the whole transcript) is left to the user.
+        // window is sent only while the caret there still follows it; otherwise the text stays on the
+        // clipboard for the user.
         private void Deliver(string text, TakeTarget origin, string what, bool explicitPaste, bool hasLineBreakCommand = false, string finalCaption = null,
-            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null, string fallbackFullText = null)
+            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null)
         {
             CancelPendingPaste();
             string error;
@@ -2230,13 +2236,13 @@ namespace Murmur.App
                         expectedTypedTail = null;
                     }
                     BeginAutoPaste(new AutoPasteTarget(window, sequence, marker), decision, explicitPaste, restore, finalCaption,
-                        takeId != 0 ? clipboardText : null, takeId, editorRuntimeId, expectedTypedTail, fallbackFullText);
+                        takeId != 0 ? clipboardText : null, takeId, editorRuntimeId, expectedTypedTail);
                 }
                 else
                 {
-                    if (switchedCopy)
+                    if (switchedCopy || _unplacedText != null)
                     {
-                        _lastResultNotice = "Copied - press Ctrl+V to paste";
+                        _lastResultNotice = CopiedNotice("Ctrl+V");
                         _overlay.ShowResult(true, _lastResultNotice);
                     }
                     else _overlay.ShowResult(true, "Copied" + _resultNote, finalCaption);
@@ -2251,6 +2257,11 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
                 CompleteTakeBackupDelivery(takeId, false);
             }
+        }
+
+        private string CopiedNotice(string chord)
+        {
+            return _unplacedText != null ? LiveTypingReconciler.MissingPartCopiedMessage : "Copied - press " + chord + " to paste";
         }
 
         private void CancelPendingPaste()
@@ -2323,7 +2334,7 @@ namespace Murmur.App
         private const int MaxUnreadableCarets = 4;
 
         private void BeginAutoPaste(AutoPasteTarget target, PasteDecision decision, bool explicitPaste, TakeTarget restore, string finalCaption, string deliveredText = null,
-            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null, string fallbackFullText = null)
+            int takeId = 0, string editorRuntimeId = null, string expectedTypedTail = null)
         {
             string chord = AutoPaste.ChordLabel(decision.Chord);
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -2340,7 +2351,7 @@ namespace Murmur.App
             {
                 // Integrity unreadable (often elevated or protected): input could be dropped silently.
                 _log.Info("Auto-paste skipped: the target app's integrity level is unknown.");
-                _lastResultNotice = "Copied - press " + chord + " to paste";
+                _lastResultNotice = CopiedNotice(chord);
                 _overlay.ShowResult(true, _lastResultNotice);
                 if (_tray != null) _tray.Notify("Transcript copied", "Murmur could not check this app, so it did not paste. Press " + chord + " to paste.");
                 CompleteTakeBackupDelivery(takeId, true);
@@ -2377,7 +2388,7 @@ namespace Murmur.App
                     if (caret != LiveRemainderCheck.Verified)
                     {
                         if (caret == LiveRemainderCheck.Unknown && ++unreadableCarets < MaxUnreadableCarets) return;
-                        RefuseUnverifiedRemainder(takeId, fallbackFullText, previous, target.WindowHandle);
+                        RefuseUnverifiedRemainder(takeId, deliveredText, previous, target.WindowHandle);
                         return;
                     }
                 }
@@ -2391,6 +2402,7 @@ namespace Murmur.App
                 CancelPendingPaste();
                 if (progress == PasteProgress.Sent)
                 {
+                    if (takeId != 0) _unplacedText = null;
                     _overlay.ShowResult(true, "Pasted" + _resultNote, finalCaption);
                     CompleteTakeBackupDelivery(takeId, true);
                     if (!decision.IsTerminal && !String.IsNullOrEmpty(deliveredText))
@@ -2411,7 +2423,7 @@ namespace Murmur.App
                     bool password = error == AutoPaste.PasswordError;
                     CompleteTakeBackupDelivery(takeId, stillCopied && !password);
                     _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
-                        : password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
+                        : password ? "Copied - not pasted into a password field" : CopiedNotice(chord);
                     _overlay.ShowResult(stillCopied, _lastResultNotice);
                     if (_tray != null)
                     {
@@ -2442,7 +2454,7 @@ namespace Murmur.App
             _log.Info("Auto-paste skipped after switching back: " + why);
             _clipboardRestore.FinishPaste(PasteProgress.Skipped, _log);
             ScheduleReturn(previous, target.WindowHandle);
-            _lastResultNotice = password ? "Copied - not pasted into a password field" : "Copied - press " + chord + " to paste";
+            _lastResultNotice = password ? "Copied - not pasted into a password field" : CopiedNotice(chord);
             _overlay.ShowResult(true, _lastResultNotice);
             if (_tray != null) _tray.Notify(password ? "Not pasted" : "Transcript copied",
                 password ? "Automatic paste was skipped because the focused field is a password box."
@@ -2913,7 +2925,7 @@ namespace Murmur.App
                     // identity-verified for the captured focus element.
                     bool tailUsable = tail.Supported && !tail.IsPassword && tail.IdentityVerified;
                     string textBeforeCaret = caretAware && tailUsable && !tail.HasSelection
-                        ? (tail.TailText ?? "") : null;
+                        ? (LiveSeal.TrimBox(tail.TailText).Length == 0 ? "" : tail.TailText) : null;
                     string[] contextTerms = null;
                     string[] mergedVocabulary = globalSnapshot;
                     if (contextVocabulary)

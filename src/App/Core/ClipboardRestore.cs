@@ -16,10 +16,19 @@ namespace Murmur.App.Core
         private IntPtr owner;
         private Timer timer;
 
+        // Test seam: takes the text instead of the real clipboard.
+        internal static Func<string, bool> WriteOverride { get; set; }
+
         internal bool TryWrite(string text, bool privateClipboard, bool restoreEnabled, PasteRoute? route,
             IntPtr window, AppLog log, out Guid writtenMarker, out uint writtenSequence, out string error)
         {
             writtenSequence = 0;
+            if (WriteOverride != null)
+            {
+                writtenMarker = Guid.NewGuid();
+                error = "test";
+                return WriteOverride(text);
+            }
             bool written;
             ClipboardSnapshot next = null;
             if (restoreEnabled && route == PasteRoute.Inject)

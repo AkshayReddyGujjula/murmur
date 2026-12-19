@@ -1089,10 +1089,10 @@ namespace Murmur.Tests.App
             ReconcilePlan boundary24 = LiveTypingReconciler.Plan(prefix + old24, prefix + new24, false, true, false);
             Check(boundary24.Action == ReconcileAction.TailPatch && boundary24.Backspaces == 24 && boundary24.TypeText == new24, "exactly 24 char tail patches");
 
-            // Boundary: 25 chars diff -> diverged clipboard-only fallback.
+            // Boundary: 25 chars diff -> what was typed stays.
             string old25 = new string('a', 25);
             ReconcilePlan boundary25 = LiveTypingReconciler.Plan(prefix + old25, prefix + "changed", false, true, false);
-            Check(boundary25.Action == ReconcileAction.DivergedClipboardOnly && boundary25.ClipboardText == prefix + "changed" && boundary25.OverlayMessage.Length > 0, "25 char tail falls back to clipboard");
+            CheckAdds(boundary25, " changed", "25 chars are not deleted");
 
             // Pure append with newline (voice command "new line") -> PasteRemainder (never types Enter).
             ReconcilePlan multiLine = LiveTypingReconciler.Plan("first line", "first line\r\nsecond line", false, true, false);
@@ -1102,9 +1102,9 @@ namespace Murmur.Tests.App
             ReconcilePlan lostExt = LiveTypingReconciler.Plan("best hiking", "best hiking trails near tahoe", true, false, false);
             Check(lostExt.Action == ReconcileAction.FocusLostDeliverRemainder && lostExt.PasteText == " trails near tahoe", "focus lost hands remainder to Deliver");
 
-            // Focus lost when final diverged -> clipboard-only with full final text.
+            // Focus lost and an earlier word differs: nothing is missing.
             ReconcilePlan lostDiv = LiveTypingReconciler.Plan("hello world", "goodbye world", true, false, false);
-            Check(lostDiv.Action == ReconcileAction.DivergedClipboardOnly && lostDiv.ClipboardText == "goodbye world", "focus lost with divergence copies full final");
+            CheckAdds(lostDiv, "", "focus lost with another early word needs nothing more");
 
             // Target became password field -> RefusePassword.
             ReconcilePlan pwd = LiveTypingReconciler.Plan("hello", "hello world", false, false, true);
@@ -1116,11 +1116,11 @@ namespace Murmur.Tests.App
             string beam = "\uD83D\uDE01";
             Check(LiveTypingReconciler.CommonPrefixLength("hi " + grin, "hi " + beam) == 3, "CommonPrefixLength never splits a surrogate pair");
             ReconcilePlan emojiDiff = LiveTypingReconciler.Plan("hi " + grin, "hi " + beam, false, true, false);
-            Check(emojiDiff.Action == ReconcileAction.DivergedClipboardOnly && emojiDiff.ClipboardText == "hi " + beam, "emoji suffix never backspaced");
+            CheckAdds(emojiDiff, " " + beam, "emoji suffix never backspaced");
             ReconcilePlan combiningDiff = LiveTypingReconciler.Plan("cafe\u0301", "cafe", false, true, false);
-            Check(combiningDiff.Action == ReconcileAction.DivergedClipboardOnly && combiningDiff.ClipboardText == "cafe", "combining mark suffix never backspaced");
+            CheckAdds(combiningDiff, "", "combining mark suffix never backspaced");
             ReconcilePlan zwjDiff = LiveTypingReconciler.Plan("a\u200Db", "a", false, true, false);
-            Check(zwjDiff.Action == ReconcileAction.DivergedClipboardOnly && zwjDiff.ClipboardText == "a", "ZWJ suffix never backspaced");
+            CheckAdds(zwjDiff, " a", "ZWJ suffix never backspaced");
             ReconcilePlan safeAfterEmoji = LiveTypingReconciler.Plan("hi " + grin + " ab", "hi " + grin + " cd", false, true, false);
             Check(safeAfterEmoji.Action == ReconcileAction.TailPatch && safeAfterEmoji.Backspaces == 2 && safeAfterEmoji.TypeText == "cd", "emoji in unchanged prefix still allows safe ASCII tail patch");
 
@@ -1130,7 +1130,7 @@ namespace Murmur.Tests.App
             ReconcilePlan capOk = LiveTypingReconciler.Plan("hello abc", "hello " + rem64, false, true, false);
             Check(capOk.Action == ReconcileAction.TailPatch && capOk.Backspaces == 3 && capOk.TypeText == rem64, "backspaces>0 with 64-char remainder allowed");
             ReconcilePlan capOver = LiveTypingReconciler.Plan("hello abc", "hello " + rem65, false, true, false);
-            Check(capOver.Action == ReconcileAction.DivergedClipboardOnly && capOver.ClipboardText == "hello " + rem65, "backspaces>0 with >64-char remainder falls back safely");
+            CheckAdds(capOver, " " + rem65, "nothing is deleted before a >64-char remainder");
 
             // Empty finalText after live typing (e.g. "scratch that" or filler cleanup).
             ReconcilePlan emptyShort = LiveTypingReconciler.Plan("hello world", "", false, true, false);
@@ -1142,9 +1142,12 @@ namespace Murmur.Tests.App
             ReconcilePlan emptyFocusLost = LiveTypingReconciler.Plan("hello", "", true, false, false);
             Check(emptyFocusLost.Action == ReconcileAction.EmptyLeftInPlace && emptyFocusLost.ClipboardText == "", "empty final after focus loss never produces empty ClipboardText");
 
-            // Input-diverged (partial SendInput failure mid-take) always falls back safely, never TailPatch/PasteRemainder.
+            // Input-diverged: nothing more goes into the document, and only the missing part is offered.
             ReconcilePlan diverged = LiveTypingReconciler.Plan("hello", "hello world", false, true, false, true);
-            Check(diverged.Action == ReconcileAction.DivergedClipboardOnly && diverged.ClipboardText == "hello world", "inputDiverged forces clipboard fallback");
+            CheckOffers(diverged, " world", false, "inputDiverged offers the missing part");
+            CheckAdds(LiveTypingReconciler.Plan("hello world", "Hello, world.", false, true, false, true), "", "inputDiverged with only a full stop missing offers nothing");
+            CheckOffers(LiveTypingReconciler.Plan("we talked about six quite different things here today", "nothing of all that was said then", false, true, false, true),
+                "nothing of all that was said then", true, "the whole text only when the place cannot be found");
             // Punctuation or case that changed early on: keep what was typed, only finish the tail.
             string early = "It makes the most sense for us because it keeps the cost down and we can change";
             string earlyFinal = "It makes the most sense for us, because it keeps the cost down and we can change our minds.";
@@ -1162,10 +1165,10 @@ namespace Murmur.Tests.App
             Check(wrongWord.Action == ReconcileAction.TailPatch && wrongWord.Backspaces == 0 && wrongWord.TypeText == " our minds."
                 && wrongWord.PreservedEarlierWording, "a different early word is left as typed and only the rest is added");
             ReconcilePlan lineBreak = LiveTypingReconciler.Plan(early, earlyFinal.Replace("us, because", "us,\nbecause"), false, true, false);
-            Check(lineBreak.Action == ReconcileAction.DivergedClipboardOnly, "a line break inside the typed part is not ignored");
+            CheckAdds(lineBreak, " our minds.", "a line break inside the typed part stays as typed");
 
             ReconcilePlan divergedFirstWord = LiveTypingReconciler.Plan("", "hello", false, true, false, true);
-            Check(divergedFirstWord.Action == ReconcileAction.DivergedClipboardOnly && divergedFirstWord.ClipboardText == "hello", "inputDiverged on first word still falls back safely");
+            CheckOffers(divergedFirstWord, "hello", false, "inputDiverged on first word still falls back safely");
             ReconcilePlan divergedEmpty = LiveTypingReconciler.Plan("hello", "", false, true, false, true);
             Check(divergedEmpty.Action == ReconcileAction.EmptyLeftInPlace && divergedEmpty.ClipboardText == "", "inputDiverged with empty final never copies empty");
         }
@@ -1713,10 +1716,9 @@ namespace Murmur.Tests.App
             Check(exact.Action == ReconcileAction.ExactMatch && exact.Backspaces == 0 && exact.PreservedEarlierWording
                 && exact.OverlayMessage == "Typed", "invalid target still accepts equivalent wording with no remainder");
             ReconcilePlan correction = LiveTypingReconciler.Plan("Hello, world later", "hello world today", true, false, false);
-            Check(correction.Action == ReconcileAction.DivergedClipboardOnly && correction.ClipboardText == "hello world today"
-                && correction.Backspaces == 0, "focus loss keeps a real tail replacement on the clipboard");
+            CheckAdds(correction, " today", "focus loss never deletes: a changed last word is added");
             ReconcilePlan lineBreak = LiveTypingReconciler.Plan("Hello world", "hello\nworld again", true, false, false);
-            Check(lineBreak.Action == ReconcileAction.DivergedClipboardOnly, "word alignment refuses a line break in the preserved prefix");
+            CheckAdds(lineBreak, " again", "a line break in the preserved prefix stays as typed");
         }
 
         private static void TestSpeculativeOverhangAndRebase()
@@ -1838,8 +1840,24 @@ namespace Murmur.Tests.App
                 && punctuation.TypeText == ", how are you?" && !punctuation.PreservedEarlierWording,
                 "within-budget tail patch uses authoritative final punctuation");
             ReconcilePlan clipboard = LiveTypingReconciler.Plan("old", "new", false, true, false, true);
-            Check(!clipboard.PreservedEarlierWording && clipboard.OverlayMessage == "Final text copied \u2014 replace typed text manually",
-                "clipboard fallback asks the user to replace typed text manually");
+            CheckOffers(clipboard, " new", false, "a word that differs is rather repeated than lost");
+        }
+
+        // What was typed stays and only the rest is added behind it.
+        private static void CheckAdds(ReconcilePlan plan, string rest, string name)
+        {
+            bool added = plan.Action == ReconcileAction.TailPatch || plan.Action == ReconcileAction.PasteRemainder
+                || plan.Action == ReconcileAction.FocusLostDeliverRemainder || (rest == "" && plan.Action == ReconcileAction.ExactMatch);
+            Check(added && plan.Backspaces == 0 && plan.ClipboardText == "" && plan.TypeText + plan.PasteText == rest && plan.PreservedEarlierWording,
+                name + " (" + plan.Action + ", " + plan.Backspaces + ", '" + plan.TypeText + plan.PasteText + plan.ClipboardText + "')");
+        }
+
+        // The caret is unknown: the user gets this to place, and the message says what it is.
+        private static void CheckOffers(ReconcilePlan plan, string text, bool whole, string name)
+        {
+            Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == text && plan.WholeText == whole && plan.Backspaces == 0
+                && plan.OverlayMessage == (whole ? LiveTypingReconciler.WholeTextCopiedMessage : LiveTypingReconciler.MissingPartCopiedMessage),
+                name + " (" + plan.Action + ", '" + plan.ClipboardText + "', " + plan.OverlayMessage + ")");
         }
 
         private static void CheckAnchorPlan(ReconcilePlan plan, ReconcileAction action, int backspaces, string rest, string name)
@@ -1879,18 +1897,28 @@ namespace Murmur.Tests.App
                 "one revised last word is replaced");
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour mine", final, false, true, false), ReconcileAction.TailPatch, 10, " our minds.",
                 "two revised last words are replaced");
-            Check(LiveTypingReconciler.Plan(typed + " hour mine too", final, false, true, false).Action == Clipboard, "three revised words are too many");
-            Check(LiveTypingReconciler.Plan(typed + " hour", same + longRest, false, true, false).Action == Clipboard,
+            CheckAdds(LiveTypingReconciler.Plan(typed + " hour mine too", final, false, true, false), " minds.", "three revised words are not deleted");
+            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", same + longRest, false, true, false), longRest,
                 "nothing is deleted when the rest is too long to type");
             string longWord = " " + new string('h', 29);
-            Check(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false).Action == Clipboard, "30 unverified backspaces are refused");
+            CheckAdds(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false), " our minds.", "30 unverified backspaces are refused");
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false, false, true), ReconcileAction.TailPatch, 30,
                 " our minds.", "30 verified backspaces are allowed");
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 5), ReconcileAction.TailPatch, 5,
                 " our minds.", "exactly the verified characters may be deleted");
-            Check(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 4).Action == Clipboard,
+            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 4), " our minds.",
                 "no more than the verified characters may be deleted");
-            Check(LiveTypingReconciler.Plan(typed + " \uD83D\uDE00", final, false, true, false).Action == Clipboard, "an emoji is never deleted");
+            CheckAdds(LiveTypingReconciler.Plan(typed + " \uD83D\uDE00", final, false, true, false), " our minds.", "an emoji is never deleted");
+
+            // The place behind the typed words, whatever was respelled on the way.
+            CheckOffers(LiveTypingReconciler.Plan(typed + " our recog", same + " our recognition rate.", false, true, false, true), "nition rate.", false,
+                "half a word is continued");
+            CheckOffers(LiveTypingReconciler.Plan(typed + " all of the old plans now", same + " all of our own plans now and then.", false, true, false, true),
+                " and then.", false, "words respelled before the last ones do not hide the end");
+            CheckOffers(LiveTypingReconciler.Plan(typed + " files", same + " file names.", false, true, false, true), " names.", false,
+                "a word that lost its ending is the same word");
+            CheckOffers(LiveTypingReconciler.Plan(typed + " uh", same + " our plans.", false, true, false, true), " our plans.", false,
+                "a word that may be new is never skipped");
 
             // Repeated phrases.
             CheckAnchorPlan(LiveTypingReconciler.Plan("I want to go home because wrongly it was getting late so then I want to go",
@@ -1902,8 +1930,9 @@ namespace Murmur.Tests.App
             CheckAnchorPlan(LiveTypingReconciler.Plan("first thing incorrectly we can do it now and after lunch we can do it",
                 "first thing correctly we can do it now or after lunch we can do it again", false, true, false),
                 ReconcileAction.TailPatch, 0, " again", "the last of two repeats matches the last typed words");
-            Check(LiveTypingReconciler.Plan("please tell everyone incorrectly I want to go there",
-                "please tell everyone one two three four five six seven I want to go there now", false, true, false).Action == Clipboard,
+            CheckOffers(LiveTypingReconciler.Plan("please tell everyone incorrectly I want to go there",
+                "please tell everyone one two three four five six seven I want to go there now", false, true, false),
+                "please tell everyone one two three four five six seven I want to go there now", true,
                 "many unspoken-for words before the match are never dropped silently");
 
             string middle = "";
@@ -1912,20 +1941,23 @@ namespace Murmur.Tests.App
             string repeatFinal = "good" + middle + " we need to w31 w32 w33 we need two more";
             CheckAnchorPlan(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false), ReconcileAction.TailPatch, 3, " two more",
                 "a long match before a revised last word beats a short repeat at the end");
-            Check(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false, false, true, 2).Action == Clipboard,
+            CheckAdds(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false, false, true, 2), " two more",
                 "the short repeat is not used when the long match needs too many backspaces");
 
-            Check(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
-                "nothing like the other text at all we can change it", false, true, false).Action == Clipboard, "two matching words are not enough");
+            CheckAdds(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
+                "nothing like the other text at all we can change it", false, true, false), " it", "two matching words at the expected place are enough");
+            CheckOffers(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
+                "nothing like the other text at all so it is here that we can change it", false, true, false),
+                "nothing like the other text at all so it is here that we can change it", true, "two matching words elsewhere are not");
             CheckAnchorPlan(LiveTypingReconciler.Plan("completely different opening sentence here we can change",
                 "nothing like the other text we can change it", false, true, false), ReconcileAction.TailPatch, 0, " it", "three matching words are enough");
             Check(LiveTypingReconciler.Plan("completely different opening sentence here can - change",
-                "nothing like the other text can - change it", false, true, false).Action == Clipboard, "a lone dash is not a matching word");
-            Check(LiveTypingReconciler.Plan(typed, final.Replace("us because", "us\nbecause"), false, true, false).Action == Clipboard,
-                "a line break inside the kept part is not ignored");
+                "so nothing at all like the other text was can - change it", false, true, false).Action == Clipboard, "a lone dash is not a matching word");
+            CheckAdds(LiveTypingReconciler.Plan(typed, final.Replace("us because", "us\nbecause"), false, true, false), " our minds.",
+                "a line break inside the kept part stays as typed");
 
-            Check(LiveTypingReconciler.Plan(typed, final, false, true, false, true).Action == Clipboard, "diverged input still gets the clipboard only");
-            Check(LiveTypingReconciler.Plan(typed, final, true, false, false).Action == Clipboard, "lost focus still gets the clipboard only");
+            CheckOffers(LiveTypingReconciler.Plan(typed, final, false, true, false, true), " our minds.", false, "diverged input still gets the clipboard only");
+            CheckAdds(LiveTypingReconciler.Plan(typed, final, true, false, false), " our minds.", "lost focus hands on only the rest");
             Check(LiveTypingReconciler.Plan(typed, final, false, true, true).Action == ReconcileAction.RefusePassword, "a password field is still refused");
 
             int typedEnd, finalEnd;
@@ -2090,7 +2122,7 @@ namespace Murmur.Tests.App
             string old25 = new string('a', 25);
             string new25 = new string('b', 25);
             ReconcilePlan normal25 = LiveTypingReconciler.Plan(prefix + old25, prefix + new25, false, true, false, false);
-            Check(normal25.Action == ReconcileAction.DivergedClipboardOnly, "25 char fix falls back without UIA verification");
+            CheckAdds(normal25, " " + new25, "25 char fix falls back without UIA verification");
             ReconcilePlan verified25 = LiveTypingReconciler.Plan(prefix + old25, prefix + new25, false, true, false, false, true);
             Check(verified25.Action == ReconcileAction.TailPatch && verified25.Backspaces == 25 && verified25.TypeText == new25,
                 "UIA verification widens tail patch to 25 chars");
@@ -2100,16 +2132,16 @@ namespace Murmur.Tests.App
             Check(verified80.Action == ReconcileAction.TailPatch && verified80.Backspaces == 80 && verified80.TypeText == new80,
                 "UIA verification allows 80 backspaces");
             ReconcilePlan verified81 = LiveTypingReconciler.Plan(prefix + new string('a', 81), prefix + new string('b', 81), false, true, false, false, true);
-            Check(verified81.Action == ReconcileAction.DivergedClipboardOnly, "81 backspaces still fall back");
+            CheckAdds(verified81, " " + new string('b', 81), "81 backspaces are never sent");
 
             string rem100 = new string('x', 100);
             ReconcilePlan normalLongRem = LiveTypingReconciler.Plan("hello abc", "hello " + rem100, false, true, false, false);
-            Check(normalLongRem.Action == ReconcileAction.DivergedClipboardOnly, "long remainder with backspaces falls back without UIA");
+            CheckAdds(normalLongRem, " " + rem100, "long remainder with backspaces falls back without UIA");
             ReconcilePlan verifiedLongRem = LiveTypingReconciler.Plan("hello abc", "hello " + rem100, false, true, false, false, true);
             Check(verifiedLongRem.Action == ReconcileAction.TailPatch && verifiedLongRem.Backspaces == 3 && verifiedLongRem.TypeText == rem100,
                 "UIA verification allows a 100-char replacement remainder");
             ReconcilePlan verified161 = LiveTypingReconciler.Plan("hello abc", "hello " + new string('x', 161), false, true, false, false, true);
-            Check(verified161.Action == ReconcileAction.DivergedClipboardOnly, "161-char replacement remainder still falls back");
+            CheckAdds(verified161, " " + new string('x', 161), "nothing is deleted before a 161-char remainder");
 
             // Q2: verifiedTailChars caps destructive backspaces to exactly what UIA verified.
             bool verified;
@@ -2124,11 +2156,11 @@ namespace Murmur.Tests.App
             Check(!tailDiverged && verifiedChars == 16, "tail-first VerifyUiaTail overload returns verified count");
             ReconcilePlan capped24 = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 36) + new string('b', 24), false, true, false, false, true, 16);
-            Check(capped24.Action == ReconcileAction.DivergedClipboardOnly,
+            CheckAdds(capped24, " " + typed60.Substring(0, 36) + new string('b', 24),
                 "16 verified chars refuse a 24-char backspace");
             ReconcilePlan capped48 = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 12) + new string('b', 48), false, true, false, false, true, 16);
-            Check(capped48.Action == ReconcileAction.DivergedClipboardOnly,
+            CheckAdds(capped48, " " + typed60.Substring(0, 12) + new string('b', 48),
                 "16 verified chars refuse a 48-char backspace");
             ReconcilePlan allowed16 = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 44) + new string('b', 16), false, true, false, false, true, 16);
@@ -2136,7 +2168,7 @@ namespace Murmur.Tests.App
                 "16 verified chars allow at most a 16-char backspace");
             ReconcilePlan cappedZero = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 44) + new string('b', 16), false, true, false, false, true, 0);
-            Check(cappedZero.Action == ReconcileAction.DivergedClipboardOnly,
+            CheckAdds(cappedZero, " " + typed60.Substring(0, 44) + new string('b', 16),
                 "zero verified chars refuse any backspace");
             LiveSpeculativePatcher cappedPatcher = new LiveSpeculativePatcher("", typed60);
             LivePatchPlan capPlan = cappedPatcher.PlanUpdate(typed60.Substring(0, 36) + new string('b', 24), "",

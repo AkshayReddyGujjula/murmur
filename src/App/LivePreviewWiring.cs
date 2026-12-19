@@ -89,6 +89,7 @@ namespace Murmur.App
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
         private long _liveTextAfterReadAtMs;      // when the next such read is due; 0: not set
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
+        private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
@@ -1376,7 +1377,7 @@ namespace Murmur.App
         {
             _liveTypingPausedForCommand = true;
             ClearLiveTypingQueues();
-            _log.Info("Live typing paused: voice command or self-correction detected; final pass will reconcile.");
+            NoteLiveTypingStopped("Command", "voice command or self-correction; the final pass finishes the text.");
         }
 
         // Goes on after the key is released where the caret can be confirmed then; elsewhere, and once
@@ -1385,12 +1386,12 @@ namespace Murmur.App
         {
             if (!_stopping && CanResumeAfterEdit)
             {
-                EnterLiveTypingPendingClickVerify();
+                EnterLiveTypingPendingClickVerify("ModifierHeld");
                 return;
             }
             _liveTypingPausedForCommand = true;
             ClearLiveTypingQueues();
-            _log.Info("Live typing paused: modifier key held.");
+            NoteLiveTypingStopped("ModifierHeld", "a modifier key is held.");
         }
 
         // Full stop of everything queued: used when live typing ends for this take.
@@ -1468,7 +1469,7 @@ namespace Murmur.App
                     _liveUseSpeculative = false;
                     _liveTypingDiverged = true;
                     ClearLiveTypingQueues();
-                    _log.Info("Live typing stopped: IME composition detected during the take.");
+                    NoteLiveTypingStopped("Ime", "IME composition during the take.");
                     return;
                 }
             }
@@ -1491,7 +1492,7 @@ namespace Murmur.App
                     if (DeferLiveSendForForeignInput() || PauseIfLiveTargetLeft()) return;
                     _liveTypingDiverged = true;
                     StopLiveTypeTimer();
-                    if (_log != null) _log.Info("Live typing stopped: document tail or editor identity diverged.");
+                    NoteLiveTypingStopped(CaretProblem(tail, _liveTarget.EditorRuntimeId), "the box no longer ends with the typed text.");
                     return;
                 }
                 if (!tailVerified)
@@ -1539,29 +1540,29 @@ namespace Murmur.App
                 return;
             }
             if (HandleLiveSendInterrupted(result)) return;
+            StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
+        }
+
+        // SendInput failed, or the target refused: never retried here, as that could duplicate text.
+        private void StopLiveTypingAfterSend(LiveSendResult result, bool partialInsert, int backspaces, string text, string error)
+        {
             ClearLiveTypingQueues();
-            if (result == LiveSendResult.PasswordField)
-            {
-                _liveTypingPasswordDetected = true;
-                _liveTypingFocusLost = true;
-                _log.Info("Live typing stopped: " + error);
-            }
-            else if (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged)
-            {
-                _liveTypingFocusLost = true;
-                _log.Info("Live typing stopped: " + error);
-            }
-            else if (result == LiveSendResult.UiaTimeout)
-            {
-                _liveTypingUiaTimedOut = true;
-                _log.Info("Live typing stopped: " + error);
-            }
+            if (result == LiveSendResult.PasswordField) _liveTypingPasswordDetected = _liveTypingFocusLost = true;
+            else if (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged) _liveTypingFocusLost = true;
+            else if (result == LiveSendResult.UiaTimeout) _liveTypingUiaTimedOut = true;
             else
             {
-                if (partialInsert || _liveTypedBuilder.Length > 0) _liveTypingDiverged = true;
+                if (partialInsert)
+                {
+                    // The record must say what is really on screen, or the final text repeats or loses a part of a word.
+                    string landed = UnicodeTextInjector.AfterPartialSend(_liveTypedBuilder.ToString(), backspaces, text, UnicodeTextInjector.LastSentInputs);
+                    _liveTypedBuilder.Length = 0;
+                    _liveTypedBuilder.Append(landed);
+                }
+                if (partialInsert || HasLiveTypedText()) _liveTypingDiverged = true;
                 else _liveTypingEligible = false;
-                _log.Info("Live typing stopped after input failure: " + error);
             }
+            NoteLiveTypingStopped(result + (partialInsert ? "Partial" : ""), error);
         }
 
         // Committed-only queue input: enqueue only the cleaned suffix that has not been queued
@@ -1661,7 +1662,7 @@ namespace Murmur.App
                 _liveModifierWaitWatch = null;
                 StopLiveTypeTimer();
                 _liveQueuedCommittedText = cleanCommitted ?? "";
-                if (_log != null) _log.Info("Live typing stopped: committed text changed its prefix; final pass will reconcile.");
+                NoteLiveTypingStopped("Reworded", "committed text changed its beginning; the final pass finishes the text.");
                 return;
             }
             _liveQueuedCommittedText = cleanCommitted ?? "";
@@ -1817,30 +1818,7 @@ namespace Murmur.App
             }
 
             if (HandleLiveSendInterrupted(result)) return;
-            ClearLiveTypingQueues();
-            if (result == LiveSendResult.PasswordField)
-            {
-                _liveTypingPasswordDetected = true;
-                _liveTypingFocusLost = true;
-                _log.Info("Live typing stopped: " + error);
-            }
-            else if (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged)
-            {
-                _liveTypingFocusLost = true;
-                _log.Info("Live typing stopped: " + error);
-            }
-            else if (result == LiveSendResult.UiaTimeout)
-            {
-                _liveTypingUiaTimedOut = true;
-                _log.Info("Live typing stopped: " + error);
-            }
-            else
-            {
-                // SendInput failed or partially inserted: never retry and duplicate.
-                if (partialInsert || _liveTypedBuilder.Length > 0) _liveTypingDiverged = true;
-                else _liveTypingEligible = false;
-                _log.Info("Live typing stopped after input failure: " + error);
-            }
+            StopLiveTypingAfterSend(result, partialInsert, 0, chunk, error);
         }
 
         // Called at key-up before starting the final local transcription: aborts any in-flight
@@ -2014,11 +1992,11 @@ namespace Murmur.App
             {
                 if (!CanVerifyLiveCaret)
                 {
-                    HandleForeignInputDuringTakeOnUi();
+                    HandleForeignInputDuringTakeOnUi("InputMissed", true);
                     return;
                 }
                 _liveCaretUnverified = true;
-                if (usable) EnterLiveTypingPendingClickVerify();
+                if (usable) EnterLiveTypingPendingClickVerify("InputMissed");
             }
             IntPtr targetWindow = _liveTarget.WindowHandle;
             if (gate.IsPaused && info.Kind == ForeignInputKind.Keyboard && foreground != targetWindow) return;
@@ -2035,46 +2013,52 @@ namespace Murmur.App
                 clickRoot, inTargetClientRect, CanVerifyLiveCaret);
             if (disposition == ForeignInputDisposition.DivergeTargetEdit)
             {
-                if (!usable || !CanResumeAfterEdit)
+                bool key = info.Kind == ForeignInputKind.Keyboard;
+                if (!CanResumeAfterEdit)
                 {
-                    HandleForeignInputDuringTakeOnUi();
+                    HandleForeignInputDuringTakeOnUi(key ? "Key" : "Click", key);
                     return;
                 }
                 _liveCaretUnverified = true;
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
                 else _liveTargetLeft = true;
-                EnterLiveTypingPendingClickVerify(true);
+                if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
                 return;
             }
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect) _liveCaretUnverified = true;
-            if (!usable) return;
+            if (!usable)
+            {
+                // Key-up, and the final text is still being made: input in other windows is no edit.
+                if (disposition != ForeignInputDisposition.VerifyOnTargetClick && !gate.IsPaused
+                    && gate.SafeForeignGeneration == info.Generation - 1) gate.CompleteResume(info.Generation);
+                return;
+            }
 
             // Clicking elsewhere without editing only waits for the caret to come back.
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick)
             {
                 _liveTargetLeft = true;
-                EnterLiveTypingPendingClickVerify();
+                EnterLiveTypingPendingClickVerify("Click");
             }
-            else if (disposition == ForeignInputDisposition.PauseAway) EnterLiveTypingPauseAway();
+            else if (disposition == ForeignInputDisposition.PauseAway) EnterLiveTypingPauseAway("SwitchingAway");
             // Input away from the target that came before the last resume is settled already.
-            else if (!gate.IsPaused && info.Generation > gate.SafeForeignGeneration) EnterLiveTypingPauseAway();
+            else if (!gate.IsPaused && info.Generation > gate.SafeForeignGeneration) EnterLiveTypingPauseAway("InputElsewhere");
         }
 
-        private void EnterLiveTypingPauseAway()
+        private void EnterLiveTypingPauseAway(string reason = "FocusLeft")
         {
             _liveTargetLeft = true;
             SuspendLiveTypingInput();
             PauseGate.EnterPausedAway(true);
-            NoteLiveTypingPaused(CanVerifyLiveCaret
-                ? "Live typing paused: target window lost focus; will catch up on return."
-                : "Live typing paused: target window lost focus; its caret cannot be checked, so the final pass delivers the rest.");
+            NoteLiveTypingPaused(reason, CanVerifyLiveCaret ? "will catch up on return."
+                : "the caret cannot be checked there, so the final pass delivers the rest.");
         }
 
-        private void EnterLiveTypingPendingClickVerify(bool afterKey = false)
+        private void EnterLiveTypingPendingClickVerify(string reason, bool afterKey = false)
         {
             SuspendLiveTypingInput();
             PauseGate.EnterPendingTargetClickVerify(afterKey);
-            NoteLiveTypingPaused("Live typing paused: input in the target window; checking the caret.");
+            NoteLiveTypingPaused(reason, "checking the caret.");
         }
 
         // Stops sending, but keeps the queue, the held words and the place inside the current word.
@@ -2085,11 +2069,35 @@ namespace Murmur.App
             _liveModifierWaitWatch = null;
         }
 
-        private void NoteLiveTypingPaused(string message)
+        // Every pause, stop, resume and fallback logs a fixed reason code and counts, never any text.
+        private void NoteLiveTypingPaused(string reason, string message)
         {
             if (_livePausedAwayLogged) return;
             _livePausedAwayLogged = true;
-            if (_log != null) _log.Info(message);
+            _liveCaretProblem = null;
+            if (_log != null) _log.Info("Live typing paused (reason=" + reason + ", typed=" + _liveTypedBuilder.Length + "): " + message);
+        }
+
+        private void NoteLiveTypingStopped(string reason, string message)
+        {
+            if (_log != null) _log.Info("Live typing stopped (reason=" + reason + ", typed=" + _liveTypedBuilder.Length + "): " + message);
+        }
+
+        // Once per reason, not for every check of the same pause.
+        private void NoteCaretProblem(string problem)
+        {
+            if (problem == _liveCaretProblem) return;
+            _liveCaretProblem = problem;
+            if (_log != null && problem != null) _log.Info("Live typing caret not confirmed (reason=" + problem + ").");
+        }
+
+        // Why a read does not show the caret after the typed text.
+        internal static string CaretProblem(UiaTextTailResult tail, string editorRuntimeId)
+        {
+            return tail.TimedOut ? "Timeout" : tail.IsPassword ? "Password" : !tail.Supported ? "Unreadable"
+                : !tail.IdentityVerified || (!String.IsNullOrEmpty(editorRuntimeId) && String.IsNullOrEmpty(tail.ElementRuntimeId)) ? "NoIdentity"
+                : !UiaPasswordCheck.EditorIdentityMatches(editorRuntimeId, tail.ElementRuntimeId) ? "OtherBox"
+                : tail.HasSelection ? "Selection" : LiveSeal.TrimBox(tail.TailText).Length == 0 ? "EmptyBox" : "OtherText";
         }
 
         // Pauses when the target is gone from the front. False when it is still there, or when
@@ -2139,7 +2147,7 @@ namespace Murmur.App
         }
 
         // The user edited the target: live typing ends for this take.
-        private void HandleForeignInputDuringTakeOnUi()
+        private void HandleForeignInputDuringTakeOnUi(string reason, bool mayBeEdit)
         {
             if (_disposed || _takeId == 0 || !_takeLocal) return;
             if (_liveTypingDiverged) return;
@@ -2150,12 +2158,13 @@ namespace Murmur.App
                 if (!_liveTypingEligible) return;
                 _liveTypingEligible = false;
                 ClearLiveTypingQueues();
-                _log.Info("Live typing disabled: user input in target before any live text was typed.");
+                NoteLiveTypingStopped(reason, "input in the target before any live text was typed.");
                 return;
             }
             _liveTypingDiverged = true;
+            if (mayBeEdit) _liveTargetEdited = true;
             ClearLiveTypingQueues();
-            _log.Info("Live typing stopped: user typed or clicked in target during the take.");
+            NoteLiveTypingStopped(reason, "input in a target whose text cannot be followed.");
         }
 
         // Every preview tick: notices a lost target even without any hook event (an elevated window
@@ -2225,7 +2234,7 @@ namespace Murmur.App
         {
             _liveTypingFocusLost = true;
             ClearLiveTypingQueues();
-            _log.Info("Live typing stopped: " + reason);
+            NoteLiveTypingStopped("WindowClosed", reason);
         }
 
         private void StopLiveTypingForPassword()
@@ -2233,7 +2242,7 @@ namespace Murmur.App
             _liveTypingPasswordDetected = true;
             _liveTypingFocusLost = true;
             ClearLiveTypingQueues();
-            _log.Info("Live typing stopped: Focused field is a password box.");
+            NoteLiveTypingStopped("PasswordField", "the focused field is a password box.");
         }
 
         private void KeepPausedForCaret(bool hasTypedText)
@@ -2276,6 +2285,7 @@ namespace Murmur.App
             if (check == LiveSendResult.ModifierHeld) return;
             if (check == LiveSendResult.UiaTimeout)
             {
+                NoteCaretProblem("PasswordCheckTimeout");
                 gate.OnVerifyTimedOutOrUnsupported();
                 return;
             }
@@ -2292,12 +2302,13 @@ namespace Murmur.App
                 if (HasLiveTypedText()) _liveTypingDiverged = true;
                 else _liveTypingEligible = false;
                 ClearLiveTypingQueues();
-                _log.Info("Live typing stopped: IME composition detected during the take.");
+                NoteLiveTypingStopped("Ime", "IME composition during the take.");
                 return;
             }
 
             if (!CanVerifyLiveCaret)
             {
+                NoteCaretProblem("NoIdentity");
                 gate.KeepPausedOnMismatch(true); // never resume blind; the final pass delivers the rest
                 return;
             }
@@ -2310,6 +2321,8 @@ namespace Murmur.App
                 StopLiveTypingForPassword();
                 return;
             }
+            if (place == LiveCaretPlace.Unknown || place == LiveCaretPlace.Elsewhere)
+                NoteCaretProblem(CaretProblem(tail, _liveTarget.EditorRuntimeId));
             if (place == LiveCaretPlace.Unknown)
             {
                 gate.OnVerifyTimedOutOrUnsupported();
@@ -2329,6 +2342,7 @@ namespace Murmur.App
 
             if (place == LiveCaretPlace.AfterEditedText && !SealLiveTake(tail.TailText))
             {
+                NoteCaretProblem("WordsNotFound");
                 KeepPausedForCaret(true);
                 return;
             }
@@ -2345,7 +2359,8 @@ namespace Murmur.App
             gate.CompleteResume(candidateGen);
             _livePausedAwayLogged = false;
             _liveCaretUnverified = false;
-            _log.Info("Live typing resumed: target refocused; catching up.");
+            _log.Info("Live typing resumed (reason=" + place + "); catching up.");
+            _liveCaretProblem = null;
             BeginLiveCatchUpFlush(candidateGen, verifiedChars);
         }
 
@@ -2370,7 +2385,7 @@ namespace Murmur.App
             verifiedChars = -1;
             string typedText = _liveTypedBuilder.ToString();
             int tailChars = _liveTargetEdited ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
-            tail = ReadLiveTail(focus, tailChars, _liveTargetEdited, patient);
+            tail = ReadLiveTail(focus, tailChars, _liveTargetEdited || typedText.Length == 0, patient);
             if (tail.IsPassword || tail.TimedOut || !tail.Supported || !tail.IdentityVerified
                 || (!String.IsNullOrEmpty(_liveTarget.EditorRuntimeId) && String.IsNullOrEmpty(tail.ElementRuntimeId)))
                 return LiveCaretPlace.Unknown;
@@ -2472,14 +2487,17 @@ namespace Murmur.App
                 string reason;
                 UiaTextTailResult tail = new UiaTextTailResult();
                 int ignored;
-                LiveCaretPlace place = _liveTypingDiverged || CheckLiveTarget(_liveTarget, false, false, out reason) != LiveSendResult.Sent
-                    ? LiveCaretPlace.Elsewhere : LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
+                LiveSendResult check = CheckLiveTarget(_liveTarget, false, false, out reason);
+                LiveCaretPlace place = check != LiveSendResult.Sent ? LiveCaretPlace.Elsewhere
+                    : LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
+                if (place == LiveCaretPlace.Unknown || place == LiveCaretPlace.Elsewhere)
+                    _liveCaretProblem = check != LiveSendResult.Sent ? check.ToString() : CaretProblem(tail, _liveTarget.EditorRuntimeId);
                 if (place == LiveCaretPlace.AfterTypedText && !LiveTakeSealed) return false;
                 if (place != LiveCaretPlace.AfterTypedText)
                 {
                     bool atEnd = place == LiveCaretPlace.AfterEditedText;
                     bool found = SealLiveTake(atEnd ? tail.TailText : null);
-                    if (!atEnd) _liveTypingDiverged = true; // the new words are only offered
+                    _liveTypingDiverged = !atEnd; // the new words are only offered
                     if (!found)
                     {
                         rest = null;
@@ -2663,10 +2681,7 @@ namespace Murmur.App
             else if (result == LiveSendResult.Aborted) PauseIfLiveTargetLeft(); // else the queued classifier decides
             else if (result == LiveSendResult.InputFailed)
             {
-                if (partialInsert || HasLiveTypedText()) _liveTypingDiverged = true;
-                else _liveTypingEligible = false;
-                ClearLiveTypingQueues();
-                _log.Info("Live typing stopped after input failure: " + error);
+                StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
             }
             else EnterLiveTypingPauseAway(); // focus, modifier key or a slow check: resume from here
         }
@@ -2708,6 +2723,7 @@ namespace Murmur.App
             bool targetValid = false;
             bool targetPassword = _liveTypingPasswordDetected;
             bool inputDiverged = _liveTypingDiverged;
+            if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = null;
             if (!targetPassword && !focusLost && _liveTarget != null)
             {
                 string reason;
@@ -2715,18 +2731,15 @@ namespace Murmur.App
                 if (liveCheck == LiveSendResult.Sent) targetValid = true;
                 else if (liveCheck == LiveSendResult.PasswordField) targetPassword = true;
                 else if (liveCheck == LiveSendResult.FocusLost || liveCheck == LiveSendResult.TargetChanged) focusLost = true;
-                else if (liveCheck == LiveSendResult.UiaTimeout)
-                {
-                    _log.Info("Live typing reconciliation UIA check timed out: " + reason);
-                    targetValid = false;
-                }
+                if (liveCheck != LiveSendResult.Sent) _liveCaretProblem = liveCheck.ToString();
             }
 
             if (!pausedAway && !focusLost && HasForeignInputNow()) inputDiverged = true;
 
             bool tailVerifiedByUia = false;
             int verifiedChars = -1;
-            if (targetValid && !targetPassword && !focusLost && !inputDiverged && _liveTarget != null)
+            // Also after a stop or a late key: where the caret is now counts, not what happened before.
+            if (targetValid && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
             {
                 UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, Math.Min(Math.Max(typedText.Length, 32), 160), false, true);
                 bool tailVerified;
@@ -2734,12 +2747,20 @@ namespace Murmur.App
                 int tailVerifiedChars;
                 VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                 // Also a control that turned read-only or a button that has the focus now.
-                if (tailDiverged || LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName)
-                    == LiveTargetEditableState.NotEditable) inputDiverged = true;
-                else if (tailVerified)
+                bool editable = LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName) != LiveTargetEditableState.NotEditable;
+                // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
+                bool enough = !inputDiverged || (!ImeState.IsComposing(_liveTarget.FocusHandle)
+                    && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim()));
+                if (tailVerified && editable && enough)
                 {
                     tailVerifiedByUia = true;
                     verifiedChars = tailVerifiedChars;
+                    inputDiverged = false;
+                }
+                else
+                {
+                    _liveCaretProblem = !editable ? "NotEditable" : tailVerified ? "TooShort" : CaretProblem(tail, _liveTarget.EditorRuntimeId);
+                    if (tailDiverged || !editable) inputDiverged = true;
                 }
             }
             if (!tailVerifiedByUia)
@@ -2757,7 +2778,10 @@ namespace Murmur.App
             }
 
             // verifiedChars caps destructive backspaces to the chars UIA actually verified.
-            return LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged, tailVerifiedByUia, verifiedChars);
+            ReconcilePlan plan = LiveTypingReconciler.Plan(typedText, final, focusLost, targetValid, targetPassword, inputDiverged, tailVerifiedByUia, verifiedChars);
+            // Backspaces are only ever sent after a confirmed read. Without one the rest is added behind what is there.
+            return plan.Action == ReconcileAction.TailPatch && plan.Backspaces > 0 && final.Length > 0 && !tailVerifiedByUia && _liveTarget != null
+                ? LiveTypingReconciler.PlanAppend(typedText, final) : plan;
         }
 
         // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
@@ -2780,8 +2804,9 @@ namespace Murmur.App
             ReconcilePlan plan = PlanLiveReconciliation(typedText, final);
             if (plan.Action == ReconcileAction.DeliverNormally)
                 return false;
-            if (LiveTakeSealed && plan.Action == ReconcileAction.DivergedClipboardOnly)
-                plan.OverlayMessage = "New words copied - press Ctrl+V to paste";
+            // What stands before the caret after an edit is not known here, so the new words bring their space.
+            if (LiveTakeSealed && typedText.Length == 0) plan.ClipboardText = LiveTypingReconciler.WithLeadingSpace(plan.ClipboardText);
+            string ending = _liveTypingDiverged ? "Stopped" : PauseGate.IsPaused ? "Paused" : HasForeignInputNow() ? "LateInput" : "NotConfirmed";
 
             string note = rescued ? " · transcribed locally" : "";
             string pendingNote = _resultNote;
@@ -2821,7 +2846,9 @@ namespace Murmur.App
                 }
                 else if (plan.Action == ReconcileAction.ExactMatch)
                 {
-                    _log.Info("Live typing exact match (" + final.Length + " chars).");
+                    _log.Info(plan.PreservedEarlierWording
+                        ? "Live typing complete (typed=" + typedText.Length + ", final=" + final.Length + ", nothing missing, caret=" + (_liveCaretProblem ?? "Confirmed") + ")."
+                        : "Live typing exact match (" + final.Length + " chars).");
                     if (pressEnter) _log.Info("Enter after live typing skipped: live typing never sends Enter automatically.");
                     _lastResultNotice = null;
                     _overlay.ShowResult(true, plan.OverlayMessage + note, finalCaption);
@@ -2840,10 +2867,11 @@ namespace Murmur.App
                     _log.Info("Live typing stopped on focus change; delivering remainder (" + plan.PasteText.Length + " chars) via Deliver.");
                     _resultNote = note.Length > 0 ? note : null;
                     _voiceEnter = pressEnter;
+                    _unplacedText = plan.PasteText;
                     try
                     {
                         Deliver(plan.PasteText, origin, "take " + id + " remainder", false, hasLineBreakCommand, finalCaption, id,
-                            target != null ? target.EditorRuntimeId : null, typedText, final);
+                            target != null ? target.EditorRuntimeId : null, typedText);
                     }
                     finally { _voiceEnter = false; }
                 }
@@ -2852,18 +2880,17 @@ namespace Murmur.App
                     _log.Info("Live typing pasting remainder (" + plan.PasteText.Length + " chars).");
                     _resultNote = note.Length > 0 ? note : null;
                     _voiceEnter = pressEnter;
+                    _unplacedText = plan.PasteText;
                     try { Deliver(plan.PasteText, origin, "take " + id + " remainder", true, hasLineBreakCommand, finalCaption, id, target != null ? target.EditorRuntimeId : null); }
                     finally { _voiceEnter = false; }
                 }
                 else
                 {
                     // DivergedClipboardOnly
-                    _log.Info("Live typing reconciliation clipboard fallback (" + plan.Action + ").");
-                    CopyFallbackAware(plan.ClipboardText, plan.OverlayMessage + note);
-                    CompleteTakeBackupDelivery(id, false);
-                    // The user pastes the final text themselves: edits to it are learned from as well.
-                    if (target != null && final.Length > 0 && !String.IsNullOrEmpty(target.EditorRuntimeId))
-                        TrackLiveCorrectionDelivery(target, final);
+                    LeaveTextToUser(id, plan.ClipboardText, plan.WholeText, ending, typedText.Length, note);
+                    // The user pastes the missing part themselves. The box then holds the typed wording, not the final one.
+                    if (!plan.WholeText && target != null && !String.IsNullOrEmpty(target.EditorRuntimeId))
+                        TrackLiveCorrectionDelivery(target, typedText + plan.ClipboardText);
                 }
             }
             finally
@@ -2969,6 +2996,8 @@ namespace Murmur.App
                         return UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message, shouldAbort);
                     },
                     out sendResult, out patchError);
+                string onScreen = partialInsert
+                    ? UnicodeTextInjector.AfterPartialSend(typedText, plan.Backspaces, plan.TypeText, UnicodeTextInjector.LastSentInputs) : typedText;
                 if (progress == TailPatchProgress.WaitingForKeys) return;
                 _pendingDeliveryTakeId = 0;
                 _pendingLivePatch = null; // settled here
@@ -2992,7 +3021,7 @@ namespace Murmur.App
                 }
                 else
                 {
-                    HandleTailPatchFailure(id, plan, typedText, finalText, origin, note, pressEnter, hasLineBreakCommand, sendResult, patchError,
+                    HandleTailPatchFailure(id, plan, onScreen, finalText, origin, note, pressEnter, hasLineBreakCommand, sendResult, patchError,
                         partialInsert, editorRuntimeId);
                 }
             };
@@ -3028,38 +3057,39 @@ namespace Murmur.App
                 _voiceEnter = pressEnter;
                 // The user left before the append: the caret must be confirmed after switching back.
                 bool left = sendResult == LiveSendResult.FocusLost;
+                _unplacedText = plan.TypeText;
                 try
                 {
                     Deliver(plan.TypeText, origin, "take " + id + " remainder", false, hasLineBreakCommand, null, id, editorRuntimeId,
-                        left ? typedText : null, left ? finalText : null);
+                        left ? typedText : null);
                 }
                 finally { _voiceEnter = false; }
                 return;
             }
 
             _log.Info("Live typing tail patch failed (" + sendResult + (partialInsert ? ", partial" : "") + "): " + patchError);
-            FallBackToFullText(id, finalText, sendResult == LiveSendResult.FocusLost || sendResult == LiveSendResult.TargetChanged);
+            string missing = LiveTypingReconciler.MissingPart(typedText, finalText);
+            LeaveTextToUser(id, missing ?? finalText, missing == null, "FinalPatch" + sendResult, typedText.Length, note);
         }
 
-        // Nothing more goes into the document: the whole final text is left for the user to place.
-        private void FallBackToFullText(int id, string finalText, bool focusMoved)
+        // The one end for every take whose last words the document does not hold: they go on the clipboard
+        // for the user to place, and "Paste last" gives the same. What was typed stays. Nothing is copied
+        // when only punctuation is missing.
+        private void LeaveTextToUser(int takeId, string text, bool whole, string reason, int typedChars, string note = "")
         {
-            CompleteTakeBackupDelivery(id, false);
-            if (_settings.RestoreClipboardAfterPaste)
+            bool nothing = !whole && !LiveTypingReconciler.HasWords(text);
+            _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "Confirmed") + ", cut=" + (whole ? "NotFound" : "Found")
+                + ", typed=" + typedChars + ", missing=" + (text ?? "").Length + ").");
+            CompleteTakeBackupDelivery(takeId, nothing);
+            if (nothing)
             {
-                // Preserve the user's clipboard instead of clobbering it without a restore path.
-                string notice = _settings.KeepHistory
-                    ? (focusMoved ? "Focus changed - copy final text from Recent" : "Couldn't finish typing - copy final text from Recent")
-                    : (focusMoved ? "Focus changed - use Paste last to replace" : "Couldn't finish typing - use Paste last to replace");
-                _lastResultNotice = notice;
-                _overlay.ShowResult(false, notice);
+                _lastResultNotice = null;
+                _unplacedText = null;
+                _overlay.ShowResult(true, "Typed" + note);
+                return;
             }
-            else
-            {
-                CopyFallbackAware(finalText, focusMoved
-                    ? "Focus changed - final text copied"
-                    : LiveTypingReconciler.DivergedClipboardOnlyMessage);
-            }
+            _unplacedText = text;
+            CopyFallbackAware(text, (whole ? LiveTypingReconciler.WholeTextCopiedMessage : LiveTypingReconciler.MissingPartCopiedMessage) + note);
         }
 
         internal enum LiveRemainderCheck { Verified, Unknown, Mismatch }
@@ -3086,17 +3116,16 @@ namespace Murmur.App
             return verified && !tail.HasSelection ? LiveRemainderCheck.Verified : LiveRemainderCheck.Unknown;
         }
 
-        // The remainder is on the clipboard already but must not be pasted: put the user's clipboard
-        // back and leave the whole final text to them.
-        private void RefuseUnverifiedRemainder(int takeId, string fallbackFullText, TakeTarget previous, IntPtr window)
+        // The remainder is on the clipboard already but must not be pasted: it stays there for the user.
+        private void RefuseUnverifiedRemainder(int takeId, string remainder, TakeTarget previous, IntPtr window)
         {
             _log.Info("Auto-paste skipped: the caret is not confirmed after the text typed live.");
-            // Restores the snapshot exactly as after a paste; without one there is nothing to restore.
-            _clipboardRestore.FinishPaste(PasteProgress.Sent, _log);
-            _pendingDeliveryTakeId = 0; // settled by the fallback
+            // A remainder that holds no words is not worth the clipboard: put the user's own text back.
+            _clipboardRestore.FinishPaste(LiveTypingReconciler.HasWords(remainder) ? PasteProgress.Skipped : PasteProgress.Sent, _log);
+            _pendingDeliveryTakeId = 0; // settled below
             CancelPendingPaste();
             ScheduleReturn(previous, window);
-            FallBackToFullText(takeId, fallbackFullText, true);
+            LeaveTextToUser(takeId, remainder, false, "CaretAtPaste", 0);
         }
 
         private void CopyFallbackAware(string text, string overlayMessage)

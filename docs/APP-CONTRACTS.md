@@ -1813,10 +1813,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   if an edit is still pending, and only the part after the seal goes through the text rules and delivery:
   nothing said since leaves the box and the clipboard alone; with nothing on screen since, the paste first
   checks that the caret still follows the text the edit left (or that the box is still empty); a caret
-  elsewhere gets nothing and only the new words are offered ("New words copied - press Ctrl+V to paste"); an
-  unfound seal shows "Couldn't place the last words - copy them from Recent". Recent and the statistics keep
-  the whole transcript; "Paste last" (`PasteLastText`) gives only the part after the last edit; correction
-  learning compares only that part. Text around the caret stays in memory for the take, is never logged and
+  elsewhere gets nothing and only the new words are offered; with an unfound seal the whole text is (both as
+  under "The missing part" below). Recent and the statistics keep the whole transcript; correction learning
+  compares only the part after the last edit. Keys in a box that cannot be read end live typing, and the
+  take is cut the same way at its end. Text around the caret stays in memory for the take, is never logged and
   never read from a password box; reads made while typing do not ask for the text after the caret.
   Reads that do ask for it keep both sides inside the box (`TextPattern.DocumentRange`), since in Chrome a
   range grown from the caret runs on into the page. An empty box is not an empty string there
@@ -1850,11 +1850,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `NotEditable` control at that read counts as diverged. Patches retry on a bounded 25 ms timer via
   `TailPatchDelivery` (1 s deadline, 100 ms max step) while stop-shortcut modifiers are held; every attempt
   re-checks foreign input and destructive patches re-verify the UIA tail; pure appends fall back to `Deliver`
-  on failure; destructive patch failures with `RestoreClipboardAfterPaste` on leave the clipboard untouched
-  with a notice ("copy final text from Recent" / "use Paste last to replace", plus "Focus changed" when
-  applicable), and with restore off copy via `_clipboardRestore.TryWrite`. A pending tail patch superseded
-  before it settles (the next take or a cancel takes over) settles through this same failure path, so the
-  final text is kept (Recent/copy per the restore setting), not lost. Pure append > 64 chars or
+  on failure; any other failed patch, also one superseded before it settles (the next take or a cancel takes
+  over), leaves the missing part to the user. Pure append > 64 chars or
   containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`, including
   word-aligned zero-backspace remainders when earlier wording/punctuation matches), hands the remainder to
   `Deliver(..., origin, ..., hasLineBreakCommand)`, which re-verifies the UIA caret tail before
@@ -1865,16 +1862,34 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   prefixes differ, and only the tail is finished. If prefix alignment fails, `TryAlignSuffixAnchor` can
   still anchor on the last typed words (at least 3 consecutively matching words ending at the typed end or
   up to 2 words before it, bounded drift, tail within limits; the longest match wins) and finish from
-  there, keeping the earlier wording. Otherwise remainder > 64 chars with backspaces, unsafe
-  surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss falls back to
-  `DivergedClipboardOnly` (`DivergedClipboardOnlyMessage`: `"Final text copied — replace typed text manually"`,
-  through `_clipboardRestore.TryWrite`). When text rules reduce a live-typed take
+  there, keeping the earlier wording. Otherwise (too many or unsafe backspaces, or no confirmed read, without
+  which none is ever sent) `PlanAppend` adds only the missing part behind what was typed. When text rules reduce a live-typed take
   to empty text, reconciliation runs against `""`: ≤ tail limit safe chars with unchanged focus erases with
   backspaces; otherwise `EmptyLeftInPlace` shows `"Typed text left in place - press Ctrl+Z to undo"` without
   touching the clipboard (`Plan` never produces `DivergedClipboardOnly` with `""`). Pure live-typed takes
   (`ExactMatch`/`TailPatch`) never send Enter automatically (trailing `pressEnter` is skipped with a log
   line). Every non-empty live-typed take is recorded in `UsageStats` and `TranscriptHistory` /
   `_lastTranscript`.
+- **The missing part.** However a live-typed take ends, what was typed stays, and only what the document does
+  not hold is typed, pasted or copied. `LiveTypingReconciler.MissingPart(typed, final)` finds it by words
+  (`LiveSeal.FindEnd`): earlier wording that differs stays as typed, up to 12 respelled words before the end
+  are counted off when the last typed word confirms the place, and half a word is continued inside the whole
+  one. When the place may be a word off, text the user edited rather loses that word and any other text
+  rather repeats it. The caret is read once more at the end, also after live typing had stopped or a key or
+  click came late (a match of at least 16 characters, or of the whole box): confirmed, the part goes in
+  there; else `LeaveTextToUser`, the one place for all such endings, copies it ("Copied the missing part.
+  Click at the end, then Ctrl+V", `MissingPartCopiedMessage`), whatever `RestoreClipboardAfterPaste` says. A
+  lone full stop counts as nothing missing and leaves the clipboard alone. Only when the place cannot be
+  found the whole text is copied ("Couldn't tell what is missing - copied the whole text",
+  `WholeTextCopiedMessage`). "Paste last" (`PasteLastText`) gives the part that is not in the document yet,
+  else what was said since the last edit, else the whole take; Recent always keeps the whole take. After a
+  partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`). Input in other
+  windows between key-up and the final text is no edit.
+- **Log.** Every pause, stop, resume, failed caret check and fallback logs a fixed reason code and character
+  counts, never text: `Live typing paused|stopped (reason=…, typed=N)`, `Live typing caret not confirmed
+  (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,
+  `EmptyBox`, `OtherText`, …), `Live typing resumed (reason=AfterTypedText|AfterEditedText)` and `Live typing
+  fallback (reason=…, caret=…, cut=Found|NotFound, typed=N, missing=M)`.
 - **Caret, context vocabulary & correction learning.** `CaretInsertionFormatter.FormatForCaret` (setting
   `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail
   only when it is verified, non-password and the delivery target is still the start window/focus; code,
@@ -1889,8 +1904,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `AutoLearnCorrections`, default on) maintains a bounded delivery-keyed `PendingCorrectionCheck` queue (max 8
   checks, 512-char suffix, `EditorRuntimeId`; polled at +7 s, +25 s and +90 s plus next-take start; repeated polls of
   one delivery never count as independent observations), aligns the identity-verified UIA tail via
-  `ObserveDelivery` (diverged clipboard-only deliveries are tracked too, with the final text, when an editor
-  id is present, so a manual paste of one is learned from as well), and groups ready suggestions by target
+  `ObserveDelivery` (when a missing part is left to the user, with the typed text plus that part, if an editor
+  id is present, so a manual paste of it is learned from as well; never with the final wording), and groups ready suggestions by target
   term (`GroupedSuggestions`, `CorrectionAliasCandidate` with `IsCommonWord` and `SelectedByDefault`).
   After ≥ 2 matching isolated 1–2 word
   substitutions (bounded 64 candidates, ≤ 40-char replacements, sensitive/secret/domain/hex rejected,

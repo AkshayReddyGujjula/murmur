@@ -423,28 +423,51 @@ namespace Murmur.App.Core
     internal static class LiveSeal
     {
         private const int MaxRespelledWords = 2;
+        private const int MaxWordsBehindAnchor = 12;
+        private static readonly int[] WordsOff = { 0, 1, -1, 2, -2 };
 
         // Where the sealed words end in raw, at a word boundary, or -1 when that cannot be told. A last
         // word or two that now read differently ("ship", then "shop") are skipped: rather lose a word
-        // than bring a deleted one back.
-        internal static int FindEnd(string sealedText, string raw)
+        // than bring a deleted one back. ratherRepeat is for text nobody edited: then a word that may be
+        // a new one is not skipped, and half a word ("recog") is continued inside the whole one.
+        internal static int FindEnd(string sealedText, string raw, bool ratherRepeat = false)
         {
-            int sealedEnd, rawEnd;
+            int sealedEnd, rawEnd, sealedAnchor, rawAnchor;
             LiveTypingReconciler.AlignWordTokens(sealedText, raw, out sealedEnd, out rawEnd);
+            string[] words = Words(sealedText);
             int rest = Words(sealedText.Substring(sealedEnd)).Length;
-            if (rest == 0) return SkipWords(raw, rawEnd, 0);
-            if (rest > MaxRespelledWords)
+            if (rest > MaxRespelledWords
+                && (LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedAnchor, out rawAnchor)
+                    || LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedAnchor, out rawAnchor, MaxWordsBehindAnchor)))
             {
-                if (!LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedEnd, out rawEnd)) return -1;
+                sealedEnd = sealedAnchor;
+                rawEnd = rawAnchor;
                 rest = Words(sealedText.Substring(sealedEnd)).Length;
             }
-            int end = SkipWords(raw, rawEnd, rest);
-            if (rest == 0) return end;
+            rawEnd = SkipWords(raw, rawEnd, 0);
+            if (rest == 0) return rawEnd;
+            string[] next = Words(raw.Substring(rawEnd));
+            if (next.Length == 0) return raw.Length;
+            if (rest > MaxWordsBehindAnchor) return -1;
+
+            // The words behind the last common place: counted off, and the last one must be the same.
             // "gonna go" that became "going to go" is one word longer.
-            string[] words = Words(sealedText), before = Words(raw.Substring(0, end)), after = Words(raw.Substring(end));
             string last = Bare(words[words.Length - 1]);
-            return after.Length > 0 && Bare(after[0]) == last && (before.Length == 0 || Bare(before[before.Length - 1]) != last)
-                ? SkipWords(raw, end, 1) : end;
+            foreach (int off in WordsOff)
+            {
+                int count = rest + off;
+                if (count < 1 || count > next.Length || Bare(next[count - 1]) != last) continue;
+                if ((rest <= MaxRespelledWords && Math.Abs(off) <= 1)
+                    || (rest > 1 && count > 1 && Bare(next[count - 2]) == Bare(words[words.Length - 2]))) return SkipWords(raw, rawEnd, count);
+            }
+            if (rest > (ratherRepeat ? 2 * MaxRespelledWords : MaxRespelledWords)) return -1;
+
+            int skipped = Math.Min(rest, next.Length), end = SkipWords(raw, rawEnd, skipped);
+            if (!ratherRepeat) return end;
+            string typed = words[words.Length - 1], now = next[skipped - 1];
+            if (now.Length > typed.Length && now.StartsWith(typed, StringComparison.OrdinalIgnoreCase) && Char.IsLetterOrDigit(now[typed.Length])
+                && Char.IsLetterOrDigit(typed[typed.Length - 1])) return end - now.Length + typed.Length;
+            return Bare(now).Length > 2 && last.StartsWith(Bare(now), StringComparison.Ordinal) ? end : SkipWords(raw, rawEnd, skipped - 1);
         }
 
         // The raw text behind everything typed so far: sealedText plus the words that typed came from.
@@ -456,6 +479,7 @@ namespace Murmur.App.Core
             if (start < 0) return null;
             while (start < raw.Length && Char.IsWhiteSpace(raw[start])) start++;
             string rest = raw.Substring(start);
+            if (String.IsNullOrWhiteSpace(rest)) return null;
             int estimate = FindEnd(typed, rest);
             int end = estimate < 0 ? rest.Length : SkipWords(rest, estimate, 8);
             for (int i = 0; i < 24 && end > 0; i++)
@@ -524,7 +548,7 @@ namespace Murmur.App.Core
             return text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         }
 
-        private static string Bare(string word)
+        internal static string Bare(string word)
         {
             return word.Trim('.', ',', '!', '?', ';', ':', '"', '\u2026').ToLowerInvariant();
         }
@@ -1219,6 +1243,7 @@ namespace Murmur.App.Core
         public string ClipboardText = "";
         public string OverlayMessage = "";
         public bool PreservedEarlierWording;
+        public bool WholeText;             // DivergedClipboardOnly: ClipboardText is everything, not the missing part
     }
 
     // Pure reconciliation between what was typed live and the final TextPipeline output.
@@ -1229,7 +1254,8 @@ namespace Murmur.App.Core
         public const int VerifiedMaxTailFixChars = 80;
         public const int VerifiedMaxDirectAppendChars = 160;
         public const string EmptyLeftInPlaceMessage = "Typed text left in place - press Ctrl+Z to undo";
-        public const string DivergedClipboardOnlyMessage = "Final text copied — replace typed text manually";
+        public const string MissingPartCopiedMessage = "Copied the missing part. Click at the end, then Ctrl+V";
+        public const string WholeTextCopiedMessage = "Couldn't tell what is missing - copied the whole text";
         private const int MinAnchorWords = 3;
         private const int MaxAnchorSkippedWords = 2;
         private const int MinAnchorDriftWords = 4;
@@ -1420,12 +1446,7 @@ namespace Murmur.App.Core
                     plan.Action = ReconcileAction.EmptyLeftInPlace;
                     plan.OverlayMessage = EmptyLeftInPlaceMessage;
                 }
-                else
-                {
-                    plan.Action = ReconcileAction.DivergedClipboardOnly;
-                    plan.ClipboardText = final;
-                    plan.OverlayMessage = DivergedClipboardOnlyMessage;
-                }
+                else OfferMissingPart(plan, typed, final);
                 return plan;
             }
 
@@ -1435,16 +1456,15 @@ namespace Murmur.App.Core
 
             if (focusLost || !targetStillValid)
             {
-                int alignedTypedEnd, alignedFinalEnd;
-                if (backspaces > 0 && final.Length > 0
-                    && AlignWords(typed, final, out alignedTypedEnd, out alignedFinalEnd)
-                    && alignedTypedEnd == typed.Length && !ContainsLineBreakOrTab(final.Substring(0, alignedFinalEnd)))
+                string missing = backspaces > 0 && final.Length > 0 ? MissingPart(typed, final) : null;
+                if (missing != null)
                 {
                     backspaces = 0;
-                    remainder = final.Substring(alignedFinalEnd);
-                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, alignedTypedEnd, alignedFinalEnd);
+                    remainder = missing;
+                    plan.PreservedEarlierWording = true;
                 }
-                if (backspaces == 0 && remainder.Length == 0)
+                // Nobody is brought back, and nothing copied, for a lone full stop.
+                if (backspaces == 0 && !HasWords(remainder))
                 {
                     plan.Action = ReconcileAction.ExactMatch;
                     plan.OverlayMessage = "Typed";
@@ -1463,12 +1483,7 @@ namespace Murmur.App.Core
                     plan.Action = ReconcileAction.EmptyLeftInPlace;
                     plan.OverlayMessage = EmptyLeftInPlaceMessage;
                 }
-                else
-                {
-                    plan.Action = ReconcileAction.DivergedClipboardOnly;
-                    plan.ClipboardText = final;
-                    plan.OverlayMessage = "Focus changed - final text copied";
-                }
+                else OfferMissingPart(plan, typed, final);
                 return plan;
             }
 
@@ -1534,10 +1549,72 @@ namespace Murmur.App.Core
                 && TryPlanTail(plan, typed, final, typedEnd, finalEnd, maxTailFixChars, maxDirectAppendChars))
                 return plan;
 
-            plan.Action = ReconcileAction.DivergedClipboardOnly;
-            plan.ClipboardText = final;
-            plan.OverlayMessage = DivergedClipboardOnlyMessage;
+            return PlanAppend(typed, final, maxDirectAppendChars);
+        }
+
+        // What was typed stays as it is, and only what is missing after it goes in. Never a backspace.
+        internal static ReconcilePlan PlanAppend(string typed, string final, int maxDirectAppendChars = MaxDirectAppendChars)
+        {
+            ReconcilePlan plan = new ReconcilePlan();
+            string missing = MissingPart(typed, final);
+            if (missing == null)
+            {
+                OfferMissingPart(plan, typed, final);
+                return plan;
+            }
+            plan.PreservedEarlierWording = true;
+            plan.OverlayMessage = "Typed";
+            plan.Action = missing.Length == 0 ? ReconcileAction.ExactMatch
+                : missing.Length <= maxDirectAppendChars && !ContainsLineBreakOrTab(missing) ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
+            if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = missing;
+            else plan.PasteText = missing;
             return plan;
+        }
+
+        // The caret is not known to follow the typed text, so the user places the rest: only what is
+        // missing, nothing at all when nothing is, and the whole text only when that cannot be told.
+        private static void OfferMissingPart(ReconcilePlan plan, string typed, string final)
+        {
+            string missing = MissingPart(typed, final);
+            plan.PreservedEarlierWording = missing != null;
+            if (missing != null && !HasWords(missing))
+            {
+                plan.Action = ReconcileAction.ExactMatch;
+                plan.OverlayMessage = "Typed";
+                return;
+            }
+            plan.Action = ReconcileAction.DivergedClipboardOnly;
+            plan.WholeText = missing == null;
+            plan.ClipboardText = missing ?? final;
+            plan.OverlayMessage = plan.WholeText ? WholeTextCopiedMessage : MissingPartCopiedMessage;
+        }
+
+        // What has to follow the typed text to complete final, with the space that belongs before it, or
+        // null when that cannot be told. An earlier wording that differs stays as typed.
+        internal static string MissingPart(string typed, string final)
+        {
+            if (String.IsNullOrWhiteSpace(typed)) return final;
+            if (final.StartsWith(typed, StringComparison.Ordinal)) return final.Substring(typed.Length);
+            int cut = LiveSeal.FindEnd(typed, final, true);
+            if (cut < 0) return null;
+            if (cut == 0) return WithLeadingSpace(final);
+            string words = typed.TrimEnd();
+            if (LiveSeal.Bare(words.Substring(WordStart(words, words.Length))) == LiveSeal.Bare(final.Substring(WordStart(final, cut), cut - WordStart(final, cut))))
+                cut = LeaveMissingPunctuation(words, final, words.Length, cut);
+            return final.Substring(cut);
+        }
+
+        internal static string WithLeadingSpace(string text)
+        {
+            return text.Length == 0 || Char.IsWhiteSpace(text[0]) || UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? text : " " + text;
+        }
+
+        // False for a lone full stop: not worth a trip to the clipboard.
+        internal static bool HasWords(string text)
+        {
+            foreach (char c in text ?? "")
+                if (!Char.IsWhiteSpace(c) && !IsSentencePunctuation(c)) return true;
+            return false;
         }
 
         // Keeps typed[0..typedEnd) as it stands and plans the rest of the final text after it.
@@ -1635,14 +1712,14 @@ namespace Murmur.App.Core
         // words after it, then the one closest to where the typed words should be, then the rightmost. A place too many words off is never used:
         // anchoring there would silently drop or repeat what was said in between.
         internal static bool TryAlignSuffixAnchor(string typed, string final, int minTypedEnd, int minFinalEnd,
-            int maxTailFixChars, out int typedEnd, out int finalEnd)
+            int maxTailFixChars, out int typedEnd, out int finalEnd, int maxSkippedWords = MaxAnchorSkippedWords)
         {
             typedEnd = 0;
             finalEnd = 0;
             List<WordSpan> typedWords = WordSpans(typed), finalWords = WordSpans(final);
             int typedFirst = CountEndingBy(typedWords, minTypedEnd), finalFirst = CountEndingBy(finalWords, minFinalEnd);
             int bestTyped = -1, bestFinal = -1, bestWords = 0, bestDrift = 0;
-            for (int skipped = 0; skipped <= MaxAnchorSkippedWords; skipped++)
+            for (int skipped = 0; skipped <= maxSkippedWords; skipped++)
             {
                 int t = typedWords.Count - 1 - skipped;
                 if (t - typedFirst + 1 < MinAnchorWords) break;
@@ -1808,6 +1885,18 @@ namespace Murmur.App.Core
         internal static Func<IntPtr> ForegroundWindowOverride { get; set; }
         internal static Func<IntPtr, IntPtr> FocusOfOverride { get; set; }
         internal static Func<int, uint> SendInputOverride { get; set; }
+
+        // How many events the last SendInput took, for AfterPartialSend. UI thread only.
+        internal static int LastSentInputs { get; set; }
+
+        // What the document holds when only the first inputs of a patch went in: two events per key, the
+        // backspaces first. A key that only went down has typed its character.
+        internal static string AfterPartialSend(string typed, int backspaces, string text, int inputs)
+        {
+            string clean = SanitizeForTyping(text);
+            int keys = (inputs + 1) / 2, removed = Math.Min(keys, Math.Min(backspaces, typed.Length));
+            return typed.Substring(0, typed.Length - removed) + clean.Substring(0, Math.Min(clean.Length, Math.Max(0, keys - backspaces)));
+        }
         internal static Func<bool> MouseButtonHeldOverride { get; set; }
         internal static Func<bool> ModifierHeldOverride { get; set; }
 
@@ -2212,6 +2301,7 @@ namespace Murmur.App.Core
                 sentInputs = sendOverride != null
                     ? sendOverride(inputs.Length)
                     : SendInput((uint)inputs.Length, inputs, InputStructSize);
+                LastSentInputs = (int)sentInputs;
                 if (sentInputs == inputs.Length) return true;
                 int lastError = Marshal.GetLastWin32Error();
                 error = "SendInput inserted " + sentInputs + " of " + inputs.Length + " inputs (error " + lastError + ").";
