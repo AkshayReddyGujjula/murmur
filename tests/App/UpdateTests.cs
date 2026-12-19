@@ -348,6 +348,8 @@ namespace Murmur.Tests.App
             Check(LookupFailure(Error(1, "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com")) == UpdateFailure.Offline, "offline");
             Check(LookupFailure(Error(1, "Get \"https://api.github.com/\": proxyconnect tcp: dial tcp 127.0.0.1:9: connectex: No connection could be made")) == UpdateFailure.Offline, "proxy down");
             Check(LookupFailure(Error(1, "gh: Server Error (HTTP 502)")) == UpdateFailure.CheckFailed, "GitHub trouble");
+            Check(LookupFailure(Error(1, "Error: unknown flag: --jq")) == UpdateFailure.GhTooOld, "an old gh that lacks --jq");
+            Check(LookupFailure(Error(1, "unknown command \"api\" for \"gh\"")) == UpdateFailure.GhTooOld, "a very old gh without the api command");
             foreach (string tag in new[] { "", "null", "0.4.0", "v0.4", "v0.4.0-beta.1", "v0.4.0\nv0.5.0" })
                 Check(LookupFailure(new GhResult { Output = tag }) == UpdateFailure.CheckFailed, "unusable tag '" + tag + "' is a failed check");
             foreach (string json in new[] { "{\"tag_name\":", "{\"message\":\"Not Found\"}\n", "{\"tag_name\":\"v0.4.0\"}\n" })
@@ -399,6 +401,8 @@ namespace Murmur.Tests.App
             Fails(new Rig { Lookup = new GhResult { Missing = true } }, "isn't installed on this PC", 1);
             Fails(new Rig { Lookup = Error(4, "gh auth login") }, "isn't signed in on this PC", 1);
             Fails(new Rig { Lookup = Error(1, "gh: Not Found (HTTP 404)") }, "can't see Murmur's releases", 1);
+            Fails(new Rig { Lookup = Error(1, "Error: unknown flag: --jq") }, "too old to update Murmur", 1);
+            Fails(new Rig { Download = Error(1, "Error: unknown flag: --clobber") }, "too old to update Murmur", 1);
             Fails(new Rig { Lookup = Error(1, "error connecting to api.github.com") }, "couldn't reach GitHub", 0);
             Fails(new Rig { Lookup = new GhResult { TimedOut = true } }, "took too long", 0);
             Fails(new Rig { Lookup = Error(1, "gh: Server Error (HTTP 500)") }, "couldn't check for a new version", 0);

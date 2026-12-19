@@ -89,7 +89,7 @@ namespace Murmur.App.Update
                 _updating = false;
                 _host.Log("Update failed: " + failure.Failure + ", " + failure.Message + ".");
                 _host.Notify("Murmur wasn't updated", Describe(failure.Failure));
-                if (failure.Failure == UpdateFailure.GhMissing || failure.Failure == UpdateFailure.SignedOut || failure.Failure == UpdateFailure.NoAccess)
+                if (failure.Failure == UpdateFailure.GhMissing || failure.Failure == UpdateFailure.SignedOut || failure.Failure == UpdateFailure.NoAccess || failure.Failure == UpdateFailure.GhTooOld)
                     _host.OpenReleases();
                 return;
             }
@@ -161,6 +161,7 @@ namespace Murmur.App.Update
                 case UpdateFailure.GhMissing: return "Updating needs the GitHub CLI (gh), which isn't installed on this PC. The releases page is open in your browser.";
                 case UpdateFailure.SignedOut: return "The GitHub CLI (gh) isn't signed in on this PC: run \"gh auth login\" once. The releases page is open in your browser.";
                 case UpdateFailure.NoAccess: return "The GitHub account signed in to gh on this PC can't see Murmur's releases. The releases page is open in your browser.";
+                case UpdateFailure.GhTooOld: return "The GitHub CLI (gh) on this PC is too old to update Murmur: update gh, then try again. The releases page is open in your browser.";
                 case UpdateFailure.Offline: return "Murmur couldn't reach GitHub. Check your internet connection, then try again.";
                 case UpdateFailure.TimedOut: return "GitHub took too long to answer. Try again in a moment.";
                 case UpdateFailure.DownloadFailed: return "The new version couldn't be downloaded. Try again later.";

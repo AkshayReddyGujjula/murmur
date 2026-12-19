@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace Murmur.App.Update
 {
-    internal enum UpdateFailure { GhMissing, SignedOut, NoAccess, Offline, TimedOut, CheckFailed, DownloadFailed, BadDownload }
+    internal enum UpdateFailure { GhMissing, SignedOut, NoAccess, GhTooOld, Offline, TimedOut, CheckFailed, DownloadFailed, BadDownload }
 
     internal sealed class UpdateException : Exception
     {
@@ -116,6 +116,8 @@ namespace Murmur.App.Update
             string detail = "gh exit code " + result.ExitCode + (http.Success ? ", HTTP " + status : "");
             if (result.ExitCode == 4 || status == "401") return new UpdateException(UpdateFailure.SignedOut, detail);
             if (status == "404") return new UpdateException(UpdateFailure.NoAccess, detail);
+            if (!http.Success && Regex.IsMatch(error, "unknown flag|unknown shorthand flag|unknown command", RegexOptions.IgnoreCase))
+                return new UpdateException(UpdateFailure.GhTooOld, detail);
             if (!http.Success && Regex.IsMatch(error, "error connecting|dial tcp|no such host|proxyconnect|tls|timeout|connection|network", RegexOptions.IgnoreCase))
                 return new UpdateException(UpdateFailure.Offline, detail);
             return new UpdateException(other, detail);
