@@ -1806,11 +1806,17 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   was at take start, and the text before it must share a run with the dictation. An emptied box (a sent
   message) counts only when nothing but typing, editing or caret keys happened in it
   (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box.
+  A click in the target allows the same proof as a key, as cutting, deleting and dragging need no key; a click
+  that changed nothing is no edit. The same sentence can stand in a box twice, so after any key or click in the
+  target (`LiveCaretMayHaveMoved`) the typed text alone proves nothing: the text after the caret must be the
+  same too (`FollowsSameText`), here and in the read at take end, unless the box never told it.
   Anything else stays paused. Confirmed, the take is **sealed**: the raw transcript up to the last word on
   screen is finished with, and what follows is typed like a new take at the caret, so no backspace can reach
   the edit. The sealed part is found again in every later hypothesis and in the final transcript by its words
-  (`LiveSeal.FindEnd`); when it cannot be found nothing is typed. At take end the caret is checked once more
-  if an edit is still pending, and only the part after the seal goes through the text rules and delivery:
+  (`LiveSeal.FindEnd`, see "The missing part"); when it cannot be found nothing is typed. At take end the caret is checked once more
+  if an edit is still pending, and only the part after the seal goes through the text rules and delivery. Its
+  first word keeps its capital, live and final, unless the transcript before the cut ends a sentence
+  (`LiveSeal.IsInSentence`, `FormatForCaret(keepCapital)`). At the end,
   nothing said since leaves the box and the clipboard alone; with nothing on screen since, the paste first
   checks that the caret still follows the text the edit left (or that the box is still empty); a caret
   elsewhere gets nothing and only the new words are offered; with an unfound seal the whole text is (both as
@@ -1872,10 +1878,14 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `_lastTranscript`.
 - **The missing part.** However a live-typed take ends, what was typed stays, and only what the document does
   not hold is typed, pasted or copied. `LiveTypingReconciler.MissingPart(typed, final)` finds it by words
-  (`LiveSeal.FindEnd`): earlier wording that differs stays as typed, up to 12 respelled words before the end
-  are counted off when the last typed word confirms the place, and half a word is continued inside the whole
-  one. When the place may be a word off, text the user edited rather loses that word and any other text
-  rather repeats it. The caret is read once more at the end, also after live typing had stopped or a key or
+  (`LiveSeal.FindEnd`): all typed words are aligned with the beginning of the final text, and the end with the
+  fewest added, missing and other words wins, rather one where the last typed word is the same; of a long text
+  only the last 32 words after the common beginning are compared. Earlier wording that differs stays as typed, a
+  respelled last word ("hour", "our") is not repeated, and half a word is continued inside the whole one. The
+  place is unsure, and not used, when more than four typed words at the end have no partner, when about half of
+  the words would have changed, or when more than four added words (a quarter of a longer rest) would be
+  skipped. When it may be a word off, text the user edited rather loses that word and any other text rather
+  repeats it. The caret is read once more at the end, also after live typing had stopped or a key or
   click came late (a match of at least 16 characters, or of the whole box): confirmed, the part goes in
   there; else `LeaveTextToUser`, the one place for all such endings, copies it ("Copied the missing part.
   Click at the end, then Ctrl+V", `LiveTypingMessages.MissingPartCopied`), whatever `RestoreClipboardAfterPaste` says. A
@@ -1884,14 +1894,16 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `LiveTypingMessages.WholeTextCopied`). A password field or a failed copy points to "Paste last", never to
   Recent, which holds the whole text. "Paste last" (`PasteLastText`) gives the part that is not in the document yet,
   else what was said since the last edit, else the whole take; Recent always keeps the whole take. After a
-  partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`). Input
+  partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`), never half an
+  emoji. Input
   after key-up is settled by that last read, so a click in another window is no edit; a box that cannot be read
   then gets nothing, as the user may have been in another tab. A password check that times out during live
   typing pauses and looks again when the caret can be checked.
 - **Log.** Every pause, stop, resume, failed caret check and fallback logs a fixed reason code and character
   counts, never text: `Live typing paused|stopped (reason=…, typed=N)`, `Live typing caret not confirmed
   (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,
-  `EmptyBox`, `OtherText`, …), `Live typing resumed (reason=AfterTypedText|AfterEditedText)` and `Live typing
+  `EmptyBox`, `OtherText`, `OtherPlace`, …; in the fallback line also `NotChecked` when the box was not read and
+  `Confirmed`), `Live typing resumed (reason=AfterTypedText|AfterEditedText)` and `Live typing
   fallback (reason=…, caret=…, cut=Found|NotFound, typed=N, missing=M)`.
 - **Caret, context vocabulary & correction learning.** `CaretInsertionFormatter.FormatForCaret` (setting
   `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail

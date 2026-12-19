@@ -14,7 +14,9 @@ namespace Murmur.App.Core
             "September", "October", "November", "December"
         };
 
-        public static string FormatForCaret(string text, string textBeforeCaret, bool verbatim, TextRules rules = null)
+        // keepCapital: text goes on inside a spoken sentence, so a capital is not the one a transcript
+        // starts with but belongs to the word.
+        public static string FormatForCaret(string text, string textBeforeCaret, bool verbatim, TextRules rules = null, bool keepCapital = false)
         {
             if (verbatim || String.IsNullOrEmpty(text) || textBeforeCaret == null) return text;
             int len = textBeforeCaret.Length;
@@ -24,7 +26,7 @@ namespace Murmur.App.Core
             while (trimmedLen > 0)
             {
                 char tc = textBeforeCaret[trimmedLen - 1];
-                if (tc == ' ' || tc == '\t') trimmedLen--;
+                if (tc == ' ' || tc == '\t' || tc == '\u00A0') trimmedLen--; // Chrome ends an edited line with a non-breaking space
                 else break;
             }
             if (trimmedLen == 0) return text;
@@ -36,7 +38,7 @@ namespace Murmur.App.Core
             {
                 if (boundary != '(' && boundary != '[' && boundary != '{') return text;
                 if (!IsInsideDelimiterMidSentence(textBeforeCaret, trimmedLen - 1)) return text;
-                if (!ShouldLowercaseFirstWord(text, rules)) return text;
+                if (keepCapital || !ShouldLowercaseFirstWord(text, rules)) return text;
                 return LowercaseFirstChar(text);
             }
 
@@ -49,7 +51,7 @@ namespace Murmur.App.Core
             if (IsMidSentenceBoundary(boundary))
             {
                 bool prepend = !hasTrailingSpace && !char.IsWhiteSpace(text[0]) && !IsLeftAttachingPunctuation(text[0]);
-                bool lower = ShouldLowercaseFirstWord(text, rules);
+                bool lower = !keepCapital && ShouldLowercaseFirstWord(text, rules);
                 if (!prepend && !lower) return text;
                 if (prepend && lower)
                 {

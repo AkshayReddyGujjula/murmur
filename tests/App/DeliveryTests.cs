@@ -69,6 +69,7 @@ namespace Murmur.Tests.App
                 TestSpeculativeOverhangAndRebase();
                 TestReconciliationWordAlignment();
                 TestReconciliationSuffixAnchor();
+                TestSealedEndIsFound();
                 TestEvaluateEditable();
                 TestUiaElementTraits();
                 TestUiaEditorContinuity();
@@ -1212,6 +1213,13 @@ namespace Murmur.Tests.App
             Check(UnicodeTextInjector.SanitizeForTyping("hi\r\nthere\t!\x01") == "hithere!", "Enter/Tab/control stripped");
             Check(UnicodeTextInjector.SanitizeForTyping("ok \uD83D\uDE00!") == "ok \uD83D\uDE00!", "valid surrogate pair preserved");
             Check(UnicodeTextInjector.SanitizeForTyping("a\uD83Db\uDE00c") == "abc", "unpaired high and low surrogates stripped");
+            // What went in of a patch that broke off never ends in half an emoji.
+            const string smile = "\uD83D\uDE00";
+            string[] landed = { "abc", "abc", "abc", "abc" + smile, "abc" + smile, "abc" + smile + "x" };
+            for (int inputs = 0; inputs < landed.Length; inputs++)
+                Check(UnicodeTextInjector.AfterPartialSend("abc", 0, smile + "xy", inputs) == landed[inputs], "an emoji counts once both halves are in (" + inputs + ")");
+            Check(UnicodeTextInjector.AfterPartialSend("abc" + smile, 1, "zz", 1) == "abc", "a backspace takes the whole emoji");
+            Check(UnicodeTextInjector.AfterPartialSend("abc" + smile, 1, "zz", 3) == "abcz", "also when text follows");
             UnicodeKeyEvent[] emojiEvents = UnicodeTextInjector.BuildEvents(0, "a\uD83D\uDE00b");
             Check(emojiEvents.Length == 8, "a (2) + surrogate pair (4) + b (2) = 8 events");
             Check(emojiEvents[2].Unicode && emojiEvents[2].ScanCode == 0xD83D && !emojiEvents[2].KeyUp, "high surrogate down");
@@ -1853,6 +1861,58 @@ namespace Murmur.Tests.App
         }
 
         // The caret is unknown: the user gets this to place, and the message says what it is.
+        // The end of the typed words in a text that was reworded: where the words that follow begin.
+        private static void TestSealedEndIsFound()
+        {
+            string[][] cases = {
+                // typed or sealed | later text | what follows when nobody edited | what follows after an edit
+                new[] { "Please meet at noon tomorrow", "Please meet at the park at noon tomorrow we leave early", " we leave early", null },
+                new[] { "the quick brown fox jumps over", "the quick brown hare leaps over the fence today", " the fence today", null },
+                new[] { "We met at the old station on Monday", "We met with her at the very old station on Monday and left", " and left", null },
+                new[] { "We met at the station on Monday", "We met at the station Monday and left", " and left", null },
+                new[] { "I like it. I like it.", "I like it. I like it. I like it.", " I like it.", null },
+                new[] { "we went to the big ship", "we went to the big shop and home", " and home", null },
+                new[] { "we went to the big ship", "we went to the big garden and home", " garden and home", " and home" },
+                new[] { "we went to the old gate", "we went to a new garden and home", " garden and home", " and home" },
+                new[] { "please send the recog", "please send the recognition rate", "nition rate", " rate" },
+                new[] { "he paid 24 pounds", "he paid 42 pounds in cash", " in cash", null },
+                new[] { "Send the files", "Send the file today", " today", null },
+                new[] { "I think we can", "I think we can't go there", " can't go there", " go there" },
+                new[] { "I think we are not", "I think we are now leaving", " now leaving", " leaving" },
+                new[] { "we start in 2025", "we start in 2026 again", " 2026 again", " again" },
+                new[] { "one two three four five six", "something else entirely was said here today", "", null },
+                new[] { "please tell everyone incorrectly I want to go there", "please tell everyone one two three four five six seven I want to go there now", "", null },
+            };
+            foreach (string[] c in cases)
+            {
+                foreach (bool ratherRepeat in new[] { true, false })
+                {
+                    string expected = ratherRepeat ? c[2] : c[3] ?? c[2];
+                    // The same with a long beginning in common, and with one that differs far back.
+                    for (int before = 0; before < 3; before++)
+                    {
+                        if (before > 0 && expected == "") continue; // there the long beginning says it is the same text
+                        string lead = before == 0 ? "" : String.Join(" ", Array.ConvertAll(new int[40], delegate { return "and so on it goes"; })) + " ";
+                        int end = LiveSeal.FindEnd((before == 2 ? "Well " : "") + lead + c[0], lead + c[1], ratherRepeat);
+                        string rest = end < 0 ? "" : (lead + c[1]).Substring(end);
+                        Check(rest == expected && (end < 0) == (expected == ""), "the end of '" + c[0] + "' in '" + c[1] + "' (" + ratherRepeat + ", " + before + "): '" + rest + "'");
+                    }
+                }
+            }
+            // A long beginning in common does not make up for an end that cannot be found.
+            string known = String.Join(" ", Array.ConvertAll(new int[40], delegate { return "and so on it goes"; })) + " ";
+            foreach (bool ratherRepeat in new[] { true, false })
+            {
+                Check(LiveSeal.FindEnd(known + "big red ship near old harbour", known + "seven quiet people walked home yesterday evening", ratherRepeat) == -1, "six other words at the end are not counted off");
+                Check(LiveSeal.FindEnd(known + "I want to go there", known + "many quiet people walked home yesterday evening I want to go there now", ratherRepeat) == -1, "seven added words are never skipped silently");
+                Check(LiveSeal.FindEnd(known + "I really want to go there with you", known + "many quiet people walked home yesterday evening I really want to go there with you now", ratherRepeat) == -1, "not even when many words after them match");
+            }
+            // A replacement rule makes one typed word of three spoken ones.
+            Check(LiveSeal.Extend("", "we met in new york city and went home", "we met in NYC", delegate(string raw) { return raw.Replace("new york city", "NYC"); }) == "we met in new york city",
+                "the spoken words behind a replaced last word are found");
+            Check(LiveSeal.FindEnd("we went to the big ship", "we went") == 7, "a text that became shorter has nothing to follow");
+        }
+
         private static void CheckOffers(ReconcilePlan plan, string text, bool whole, string name)
         {
             Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == text && plan.WholeText == whole && plan.Backspaces == 0
@@ -1898,15 +1958,15 @@ namespace Murmur.Tests.App
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour mine", final, false, true, false), ReconcileAction.TailPatch, 10, " our minds.",
                 "two revised last words are replaced");
             CheckAdds(LiveTypingReconciler.Plan(typed + " hour mine too", final, false, true, false), " minds.", "three revised words are not deleted");
-            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", same + longRest, false, true, false), longRest,
-                "nothing is deleted when the rest is too long to type");
+            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", same + longRest, false, true, false), longRest.Substring(4),
+                "nothing is deleted when the rest is too long to type, and a respelled last word is not repeated");
             string longWord = " " + new string('h', 29);
             CheckAdds(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false), " our minds.", "30 unverified backspaces are refused");
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false, false, true), ReconcileAction.TailPatch, 30,
                 " our minds.", "30 verified backspaces are allowed");
             CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 5), ReconcileAction.TailPatch, 5,
                 " our minds.", "exactly the verified characters may be deleted");
-            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 4), " our minds.",
+            CheckAdds(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 4), " minds.",
                 "no more than the verified characters may be deleted");
             CheckAdds(LiveTypingReconciler.Plan(typed + " \uD83D\uDE00", final, false, true, false), " our minds.", "an emoji is never deleted");
 
@@ -1944,8 +2004,10 @@ namespace Murmur.Tests.App
             CheckAdds(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false, false, true, 2), " two more",
                 "the short repeat is not used when the long match needs too many backspaces");
 
-            CheckAdds(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
-                "nothing like the other text at all we can change it", false, true, false), " it", "two matching words at the expected place are enough");
+            CheckOffers(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
+                "nothing like the other text at all we can change it", false, true, false), "nothing like the other text at all we can change it", true, "two matching words do not make it the same text");
+            CheckAdds(LiveTypingReconciler.Plan("a different opening sentence over here can change",
+                "another opening sentence over there we can change it", false, true, false), " it", "but few changed words do not hide the end");
             CheckOffers(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
                 "nothing like the other text at all so it is here that we can change it", false, true, false),
                 "nothing like the other text at all so it is here that we can change it", true, "two matching words elsewhere are not");
@@ -2156,8 +2218,7 @@ namespace Murmur.Tests.App
             Check(!tailDiverged && verifiedChars == 16, "tail-first VerifyUiaTail overload returns verified count");
             ReconcilePlan capped24 = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 36) + new string('b', 24), false, true, false, false, true, 16);
-            CheckAdds(capped24, " " + typed60.Substring(0, 36) + new string('b', 24),
-                "16 verified chars refuse a 24-char backspace");
+            Check(capped24.Action == ReconcileAction.ExactMatch && capped24.Backspaces == 0, "16 verified chars refuse a 24-char backspace");
             ReconcilePlan capped48 = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 12) + new string('b', 48), false, true, false, false, true, 16);
             CheckAdds(capped48, " " + typed60.Substring(0, 12) + new string('b', 48),
@@ -2168,8 +2229,7 @@ namespace Murmur.Tests.App
                 "16 verified chars allow at most a 16-char backspace");
             ReconcilePlan cappedZero = LiveTypingReconciler.Plan(typed60,
                 typed60.Substring(0, 44) + new string('b', 16), false, true, false, false, true, 0);
-            CheckAdds(cappedZero, " " + typed60.Substring(0, 44) + new string('b', 16),
-                "zero verified chars refuse any backspace");
+            Check(cappedZero.Action == ReconcileAction.ExactMatch && cappedZero.Backspaces == 0, "zero verified chars refuse any backspace");
             LiveSpeculativePatcher cappedPatcher = new LiveSpeculativePatcher("", typed60);
             LivePatchPlan capPlan = cappedPatcher.PlanUpdate(typed60.Substring(0, 36) + new string('b', 24), "",
                 LiveTargetTier.TierA_Verified, true, out capDiverged, 16);

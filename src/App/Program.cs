@@ -2033,7 +2033,7 @@ namespace Murmur.App
             // everything it typed, so the live prefix and this final text stay aligned.
             text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
             _lastTakeWhole = _takeWholeText ?? text;
-            _editedTakeRest = edited ? text : null;
+            _editedTakeRest = edited && text.Length > 0 ? text : null;
             _unplacedText = null;
             if (edited && (rest == null || (_liveTypedBuilder.Length == 0 && !DeliveryRules.HasDeliverableText(text, hasLineBreakCommand))))
             {
@@ -3002,7 +3002,7 @@ namespace Murmur.App
                 return LiveTakeSealed && before.Length > 0 && !Char.IsWhiteSpace(before[before.Length - 1])
                     && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? " " + text : text;
             }
-            return CaretInsertionFormatter.FormatForCaret(text, _takeTextBeforeCaret, false, _textRules);
+            return CaretInsertionFormatter.FormatForCaret(text, _takeTextBeforeCaret, false, _textRules, LiveTakeSealed && _liveCutInSentence);
         }
 
         // Stop pressed on a local take (or a take that moved to the local engine).

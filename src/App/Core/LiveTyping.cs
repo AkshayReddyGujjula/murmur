@@ -422,52 +422,86 @@ namespace Murmur.App.Core
     // every later hypothesis by its words, never by its length. Pure.
     internal static class LiveSeal
     {
-        private const int MaxRespelledWords = 2;
-        private const int MaxWordsBehindAnchor = 12;
-        private static readonly int[] WordsOff = { 0, 1, -1, 2, -2 };
+        private const int AlignedWords = 32;
+        private const int AddedCost = 18, MissingCost = 25, OtherCost = 20, RespelledCost = 10, LastWordGain = 15, MovedCost = 2;
+        private const int MaxLooseWords = 4, MaxAddedWords = 4;
 
-        // Where the sealed words end in raw, at a word boundary, or -1 when that cannot be told. A last
-        // word or two that now read differently ("ship", then "shop") are skipped: rather lose a word
-        // than bring a deleted one back. ratherRepeat is for text nobody edited: then a word that may be
-        // a new one is not skipped, and half a word ("recog") is continued inside the whole one.
+        // Where the sealed words end in raw, at a word boundary, or -1 when that cannot be told. All words
+        // are aligned with the beginning of raw, and the end with the fewest added, missing and other words
+        // wins, rather one where the last word is the same. It cannot be told when more than four words at
+        // the end have no partner, or more than about half of the words would have changed. A place many
+        // added words further on does not count: they would be lost without a word.
+        // Between two words in doubt, rather lose one than bring a deleted one back. ratherRepeat is for
+        // text nobody edited: then a last word that may be a new one is not skipped, and half a word
+        // ("recog") is continued inside the whole one.
         internal static int FindEnd(string sealedText, string raw, bool ratherRepeat = false)
         {
-            int sealedEnd, rawEnd, sealedAnchor, rawAnchor;
+            int sealedEnd, rawEnd;
             LiveTypingReconciler.AlignWordTokens(sealedText, raw, out sealedEnd, out rawEnd);
-            string[] words = Words(sealedText);
-            int rest = Words(sealedText.Substring(sealedEnd)).Length;
-            if (rest > MaxRespelledWords
-                && (LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedAnchor, out rawAnchor)
-                    || LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedAnchor, out rawAnchor, MaxWordsBehindAnchor)))
-            {
-                sealedEnd = sealedAnchor;
-                rawEnd = rawAnchor;
-                rest = Words(sealedText.Substring(sealedEnd)).Length;
-            }
             rawEnd = SkipWords(raw, rawEnd, 0);
-            if (rest == 0) return rawEnd;
-            string[] next = Words(raw.Substring(rawEnd));
+            string[] words = Words(sealedText.Substring(sealedEnd)), next = Words(raw.Substring(rawEnd));
+            if (words.Length == 0) return rawEnd;
             if (next.Length == 0) return raw.Length;
-            if (rest > MaxWordsBehindAnchor) return -1;
 
-            // The words behind the last common place: counted off, and the last one must be the same.
-            // "gonna go" that became "going to go" is one word longer.
-            string last = Bare(words[words.Length - 1]);
-            foreach (int off in WordsOff)
+            // cost[n]: the cheapest way to read the words so far as the first n of next. loose[n]: how many
+            // of them have no partner at its end. Of a long rest only the last words are compared, starting
+            // anywhere, but rather close to where they were.
+            int first = Math.Max(0, words.Length - AlignedWords), count = Math.Min(next.Length, words.Length + Math.Max(MaxAddedWords, words.Length / 4));
+            string[] bare = new string[count + 1];
+            int[] cost = new int[count + 1], loose = new int[count + 1];
+            for (int n = 0; n <= count; n++)
             {
-                int count = rest + off;
-                if (count < 1 || count > next.Length || Bare(next[count - 1]) != last) continue;
-                if ((rest <= MaxRespelledWords && Math.Abs(off) <= 1)
-                    || (rest > 1 && count > 1 && Bare(next[count - 2]) == Bare(words[words.Length - 2]))) return SkipWords(raw, rawEnd, count);
+                if (n > 0) bare[n] = Bare(next[n - 1]);
+                cost[n] = first > 0 ? Math.Abs(n - first) * MovedCost : n * AddedCost;
             }
-            if (rest > (ratherRepeat ? 2 * MaxRespelledWords : MaxRespelledWords)) return -1;
+            int end = 0, best = 0;
+            bool sameLast = false;
+            for (int w = first; w < words.Length; w++)
+            {
+                string word = Bare(words[w]);
+                int costBefore = cost[0], looseBefore = loose[0];
+                best = cost[0] += MissingCost;
+                loose[0]++;
+                end = 0;
+                sameLast = false;
+                for (int n = 1; n <= count; n++)
+                {
+                    int change = word == bare[n] ? 0 : IsRespelled(word, bare[n]) ? RespelledCost : OtherCost;
+                    int paired = costBefore + change, missing = cost[n] + MissingCost, added = cost[n - 1] + AddedCost;
+                    int pairedLoose = change == 0 ? 0 : change == OtherCost ? looseBefore + 1 : looseBefore;
+                    costBefore = cost[n];
+                    looseBefore = loose[n];
+                    cost[n] = Math.Min(paired, Math.Min(missing, added));
+                    loose[n] = cost[n] == paired ? pairedLoose : cost[n] == missing ? loose[n] + 1 : loose[n - 1];
+                    int total = cost[n] - (cost[n] == paired && change == 0 ? LastWordGain : 0);
+                    if (total >= best) continue;
+                    best = total;
+                    end = n;
+                    sameLast = cost[n] == paired && change != OtherCost;
+                }
+            }
+            int known = Math.Min(Words(sealedText).Length, AlignedWords);
+            if (loose[end] > MaxLooseWords || cost[end] > OtherCost * (known + 2) / 2) return -1;
 
-            int skipped = Math.Min(rest, next.Length), end = SkipWords(raw, rawEnd, skipped);
-            if (!ratherRepeat) return end;
-            string typed = words[words.Length - 1], now = next[skipped - 1];
+            int at = SkipWords(raw, rawEnd, end);
+            if (!ratherRepeat || end == 0) return at;
+            string typed = words[words.Length - 1], now = next[end - 1];
             if (now.Length > typed.Length && now.StartsWith(typed, StringComparison.OrdinalIgnoreCase) && Char.IsLetterOrDigit(now[typed.Length])
-                && Char.IsLetterOrDigit(typed[typed.Length - 1])) return end - now.Length + typed.Length;
-            return Bare(now).Length > 2 && last.StartsWith(Bare(now), StringComparison.Ordinal) ? end : SkipWords(raw, rawEnd, skipped - 1);
+                && Char.IsLetterOrDigit(typed[typed.Length - 1])) return at - now.Length + typed.Length;
+            return sameLast ? at : SkipWords(raw, rawEnd, end - 1);
+        }
+
+        private static readonly char[] TellingChars = "0123456789'\u2019".ToCharArray();
+
+        // The same word written differently, like "harbour" and "harbor" or "file" and "files". Never
+        // "not" and "now", "can" and "can't" or two numbers.
+        private static bool IsRespelled(string a, string b)
+        {
+            int shorter = Math.Min(a.Length, b.Length), longer = Math.Max(a.Length, b.Length), start = 0, end = 0;
+            if (longer < 4) return false;
+            while (start < shorter && a[start] == b[start]) start++;
+            while (end < shorter - start && a[a.Length - 1 - end] == b[b.Length - 1 - end]) end++;
+            return ((start == shorter && shorter > 2) || 2 * (start + end) > longer) && a.IndexOfAny(TellingChars) < 0 && b.IndexOfAny(TellingChars) < 0;
         }
 
         // The raw text behind everything typed so far: sealedText plus the words that typed came from.
@@ -489,6 +523,14 @@ namespace Murmur.App.Core
                 while (end > 0 && Char.IsWhiteSpace(rest[end - 1])) end--;
             }
             return estimate < 0 ? null : raw.Substring(0, start + estimate);
+        }
+
+        // False when nothing stands before end or a sentence closes there: the next capital is then only the
+        // one every transcript or sentence starts with.
+        internal static bool IsInSentence(string raw, int end)
+        {
+            string before = raw.Substring(0, end).TrimEnd(' ', '"', '\u201D');
+            return before.Length > 0 && ".!?\u2026".IndexOf(before[before.Length - 1]) < 0;
         }
 
         // An empty box is not an empty string everywhere: Chrome reports a line break, an object mark or the
@@ -1721,14 +1763,14 @@ namespace Murmur.App.Core
         // words after it, then the one closest to where the typed words should be, then the rightmost. A place too many words off is never used:
         // anchoring there would silently drop or repeat what was said in between.
         internal static bool TryAlignSuffixAnchor(string typed, string final, int minTypedEnd, int minFinalEnd,
-            int maxTailFixChars, out int typedEnd, out int finalEnd, int maxSkippedWords = MaxAnchorSkippedWords)
+            int maxTailFixChars, out int typedEnd, out int finalEnd)
         {
             typedEnd = 0;
             finalEnd = 0;
             List<WordSpan> typedWords = WordSpans(typed), finalWords = WordSpans(final);
             int typedFirst = CountEndingBy(typedWords, minTypedEnd), finalFirst = CountEndingBy(finalWords, minFinalEnd);
             int bestTyped = -1, bestFinal = -1, bestWords = 0, bestDrift = 0;
-            for (int skipped = 0; skipped <= maxSkippedWords; skipped++)
+            for (int skipped = 0; skipped <= MaxAnchorSkippedWords; skipped++)
             {
                 int t = typedWords.Count - 1 - skipped;
                 if (t - typedFirst + 1 < MinAnchorWords) break;
@@ -1904,7 +1946,14 @@ namespace Murmur.App.Core
         {
             string clean = SanitizeForTyping(text);
             int keys = (inputs + 1) / 2, removed = Math.Min(keys, Math.Min(backspaces, typed.Length));
-            return typed.Substring(0, typed.Length - removed) + clean.Substring(0, Math.Min(clean.Length, Math.Max(0, keys - backspaces)));
+            string kept = WithoutHalfPair(typed.Substring(0, typed.Length - removed));
+            return WithoutHalfPair(kept + clean.Substring(0, Math.Min(clean.Length, Math.Max(0, keys - backspaces))));
+        }
+
+        // Half an emoji shows nothing in the document.
+        private static string WithoutHalfPair(string text)
+        {
+            return text.Length > 0 && Char.IsHighSurrogate(text[text.Length - 1]) ? text.Substring(0, text.Length - 1) : text;
         }
         internal static Func<bool> MouseButtonHeldOverride { get; set; }
         internal static Func<bool> ModifierHeldOverride { get; set; }

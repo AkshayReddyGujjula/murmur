@@ -88,6 +88,7 @@ namespace Murmur.App
         private string _liveEmptyTextAfter;       // the same at take start, when nothing stood before the caret; else null
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
         private long _liveTextAfterReadAtMs;      // when the next such read is due; 0: not set
+        private bool _liveCutInSentence;          // the transcript goes on inside a sentence after the sealed part
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
@@ -2385,14 +2386,15 @@ namespace Murmur.App
         {
             verifiedChars = -1;
             string typedText = _liveTypedBuilder.ToString();
-            int tailChars = _liveTargetEdited ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
-            tail = ReadLiveTail(focus, tailChars, _liveTargetEdited || typedText.Length == 0, patient);
+            int tailChars = LiveCaretMayHaveMoved ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
+            tail = ReadLiveTail(focus, tailChars, LiveCaretMayHaveMoved || typedText.Length == 0, patient);
             if (tail.IsPassword || tail.TimedOut || !tail.Supported || !tail.IdentityVerified
                 || (!String.IsNullOrEmpty(_liveTarget.EditorRuntimeId) && String.IsNullOrEmpty(tail.ElementRuntimeId)))
                 return LiveCaretPlace.Unknown;
             if (!UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId) || tail.HasSelection)
                 return LiveCaretPlace.Elsewhere;
             LiveCaretPlace otherwise = IsCaretAfterEditedText(tail) ? LiveCaretPlace.AfterEditedText : LiveCaretPlace.Elsewhere;
+            if (LiveCaretMayHaveMoved && !FollowsSameText(tail)) return otherwise;
             if (typedText.Length == 0)
                 return !_liveTargetEdited && CaretStillAtTakeStart(tail.TailText) ? LiveCaretPlace.AfterTypedText : otherwise;
             bool tailVerified;
@@ -2405,21 +2407,33 @@ namespace Murmur.App
             return otherwise;
         }
 
+        // A key or a click in the target since the caret was last confirmed.
+        private bool LiveCaretMayHaveMoved { get { return _liveTargetEdited || _liveCaretUnverified; } }
+
+        // The same words can stand in a box twice, so once the user was in it the text after the caret
+        // must be the same as well. True for a box that never told it.
+        private bool FollowsSameText(UiaTextTailResult tail)
+        {
+            if (_liveTextAfterCaret == null) return true;
+            if (tail.TextAfter == null) return false;
+            string after = LiveSeal.TrimBoxEnd(tail.TextAfter), expected = LiveSeal.TrimBoxEnd(_liveTextAfterCaret);
+            // Some editors report their placeholder as text, and it is gone after the first word: then
+            // nothing of it may be left in the whole document.
+            return String.Equals(after, expected, StringComparison.Ordinal)
+                || (after.Length == 0 && tail.TailText.Length < UiaPasswordCheck.MaxTailChars
+                    && tail.TailText.IndexOf(expected.Trim(), StringComparison.Ordinal) < 0);
+        }
+
         // The end of the dictation is recognized by the text after it, which an edit inside the
-        // dictation leaves alone, and the rest must still show that it is the same text.
+        // dictation leaves alone, and the rest must still show that it is the same text. A click counts
+        // like a key: cutting, deleting and dragging need no key.
         private bool IsCaretAfterEditedText(UiaTextTailResult tail)
         {
-            if (!_liveTargetEdited || tail.TextAfter == null || _liveTextAfterCaret == null) return false;
-            string after = LiveSeal.TrimBoxEnd(tail.TextAfter), expected = LiveSeal.TrimBoxEnd(_liveTextAfterCaret);
+            if (!LiveCaretMayHaveMoved || tail.TextAfter == null || _liveTextAfterCaret == null) return false;
             // An emptied box (a message was sent) looks like any other empty box, so it counts only when
             // the user did nothing but type in it.
             if (IsEmptyBox(tail)) return !_liveTargetLeft;
-            // Some editors report their placeholder as text, and it is gone after the first word: then
-            // nothing of it may be left in the whole document.
-            bool atEnd = String.Equals(after, expected, StringComparison.Ordinal)
-                || (after.Length == 0 && tail.TailText.Length < UiaPasswordCheck.MaxTailChars
-                    && tail.TailText.IndexOf(expected.Trim(), StringComparison.Ordinal) < 0);
-            if (!atEnd) return false;
+            if (!FollowsSameText(tail)) return false;
             string before = LiveSeal.PlainChars(LiveSeal.TrimBox(tail.TailText));
             string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
             return before.Length == 0 || known.Length == 0 ? !_liveTargetLeft : LiveSeal.SharesText(before, known);
@@ -2446,6 +2460,7 @@ namespace Murmur.App
             string raw = LiveSpeculativePatcher.JoinParts(committed, tentative);
             int end = LiveSeal.FindEnd(_liveSealedRaw, raw);
             if (end < 0) return false;
+            _liveCutInSentence = LiveSeal.IsInSentence(raw, end);
             if (end < committed.Length) committed = committed.Substring(end).TrimStart();
             else
             {
@@ -2482,8 +2497,9 @@ namespace Murmur.App
         private bool TryCutEditedTake(int id, string raw, out string rest)
         {
             rest = raw;
-            if (id != _livePreviewTakeId || !(LiveTakeSealed || (_liveTargetEdited && HasLiveTypedText()))) return false;
-            if (_liveTargetEdited)
+            if (id != _livePreviewTakeId || !(LiveTakeSealed || (LiveCaretMayHaveMoved && HasLiveTypedText()))) return false;
+            _liveCaretProblem = "NotChecked";
+            if (LiveCaretMayHaveMoved)
             {
                 string reason;
                 UiaTextTailResult tail = new UiaTextTailResult();
@@ -2491,12 +2507,13 @@ namespace Murmur.App
                 LiveSendResult check = CheckLiveTarget(_liveTarget, false, false, out reason);
                 LiveCaretPlace place = check != LiveSendResult.Sent ? LiveCaretPlace.Elsewhere
                     : LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
-                if (place == LiveCaretPlace.Unknown || place == LiveCaretPlace.Elsewhere)
-                    _liveCaretProblem = check != LiveSendResult.Sent ? check.ToString() : CaretProblem(tail, _liveTarget.EditorRuntimeId);
+                _liveCaretProblem = check != LiveSendResult.Sent ? check.ToString()
+                    : place == LiveCaretPlace.Unknown || place == LiveCaretPlace.Elsewhere ? CaretProblem(tail, _liveTarget.EditorRuntimeId) : null;
                 if (place == LiveCaretPlace.AfterTypedText && !LiveTakeSealed) return false;
-                if (place != LiveCaretPlace.AfterTypedText)
+                bool atEnd = place == LiveCaretPlace.AfterEditedText;
+                if (!_liveTargetEdited && !atEnd && !LiveTakeSealed) return false; // only clicked
+                if (_liveTargetEdited || atEnd)
                 {
-                    bool atEnd = place == LiveCaretPlace.AfterEditedText;
                     bool found = SealLiveTake(atEnd ? tail.TailText : null);
                     _liveTypingDiverged = !atEnd; // the new words are only offered
                     if (!found)
@@ -2511,6 +2528,7 @@ namespace Murmur.App
             {
                 int end = LiveSeal.FindEnd(_liveSealedRaw, raw);
                 rest = end < 0 ? null : raw.Substring(end).Trim();
+                if (end >= 0) _liveCutInSentence = LiveSeal.IsInSentence(raw, end);
             }
             return true;
         }
@@ -2724,7 +2742,7 @@ namespace Murmur.App
             bool targetValid = false;
             bool targetPassword = _liveTypingPasswordDetected;
             bool inputDiverged = _liveTypingDiverged;
-            if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = null;
+            if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = "NotChecked";
             if (!targetPassword && !focusLost && _liveTarget != null)
             {
                 string reason;
@@ -2742,7 +2760,9 @@ namespace Murmur.App
             // Also after a stop or a late key: where the caret is now counts, not what happened before.
             if (targetValid && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
             {
-                UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, Math.Min(Math.Max(typedText.Length, 32), 160), false, true);
+                bool mayHaveMoved = LiveCaretMayHaveMoved || inputDiverged;
+                UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, mayHaveMoved ? UiaPasswordCheck.MaxTailChars
+                    : Math.Min(Math.Max(typedText.Length, 32), 160), mayHaveMoved, true);
                 bool tailVerified;
                 bool tailDiverged;
                 int tailVerifiedChars;
@@ -2752,16 +2772,18 @@ namespace Murmur.App
                 // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
                 bool enough = !inputDiverged || (!ImeState.IsComposing(_liveTarget.FocusHandle)
                     && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim()));
-                if (tailVerified && editable && enough)
+                bool samePlace = !mayHaveMoved || FollowsSameText(tail);
+                if (tailVerified && editable && enough && samePlace)
                 {
+                    _liveCaretProblem = null;
                     tailVerifiedByUia = true;
                     verifiedChars = tailVerifiedChars;
                     inputDiverged = false;
                 }
                 else
                 {
-                    _liveCaretProblem = !editable ? "NotEditable" : tailVerified ? "TooShort" : CaretProblem(tail, _liveTarget.EditorRuntimeId);
-                    if (tailDiverged || !editable) inputDiverged = true;
+                    _liveCaretProblem = !editable ? "NotEditable" : tailVerified ? (samePlace ? "TooShort" : "OtherPlace") : CaretProblem(tail, _liveTarget.EditorRuntimeId);
+                    if (tailDiverged || !editable || !samePlace) inputDiverged = true;
                 }
             }
             if (!tailVerifiedByUia)
@@ -3086,7 +3108,7 @@ namespace Murmur.App
         private void LeaveTextToUser(int takeId, string text, bool whole, string reason, int typedChars, string note = "")
         {
             bool nothing = !whole && !LiveTypingReconciler.HasWords(text);
-            _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "None") + ", cut=" + (whole ? "NotFound" : "Found")
+            _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "Confirmed") + ", cut=" + (whole ? "NotFound" : "Found")
                 + ", typed=" + typedChars + ", missing=" + (text ?? "").Length + ").");
             CompleteTakeBackupDelivery(takeId, nothing);
             if (nothing)

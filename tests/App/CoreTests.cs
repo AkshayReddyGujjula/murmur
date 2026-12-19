@@ -355,6 +355,9 @@ namespace Murmur.Tests.App
 
             Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested", true) == "Next", "verbatim leaves text");
             Check(CaretInsertionFormatter.FormatForCaret("Next", null, false) == "Next", "unknown caret leaves text");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested\u00A0", false) == "next", "a non-breaking space counts as a space");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested", false, null, true) == " Next", "a capital inside a spoken sentence stays");
+            Check(CaretInsertionFormatter.FormatForCaret("Next", "We tested (", false, null, true) == "Next", "also in brackets");
             Check(CaretInsertionFormatter.FormatForCaret("", "We tested", false) == "", "empty text unchanged");
             Check(CaretInsertionFormatter.FormatForCaret("Next", "", false) == "Next", "empty context unchanged");
             Check(CaretInsertionFormatter.FormatForCaret("Next", "Line\n", false) == "Next", "newline starts line");
