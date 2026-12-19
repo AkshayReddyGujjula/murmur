@@ -76,7 +76,7 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
 | **A message on the pill** | Something went wrong. It says what happened and what to do. |
 | **Recent** in the tray menu | Copy a previous transcript again. |
-| **Paste last dictation** in the tray menu, or **Ctrl+Alt+V** | Paste the last transcript into the window you were in. |
+| **Paste last dictation** in the tray menu, or **Ctrl+Alt+V** | Paste your last dictation into the window you were in. |
 | **Quit Murmur** | Close Murmur (and its owned Claude child, if you turned Claude on). |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.
@@ -229,7 +229,7 @@ All of these are in **Settings**.
 | --- | --- |
 | Dictation shortcut | Ctrl+Space (default), Ctrl+Shift+Space, Ctrl+Alt+Space, Alt+Shift+Space, Right Ctrl, Right Alt, or your own |
 | Shortcut mode | Hybrid (default on a new install: tap to start and stop, or hold while you speak), Hold to talk, or Press to start and stop |
-| Paste last transcript | Ctrl+Alt+V (default), your own, or none |
+| Paste last dictation | Ctrl+Alt+V (default), your own, or none |
 | Start or stop a meeting recording | Ctrl+Alt+M (default), your own, or none |
 | Transcriber | Local only (default), or opt-in Claude only / Auto (Claude first, local fallback) |
 | Claude engine (opt-in Claude mode) | Always ready, sleep after a set idle time (default, 60 minutes), or start on demand |

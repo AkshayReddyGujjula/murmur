@@ -45,6 +45,7 @@ namespace Murmur.Tests.App
                 CheckCaptionLayoutMatchesClaudeMode();
                 CheckCaptionCardAtRestIsNotDrawnAgain();
                 CheckRecordingWarning();
+                CheckLoudBarsStayInThePill();
                 CheckPillAlertTexts();
                 CheckPillAlertPriority();
                 CheckPillAlertsFitEveryScreen();
@@ -56,6 +57,8 @@ namespace Murmur.Tests.App
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckAmpersandsAreShown();
+                CheckLongDialogTexts();
+                CheckIdleScrollBars();
                 CheckTrayIconConstruction();
                 CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
@@ -786,6 +789,58 @@ namespace Murmur.Tests.App
                 }
         }
 
+        private static void CheckLongDialogTexts()
+        {
+            string text = "";
+            for (int i = 0; i < 8; i++) text += "A warning that has to be read to its end before anyone says yes to it. ";
+            float windows;
+            using (Graphics graphics = Graphics.FromHwnd(IntPtr.Zero)) windows = graphics.DpiX / 96f;
+            foreach (float scale in new[] { 1f, 1.5f, 2f })
+                using (Font font = Theme.CreateFont(scale / windows, 1f, FontStyle.Regular))
+                using (Label label = new Label { Text = text, Font = font, UseMnemonic = false })
+                {
+                    int needed = label.GetPreferredSize(new Size(488, 0)).Height;
+                    Check(Theme.DialogTextHeight(text, font, 488, 900) >= needed, "a long question is shown to its end at " + scale);
+                    Check(Theme.DialogTextHeight(text, font, 488, 120) == 120, "but never higher than the screen at " + scale);
+                    Check(Theme.DialogTextHeight("Delete it?", font, 488, 900) < 2 * font.Height, "a short one stays short at " + scale);
+                }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        // A bar with nothing to scroll looks like the rest of the box; it comes back with the text.
+        private static void CheckIdleScrollBars()
+        {
+            string full = "";
+            for (int i = 0; i < 60; i++) full += "line " + i + "\r\n";
+            using (TextBox box = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Size = new Size(200, 120) })
+            {
+                Theme.StyleTree(box);
+                box.CreateControl();
+                foreach (bool enabled in new[] { true, false })
+                    foreach (string text in new[] { "short", full, "short" })
+                    {
+                        box.Enabled = enabled;
+                        box.Text = text;
+                        using (Bitmap picture = new Bitmap(box.Width, box.Height))
+                        {
+                            using (Graphics graphics = Graphics.FromImage(picture))
+                            {
+                                IntPtr dc = graphics.GetHdc();
+                                SendMessage(box.Handle, 0x0317, dc, new IntPtr(2)); // WM_PRINT, the frame with the bars
+                                graphics.ReleaseHdc(dc);
+                            }
+                            int drawn = 0;
+                            for (int y = 4; y < picture.Height - 4; y++)
+                                for (int x = picture.Width - 12; x < picture.Width - 4; x++)
+                                    if (picture.GetPixel(x, y).ToArgb() != box.BackColor.ToArgb()) drawn++;
+                            Check((drawn > 0) == (text == full), "a scroll bar is drawn only when there is something to scroll (" + text.Length + " characters, enabled " + enabled + ", " + drawn + " pixels)");
+                        }
+                    }
+            }
+        }
+
         private static void CheckMenuItemFlags()
         {
             Check(TrayMenuHelper.EscapeAmpersands(null) == String.Empty, "ampersand escape handles null");
@@ -1309,6 +1364,41 @@ namespace Murmur.Tests.App
                     }
                 }
             }
+        }
+
+        // Two logical pixels stay free between the loudest bars and the outline, also where it is round.
+        private static void CheckLoudBarsStayInThePill()
+        {
+            float[] loud = new float[OverlayMotion.Bars];
+            for (int i = 0; i < loud.Length; i++) loud[i] = 1f;
+            using (OverlayDrawCache cache = new OverlayDrawCache())
+                foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
+                    foreach (float extra in new[] { 0f, 6f, 18f, 200f, 0f }) // the paused sign or an alert on its way, then the plain pill again
+                    {
+                        RectangleF pill = new RectangleF(3f, 2f, OverlayMotion.RecordingWidth * scale, OverlayMotion.Height * scale);
+                        RectangleF shape = new RectangleF(pill.X, pill.Y, pill.Width + extra * scale, pill.Height);
+                        float radius = shape.Height / 2f, nearest = Single.MaxValue, end = 0f;
+                        using (Bitmap frame = new Bitmap((int)shape.Right + 4, (int)shape.Bottom + 4, PixelFormat.Format32bppArgb))
+                        using (Graphics g = Graphics.FromImage(frame))
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            for (int moment = 0; moment < 12; moment++) // the bars take turns at being the highest
+                                OverlayVisual.Content(g, pill, OverlayMode.Recording, false, "", loud, 0f, 0f, moment * 0.4, 1f, true, cache, 0f, shape);
+                            for (int y = 0; y < frame.Height; y++)
+                                for (int x = (int)(pill.X + 24f * scale); x < frame.Width; x++)
+                                {
+                                    if (frame.GetPixel(x, y).A < 128) continue; // a soft edge, so up to a pixel nearer
+                                    float px = x + 0.5f, py = y + 0.5f;
+                                    float dx = px - Math.Max(shape.X + radius, Math.Min(shape.Right - radius, px)), dy = py - (shape.Y + radius);
+                                    float gap = radius - (float)Math.Sqrt(dx * dx + dy * dy);
+                                    nearest = Math.Min(nearest, gap);
+                                    if (px > pill.Right - 11.5f * scale) end = Math.Max(end, Math.Abs(dy));
+                                }
+                        }
+                        string label = " (scale " + scale + ", " + extra + " wider)";
+                        Check(nearest > 2f * scale - 1f && nearest < 2f * scale + 1f, "the bars keep their distance to the outline: " + nearest + label);
+                        Check(extra == 6f || (extra == 0f ? end < radius - 4f * scale : end > radius - 3f * scale), "the last bars are lower only where the pill is round: " + end + label);
+                    }
         }
 
         private static OverlayWindow RecordingOverlayForTests(bool top, bool animate)

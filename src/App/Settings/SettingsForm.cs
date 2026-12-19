@@ -41,6 +41,7 @@ namespace Murmur.App.Settings
         internal bool Loading;
         private DateTime _settingsStamp;
         private int _dpi = 96, _systemDpi = 96;
+        private Rectangle _workArea;
         private readonly Panel _sidebar, _content, _header;
         private readonly ListBox _nav;
         private readonly Label _title, _saved;
@@ -145,7 +146,32 @@ namespace Murmur.App.Settings
             base.OnHandleCreated(e);
             int dpi = _dpi;
             try { dpi = (int)GetDpiForWindow(Handle); } catch (EntryPointNotFoundException) { }
-            if (dpi > 0 && dpi != _dpi) ApplyDpi(dpi, true);
+            if (dpi > 0 && dpi != _dpi)
+            {
+                ApplyDpi(dpi, true);
+                CenterToScreen(); // it was centred with its size for the other scaling
+            }
+        }
+
+        // Test seam: the work area of the screen a window is on.
+        internal static Func<Rectangle, Rectangle> WorkAreaOverride { get; set; }
+
+        // The panes and the section list scroll, so a small or highly scaled screen gets a window that fits it.
+        private Size FitScreen(Size wanted, Rectangle window)
+        {
+            _workArea = WorkAreaOverride != null ? WorkAreaOverride(window) : Screen.FromRectangle(window).WorkingArea;
+            Size least = SizeFromClientSize(new Size(Px(760), Px(520)));
+            MinimumSize = new Size(Math.Min(least.Width, _workArea.Width), Math.Min(least.Height, _workArea.Height));
+            return new Size(Math.Min(wanted.Width, _workArea.Width), Math.Min(wanted.Height, _workArea.Height));
+        }
+
+        // Moved to another screen with the same scaling, which sends no WM_DPICHANGED.
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            Rectangle before = _workArea;
+            Size size = FitScreen(Size, Bounds);
+            if (_workArea != before) Size = size;
         }
 
         protected override void WndProc(ref Message m)
@@ -155,7 +181,9 @@ namespace Murmur.App.Settings
                 int dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
                 RECT suggested = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
                 if (dpi > 0 && dpi != _dpi) ApplyDpi(dpi, true);
-                Bounds = new Rectangle(suggested.Left, suggested.Top, suggested.Right - suggested.Left, suggested.Bottom - suggested.Top);
+                Rectangle bounds = Rectangle.FromLTRB(suggested.Left, suggested.Top, suggested.Right, suggested.Bottom);
+                if (WindowState == FormWindowState.Normal) bounds.Size = FitScreen(bounds.Size, bounds);
+                Bounds = bounds;
                 m.Result = IntPtr.Zero;
                 return;
             }
@@ -181,15 +209,11 @@ namespace Murmur.App.Settings
             Font = body;
             _title.Font = HeadingFont;
             _brand.Font = SectionFont;
-            ClientSize = new Size(Px(860), Px(580));
-            MinimumSize = SizeFromClientSize(new Size(Px(760), Px(520)));
+            Size = FitScreen(SizeFromClientSize(new Size(Px(860), Px(580))), IsHandleCreated ? Bounds : new Rectangle(MousePosition, new Size(1, 1)));
             _sidebar.Width = Px(188);
             _logo.SetBounds(Px(20), Px(20), Px(28), Px(28));
             _brand.Location = new Point(Px(56), Px(24));
             _nav.ItemHeight = Math.Max(Px(34), body.Height + Px(14));
-            _nav.SetBounds(Px(8), Px(68), _sidebar.Width - Px(16), Px(400));
-            _nav.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
-            _nav.Height = Math.Max(Px(300), _sidebar.ClientSize.Height - Px(76));
             _header.Height = HeadingFont.Height + Px(36);
             _content.Padding = new Padding(Px(28), 0, Px(20), Px(12));
             PlaceHeader();
@@ -205,6 +229,9 @@ namespace Murmur.App.Settings
                 if (_nav.SelectedIndex >= 0) ShowPane(_nav.SelectedIndex);
             }
             ResumeLayout(true);
+            // Only now has the sidebar its height, which the anchors keep the list to.
+            _nav.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            _nav.SetBounds(Px(8), Px(68), _sidebar.Width - Px(16), Math.Max(_nav.ItemHeight, _sidebar.ClientSize.Height - Px(76)));
             foreach (IDisposable font in retired) font.Dispose();
         }
 

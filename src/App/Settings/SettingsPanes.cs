@@ -522,9 +522,9 @@ namespace Murmur.App.Settings
             _escape = Check("Esc cancels a recording", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.EscapeCancels = on; }); });
 
             Section("Other shortcuts");
-            _pasteLast = Recorder("Paste last transcript shortcut", true);
+            _pasteLast = Recorder("Paste last dictation shortcut", true);
             _pasteLast.Recorded += delegate(ShortcutBinding b) { Apply(Host.Current.DictationShortcut, b, Host.Current.MeetingShortcut); };
-            Row("Paste last transcript", _pasteLast);
+            Row("Paste last dictation", _pasteLast);
             _meeting = Recorder("Meeting shortcut", true);
             _meeting.Recorded += delegate(ShortcutBinding b) { Apply(Host.Current.DictationShortcut, Host.Current.PasteLastShortcut, b); };
             Row("Start or stop a meeting", _meeting);

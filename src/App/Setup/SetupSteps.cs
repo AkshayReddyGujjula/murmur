@@ -686,9 +686,9 @@ namespace Murmur.App.Setup
             _mode.Width = Host.Px(240);
             Row("Mode", _mode);
             _modeNote = Note("");
-            _pasteLast = Recorder("Paste last transcript shortcut", true);
+            _pasteLast = Recorder("Paste last dictation shortcut", true);
             _pasteLast.Recorded += delegate(ShortcutBinding b) { Apply(Host.Choices.Dictation, b); };
-            Row("Paste last transcript", _pasteLast);
+            Row("Paste last dictation", _pasteLast);
             Note("Click a box and press the keys you want. A modifier on its own works for dictation, for example Right Ctrl. Backspace sets None for paste last.");
             _error = MakeLabel("", SettingsForm.ErrorRed);
             _error.AccessibleRole = AccessibleRole.Alert;
