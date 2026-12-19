@@ -1469,6 +1469,20 @@ namespace Murmur.Tests.App
         // Cut or Delete in the context menu, or a dragged selection: no key is ever pressed.
         private static void EditsMadeWithTheMouse()
         {
+            using (Form window = new Form())
+            using (Form dialog = new Form { Owner = window })
+            using (Form submenu = new Form { Owner = dialog })
+            using (Form another = new Form())
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+            {
+                Set(take.App, "_liveTarget", new LiveTypingTarget(window.Handle, IntPtr.Zero, null, "app.exe", "Edit", "421.7"));
+                foreach (Form front in new[] { window, dialog, submenu, another })
+                {
+                    take.Foreground = front.Handle;
+                    Call(take.App, "NoteLiveTargetAway");
+                    Check(take.Flag("_liveTargetAway") == (front == another), "a menu or dialog belongs to its window");
+                }
+            }
             foreach (LiveTargetTier tier in Tiers)
             {
                 foreach (bool menu in new[] { false, true })
@@ -1493,6 +1507,20 @@ namespace Murmur.Tests.App
                             Check(end == "Dear Ann, we went to the big ship and then home.", name + "the edit stays [" + end + "]");
                         }
                     }
+                }
+                // Undo in the context menu takes the last words away, as a switch to another window can.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "we walked to the old harbour");
+                    Speak(take, "we walked to the old harbour this morning");
+                    take.Click(FakeTarget, true);
+                    take.Click(AwayHarness.Other, false);
+                    take.Edit("we walked to the old harbour");
+                    take.Poll(30);
+                    for (int i = 0; i < 5; i++) take.Poll(400);
+                    take.Drain();
+                    Speak(take, "we walked to the old harbour this morning and then");
+                    Check(take.Text == "we walked to the old harbour and then", tier + ": undone words stay out (" + take.Text + ")");
                 }
                 // Nothing left before the caret after a click: it could be any place with nothing before it.
                 using (AwayHarness take = EditTake(tier, "", " Regards"))

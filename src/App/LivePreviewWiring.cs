@@ -94,7 +94,7 @@ namespace Murmur.App
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
-        private bool _liveTargetAway;             // ... and another window was in front
+        private bool _liveTargetAway;             // ... and another window was in front, not just a menu or dialog of this one
         private int _liveTargetClicks;            // ... and clicks in the target
         private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
         private long _liveShownAtMs;              // and when it did so first
@@ -2075,11 +2075,20 @@ namespace Murmur.App
 
         private void EnterLiveTypingPauseAway(string reason = "FocusLeft")
         {
-            _liveTargetLeft = _liveTargetAway = true;
+            _liveTargetLeft = true;
+            NoteLiveTargetAway();
             SuspendLiveTypingInput();
             PauseGate.EnterPausedAway(true);
             NoteLiveTypingPaused(reason, CanVerifyLiveCaret ? "will catch up on return."
                 : "the caret cannot be checked there, so the final pass delivers the rest.");
+        }
+
+        // What is chosen in a menu of the target, like Undo, is an edit and no trip to another window.
+        private void NoteLiveTargetAway()
+        {
+            if (_liveTargetAway || _liveTarget == null) return;
+            IntPtr front = QueryLiveForeground(), target = _liveTarget.WindowHandle;
+            _liveTargetAway = front != IntPtr.Zero && front != target && !ShortcutHook.IsOwnedBy(front, target);
         }
 
         private void EnterLiveTypingPendingClickVerify(string reason, bool afterKey = false)
@@ -2273,6 +2282,7 @@ namespace Murmur.App
                 if (gate.IsPaused) EnterLiveTypingPauseAway();
                 return;
             }
+            if (!inFront) NoteLiveTargetAway();
             if (action == LiveResumeAction.VerifyNow && !_liveCaretMoving) TryVerifyAndResumeLiveTyping(currentFocus);
             CheckLiveTypingWaiting();
         }
@@ -2731,7 +2741,7 @@ namespace Murmur.App
         {
             verifiedChars = -1;
             string typedText = _liveTypedBuilder.ToString();
-            bool wide = LiveCaretMayHaveMoved || _liveTargetAway;
+            bool wide = LiveCaretMayHaveMoved || _liveTargetLeft;
             int tailChars = wide ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
             tail = ReadLiveTail(focus, tailChars, wide || typedText.Length == 0, patient);
             if (tail.IsPassword || tail.TimedOut || !tail.Supported || !tail.IdentityVerified
@@ -3116,7 +3126,7 @@ namespace Murmur.App
             if (targetValid && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
             {
                 bool mayHaveMoved = LiveCaretMayHaveMoved || inputDiverged;
-                bool wide = mayHaveMoved || _liveTargetAway;
+                bool wide = mayHaveMoved || _liveTargetLeft;
                 UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, wide ? UiaPasswordCheck.MaxTailChars
                     : Math.Min(Math.Max(typedText.Length, 32), 160), wide, true);
                 bool tailVerified;

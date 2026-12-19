@@ -1889,7 +1889,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveSeal.PlainChars`), as Chrome changes a space next to the caret. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
   Words sent just before the user switches away may never reach the box (`AfterLostWords`). When nothing was
-  pressed in the target, at most one click brought the window back and the text after the caret is unchanged, a
+  pressed in the target, at most one click brought the window back (any click counts as an edit when only a menu or
+  dialog of the target was in front, `ShortcutHook.IsOwnedBy`: Undo can be chosen there) and the text after the caret is unchanged, a
   box that shows exactly the typed text without its last part is believed: the record is cut to what is there
   (`DropLostWords`, `LiveSeal.ShownChars`) and the missing part is typed again by the usual catch-up, or by the
   last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late,
