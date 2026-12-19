@@ -227,6 +227,16 @@ namespace Murmur.Tests.App
 
         private static GhResult Error(int code, string text) { return new GhResult { ExitCode = code, Error = text }; }
 
+        // A download that writes the setup file and, unless hashFile is null, a checksum file.
+        private static GhResult WriteDownload(string arguments, byte[] exe, string hashFile)
+        {
+            string folder = arguments.Substring(arguments.IndexOf('"') + 1);
+            folder = folder.Substring(0, folder.IndexOf('"'));
+            File.WriteAllBytes(Path.Combine(folder, "Murmur-Setup.exe"), exe);
+            if (hashFile != null) File.WriteAllText(Path.Combine(folder, "Murmur-Setup.exe.sha256"), hashFile);
+            return new GhResult();
+        }
+
         // ---- Versions ----
 
         private static bool Newer(string candidate, string current)
@@ -426,6 +436,25 @@ namespace Murmur.Tests.App
             Fails(new Rig { Hash = "" }, "damaged or wrong", 0);
             Fails(new Rig { Exe = release050 }, "damaged or wrong", 0);
             Fails(new Rig { Exe = Encoding.ASCII.GetBytes("<html>") }, "damaged or wrong", 0);
+
+            Rig noHash = new Rig();
+            noHash.Host.Releases = new Releases(delegate(string a, int t)
+            {
+                noHash.Commands.Add(a);
+                if (a.StartsWith("api ", StringComparison.Ordinal)) return new GhResult { Output = "v0.4.0\n" };
+                return WriteDownload(a, release040, null); // the exe arrived, its checksum did not
+            });
+            Fails(noHash, "damaged or wrong", 0);
+
+            Rig tabHash = new Rig();
+            tabHash.Host.Releases = new Releases(delegate(string a, int t)
+            {
+                tabHash.Commands.Add(a);
+                if (a.StartsWith("api ", StringComparison.Ordinal)) return new GhResult { Output = "v0.4.0\n" };
+                return WriteDownload(a, release040, Releases.Sha256(release040) + "\tMurmur-Setup.exe\n");
+            });
+            tabHash.Service.UpdateNow();
+            Check(tabHash.Installed == Convert.ToBase64String(release040) && tabHash.Restarts == 1, "a tab-separated checksum is read");
             Fails(new Rig { SettingsClose = false }, "Close the Murmur Settings window first", 0);
 
             rig = new Rig { Lookup = Error(1, "ghp_SECRET someone@example.com (HTTP 403)") };

@@ -82,7 +82,12 @@ namespace Murmur.App.Update
                     " -p " + SetupName + " -p " + HashName + " -D \"" + folder + "\" --clobber", DownloadTimeoutMs);
                 if (!result.Ok) throw Failed(result, UpdateFailure.DownloadFailed);
                 byte[] bytes = File.ReadAllBytes(Path.Combine(folder, SetupName));
-                string expected = File.ReadAllText(Path.Combine(folder, HashName)).Trim().Split(' ')[0];
+                string hashText;
+                try { hashText = File.ReadAllText(Path.Combine(folder, HashName)); }
+                catch (IOException error) { throw new UpdateException(UpdateFailure.BadDownload, "the checksum couldn't be read (" + error.GetType().Name + ")"); }
+                catch (UnauthorizedAccessException error) { throw new UpdateException(UpdateFailure.BadDownload, "the checksum couldn't be read (" + error.GetType().Name + ")"); }
+                string[] fields = hashText.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                string expected = fields.Length == 0 ? "" : fields[0];
                 if (!String.Equals(expected, Sha256(bytes), StringComparison.OrdinalIgnoreCase))
                     throw new UpdateException(UpdateFailure.BadDownload, "the file doesn't match its SHA-256");
                 string embedded = EmbeddedVersion.Read(bytes);
