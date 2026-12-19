@@ -1862,7 +1862,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   was at take start, and the text before it must share a run with the dictation. An emptied box (a sent
   message) counts only when nothing but typing, editing or caret keys happened in it
   (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box; or when
-  the last key that can empty it was Enter, pressed in the dictation (`_liveSentByEnter`), or it was empty when
+  the last key that can empty it was Enter, pressed in the dictation (`_liveSentByEnter`; Backspace, Delete and
+  another Enter change nothing in an empty box), or it was empty when
   live typing last stood in it: then a click, chord or another window in between does not matter. A message
   sent with the mouse after a click stays paused. What an empty box shows behind the caret is its label and is
   not remembered.
@@ -1873,7 +1874,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   an editor reports as text may be gone, but only until a read has shown the typed words: what followed them
   then is real text, and the end of a box whose last words were deleted is not the end of the dictation. When
   the user has changed what follows, the caret counts only right behind the last typed words, with everything
-  before it as live typing left it (`StandsRightAfterTypedText`): then the words go on there.
+  before it as live typing left it (`StandsRightAfterTypedText`), and never in the middle of a word: then the words go on there.
   Anything else stays paused, and the caret may be put back (below). Confirmed, the take is **sealed**: the raw transcript up to the last word on
   screen is finished with, and what follows is typed like a new take at the caret, so no backspace can reach
   the edit. The sealed part is found again in every later hypothesis and in the final transcript by its words

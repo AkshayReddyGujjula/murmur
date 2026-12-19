@@ -2090,7 +2090,8 @@ namespace Murmur.App
                 NoteInputInTarget(!key || edits || ShortcutHook.IsCaretKey(info));
                 if (edits) _liveEditKeyAtMs = PauseClockMs();
                 else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
-                if (edits || info.Vk == 0x0D) _liveSentByEnter = !edits && !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
+                if (info.Vk == 0x0D) _liveSentByEnter |= !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
+                else if (edits && info.Vk != 0x08 && info.Vk != 0x2E) _liveSentByEnter = false; // those two leave an empty box empty
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
                 else NoteLiveTargetLeft();
                 if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
@@ -2844,7 +2845,9 @@ namespace Murmur.App
             string shown = LiveSeal.PlainChars(tail.TailText);
             if (!_liveWordsSeen && after.Length == 0 && shown.Length < UiaPasswordCheck.MaxTailChars
                 && shown.IndexOf(expected.Trim(), StringComparison.Ordinal) < 0) return true;
-            return StandsRightAfterTypedText(shown);
+            // In the middle of a word the user's own letters have completed the typed text by chance.
+            return !(after.Length > 0 && Char.IsLetterOrDigit(after[0]) && shown.Length > 0 && Char.IsLetterOrDigit(shown[shown.Length - 1]))
+                && StandsRightAfterTypedText(shown);
         }
 
         // Everything up to the caret is as live typing left it, so the user has changed what follows and gone

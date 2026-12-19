@@ -1411,7 +1411,7 @@ namespace Murmur.Tests.App
             {
                 foreach (string label in new[] { "", "T" })
                 {
-                    foreach (string how in new[] { "Enter", "Enter, click", "Enter, away", "Enter, Ctrl+K", "Enter, click later", "click, Enter",
+                    foreach (string how in new[] { "Enter", "Enter, click", "Enter, away", "Enter, Ctrl+K", "Enter, click later", "Enter, Backspace, click", "Enter, click, Enter", "click, Enter",
                         "only a click", "Backspace, click", "Shift+Enter, click", "Ctrl+K, name, Enter", "Enter, other box" })
                     {
                         using (AwayHarness take = EditTake(tier))
@@ -1434,8 +1434,10 @@ namespace Murmur.Tests.App
                                 if (how.StartsWith("Shift", StringComparison.Ordinal)) take.Key(Enter, 0x10); else take.Key(Enter);
                             }
                             if (how == "Backspace, click") take.Key(Back);
+                            if (how == "Enter, Backspace, click") { take.Key(Back); take.Key(Delete); }
                             if (how == "Enter, click later") { take.Poll(30); take.Poll(800); Check(!take.Paused, name + "goes on before the click"); }
                             if (how.IndexOf("click", StringComparison.Ordinal) > 0) take.Click(FakeTarget, true);
+                            if (how == "Enter, click, Enter") take.Key(Enter);
                             if (how == "Enter, Ctrl+K") take.Key(0x4B, AwayHarness.Ctrl);
                             if (how == "Enter, away") { take.Leave(); take.Foreground = FakeTarget; }
                             if (how == "Enter, other box") { take.Click(FakeTarget, true); take.EditorId = "42.9"; }
@@ -1449,6 +1451,7 @@ namespace Murmur.Tests.App
                                 Check(take.Paused && take.Text == "", name + "nothing is typed (" + take.Text + ")");
                                 continue;
                             }
+                            if (how == "Enter, Backspace, click") for (int i = 0; i < 3; i++) take.Poll(800);
                             Check(!take.Paused, name + "the emptied box is recognized");
                             take.Drain();
                             take.AfterSend = delegate { take.After = ""; }; // the label goes with the first letter
@@ -2039,6 +2042,18 @@ namespace Murmur.Tests.App
                         Check(end.StartsWith(box + ">>", StringComparison.Ordinal) && end.EndsWith(" home.", StringComparison.Ordinal), name + "and the rest is only offered [" + end + "]");
                     }
                 }
+                // The user writes the same word into the last one: "then|then" reads like the typed text.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "we went to the big ship and then");
+                    take.Click(FakeTarget, true);
+                    take.Edit("we went to the big ship and then", "then");
+                    foreach (char letter in "then") take.Key(Char.ToUpperInvariant(letter));
+                    take.Poll(30);
+                    for (int i = 0; i < 5; i++) take.Poll(800);
+                    Speak(take, "we went to the big ship and then we left");
+                    Check(take.Paused && take.Text + take.After == "we went to the big ship and thenthen", tier + ": nothing is typed into the middle of a word (" + take.Text + "|" + take.After + ")");
+                }
                 foreach (string before in new[] { "", "Dear Ann, ", new string('x', 600) + " " })
                 {
                     foreach (string how in new[] { "written", "deleted", "only seen at the end", "same words elsewhere" })
@@ -2439,6 +2454,15 @@ namespace Murmur.Tests.App
                             if (++letters < 3 || letters == 10) SpeakOn(take, all, ref words, between); else StaySilent(take, between);
                         }
                         Check(take.CaretMoves == 0 && take.Text == "please share the smaller", name + "only the user's letters (" + take.Text + ")");
+                        // Then silence again and new words: only 2.5 s after the last letter.
+                        Press(take, 'x');
+                        take.Quiet(1300);
+                        words += 2;
+                        take.Say(FirstWords(all, words), "");
+                        for (int i = 0; i < 2; i++) take.Poll(400);
+                        Check(take.CaretMoves == 0, name + "not yet");
+                        for (int i = 0; i < 3; i++) take.Poll(400);
+                        Check(take.CaretMoves == 1, name + "now the caret goes back");
                     }
                 }
                 // Typed on too early: the user goes on editing at once, so longer quiet is needed from then on.
