@@ -47,7 +47,9 @@ namespace Murmur.App.Ui
             if (captionFont != null && Math.Abs(captionFontScale - scale) < 0.001f) return captionFont;
             if (captionFont != null) captionFont.Dispose();
             captionFontScale = scale;
-            captionFont = new Font("Segoe UI", 9f * scale, FontStyle.Regular, GraphicsUnit.Point);
+            // Pixels, not points: on a system-DPI-aware process a point size is scaled by Windows again,
+            // so above 100% the text came out far too big and long messages were cut off.
+            captionFont = new Font("Segoe UI", 12f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             return captionFont;
         }
 
