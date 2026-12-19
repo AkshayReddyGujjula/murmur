@@ -1901,7 +1901,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   dialog of the target was in front, `ShortcutHook.IsOwnedBy`: Undo can be chosen there) and the text after the caret is unchanged, a
   box that shows exactly the typed text without its last part is believed: the record is cut to what is there
   (`DropLostWords`, `LiveSeal.ShownChars`) and the missing part is typed again by the usual catch-up, or by the
-  last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late,
+  last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late
+  (at take end, where nobody comes back to look, it is watched for 900 ms),
   and the match must be at least 16 characters or the whole box, and possible in one place only. Keys, further
   clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
   **The caret goes back by itself (`ReturnLiveCaret`), but edits always win.** Words alone never prove that an
@@ -1920,7 +1921,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   held keys and buttons are checked again. `Select` on an empty range moves the caret; at the very end of the
   box, where text typed after a `Select` got lost in Lexical and ProseMirror, the UI thread sends Ctrl+End after
   the same checks. Neither proves anything: typing goes on only when a later ordinary check confirms the place.
-  At most two tries until the next key or click in the box, then it stays paused. When the take is stopped with words
+  At most two tries until the next key or click in the box, then it stays paused; a timeout or a key held at the
+  wrong moment counts as none, at most four times. When the take is stopped with words
   still missing, the same move is tried once before the cut (`ReturnLiveCaretAtEnd`), if the last key or click is
   1.5 s old and returns were not ended; it waits up to 1 s for the stop shortcut to be released. Any input or
   doubt: the words are offered as before. No text is ever changed, and boxes without

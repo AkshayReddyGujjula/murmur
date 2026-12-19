@@ -104,6 +104,7 @@ namespace Murmur.App
         private long _liveTargetInputAtMs;        // when the last such key or click came
         private int _liveWordsAtRest;             // how many words were recognized until then
         private int _liveCaretMoves;              // tries to put the caret back since then
+        private int _liveCaretExcused;            // and those that did not count
         private bool _liveCaretMoving;            // one is on its way
         private int _liveWordsHeard;              // the most words a hypothesis of this take had
         private long _liveLastWordHeardMs;        // how far the recognizer was when the last new one came
@@ -2515,7 +2516,7 @@ namespace Murmur.App
         private void ForgetInputInTarget()
         {
             _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = false;
-            _liveTargetClicks = _liveCaretMoves = 0;
+            _liveTargetClicks = _liveCaretMoves = _liveCaretExcused = 0;
             _liveShownChars = -1;
             _liveEditKeyAtMs = 0;
         }
@@ -2526,7 +2527,7 @@ namespace Murmur.App
             _liveCaretUnverified = true;
             _liveTargetInputAtMs = PauseClockMs();
             _liveWordsAtRest = LiveWordCount();
-            _liveCaretMoves = 0;
+            _liveCaretMoves = _liveCaretExcused = 0;
             // Who was speaking on already when this came, is editing while speaking: that takes a new pause.
             if (LiveWordCount() > _liveWordsAtPause) _livePauseSeen = false;
             if (!goesBack || _liveCaretReturnOff || _liveCaretReturnedAtMs == 0 || _liveTargetInputAtMs - _liveCaretReturnedAtMs >= LiveReturnRegretMs) return;
@@ -2583,7 +2584,7 @@ namespace Murmur.App
             return LiveSeal.Words(LiveSpeculativePatcher.JoinParts(_liveLastRawCommitted, _liveLastRawTentative)).Length;
         }
 
-        private const int MaxCaretMoves = 2;
+        private const int MaxCaretMoves = 2, MaxCaretExcused = 4;
         // Longer than the pause between the letters of a slow typist. It costs little, as the two words it needs
         // take about as long to be spoken and recognized.
         private const int LiveCaretReturnRestMs = 1200, LiveCaretReturnAtEndRestMs = 1500;
@@ -2698,6 +2699,8 @@ namespace Murmur.App
                 result = !mayMove ? CaretMove.Interrupted : AutoPaste.SendCtrlEnd(out reason) ? CaretMove.CtrlEnd : CaretMove.Unreadable;
             }
             _log.Info("Live typing caret return (result=" + result + ", try=" + _liveCaretMoves + (_stopping ? ", at the end" : "") + ").");
+            // A slow box or a held key was no try, but a hung app is not asked for ever.
+            if ((result == CaretMove.Timeout || result == CaretMove.Interrupted) && _liveCaretMoves > 0 && ++_liveCaretExcused <= MaxCaretExcused) _liveCaretMoves--;
             if (result != CaretMove.Selected && result != CaretMove.CtrlEnd) return false;
             _liveCaretReturnedAtMs = PauseClockMs();
             return true;
@@ -3163,23 +3166,27 @@ namespace Murmur.App
                 bool tailDiverged;
                 int tailVerifiedChars;
                 VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                if (!tailVerified && tail.IdentityVerified && UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)
+                    && ShownTypedChars(tail) > 0)
+                {
+                    // Stopped right after coming back: a slow box may show the last words only now, and typed
+                    // again they would stand there twice.
+                    bool lost = DropLostWords(tail);
+                    for (int looks = 3; looks > 0 && !lost && _liveShownChars > 0; looks--)
+                    {
+                        Thread.Sleep(LostWordsMs);
+                        tail = ReadLiveTail(_liveTarget.FocusHandle, UiaPasswordCheck.MaxTailChars, true, true);
+                        if (looks > 1) _liveShownChars = ShownTypedChars(tail);
+                    }
+                    if (lost || DropLostWords(tail, true)) return PlanLiveReconciliation(_liveTypedBuilder.ToString(), final);
+                    VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
+                }
                 // Also a control that turned read-only or a button that has the focus now.
                 bool editable = LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName) != LiveTargetEditableState.NotEditable;
                 // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
                 bool enough = !inputDiverged || (!ImeState.IsComposing(_liveTarget.FocusHandle)
                     && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim()));
                 bool samePlace = !mayHaveMoved || FollowsSameText(tail);
-                if (!tailVerified && tail.IdentityVerified && UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)
-                    && ShownTypedChars(tail) > 0)
-                {
-                    if (!DropLostWords(tail))
-                    {
-                        Thread.Sleep(LostWordsMs);
-                        tail = ReadLiveTail(_liveTarget.FocusHandle, UiaPasswordCheck.MaxTailChars, true, true);
-                        DropLostWords(tail, true);
-                    }
-                    if (_liveTypedBuilder.Length < typedText.Length) return PlanLiveReconciliation(_liveTypedBuilder.ToString(), final);
-                }
                 if (tailVerified && editable && enough && samePlace)
                 {
                     _liveCaretProblem = null;

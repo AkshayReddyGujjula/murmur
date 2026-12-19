@@ -1772,6 +1772,33 @@ namespace Murmur.Tests.App
                         }
                     }
                 }
+                // Stopped right after coming back, and the box shows the last words late.
+                foreach (string how in new[] { "200", "500", "800", "in parts", "lost in parts" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", late words (" + how + "): ", more = said + " and then home";
+                        Speak(take, more);
+                        take.Leave();
+                        take.Foreground = FakeTarget;
+                        System.Diagnostics.Stopwatch clock = null;
+                        Func<IntPtr, IntPtr, int, UiaTextTailResult> real = UiaPasswordCheck.TailProbeOverride;
+                        if (how == "lost in parts") take.Edit(said);
+                        UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int max)
+                        {
+                            if (clock == null) clock = System.Diagnostics.Stopwatch.StartNew();
+                            long ms = clock.ElapsedMilliseconds;
+                            if (how == "lost in parts") { if (ms > 150) take.Edit(said + " and"); return real(window, focus, max); }
+                            string all = take.Text;
+                            take.Edit(how == "in parts" ? (ms < 200 ? said : ms < 500 ? said + " and" : all) : ms < Int32.Parse(how) ? said : all);
+                            UiaTextTailResult tail = real(window, focus, max);
+                            take.Edit(all);
+                            return tail;
+                        };
+                        string end = Final(take, more + " again.");
+                        Check(end == more + " again.", name + "nothing stands there twice [" + end + "]");
+                    }
+                }
                 // The queue was inside a word, with more words waiting.
                 using (AwayHarness take = EditTake(tier))
                 {
@@ -2068,9 +2095,10 @@ namespace Murmur.Tests.App
                             Check(take.Text + take.After == box && take.Sent.Count == sent && take.CtrlEnds == (after == "" && doubt.StartsWith("select ", StringComparison.Ordinal) ? 2 : 0), name + "nothing is typed (" + take.Text + "|" + take.After + ")");
                             if (doubt != "select goes elsewhere") Check(take.Text.Length == caret, name + "and the caret stays (" + take.Text + "|" + take.After + ")");
                             Check(take.Paused || doubt == "password", name + "still paused");
-                            bool tries = doubt.StartsWith("select ", StringComparison.Ordinal) || doubt == "timeout" || doubt == "after twice" || doubt == "other text" || doubt == "not seen yet" || doubt == "end is gone";
+                            bool tries = doubt.StartsWith("select ", StringComparison.Ordinal) || doubt == "after twice" || doubt == "other text" || doubt == "not seen yet" || doubt == "end is gone";
                             if (tries) Check(take.CaretMoves == 2 && take.Log.IndexOf("caret did not go back (tries=2)", StringComparison.Ordinal) > 0, name + "two tries and the reason in the log (" + take.CaretMoves + ")");
-                            else Check(take.CaretMoves <= 2, name + "at most two tries");
+                            else if (doubt == "timeout") Check(take.CaretMoves == 6 && take.Log.IndexOf("caret did not go back", StringComparison.Ordinal) > 0, name + "a hung app is not asked for ever (" + take.CaretMoves + ")");
+                            else Check(take.CaretMoves <= 6, name + "only a few tries");
                             if (doubt == "selection" || doubt == "other box" || doubt == "password" || doubt == "unreadable" || doubt == "other text, caret at its end") Check(take.CaretMoves == 0, name + "not even tried");
                             if (doubt != "select does nothing") continue;
                             // The user does something new: two new tries.
@@ -2413,6 +2441,28 @@ namespace Murmur.Tests.App
                         }
                         for (int i = 0; i < 2; i++) take.Poll(400);
                         Check(take.CaretMoves == (moves ? 1 : 0), name + (moves ? "the caret goes back" : "the caret stays") + " (" + take.CaretMoves + ")");
+                    }
+                }
+                // A slow box or a key held at the wrong moment uses up no try.
+                foreach (string how in new[] { "timeout", "modifier", "modifier before Ctrl+End" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", how == "modifier before Ctrl+End" ? "" : " Regards"))
+                    {
+                        string name = tier + ", three times " + how + ": ";
+                        Func<string, Func<string, string, bool>, Func<bool>, CaretMove> real = UiaPasswordCheck.CaretMoveOverride;
+                        int timeouts = how == "timeout" ? 3 : 0;
+                        UiaPasswordCheck.CaretMoveOverride = delegate(string after, Func<string, string, bool> isPlace, Func<bool> mayMove)
+                        {
+                            return timeouts-- > 0 ? CaretMove.Timeout : real(after, isPlace, mayMove);
+                        };
+                        if (how != "timeout") take.BeforeMove = delegate { take.Modifier = take.CaretMoves <= 3; };
+                        Speak(take, said);
+                        take.Click(FakeTarget, true);
+                        take.PlaceCaret(20);
+                        SpeakAgain(take, said + " and then");
+                        for (int i = 0; i < 8; i++) { take.Modifier = false; take.Poll(400); }
+                        if (!take.Paused) { take.Drain(); take.TypeQueued(); }
+                        Check(take.Text == said + " and then", name + "then it goes back (" + take.Text + "|" + take.After + ")");
                     }
                 }
                 // Going back into the text right after a return: never again in this take.
