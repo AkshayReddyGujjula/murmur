@@ -258,12 +258,22 @@ namespace Murmur.Tests.App
         private static void CheckFindGh()
         {
             string one = Folder("path"), two = Folder("programs");
-            File.WriteAllText(Path.Combine(two, "gh.exe"), "");
+            File.WriteAllText(Path.Combine(two, "gh.exe"), "x");
             Check(GhCli.Find(one + ";;relative;\"" + two + "\"", new string[0]) == Path.Combine(two, "gh.exe"), "gh.exe from a quoted PATH entry");
             Check(GhCli.Find(one, new[] { two }) == Path.Combine(two, "gh.exe"), "gh.exe from an install folder");
             Check(GhCli.Find(null, new[] { one }) == null && GhCli.Find("bad|<path;.", new[] { one }) == null, "no gh.exe anywhere");
-            File.WriteAllText(Path.Combine(one, "gh.exe"), "");
+            File.WriteAllText(Path.Combine(one, "gh.exe"), "x");
             Check(GhCli.Find(one, new[] { two }) == Path.Combine(one, "gh.exe"), "PATH comes first");
+            string shadow = Folder("shadow"), real = Folder("realgh");
+            File.WriteAllText(Path.Combine(shadow, "gh.exe"), "");
+            File.WriteAllText(Path.Combine(real, "gh.exe"), "x");
+            Check(GhCli.Find(shadow + ";" + real, new string[0]) == Path.Combine(real, "gh.exe"), "an empty gh.exe does not shadow a real one");
+            Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", real);
+            Check(GhCli.Find("%MURMUR_TEST_GH_DIR%", new string[0]) == Path.Combine(real, "gh.exe"), "a PATH entry holding a %variable% is expanded");
+            Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", null);
+            string[] usual = GhCli.InstallFolders();
+            Check(Array.IndexOf(usual, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "scoop", "shims")) >= 0, "Scoop's shims are an install folder");
+            Check(Array.IndexOf(usual, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "chocolatey", "bin")) >= 0, "Chocolatey's bin is an install folder");
         }
 
         private static void CheckGhProcess()

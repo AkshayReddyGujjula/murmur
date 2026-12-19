@@ -38,6 +38,8 @@ namespace Murmur.App.Update
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "GitHub CLI"),
                 Path.Combine(local, "Programs", "GitHub CLI"),
                 Path.Combine(local, "Microsoft", "WinGet", "Links"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "scoop", "shims"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "chocolatey", "bin"),
             };
         }
 
@@ -50,12 +52,13 @@ namespace Murmur.App.Update
             {
                 try
                 {
-                    string folder = entry.Trim().Trim('"');
+                    string folder = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
                     if (folder.Length < 3 || !Path.IsPathRooted(folder)) continue;
                     string candidate = Path.Combine(folder, "gh.exe");
-                    if (File.Exists(candidate)) return candidate;
+                    if (File.Exists(candidate) && new FileInfo(candidate).Length > 0) return candidate;
                 }
                 catch (ArgumentException) { } // not a usable path
+                catch (IOException) { } // a candidate that cannot be inspected is not usable
             }
             return null;
         }
