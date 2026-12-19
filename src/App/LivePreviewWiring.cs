@@ -2115,6 +2115,7 @@ namespace Murmur.App
             {
                 NoteInputInTarget(true);
                 _liveTargetClicks++;
+                NoteLiveTargetLeft(); // also after the stop: the click may have opened another conversation
             }
             if (disposition == ForeignInputDisposition.PauseAway && clickRoot != targetWindow && IsOfTargetProcess(clickRoot)) _liveTargetClicks++; // Undo in a menu, perhaps
             if (menuWasOpen && !inTarget) NoteInputInTarget(true);

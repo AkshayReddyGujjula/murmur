@@ -1513,6 +1513,50 @@ namespace Murmur.Tests.App
                         Check(result.StartsWith(">>", StringComparison.Ordinal) && result.EndsWith("but keep it secret.", StringComparison.Ordinal), name + "only offered [" + result + "]");
                     }
                 }
+                // The other conversation is opened only after the stop, while the final text is computed.
+                foreach (string order in new[] { "stop, Enter, click", "Enter, stop, click" })
+                foreach (bool silent in new[] { false, true })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", " + order + (silent ? ", silent before the last words: " : ": ");
+                        Speak(take, said);
+                        if (silent) take.Quiet(1300);
+                        take.Now += 400;
+                        if (order.StartsWith("stop", StringComparison.Ordinal)) Set(take.App, "_stopping", true);
+                        take.Edit("");
+                        take.Key(Enter);
+                        Set(take.App, "_stopping", true);
+                        take.Click(FakeTarget, true);
+                        take.Now += 300;
+                        string result = Final(take, all + ".");
+                        Check(result.StartsWith(">>", StringComparison.Ordinal) && result.EndsWith("but keep it secret.", StringComparison.Ordinal), name + "only offered [" + result + "]");
+                    }
+                }
+                // A click after the stop into the text that is still there changes nothing: the rest follows it.
+                foreach (bool edited in new[] { false, true })
+                foreach (string after in new[] { "", " Regards" })
+                foreach (bool middle in new[] { false, true })
+                {
+                    using (AwayHarness take = EditTake(tier, "", after))
+                    {
+                        string name = tier + (edited ? ", edited" : "") + ", " + after.Length + " after, stop, click " + (middle ? "in the middle: " : "at the end: "), box = said;
+                        Speak(take, said);
+                        if (edited)
+                        {
+                            take.Quiet(1300);
+                            take.Edit(box = "Hi Ann the salary talk is on ");
+                            PressAndWait(take, Back);
+                            Check(!take.Paused && take.Recorded == "", name + "nothing typed since");
+                        }
+                        Set(take.App, "_stopping", true);
+                        take.Click(FakeTarget, true);
+                        if (middle) take.PlaceCaret(10);
+                        take.Now += 1600;
+                        string result = Final(take, all + ".");
+                        Check(result == box.TrimEnd() + " but keep it secret." && take.After == after, name + "the rest is pasted behind it [" + result + "|" + take.After + "]");
+                    }
+                }
                 // Nothing was left to say: the next message goes on, also from another window; and so does an edited text.
                 foreach (bool sent in new[] { true, false })
                 foreach (bool stop in new[] { false, true })
