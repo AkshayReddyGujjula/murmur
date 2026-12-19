@@ -1758,6 +1758,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   without a caption (e.g. "Copied - press Ctrl+V to paste") and errors replace the card, which fades out.
 - **Type live into the app (`LiveTyping.cs`).** Types only committed words via `SendInput`
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), never sending Enter or Tab.
+  Windows 11 Notepad (focused class `RichEditD2DPT`) garbles such bursts, so after the same checks it gets the edit
+  as `EM_SETSEL`/`EM_REPLACESEL` messages (`NotepadTyping.cs`); no answer within 200 ms counts as a partial send.
   Reuses every `AutoPaste` guard including COM UIA password detection (fresh at take start and final
   reconciliation, cached 250 ms during live bursts, 150 ms timeout so a hung UIA provider stops live typing
   and delivers via normal paste with existing guards): refuses terminals, password fields, elevated targets

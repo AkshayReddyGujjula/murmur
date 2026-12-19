@@ -65,6 +65,7 @@ namespace Murmur.Tests.App
                 TestWindowTitleAndExtendedTail();
                 TestLiveTypingReviewFindings();
                 TestLiveSendTargetRecheck();
+                TestNotepadTyping();
                 TestLiveCaretSpacing();
                 TestSpeculativeOverhangAndRebase();
                 TestReconciliationWordAlignment();
@@ -2741,6 +2742,98 @@ namespace Murmur.Tests.App
                 UnicodeTextInjector.ForegroundWindowOverride = null;
                 UnicodeTextInjector.FocusOfOverride = null;
                 UnicodeTextInjector.SendInputOverride = null;
+            }
+        }
+
+        // Windows 11 Notepad's edit box gets messages instead of SendInput, after the same checks.
+        private static void TestNotepadTyping()
+        {
+            IntPtr win = new IntPtr(0x8101), box = new IntPtr(0x8102);
+            PasteDecision inject = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad",
+                TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            LiveTypingTarget target = new LiveTypingTarget(win, box, inject, "notepad.exe", "Notepad");
+            string content = "one tow", className = "RichEditD2DPT", error;
+            int from = 7, to = 7, keys = 0;
+            uint failing = 0;
+            IntPtr focus = box;
+            bool partial = false, abort = false;
+            List<uint> messages = new List<uint>();
+            Action afterRead = null;
+            try
+            {
+                UnicodeTextInjector.SendInputOverride = delegate(int count) { keys++; return (uint)count; };
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return false; };
+                UnicodeTextInjector.ForegroundWindowOverride = delegate { return win; };
+                UnicodeTextInjector.FocusOfOverride = delegate(IntPtr window) { return focus; };
+                NotepadTyping.ClassNameOverride = delegate(IntPtr window) { return window == box ? className : ""; };
+                NotepadTyping.SenderOverride = delegate(IntPtr window, uint message, ref int start, ref int end, string text)
+                {
+                    Check(window == box, "only the focused box gets messages");
+                    messages.Add(message);
+                    if (message == failing) return false;
+                    if (message == NotepadTyping.EmGetSel)
+                    {
+                        start = from;
+                        end = to;
+                        if (afterRead != null) afterRead();
+                    }
+                    else if (message == NotepadTyping.EmSetSel) { from = start; to = end; }
+                    else
+                    {
+                        content = content.Substring(0, from) + text + content.Substring(to);
+                        from = to = from + text.Length;
+                    }
+                    return true;
+                };
+                Func<int, string, LiveSendResult> send = delegate(int backspaces, string text)
+                {
+                    messages.Clear();
+                    return UnicodeTextInjector.TrySendGuarded(target, backspaces, text, false, out partial, out error, delegate { return abort; });
+                };
+
+                Check(send(2, "wo \u201Cthr\u00EBe\u201D \uD83D\uDE00\r\n") == LiveSendResult.Sent && content == "one two \u201Cthr\u00EBe\u201D \uD83D\uDE00" && from == content.Length,
+                    "Notepad: the last characters are replaced, without line breaks");
+                Check(send(0, "!") == LiveSendResult.Sent && content.EndsWith("\uD83D\uDE00!", StringComparison.Ordinal) && messages.Count == 2, "Notepad: text is added at the caret");
+                Check(send(1, "") == LiveSendResult.Sent && content.EndsWith("\uDE00", StringComparison.Ordinal), "Notepad: backspaces alone");
+                string before = content;
+
+                from = 0;
+                Check(send(1, "x") == LiveSendResult.InputFailed && messages.Count == 1, "Notepad: a selection is not replaced by backspaces");
+                from = to = 2;
+                Check(send(3, "x") == LiveSendResult.InputFailed && messages.Count == 1, "Notepad: never more than what is before the caret");
+                from = to = content.Length;
+                foreach (uint message in new[] { NotepadTyping.EmGetSel, NotepadTyping.EmSetSel, NotepadTyping.EmReplaceSel })
+                {
+                    failing = message;
+                    from = to = content.Length;
+                    Check(send(2, "x") == LiveSendResult.InputFailed && messages[messages.Count - 1] == message, "Notepad: nothing is sent after a failed message");
+                    Check(partial == (message == NotepadTyping.EmReplaceSel), "Notepad: only an unanswered insert counts as a partial send");
+                }
+                failing = 0;
+                from = to = content.Length;
+
+                abort = true;
+                Check(send(0, "x") == LiveSendResult.Aborted && messages.Count == 0, "Notepad: the checks run before any message");
+                abort = false;
+                afterRead = delegate { focus = new IntPtr(0x8103); };
+                Check(send(1, "x") == LiveSendResult.TargetChanged && messages.Count == 1, "Notepad: a dialog that opens meanwhile stops the edit");
+                afterRead = null;
+                focus = box;
+                Check(content == before && keys == 0, "Notepad: SendInput is never used");
+                className = "RICHEDIT50W";
+                Check(send(1, "x") == LiveSendResult.Sent && messages.Count == 0 && keys == 1, "every other box still gets SendInput");
+            }
+            finally
+            {
+                UnicodeTextInjector.SendInputOverride = null;
+                UnicodeTextInjector.ModifierHeldOverride = null;
+                UnicodeTextInjector.ForegroundWindowOverride = null;
+                UnicodeTextInjector.FocusOfOverride = null;
+                NotepadTyping.ClassNameOverride = null;
+                NotepadTyping.SenderOverride = null;
             }
         }
 
