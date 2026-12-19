@@ -228,7 +228,7 @@ namespace Murmur.App
                     int clientWidth = Math.Max(520, acceptWidth + declineWidth + 8 + 32);
                     int labelWidth = clientWidth - 32;
                     int labelHeight = TextRenderer.MeasureText(text ?? "", font,
-                        new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+                        new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
                     int buttonHeight = Math.Max(30, font.Height + 12);
                     // The font grows with display scaling, so only the screen limits the text.
                     dialog.ClientSize = new System.Drawing.Size(clientWidth, 100);
@@ -237,7 +237,7 @@ namespace Murmur.App
                     labelHeight = Math.Max(font.Height, Math.Min(labelHeight, room));
                     int buttonsY = 16 + labelHeight + 12;
                     dialog.ClientSize = new System.Drawing.Size(clientWidth, buttonsY + buttonHeight + 16);
-                    message.Text = text;
+                    message.UseMnemonic = false; message.Text = text;
                     message.SetBounds(16, 16, labelWidth, labelHeight);
                     accept.Text = yes; accept.DialogResult = DialogResult.Yes;
                     accept.SetBounds(clientWidth - 16 - declineWidth - 8 - acceptWidth, buttonsY, acceptWidth, buttonHeight);

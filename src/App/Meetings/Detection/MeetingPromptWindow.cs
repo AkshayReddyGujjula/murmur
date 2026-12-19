@@ -112,6 +112,12 @@ namespace Murmur.App.Meetings
             using (Graphics g = CreateGraphics()) return (int)Math.Round(px * g.DpiX / 96f);
         }
 
+        // App names can hold an "&".
+        private static Size Measure(Graphics g, string text, Font font)
+        {
+            return TextRenderer.MeasureText(g, text, font, new Size(Int32.MaxValue, Int32.MaxValue), TextFormatFlags.NoPrefix);
+        }
+
         private void LayoutPrompt()
         {
             int pad = Px(14), gap = Px(8), buttonH = Px(28);
@@ -119,9 +125,9 @@ namespace Murmur.App.Meetings
             Size[] widths = new Size[_text.Buttons.Length];
             using (Graphics g = CreateGraphics())
             {
-                titleSize = TextRenderer.MeasureText(g, _text.Title, _titleFont);
-                bodySize = TextRenderer.MeasureText(g, _text.Question, _bodyFont);
-                for (int i = 0; i < widths.Length; i++) widths[i] = TextRenderer.MeasureText(g, _text.Buttons[i], _bodyFont);
+                titleSize = Measure(g, _text.Title, _titleFont);
+                bodySize = Measure(g, _text.Question, _bodyFont);
+                for (int i = 0; i < widths.Length; i++) widths[i] = Measure(g, _text.Buttons[i], _bodyFont);
             }
             int rowWidth = 0;
             for (int i = 0; i < widths.Length; i++) rowWidth += widths[i].Width + Px(24) + (i > 0 ? gap : 0);
@@ -148,9 +154,9 @@ namespace Murmur.App.Meetings
             using (Pen border = new Pen(Line))
             using (GraphicsPath outline = Rounded(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), Px(12)))
                 g.DrawPath(border, outline);
-            Size title = TextRenderer.MeasureText(g, _text.Title, _titleFont);
-            TextRenderer.DrawText(g, _text.Title, _titleFont, new Point(pad, pad), TextSoft);
-            TextRenderer.DrawText(g, _text.Question, _bodyFont, new Point(pad, pad + title.Height + Px(2)), Dim);
+            Size title = Measure(g, _text.Title, _titleFont);
+            TextRenderer.DrawText(g, _text.Title, _titleFont, new Point(pad, pad), TextSoft, TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, _text.Question, _bodyFont, new Point(pad, pad + title.Height + Px(2)), Dim, TextFormatFlags.NoPrefix);
             for (int i = 0; i < _buttons.Length; i++)
             {
                 bool primary = i == 0;
@@ -163,7 +169,7 @@ namespace Murmur.App.Meetings
                     g.DrawPath(pen, path);
                 }
                 TextRenderer.DrawText(g, _text.Buttons[i], _bodyFont, _buttons[i], primary ? Surface : TextSoft,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
         }
 

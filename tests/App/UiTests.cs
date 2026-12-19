@@ -54,6 +54,7 @@ namespace Murmur.Tests.App
                 CheckPillWithoutAnimations();
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
+                CheckAmpersandsAreShown();
                 CheckTrayIconConstruction();
                 CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
@@ -726,6 +727,62 @@ namespace Murmur.Tests.App
             Check(showMenu != null, "tray icon keeps a left-click ShowMenu path");
             MethodInfo rebuild = typeof(TrayIcon).GetMethod("RebuildMenu", BindingFlags.Instance | BindingFlags.NonPublic);
             Check(rebuild != null, "tray icon keeps a shared RebuildMenu path");
+        }
+
+        // How far right the text of a themed control reaches, drawn without showing a window.
+        private static int TextEnd(Func<string, Control> make, string text, bool enabled)
+        {
+            Bitmap[] drawn = new Bitmap[2];
+            for (int i = 0; i < 2; i++)
+                using (Form form = new Form())
+                using (Control control = make(i == 0 ? "" : text))
+                {
+                    control.Enabled = enabled;
+                    control.SetBounds(0, 0, 200, 40);
+                    form.Controls.Add(control);
+                    Theme.StyleTree(form);
+                    form.CreateControl();
+                    control.CreateControl();
+                    IntPtr handle = control.Handle;
+                    drawn[i] = new Bitmap(200, 40);
+                    ComboBox combo = control as ComboBox;
+                    if (combo == null) control.DrawToBitmap(drawn[i], new Rectangle(0, 0, 200, 40));
+                    else // Windows does not print a hidden drop-down, so its item is drawn directly
+                        using (Graphics g = Graphics.FromImage(drawn[i]))
+                            typeof(ComboBox).GetMethod("OnDrawItem", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(combo,
+                                new object[] { new DrawItemEventArgs(g, combo.Font, new Rectangle(0, 0, 200, 40), 0, DrawItemState.None) });
+                }
+            int end = -1;
+            for (int x = 0; x < 200; x++)
+                for (int y = 0; y < 40; y++)
+                    if (drawn[0].GetPixel(x, y) != drawn[1].GetPixel(x, y)) end = x;
+            drawn[0].Dispose();
+            drawn[1].Dispose();
+            return end;
+        }
+
+        // An "&" in a shown text must be drawn, not taken as the mark of an access key.
+        private static void CheckAmpersandsAreShown()
+        {
+            Dictionary<string, Func<string, Control>> kinds = new Dictionary<string, Func<string, Control>>();
+            kinds.Add("check box", delegate(string t) { return new CheckBox { Text = t }; });
+            kinds.Add("radio button", delegate(string t) { return new RadioButton { Text = t }; });
+            kinds.Add("label", delegate(string t) { return new Label { Text = t }; });
+            kinds.Add("link", delegate(string t) { return new LinkLabel { Text = t }; });
+            kinds.Add("list", delegate(string t) { ListBox list = new ListBox(); list.Items.Add(t); return list; });
+            kinds.Add("drop-down", delegate(string t)
+            {
+                ComboBox combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+                combo.Items.Add(t);
+                combo.SelectedIndex = 0;
+                return combo;
+            });
+            foreach (KeyValuePair<string, Func<string, Control>> kind in kinds)
+                foreach (bool enabled in new[] { true, false })
+                {
+                    int without = TextEnd(kind.Value, "ii", enabled), with = TextEnd(kind.Value, "i&i", enabled);
+                    Check(without > 0 && with > without + 3, "the & in a " + (enabled ? "" : "disabled ") + kind.Key + " is drawn (ends at " + with + ", without it " + without + ")");
+                }
         }
 
         private static void CheckMenuItemFlags()

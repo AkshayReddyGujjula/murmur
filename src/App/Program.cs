@@ -4275,7 +4275,7 @@ namespace Murmur.App
                 // strictly in-memory (never logged or written to disk). Saving to
                 // text-rules.json happens ONLY when the user clicks this item
                 // (AcceptLearnedCorrection), matching "Teach a word...".
-                menu.Add(Item(TrayMenuHelper.EscapeAmpersands("Learn: \"" + suggestion.Heard + "\" → \"" + suggestion.Replacement + "\""),
+                menu.Add(Item("Learn: \"" + suggestion.Heard + "\" → \"" + suggestion.Replacement + "\"",
                     delegate { AcceptLearnedCorrection(suggestion); }));
                 menu.Add(Item("Dismiss suggestion", delegate { DismissLearnedCorrection(suggestion); }));
                 menu.Add(Separator());

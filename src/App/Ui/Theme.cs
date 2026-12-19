@@ -245,7 +245,7 @@ namespace Murmur.App.Ui
                     int clientWidth = Math.Max(520, total + 32);
                     int labelWidth = clientWidth - 32;
                     int labelHeight = TextRenderer.MeasureText(text ?? "", dialogFont,
-                        new Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
+                        new Size(labelWidth, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
                     labelHeight = Math.Max(dialogFont.Height, Math.Min(labelHeight, 280));
                     int buttonsY = 16 + labelHeight + 14;
                     dialog.ClientSize = new Size(clientWidth, buttonsY + 30 + 16);
@@ -437,6 +437,7 @@ namespace Murmur.App.Ui
             if (check != null)
             {
                 check.FlatStyle = FlatStyle.Flat;
+                check.UseMnemonic = false; // an "&" in the text is an "&"; only buttons have access keys
                 check.ForeColor = Text;
                 if (check.Parent != null) check.BackColor = check.Parent.BackColor;
                 WirePaint(check);
@@ -447,6 +448,7 @@ namespace Murmur.App.Ui
             if (radio != null)
             {
                 radio.FlatStyle = FlatStyle.Flat;
+                radio.UseMnemonic = false;
                 radio.ForeColor = Text;
                 if (radio.Parent != null) radio.BackColor = radio.Parent.BackColor;
                 WirePaint(radio);
@@ -609,6 +611,7 @@ namespace Murmur.App.Ui
             LinkLabel link = control as LinkLabel;
             if (link != null)
             {
+                link.UseMnemonic = false;
                 link.LinkColor = Link;
                 link.ActiveLinkColor = LinkActive;
                 link.VisitedLinkColor = Link;
@@ -650,7 +653,7 @@ namespace Murmur.App.Ui
                 Panel panel = control as Panel;
                 if (panel != null && panel.AutoScroll) WatchScrollbar(panel);
                 Label label = control as Label;
-                if (label != null) WirePaint(label);
+                if (label != null) { label.UseMnemonic = false; WirePaint(label); }
             }
         }
 
@@ -1120,7 +1123,7 @@ namespace Murmur.App.Ui
             {
                 Color textColor = enabled ? control.ForeColor : DisabledText;
                 bool multiline = control.Font != null && bounds.Height > control.Font.Height * 1.4;
-                TextFormatFlags flags = AlignmentFlags(control.TextAlign, TextFormatFlags.NoPadding);
+                TextFormatFlags flags = AlignmentFlags(control.TextAlign, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 if (multiline) flags |= TextFormatFlags.WordBreak;
                 else flags |= TextFormatFlags.EndEllipsis;
                 if (rightToLeft) flags |= TextFormatFlags.RightToLeft;
@@ -1155,7 +1158,7 @@ namespace Murmur.App.Ui
             string text = label.Text ?? String.Empty;
             if (text.Length > 0)
             {
-                TextFormatFlags flags = AlignmentFlags(label.TextAlign, TextFormatFlags.NoPadding);
+                TextFormatFlags flags = AlignmentFlags(label.TextAlign, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 if (label.AutoSize) flags |= TextFormatFlags.EndEllipsis;
                 else flags |= TextFormatFlags.WordBreak;
                 TextRenderer.DrawText(graphics, text, label.Font, bounds, DisabledText, flags);
@@ -1185,13 +1188,13 @@ namespace Murmur.App.Ui
                 }
                 catch (Exception) { }
                 TextRenderer.DrawText(graphics, text, control.Font, bounds, DisabledText,
-                    TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                    TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
             else
             {
                 // The NumericUpDown edit child repaints after its parent, so it must
                 // honour the parent's alignment or disabled digits jump to the left.
-                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                 NumericUpDown number = control.Parent as NumericUpDown;
                 if (number != null)
                 {
@@ -1226,7 +1229,7 @@ namespace Murmur.App.Ui
                 spinner = new Rectangle(bounds.Right - spinnerWidth, bounds.Y, spinnerWidth, bounds.Height);
             }
             HorizontalAlignment align = control.TextAlign;
-            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
             if (align == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
             else if (align == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
             else flags |= TextFormatFlags.Left;
@@ -1315,7 +1318,7 @@ namespace Murmur.App.Ui
             using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, textRect);
             Rectangle inner = new Rectangle(textRect.X + 2, textRect.Y, Math.Max(0, textRect.Width - 4), textRect.Height);
             TextRenderer.DrawText(graphics, combo.Text ?? String.Empty, combo.Font, inner, DisabledText,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
         }
 
         // Repaints disabled TextBoxBase text in DisabledText after the native paint, on
@@ -1781,7 +1784,7 @@ namespace Murmur.App.Ui
                 Rectangle bounds = e.Bounds;
                 bounds.X += 4;
                 bounds.Width -= 4;
-                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                 if (e.Header != null && e.Header.TextAlign == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
                 else if (e.Header != null && e.Header.TextAlign == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
                 TextRenderer.DrawText(e.Graphics, e.Header != null ? e.Header.Text : String.Empty, listView.Font, bounds, Text, flags);
@@ -1801,7 +1804,7 @@ namespace Murmur.App.Ui
                 Rectangle bounds = e.Bounds;
                 bounds.X += 4;
                 bounds.Width -= 4;
-                TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                 HorizontalAlignment align = e.ColumnIndex < view.Columns.Count ? view.Columns[e.ColumnIndex].TextAlign : HorizontalAlignment.Left;
                 if (align == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
                 else if (align == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
@@ -1834,7 +1837,7 @@ namespace Murmur.App.Ui
                     Rectangle bounds = e.CellBounds;
                     bounds.X += 4;
                     bounds.Width -= 4;
-                    TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+                    TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                     DataGridViewContentAlignment align = view.Columns[e.ColumnIndex].DefaultCellStyle.Alignment;
                     if (align == DataGridViewContentAlignment.TopRight || align == DataGridViewContentAlignment.MiddleRight || align == DataGridViewContentAlignment.BottomRight)
                         flags |= TextFormatFlags.Right;
@@ -1903,7 +1906,7 @@ namespace Murmur.App.Ui
                 bounds.X += 4;
                 bounds.Width -= 4;
                 TextRenderer.DrawText(e.Graphics, text, box.Font, bounds, box.Enabled ? Text : DisabledText,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 if (edit && box.Focused)
                     DrawSolidFocus(e.Graphics, new Rectangle(e.Bounds.X + 1, e.Bounds.Y + 1, Math.Max(0, e.Bounds.Width - 2), Math.Max(0, e.Bounds.Height - 2)));
             };
@@ -1924,7 +1927,7 @@ namespace Murmur.App.Ui
                 bounds.Width -= 4;
                 TextRenderer.DrawText(e.Graphics, Convert.ToString(box.Items[e.Index]), box.Font, bounds,
                     box.Enabled ? Text : DisabledText,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 if ((e.State & DrawItemState.Focus) != 0 && box.Focused)
                     DrawSolidFocus(e.Graphics,
                         new Rectangle(e.Bounds.X + 1, e.Bounds.Y + 1, Math.Max(0, e.Bounds.Width - 2), Math.Max(0, e.Bounds.Height - 2)));
@@ -1956,7 +1959,7 @@ namespace Murmur.App.Ui
                     e.Graphics.DrawRectangle(pen, border);
                 TextRenderer.DrawText(e.Graphics, control.TabPages[e.Index].Text, control.Font, e.Bounds,
                     selected ? Text : Muted,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 if (selected && control.Focused)
                     DrawSolidFocus(e.Graphics,
                         new Rectangle(e.Bounds.X + 2, e.Bounds.Y + 2, Math.Max(0, e.Bounds.Width - 4), Math.Max(0, e.Bounds.Height - 4)));
