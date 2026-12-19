@@ -66,6 +66,11 @@ namespace Murmur.Tests.App
                 CommandWhileAwayStopsCatchUp();
                 CommandWordsInSpeechKeepTyping();
                 SpokenCorrectionsTypeCorrected();
+                EditingKeepsLiveTyping();
+                KeysThatAreNoEdit();
+                EditedBoxThatCannotBeConfirmed();
+                EditFollowingCostsAndPrivacy();
+                EditedTakeKeepsWholeTranscript();
                 LeavingEarlyAndStoppingAway();
                 LateCaretProbeKeepsRecoveredContext();
                 CommittedOnlyResumesInsideAWord();
@@ -348,6 +353,7 @@ namespace Murmur.Tests.App
             public IntPtr Foreground = FakeTarget, Focus = FakeFocus;
             public bool Modifier, MouseHeld, Selection, PasswordTail, TailTimesOut;
             public string EditorId = "42.1";
+            public string After;            // what follows the caret; null: an editor that does not tell
             public long Now = 1000;
             public int TailReads;
             public LiveSendResult? FailNextSend;
@@ -394,8 +400,18 @@ namespace Murmur.Tests.App
                     if (TailTimesOut) return new UiaTextTailResult(false, false, "", true);
                     string text = Document.ToString();
                     if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
-                    return new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
+                    UiaTextTailResult result = new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
+                    result.TextAfter = After;
+                    return result;
                 };
+            }
+
+            // Document and After are the box on either side of the caret.
+            public void Edit(string before, string after = null)
+            {
+                Document.Length = 0;
+                Document.Append(before);
+                if (after != null) After = after;
             }
 
             public LiveSendResult Send(LiveTypingTarget target, int backspaces, string text, bool allowPasswordCache,
@@ -833,6 +849,477 @@ namespace Murmur.Tests.App
                     Check(take.Text == "hello", "and nothing is typed on return");
                 }
             }
+        }
+
+        // A take in a box that was read at its start: before|after the caret.
+        private static AwayHarness EditTake(LiveTargetTier tier, string before = "", string after = "")
+        {
+            AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly);
+            take.Edit(before, after);
+            Set(take.App, "_takeTextBeforeCaret", before);
+            Set(take.App, "_liveTextAfterCaret", after);
+            return take;
+        }
+
+        // Live words, then everything the queue still holds.
+        private static void Speak(AwayHarness take, string committed, string tentative = "")
+        {
+            take.Say(committed, tentative);
+            if (!take.Paused) take.TypeQueued();
+        }
+
+        // Keys, then quiet, then the poll that reads the box.
+        private static void PressAndWait(AwayHarness take, params int[] keys)
+        {
+            foreach (int key in keys) take.Key(key);
+            Check(take.Paused && !take.Flag("_liveTypingDiverged"), "a key in a box that can be read only pauses");
+            take.Poll(30);
+            take.Poll(800);
+            if (!take.Paused) take.Drain();
+        }
+
+        // Key-up with this final transcript: what the document holds afterwards. Goes through the same
+        // steps as DeliverTake up to the point where the clipboard would be needed. ">>" marks text that
+        // is only offered to the user, "??" text that could not be placed.
+        private static string Final(AwayHarness take, string raw)
+        {
+            Set(take.App, "_stopping", true);
+            typeof(TrayApp).GetMethod("StopLocalLivePreviewForFinal", Private, null, Type.EmptyTypes, null).Invoke(take.App, null);
+            take.App.SendNextLiveTypeRun(take.Send);
+            object[] cut = { 5, raw, null };
+            bool edited = (bool)typeof(TrayApp).GetMethod("TryCutEditedTake", Private).Invoke(take.App, cut);
+            string rest = (string)cut[2];
+            if (edited && rest == null) return take.Text + "??";
+            TextPipeline pipeline = Get<TextPipeline>(take.App, "_textPipeline");
+            string text = (string)Call(take.App, "FormatDeliveryTextForCaret", pipeline.Apply(edited ? rest : raw), false);
+            string typed = take.Recorded;
+            if (typed.Length == 0 && !take.Flag("_liveTypingDiverged"))
+            {
+                if (String.IsNullOrWhiteSpace(text)) return take.Text;
+                if (!edited) return take.Text + text;
+                string before = Get<string>(take.App, "_takeTextBeforeCaret") ?? "";
+                Check(TrayApp.VerifyLiveRemainderTarget(FakeTarget, FakeFocus, before, "42.1") == TrayApp.LiveRemainderCheck.Verified, "the paste after an edit is checked");
+                return take.Text + text;
+            }
+            ReconcilePlan plan = (ReconcilePlan)Call(take.App, "PlanLiveReconciliation", typed, text);
+            switch (plan.Action)
+            {
+                case ReconcileAction.ExactMatch: return take.Text;
+                case ReconcileAction.TailPatch:
+                    Check(plan.Backspaces <= typed.Length, "the final patch stays inside what was typed since the edit");
+                    return take.Text.Substring(0, take.Text.Length - plan.Backspaces) + plan.TypeText;
+                case ReconcileAction.PasteRemainder: return take.Text + plan.PasteText;
+                case ReconcileAction.DivergedClipboardOnly: return take.Text + (String.IsNullOrWhiteSpace(text) ? "" : ">>" + plan.ClipboardText);
+                default: return plan.Action.ToString();
+            }
+        }
+
+        private const int Back = 0x08, Enter = 0x0D, Delete = 0x2E, LeftKey = 0x25, HomeKey = 0x24;
+
+        // Every way a user edits the dictation while still talking, in all three typing modes: the edit
+        // stays, live typing goes on behind it, and the final pass touches only what came after.
+        private static void EditingKeepsLiveTyping()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                // said before the edit | box before the caret after it | live after it | final transcript | box at the end
+                string[][] cases = {
+                    new[] { "last word deleted", "We went to the big ship", "We went to the big ", "We went to the big shop and then we left", "We went to the big shop and then we left.", "We went to the big and then we left." },
+                    new[] { "no space left", "We went to the big ship", "We went to the big", "We went to the big ship and then we left", "We went to the big ship and then we left.", "We went to the big and then we left." },
+                    new[] { "middle word deleted", "We really went to the big shop", "We went to the big shop", "We really went to the big shop and then", "We really went to the big shop and then we left.", "We went to the big shop and then we left." },
+                    new[] { "words typed by hand", "We went to the big ship", "We went to the old harbour", "We went to the big ship and then", "We went to the big ship and then home.", "We went to the old harbour and then home." },
+                    new[] { "repeated words", "the big red and the big blue and the big ship", "the big red and the big ship", "the big red and the big blue and the big ship sailed", "The big red and the big blue and the big ship sailed off.", "the big red and the big ship sailed off." },
+                    new[] { "repeated sentence", "I like it. I like it.", "I like it.", "I like it. I like it. I like it", "I like it. I like it. I like it.", "I like it. I like it." },
+                    new[] { "a new line by Enter", "please send the report", "please send the report\r\n", "please send the report by Friday", "Please send the report by Friday.", "please send the report\r\nby Friday." },
+                    new[] { "a respelled word at the cut", "call John about the gonna go", "call John about the ", "call John about the going to go tomorrow", "Call John about the going to go tomorrow.", "call John about the tomorrow." },
+                    new[] { "an early word respelled", "a colour we saw on the wall near the old gate", "a colour we saw on the wall near the old ", "a colour we saw on the wall near the old gate and", "A color we saw on the wall near the old gates and left.", "a colour we saw on the wall near the old and left." },
+                    new[] { "a filler in the speech", "So um I went to the shop", "So I went to the ", "So um I went to the shop and then", "So um I went to the shop and then home.", "So I went to the and then home." },
+                    new[] { "stutters at the cut", "I I went to the the shop um and", "I went to ", "I I went to the the shop um and bought", "I I went to the the shop um and bought milk.", "I went to bought milk." },
+                };
+                foreach (string[] c in cases)
+                {
+                    foreach (bool wordsDuringEdit in new[] { false, true })
+                    {
+                        using (AwayHarness take = EditTake(tier))
+                        {
+                            string name = tier + ", " + c[0] + (wordsDuringEdit ? ", talking meanwhile" : "") + ": ";
+                            Speak(take, c[1]);
+                            take.Key(Back);
+                            take.Edit(c[2]);
+                            if (wordsDuringEdit) Speak(take, c[3]);
+                            Check(take.Text == c[2], name + "nothing is typed during the edit");
+                            PressAndWait(take, Back);
+                            Check(!take.Paused, name + "quiet resumes");
+                            if (!wordsDuringEdit) Speak(take, c[3]);
+                            Check(take.Text.StartsWith(c[2], StringComparison.Ordinal) && take.Text.Length > c[2].Length, name + "live typing goes on (" + take.Text + ")");
+                            string end = Final(take, c[4]);
+                            Check(end == c[5], name + "end [" + end + "] expected [" + c[5] + "]");
+                        }
+                    }
+                    // The new words come only with the final transcript.
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, c[1]);
+                        take.Edit(c[2]);
+                        PressAndWait(take, Back);
+                        string end = Final(take, c[4]);
+                        Check(end == c[5], tier + ", " + c[0] + ", nothing typed since: end [" + end + "]");
+                    }
+                }
+
+                // Stopped right after the edit: nothing is added and nothing is offered.
+                foreach (bool quiet in new[] { true, false })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, "We went to the big ship");
+                        take.Edit("We went to the big ");
+                        if (quiet) PressAndWait(take, Back); else take.Key(Back);
+                        Check(Final(take, "We went to the big shop.") == "We went to the big ", tier + ": stopping after an edit leaves the box alone");
+                    }
+                }
+                // Stopped during the edit with new words known: the box is read at key-up.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "We went to the big ship");
+                    take.Key(Back);
+                    take.Edit("We went to the big ");
+                    Check(Final(take, "We went to the big ship and then home.") == "We went to the big and then home.", tier + ": new words still get their place at key-up");
+                }
+                // A long stretch said during the edit does not hide where the typed words end.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "I I went to the the shop um and");
+                    take.Key(Back);
+                    take.Edit("I went to ");
+                    Speak(take, "I I went to the the shop um and " + LongRest);
+                    PressAndWait(take, Back);
+                    Check(take.Text.StartsWith("I went to and then we walked along", StringComparison.Ordinal), tier + ": a long stretch during the edit follows (" + take.Text + ")");
+                }
+                // The same words again after sending are new words.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "please send the report");
+                    take.Edit("");
+                    PressAndWait(take, Enter);
+                    Speak(take, "please send the report please send");
+                    Check(take.Text == "please send", tier + ": repeated words are typed again (" + take.Text + ")");
+                }
+                // Sent as a chat message: only the new words, in the emptied box.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "please send the report");
+                    take.Edit("");
+                    PressAndWait(take, Enter);
+                    Check(!take.Paused, tier + ": an emptied box goes on");
+                    Speak(take, "please send the report and call");
+                    Check(take.Text == "and call", tier + ": only new words are typed after sending (" + take.Text + ")");
+                    Check(Final(take, "Please send the report and call Bob.") == "and call Bob.", tier + ": and the sent text is not delivered again");
+                }
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "please send the report");
+                    take.Edit("");
+                    PressAndWait(take, Enter);
+                    Check(Final(take, "Please send the report.") == "", tier + ": nothing is left to deliver after sending");
+                }
+                // Two edits in one take.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "First we went");
+                    take.Edit("First we ");
+                    PressAndWait(take, Back);
+                    Speak(take, "First we went home early");
+                    Check(take.Text == "First we home early", tier + ": first edit (" + take.Text + ")");
+                    take.Edit("First we home ");
+                    PressAndWait(take, Back);
+                    Speak(take, "First we went home early and slept");
+                    Check(Final(take, "First we went home early and slept.") == "First we home and slept.", tier + ": two edits");
+                }
+                // Text around the dictation, and an edit that leaves it alone.
+                using (AwayHarness take = EditTake(tier, "Dear Ann, ", "\r\n\r\nBest regards"))
+                {
+                    Speak(take, "we went to the big ship");
+                    take.Key(LeftKey);
+                    take.Edit("Dear Ann, we went to the ", "big ship\r\n\r\nBest regards");
+                    Speak(take, "we went to the big ship and then");
+                    PressAndWait(take, LeftKey);
+                    Check(take.Paused && take.Text == "Dear Ann, we went to the ", tier + ": a caret in the middle of the text only waits");
+                    take.Edit("Dear Ann, we went to the ship", "\r\n\r\nBest regards");
+                    PressAndWait(take, Delete, 0x23);
+                    Check(take.Text == "Dear Ann, we went to the ship and then", tier + ": back at the end of the dictation it goes on (" + take.Text + ")");
+                    Check(Final(take, "We went to the big ship and then home.") == "Dear Ann, we went to the ship and then home.", tier + ": text around stays");
+                }
+                // The caret is elsewhere at the end: the box stays alone and only the new words are offered.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "We went to the big ship");
+                    take.Key(Delete);
+                    take.Edit("We went ", "the big ship");
+                    string end = Final(take, "We went to the big ship and then home.");
+                    Check(end == "We went >>and then home.", tier + ": a caret elsewhere gets nothing [" + end + "]");
+                }
+                // Words that cannot be found again are never guessed at.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "one two three four five six");
+                    take.Edit("one two three");
+                    PressAndWait(take, Back);
+                    Speak(take, "something else entirely was said");
+                    Check(take.Text == "one two three", tier + ": a hypothesis without the sealed words types nothing");
+                    Check(Final(take, "Something else entirely was said here.") == "one two three??", tier + ": and the final text is left in Recent");
+                }
+            }
+        }
+
+        // What does not edit, and what might be another text.
+        private static void KeysThatAreNoEdit()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "hello big world");
+                    take.Key(0xAF); // volume up
+                    Check(!take.Paused, tier + ": a volume key is ignored");
+                    take.Key(LeftKey);
+                    take.Key(0x43, AwayHarness.Ctrl);
+                    take.Key(0x27);
+                    take.Poll(30);
+                    take.Poll(500);
+                    Check(take.Paused, tier + ": the quiet time is counted from the last key");
+                    take.Poll(300);
+                    Speak(take, "hello big world again");
+                    Check(take.Text == "hello big world again" && take.Recorded == take.Text, tier + ": arrows and copying change nothing (" + take.Text + ")");
+                    Check(Final(take, "Hello big world again.") == "Hello big world again.", tier + ": and the whole take is still finished");
+                }
+                // A thread or file switched by a chord may reuse the same box: empty proves nothing then.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "hello big world");
+                    take.Key(0x4E, AwayHarness.Ctrl); // Ctrl+N
+                    take.Edit("");
+                    PressAndWait(take, Back);
+                    Speak(take, "hello big world again");
+                    Check(take.Paused && take.Text == "", tier + ": another empty text in the same box gets nothing");
+                    take.Edit("ok");
+                    PressAndWait(take, 0x4B);
+                    Check(take.Paused && take.Text == "ok", tier + ": nor does another text");
+                    take.Edit("hello big world");
+                    PressAndWait(take, 0x23);
+                    Check(take.Text == "hello big world again", tier + ": back in the dictation it catches up (" + take.Text + ")");
+                }
+                // Clicking elsewhere without editing waits for the caret, as before.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "hello big world");
+                    take.Click(FakeTarget, true);
+                    take.Edit("hello ", "big world");
+                    take.Return();
+                    Speak(take, "hello big world again");
+                    Check(take.Paused && take.Text == "hello ", tier + ": a click alone waits");
+                    take.Edit("", "");
+                    take.Poll(400);
+                    Check(take.Paused, tier + ": a box emptied by a click is not followed");
+                    take.Edit("hello big world", "");
+                    take.Poll(400);
+                    take.Drain();
+                    Check(take.Text == "hello big world again", tier + ": and resumes at the end");
+                }
+                // A short typed word also stands elsewhere.
+                using (AwayHarness take = EditTake(tier, "so ", " and so on"))
+                {
+                    Speak(take, "go");
+                    take.Edit("let it go", " so go and so on");
+                    PressAndWait(take, LeftKey);
+                    Check(take.Paused, tier + ": a short match alone does not resume after keys");
+                }
+            }
+            // Boxes that were never read, or have no id, keep the first key as the end of live typing.
+            foreach (string missing in new[] { "after", "id" })
+            {
+                using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+                {
+                    if (missing == "after") Set(take.App, "_liveTextAfterCaret", null);
+                    else Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Edit", null));
+                    Speak(take, "hello big world");
+                    take.Key(Back);
+                    Check(take.Flag("_liveTypingDiverged"), "unreadable (" + missing + "): a key still ends live typing");
+                    Check(Final(take, "Hello big world again.") == "hello big world>>Hello big world again.", "and the whole text is offered");
+                }
+            }
+            // A key before the first live word: live typing stays off for the take.
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+            {
+                take.Key(0x41);
+                Speak(take, "hello");
+                Check(take.Text == "" && !take.Flag("_liveTypingEligible") && !take.Flag("_liveTypingDiverged"), "a key before the first word leaves the normal delivery");
+            }
+        }
+
+        // Selections, timeouts, other editors and passwords during an edit: wait or stop, never type.
+        private static void EditedBoxThatCannotBeConfirmed()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string fault in new[] { "selection", "timeout", "editor", "after", "away" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, "We went to the big ship");
+                        take.Edit("We went to the big ");
+                        take.Selection = fault == "selection";
+                        take.TailTimesOut = fault == "timeout";
+                        if (fault == "editor") take.EditorId = "42.9";
+                        if (fault == "after") take.After = null;
+                        take.Key(Back);
+                        if (fault == "away") take.Foreground = AwayHarness.Other;
+                        for (int i = 0; i < 5; i++) take.Poll(500);
+                        Speak(take, "We went to the big ship and then");
+                        for (int i = 0; i < 5; i++) take.Poll(500);
+                        Check(take.Paused && take.Text == "We went to the big ", tier + ", " + fault + ": nothing is typed");
+                        // It clears up: the words that were missed follow.
+                        take.Selection = take.TailTimesOut = false;
+                        take.EditorId = "42.1";
+                        take.After = "";
+                        take.Foreground = FakeTarget;
+                        take.Poll(2000);
+                        take.Poll(2000);
+                        take.Drain();
+                        Check(take.Text == "We went to the big and then", tier + ", " + fault + ": then it catches up (" + take.Text + ")");
+                    }
+                }
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, "We went to the big ship");
+                    take.Key(Back);
+                    take.PasswordTail = true;
+                    take.Poll(30);
+                    take.Poll(800);
+                    Check(take.Flag("_liveTypingPasswordDetected"), tier + ": a password box ends live typing");
+                }
+            }
+            // A modifier held for long: waits for its release instead of ending live typing.
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (bool readable in new[] { true, false })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        if (!readable) Set(take.App, "_liveTextAfterCaret", null);
+                        Speak(take, "hello big world");
+                        Call(take.App, "PauseForHeldModifier");
+                        Check(take.Paused == readable && take.Flag("_liveTypingPausedForCommand") == !readable, tier + ": a held modifier pauses where the caret can be checked");
+                        take.Modifier = true;
+                        Speak(take, "hello big world again");
+                        take.Poll(30);
+                        take.Poll(800);
+                        Check(take.Text == "hello big world", tier + ": nothing is typed while it is held");
+                        take.Modifier = false;
+                        take.Poll(30);
+                        take.Poll(200);
+                        if (!take.Paused) take.Drain();
+                        Check(take.Text == (readable ? "hello big world again" : "hello big world"), tier + ": and typing goes on after the release (" + take.Text + ")");
+                    }
+                }
+            }
+            // A placeholder that an editor reports as text is gone after the first word.
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified, "", "Ask anything"))
+            {
+                Speak(take, "We went to the big ship");
+                take.Edit("We went to the big ", "");
+                PressAndWait(take, Back);
+                Check(!take.Paused, "a vanished placeholder does not hide the end of the dictation");
+            }
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified, "", "\r\nBest regards"))
+            {
+                Speak(take, "We went to the big ship");
+                take.Edit("We went to the big \r\nBest regards", "");
+                PressAndWait(take, Back);
+                Check(take.Paused, "the end of the document behind other text is not the end of the dictation");
+            }
+            // Caret-aware spacing switched off: words after an edit still do not run together.
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+            {
+                Get<AppSettings>(take.App, "_settings").CaretAwareInsertion = false;
+                Speak(take, "We went to the big ship");
+                take.Edit("We went to the big");
+                PressAndWait(take, Back);
+                Speak(take, "We went to the big ship and then");
+                Check(Final(take, "We went to the big ship and then home.") == "We went to the big and then home.", "spacing after an edit without caret-aware insertion");
+            }
+        }
+
+        // Typing without edits reads nothing new, and nothing about an edit reaches the log.
+        private static void EditFollowingCostsAndPrivacy()
+        {
+            using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+            {
+                take.After = "secretafter";
+                Set(take.App, "_liveTextAfterCaret", "secretafter");
+                for (int i = 1; i <= 8; i++) Speak(take, String.Join(" ", "alpha bravo charlie delta echo foxtrot golf hotel".Split(' '), 0, i));
+                Check(take.TailReads == 0, "typing without edits reads nothing (got " + take.TailReads + ")");
+                Speak(take, "alpha bravo charlie delta echo foxtrot golf", "hotels");
+                take.Edit("alpha bravo charlie delta echo foxtrot ");
+                PressAndWait(take, Back);
+                Check(!take.Paused, "the edit is followed");
+                string log = take.Log;
+                foreach (string secret in new[] { "alpha", "foxtrot", "secretafter", "42.1" })
+                    Check(log.IndexOf(secret, StringComparison.Ordinal) < 0, "the log holds no text, context or id");
+                Check(UiaPasswordCheck.TryReadTailBeforeCaret(FakeTarget, FakeFocus, 32, 60, false).TextAfter == null, "ordinary reads do not ask for the text after the caret");
+                Check(UiaPasswordCheck.TryReadTailBeforeCaret(FakeTarget, FakeFocus, 32, 60, false, true).TextAfter == "secretafter", "a read for an edit does");
+                take.PasswordTail = true;
+                Check(UiaPasswordCheck.TryReadTailBeforeCaret(FakeTarget, FakeFocus, 32, 60, false, true).TextAfter == null, "never from a password box");
+                Call(take.App, "ClearLiveTakeState");
+                Check(Get<string>(take.App, "_liveSealedRaw") == "" && Get<string>(take.App, "_liveTextAfterCaret") == null
+                    && Get<string>(take.App, "_liveLastRawCommitted") == "" && Get<string>(take.App, "_liveTypedRaw") == "", "the take's text is forgotten at its end");
+            }
+        }
+
+        // The whole take stays in Recent and the statistics; "Paste last" gives only what came after the edit.
+        private static void EditedTakeKeepsWholeTranscript()
+        {
+            string historyPath = Path.Combine(Path.GetTempPath(), "murmur-edit-" + Guid.NewGuid().ToString("N") + ".dat");
+            using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+            using (Murmur.App.Audio.MicLevelMeter mic = new Murmur.App.Audio.MicLevelMeter(new Murmur.App.Audio.TakeAudioBuffer()))
+            {
+                foreach (string state in new[] { "nothing since", "more since", "not found" })
+                {
+                    foreach (bool keepHistory in new[] { true, false })
+                    {
+                        using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+                        {
+                            Set(take.App, "_overlay", overlay);
+                            Set(take.App, "_mic", mic);
+                            Set(take.App, "_takeAudio", new Murmur.App.Audio.TakeAudioBuffer());
+                            Set(take.App, "_clipboardRestore", new ClipboardRestore());
+                            Set(take.App, "_cachedChunkLock", new object());
+                            Set(take.App, "_textRulesPath", historyPath + ".json");
+                            Set(take.App, "_historyPath", historyPath);
+                            Get<AppSettings>(take.App, "_settings").KeepHistory = keepHistory;
+                            Get<AppSettings>(take.App, "_settings").AutoLearnCorrections = false;
+                            Speak(take, "We went to the big ship");
+                            take.Edit("We went to the big ");
+                            PressAndWait(take, Back);
+                            string whole = state == "nothing since" ? "We went to the big ship." : state == "more since" ? "We went to the big ship and then" : "Something else entirely was said here.";
+                            if (state == "more since") Speak(take, "We went to the big ship and then");
+                            string box = take.Text;
+                            Set(take.App, "_stopping", true);
+                            Call(take.App, "DeliverTake", 5, whole);
+                            Check(take.Text == box && Get<int>(take.App, "_takeId") == 0, state + ": the take ends and the box stays");
+                            string notice = Get<string>(take.App, "_lastResultNotice");
+                            Check((notice == null) == (state != "not found"), state + ": notice (" + notice + ")");
+                            string kept = keepHistory ? ((TranscriptHistory)Call(take.App, "EnsureHistory")).Items[0].Text : Get<string>(take.App, "_lastTranscript");
+                            Check(kept == whole, state + ": the whole take is kept (" + kept + ")");
+                            string paste = (string)Call(take.App, "PasteLastText");
+                            Check(paste == (state == "more since" ? "and then" : ""), state + ": Paste last gives only the rest (" + paste + ")");
+                            Set(take.App, "_editedTakeWhole", null); // the next ordinary take
+                            Check((string)Call(take.App, "PasteLastText") == whole, "an ordinary take is pasted whole");
+                        }
+                    }
+                }
+            }
+            foreach (string file in new[] { historyPath, historyPath + ".json" }) try { File.Delete(file); } catch (IOException) { }
         }
 
         private static AwayHarness RulesTake(LiveTargetTier tier, bool speculative)
@@ -1311,7 +1798,8 @@ namespace Murmur.Tests.App
                 Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Verified, "caret after the typed text");
                 Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello word", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "caret after other text");
                 Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.9") == TrayApp.LiveRemainderCheck.Mismatch, "another editor");
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "nothing to compare with");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, null, "42.1") == TrayApp.LiveRemainderCheck.Unknown, "nothing to compare with");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a box that should still be empty");
                 take.Selection = true;
                 Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a selection");
                 take.Selection = false;

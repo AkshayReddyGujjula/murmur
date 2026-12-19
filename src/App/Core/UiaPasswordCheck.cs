@@ -23,6 +23,7 @@ namespace Murmur.App.Core
         public bool IsPassword;
         public bool IdentityVerified;
         public string ElementRuntimeId;
+        public string TextAfter;           // the first characters after the caret; null unless asked for and read
 
         // What the focused element is, read in the same probe; never its value or name. Zero or
         // false when not read. See LiveTypingGuard.EvaluateEditable.
@@ -56,6 +57,7 @@ namespace Murmur.App.Core
             IsPassword = isPassword;
             IdentityVerified = identityVerified;
             ElementRuntimeId = elementRuntimeId ?? "";
+            TextAfter = null;
             ControlTypeId = 0;
             IsEnabledKnown = false;
             IsEnabled = false;
@@ -84,6 +86,7 @@ namespace Murmur.App.Core
         internal const int ControlTypeEdit = 50004;
         internal const int ControlTypeDocument = 50030;
         internal const int MaxTailChars = 512;
+        internal const int MaxTextAfterChars = 64;
         internal const int MaxWindowTitleChars = 256;
 
         // Test seam: when non-null, replaces the real COM call (still runs through the timeout
@@ -230,7 +233,9 @@ namespace Murmur.App.Core
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IUIAutomationTextRange
         {
-            void _Clone();
+            [PreserveSig]
+            int Clone(out IUIAutomationTextRange clone);
+
             void _Compare();
             void _CompareEndpoints();
             void _ExpandToEnclosingUnit();
@@ -288,15 +293,17 @@ namespace Murmur.App.Core
             public readonly IntPtr Window;
             public readonly IntPtr Focus;
             public readonly int MaxChars;
+            public readonly bool WithTextAfter;
             public readonly Func<IntPtr, IntPtr, int, UiaTextTailResult> CustomProbe;
             public bool Completed;
             public UiaTextTailResult Result;
 
-            public TailRequest(IntPtr window, IntPtr focus, int maxChars, Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe)
+            public TailRequest(IntPtr window, IntPtr focus, int maxChars, bool withTextAfter, Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe)
             {
                 Window = window;
                 Focus = focus;
                 MaxChars = maxChars;
+                WithTextAfter = withTextAfter;
                 CustomProbe = customProbe;
             }
 
@@ -531,7 +538,7 @@ namespace Murmur.App.Core
                     else
                     {
                         if (uia == null) uia = (IUIAutomation)new CUIAutomation();
-                        req.Result = QueryTailBeforeCaret(uia, req.Window, req.Focus, req.MaxChars);
+                        req.Result = QueryTailBeforeCaret(uia, req.Window, req.Focus, req.MaxChars, req.WithTextAfter);
                     }
                 }
                 catch
@@ -582,8 +589,9 @@ namespace Murmur.App.Core
             get { lock (Sync) { return tailWorkerBusy || liveTailWaiters > 0; } }
         }
 
+        // withTextAfter costs three more calls into the editor, so reads made while typing never ask for it.
         internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
-            bool lowPriority)
+            bool lowPriority, bool withTextAfter = false)
         {
             if (window == IntPtr.Zero) return UnsupportedTail();
             if (maxChars <= 0) return UnsupportedTail();
@@ -606,7 +614,7 @@ namespace Murmur.App.Core
                     }
                     if (elapsed.ElapsedMilliseconds >= wait) return TimedOutTail();
                     EnsureTailWorkerLocked();
-                    request = new TailRequest(window, focus, boundedMax, customProbe);
+                    request = new TailRequest(window, focus, boundedMax, withTextAfter, customProbe);
                     activeTailRequest = request;
                     tailWorkerBusy = true;
                     WakeTailWorker.Set();
@@ -625,6 +633,7 @@ namespace Murmur.App.Core
             LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(result, null, null);
             result.EditableKnown = editable != LiveTargetEditableState.Unknown;
             result.IsEditable = editable == LiveTargetEditableState.Editable;
+            if (!withTextAfter || result.IsPassword) result.TextAfter = null;
             if (result.IsPassword)
             {
                 // Never surface text read from a password control to callers.
@@ -787,8 +796,26 @@ namespace Murmur.App.Core
             return readSingleSelection();
         }
 
+        private static string ReadTextAfter(IUIAutomationTextRange caret)
+        {
+            IUIAutomationTextRange ahead = null;
+            try
+            {
+                int moved;
+                string text;
+                if (caret.Clone(out ahead) != 0 || ahead == null
+                    || ahead.MoveEndpointByUnit(1, 0, MaxTextAfterChars, out moved) != 0
+                    || ahead.GetText(MaxTextAfterChars, out text) != 0) return null;
+                return text ?? "";
+            }
+            finally
+            {
+                ReleaseComObject(ahead);
+            }
+        }
+
         private static UiaTextTailResult ReadSingleSelectionTail(IUIAutomationTextRangeArray ranges, int maxChars,
-            bool identityVerified, string runtimeId)
+            bool withTextAfter, bool identityVerified, string runtimeId)
         {
             IUIAutomationTextRange range;
             int hrElement = ranges.GetElement(0, out range);
@@ -800,12 +827,15 @@ namespace Murmur.App.Core
                 if (!String.IsNullOrEmpty(selected))
                     return new UiaTextTailResult(true, true, "", false, false, identityVerified, runtimeId);
 
+                string textAfter = withTextAfter ? ReadTextAfter(range) : null;
                 int moved;
                 // Expand only the start endpoint. The end stays at the caret.
                 if (range.MoveEndpointByUnit(0, 0, -maxChars, out moved) != 0) return UnsupportedTail();
                 string tail;
                 if (range.GetText(maxChars, out tail) != 0) return UnsupportedTail();
-                return new UiaTextTailResult(true, false, tail, false, false, identityVerified, runtimeId);
+                UiaTextTailResult result = new UiaTextTailResult(true, false, tail, false, false, identityVerified, runtimeId);
+                result.TextAfter = textAfter;
+                return result;
             }
             finally
             {
@@ -813,7 +843,7 @@ namespace Murmur.App.Core
             }
         }
 
-        private static UiaTextTailResult QueryTailBeforeCaret(IUIAutomation uia, IntPtr window, IntPtr focus, int maxChars)
+        private static UiaTextTailResult QueryTailBeforeCaret(IUIAutomation uia, IntPtr window, IntPtr focus, int maxChars, bool withTextAfter)
         {
             if (maxChars <= 0) return UnsupportedTail();
             IUIAutomationElement element = null;
@@ -834,7 +864,7 @@ namespace Murmur.App.Core
                 if (hrPassword != 0 || isPassword != 0) return PasswordTail(identityVerified);
                 UiaTextTailResult traits = ReadElementTraits(element);
                 bool textPatternPresent;
-                UiaTextTailResult tail = ReadElementTail(element, maxChars, identityVerified, out textPatternPresent);
+                UiaTextTailResult tail = ReadElementTail(element, maxChars, withTextAfter, identityVerified, out textPatternPresent);
                 // An unreadable tail still says what the element is. Every reader of the text checks
                 // Supported first, so the identity alone authorizes nothing.
                 tail.IdentityVerified = identityVerified;
@@ -852,7 +882,7 @@ namespace Murmur.App.Core
             }
         }
 
-        private static UiaTextTailResult ReadElementTail(IUIAutomationElement element, int maxChars, bool identityVerified,
+        private static UiaTextTailResult ReadElementTail(IUIAutomationElement element, int maxChars, bool withTextAfter, bool identityVerified,
             out bool textPatternPresent)
         {
             textPatternPresent = false;
@@ -872,7 +902,7 @@ namespace Murmur.App.Core
                     int count;
                     int hrLength = ranges.get_Length(out count);
                     return ReadTailForSelectionCount(hrLength, count, identityVerified, runtimeId,
-                        delegate { return ReadSingleSelectionTail(ranges, maxChars, identityVerified, runtimeId); });
+                        delegate { return ReadSingleSelectionTail(ranges, maxChars, withTextAfter, identityVerified, runtimeId); });
                 }
                 finally
                 {

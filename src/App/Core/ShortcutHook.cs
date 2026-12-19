@@ -499,6 +499,15 @@ namespace Murmur.App.Core
             return win || (alt && (vk == 0x09 || vk == VkEscape)) || (ctrl && vk == VkEscape);
         }
 
+        // Keys that type, edit or move the caret. Any other chord (Ctrl+Tab, Ctrl+N, Alt+Left) may show
+        // another document in the same box.
+        internal static bool StaysInDocument(ForeignInputInfo key)
+        {
+            if (key.Ctrl == key.Alt) return true; // a plain key, or AltGr
+            return key.Ctrl && (key.Vk == 0x08 || key.Vk == 0x0D || key.Vk == 0x2E || (key.Vk >= 0x23 && key.Vk <= 0x28)
+                || (key.Vk > 0 && "ACXVZYBIU".IndexOf((char)key.Vk) >= 0));
+        }
+
         public static ForeignInputDisposition ClassifyForeignInput(ForeignInputInfo info, IntPtr targetWindow,
             IntPtr foregroundWindow, IntPtr clickRootWindow, bool clickInTargetClientRect, bool isTierA)
         {
@@ -562,6 +571,7 @@ namespace Murmur.App.Core
             if (vk <= 0 || vk > 255) return false;
             // AltGr's synthetic Left Ctrl is not a user keystroke.
             if (vk == 0xA2 && (e.ScanCode & 0x200) != 0) return false;
+            if (vk >= 0xAD && vk <= 0xB3) return false; // volume and media keys edit nothing
             // A lone modifier key is a shortcut chord in progress, not foreign typing.
             if (ShortcutBinding.FamilyOf(vk) >= 0) return false;
             return true;

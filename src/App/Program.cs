@@ -767,6 +767,8 @@ namespace Murmur.App
         private Process _installProcess;
         private DateTime _lastActivityUtc = DateTime.UtcNow;
         private Process _accountProcess;
+        private string _takeWholeText;   // everything said in a take the user edited, for Recent and the statistics; else null
+        private string _editedTakeWhole, _editedTakeRest; // such a take as Recent holds it, and what "Paste last" pastes of it
         private string _lastTranscript; // in-memory fallback when copying fails and history is off
         // Local engine (Phase 5). Local takes get ids from LocalTakeIdBase so they never match an
         // engine id. _takeLocal: the active take runs (or now continues) on the local engine;
@@ -2009,9 +2011,14 @@ namespace Murmur.App
             bool pressEnter = false;
             bool hasLineBreakCommand = false;
             _lastActivityUtc = DateTime.UtcNow;
+            string rest;
+            bool edited = TryCutEditedTake(id, text, out rest);
+            _takeWholeText = edited ? text ?? "" : null;
+            if (edited) text = rest ?? "";
             try
             {
                 ReloadTextRules(true);
+                if (edited) _takeWholeText = _textPipeline.Apply(_takeWholeText);
                 string[] contextTerms = _settings != null && _settings.ContextVocabulary
                     && _takeContextTerms != null && _takeContextTerms.Length > 0 ? _takeContextTerms : null;
                 if (contextTerms != null)
@@ -2023,6 +2030,13 @@ namespace Murmur.App
             // Caret-aware formatting (Astra Q10): the same formatting live typing applied to
             // everything it typed, so the live prefix and this final text stay aligned.
             text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
+            _editedTakeWhole = _takeWholeText;
+            _editedTakeRest = text;
+            if (edited && (rest == null || (_liveTypedBuilder.Length == 0 && !DeliveryRules.HasDeliverableText(text, hasLineBreakCommand))))
+            {
+                FinishEditedTake(id, rest != null);
+                return;
+            }
             // A bare line-break command is delivered to normal targets, but terminals flatten
             // newlines, so there it is "No text" rather than an Enter.
             string deliveryText = text;
@@ -2051,13 +2065,12 @@ namespace Murmur.App
                 ScheduleIdleCheck();
                 return;
             }
-            long spokenMs = _takeSpokenMs;
-            if (spokenMs <= 0 && _takeWatch != null) spokenMs = _takeWatch.ElapsedMilliseconds;
-            if (_stats != null)
-                _stats.Record(DateTime.Now, UsageStats.CountWords(text), text.Length, spokenMs,
-                    _takeLocal ? StatsEngine.Local : StatsEngine.Claude);
+            RecordTakeStats(_takeWholeText ?? text);
             if (TryDeliverLiveTypedTake(id, text, origin, rescued, pressEnter, hasLineBreakCommand)) return;
             string finalCaption = HasLiveCaptionForTake(id) ? text : null;
+            // Nothing is on screen since the edit: the caret must still be where the edit left it.
+            string expectedBefore = edited ? _takeTextBeforeCaret ?? "" : null;
+            if (edited) editorRuntimeId = _liveTarget.EditorRuntimeId;
             EndTakeUi(false);
             string priorResultNote = _resultNote;
             _resultNote = (rescued ? " · transcribed locally" : "") + (priorResultNote ?? "");
@@ -2065,20 +2078,50 @@ namespace Murmur.App
             if (rescued) NoteRescue();
             // Keep the in-memory recovery text immediately. Persist encrypted
             // history only after copying and the initial auto-paste attempt.
-            if (!_settings.KeepHistory) _lastTranscript = text;
+            string transcript = _takeWholeText ?? text;
+            if (!_settings.KeepHistory) _lastTranscript = transcript;
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try
             {
-                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId);
+                Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId, expectedBefore,
+                    edited ? text : null);
             }
             finally
             {
                 _voiceEnter = false;
                 // Clipboard failure still leaves the take available in Recent.
-                if (_settings.KeepHistory) EnsureHistory().Add(text);
+                if (_settings.KeepHistory) EnsureHistory().Add(transcript);
                 _takeAudio.Discard();
                 _rescueExpiresUtc = null;
             }
+            UnloadIfOnDemand();
+            ScheduleIdleCheck();
+        }
+
+        private void RecordTakeStats(string text)
+        {
+            long spokenMs = _takeSpokenMs;
+            if (spokenMs <= 0 && _takeWatch != null) spokenMs = _takeWatch.ElapsedMilliseconds;
+            if (_stats != null)
+                _stats.Record(DateTime.Now, UsageStats.CountWords(text), text.Length, spokenMs,
+                    _takeLocal ? StatsEngine.Local : StatsEngine.Claude);
+        }
+
+        // The user edited the take and the document stays exactly as it is: nothing was said after the
+        // edit (placed), or the words said after it cannot be told from the ones before.
+        private void FinishEditedTake(int id, bool placed)
+        {
+            _log.Info("Take " + id + (placed ? " ended with an edit; nothing to add." : ": the words after the edit could not be told apart."));
+            string transcript = _takeWholeText;
+            RecordTakeStats(transcript);
+            EndTakeUi(false);
+            CompleteTakeBackupDelivery(id, placed);
+            _lastResultNotice = placed ? null : "Couldn't place the last words - copy them from Recent";
+            _overlay.ShowResult(placed, _lastResultNotice ?? "Typed");
+            if (_settings.KeepHistory) EnsureHistory().Add(transcript);
+            else _lastTranscript = transcript;
+            _takeAudio.Discard();
+            _rescueExpiresUtc = null;
             UnloadIfOnDemand();
             ScheduleIdleCheck();
         }
@@ -2089,6 +2132,14 @@ namespace Murmur.App
         {
             if (_takeId != 0 || _overlayFailed) return;
             CancelPendingPaste();
+            string text = PasteLastText();
+            if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
+            _resultNote = null;
+            Deliver(text, null, "last transcript", true); // always the current window
+        }
+
+        private string PasteLastText()
+        {
             string text = null;
             if (_settings.KeepHistory)
             {
@@ -2096,9 +2147,8 @@ namespace Murmur.App
                 if (items.Count > 0) text = items[0].Text;
             }
             else text = _lastTranscript;
-            if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
-            _resultNote = null;
-            Deliver(text, null, "last transcript", true); // always the current window
+            // After an edit or a sent message only what was said since; Recent keeps the whole take.
+            return text != null && text == _editedTakeWhole ? _editedTakeRest : text;
         }
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
@@ -2318,7 +2368,7 @@ namespace Murmur.App
             EventHandler attempt = delegate {
                 if (_disposed || _pasteTimer != paste) return;
                 if (_takeId != 0 || !DeliveryRules.ShouldPaste(_settings.AutoPaste, explicitPaste)) { CancelPendingPaste(); return; }
-                if (!String.IsNullOrEmpty(expectedTypedTail))
+                if (expectedTypedTail != null)
                 {
                     // The check belongs to the attempt that sends, so the stop shortcut's keys come first.
                     if (UnicodeTextInjector.IsModifierHeld() && elapsed.ElapsedMilliseconds < AutoPasteDelivery.ReleaseAfterMilliseconds) return;
@@ -2902,7 +2952,7 @@ namespace Murmur.App
         private string FormatDeliveryTextForCaret(string text, bool hasLineBreakCommand)
         {
             if (String.IsNullOrEmpty(text) || String.IsNullOrWhiteSpace(text)) return text;
-            if (_settings == null || !_settings.CaretAwareInsertion) return text;
+            if (_settings == null || (!_settings.CaretAwareInsertion && !LiveTakeSealed)) return text;
             if (_takeTextBeforeCaret == null) return text;
             TakeTarget origin = _takeTarget;
             // Text typed live is already in the document with this formatting, so the final text
@@ -2931,8 +2981,14 @@ namespace Murmur.App
 
         private string FormatTextForTakeCaret(string text)
         {
-            if (String.IsNullOrWhiteSpace(text) || _settings == null || !_settings.CaretAwareInsertion) return text;
-            if (_takeTextBeforeCaret == null || IsVerbatimTake()) return text;
+            if (String.IsNullOrWhiteSpace(text) || _settings == null || _takeTextBeforeCaret == null) return text;
+            if (!_settings.CaretAwareInsertion || IsVerbatimTake())
+            {
+                // Words after an edit never run into the word before them.
+                string before = _takeTextBeforeCaret;
+                return LiveTakeSealed && before.Length > 0 && !Char.IsWhiteSpace(before[before.Length - 1])
+                    && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? " " + text : text;
+            }
             return CaretInsertionFormatter.FormatForCaret(text, _takeTextBeforeCaret, false, _textRules);
         }
 

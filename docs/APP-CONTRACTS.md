@@ -630,7 +630,8 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   `HasForeignInput`, increments `ForeignInputGeneration`, captures `GetForegroundWindow()` and signed
   click coordinates in a bounded 64-entry queue (`ForeignInputInfo`), and posts `ForeignInput` /
   `ForeignInputDetail` on the hook thread. Modifier keys, AltGr's synthetic Left Ctrl (scan bit 0x200 or
-  same-timestamp Left Ctrl down), and events tagged `Injected`/`AutoPaste.InjectedTag` are ignored.
+  same-timestamp Left Ctrl down), volume and media keys, and events tagged
+  `Injected`/`AutoPaste.InjectedTag` are ignored.
   `ClassifyForeignInput` separates input in other apps (`IgnoreAway`) and window-switch chords/external
   clicks (`PauseAway`) from in-target edits (`DivergeTargetEdit`) and verifiable clicks in a UIA target
   (`VerifyOnTargetClick`), using per-monitor-DPI non-blocking `InspectClickPoint` on the UI thread.
@@ -1770,8 +1771,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   such as Task Manager, `Alt+Tab`, `Ctrl+Shift+Esc`, `Win+*`, taskbar/external clicks) or another pane/tab
   inside the same window, live typing pauses without discarding queued/partial word state while audio
   capture and preview keep running. Keys/clicks in other apps are ignored (`IgnoreAway`), whereas
-  non-switch keystrokes in the target window (`DivergeTargetEdit`) still stop live typing permanently
-  (disabling live typing without diverging when nothing was typed yet). On returning to the target window,
+  non-switch keystrokes in the target window (`DivergeTargetEdit`) are an edit (next item). On returning to the target window,
   a resume attempt first requires `DesktopGuard.IsDefaultInputDesktop()` (the lock screen/UAC secure
   desktop holds the keyboard even when the target still looks focused) and otherwise stays paused.
   `LivePauseResumeGate` waits until modifiers and mouse buttons are released plus a 100 ms focus-settle
@@ -1788,6 +1788,29 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `FocusLostDeliverRemainder` auto-paste into the original window re-verifies the UIA caret tail right
   after `SwitchBack` before sending `Ctrl+V`. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
   detection live continuously through a pending final tail patch after take-end clears `takeActive`.
+- **Editing the dictation while still dictating (`LiveSeal`).** A key in the target pauses live typing when
+  the box was really read at take start (`TextAfter`: up to 64 characters after the caret, taken with the
+  classifier's read) and has an `EditorRuntimeId`; in any other box the first key still ends live typing, and
+  a key before the first live word leaves the take to the normal delivery. After 700 ms without input
+  (`EditSettleMs`) the box is read once per check, 512 characters before the caret and the text after it:
+  still ending with the typed text (at least 16 characters, or the end of the dictation) resumes as after a
+  click; otherwise the caret must be at the end of the dictation, which is where the text after it is what it
+  was at take start, and the text before it must share a run with the dictation. An emptied box (a sent
+  message) counts only when nothing but typing, editing or caret keys happened in it
+  (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box.
+  Anything else stays paused. Confirmed, the take is **sealed**: the raw transcript up to the last word on
+  screen is finished with, and what follows is typed like a new take at the caret, so no backspace can reach
+  the edit. The sealed part is found again in every later hypothesis and in the final transcript by its words
+  (`LiveSeal.FindEnd`); when it cannot be found nothing is typed. At take end the caret is checked once more
+  if an edit is still pending, and only the part after the seal goes through the text rules and delivery:
+  nothing said since leaves the box and the clipboard alone; with nothing on screen since, the paste first
+  checks that the caret still follows the text the edit left (or that the box is still empty); a caret
+  elsewhere gets nothing and only the new words are offered ("New words copied - press Ctrl+V to paste"); an
+  unfound seal shows "Couldn't place the last words - copy them from Recent". Recent and the statistics keep
+  the whole transcript; "Paste last" (`PasteLastText`) gives only the part after the last edit; correction
+  learning compares only that part. Text around the caret stays in memory for the take, is never logged and
+  never read from a password box; reads made while typing do not ask for the text after the caret. A modifier
+  key held for over 1 s pauses the same way instead of ending live typing.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands
   and `Anywhere` snippets are carried out only by the final `TextPipeline` pass, and live typing finds them in
   the raw text with the same rule (`VoiceCommandSet.FindFirst`: a whole clause, so "please send the file" and

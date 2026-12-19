@@ -300,6 +300,7 @@ namespace Murmur.App.Core
     public sealed class LivePauseResumeGate
     {
         public const long DefaultFocusSettleMs = 100;
+        public const long EditSettleMs = 700;   // after the last key in the target: the user has finished editing
         public const long DefaultVerifyRetryMs = 200;
         public const long SlowVerifyRetryMs = 1500;
         public const int DefaultMaxVerifyAttempts = 8;
@@ -309,6 +310,7 @@ namespace Murmur.App.Core
         private long lastVerifyAttemptMs;
         private long verifyRetryDelayMs;
         private bool waitForFocusChange;
+        private long settleMs = DefaultFocusSettleMs;
 
         public LivePauseState State { get; private set; }
         public bool IsPaused { get { return State != LivePauseState.Active; } }
@@ -328,9 +330,10 @@ namespace Murmur.App.Core
             ResetReturnTracking();
         }
 
-        public void EnterPendingTargetClickVerify()
+        public void EnterPendingTargetClickVerify(bool afterKey = false)
         {
             EnterPausedAway(true);
+            if (afterKey) settleMs = EditSettleMs;
             State = LivePauseState.PendingTargetClickVerify;
         }
 
@@ -361,7 +364,7 @@ namespace Murmur.App.Core
                 return LiveResumeAction.Wait;
             }
             if (focusReturnedAtMs < 0) focusReturnedAtMs = nowMs;
-            if (nowMs - focusReturnedAtMs < DefaultFocusSettleMs) return LiveResumeAction.Wait;
+            if (nowMs - focusReturnedAtMs < settleMs) return LiveResumeAction.Wait;
             if (!RequiresPostReturnVerification) return LiveResumeAction.ResumeDirectly;
             if (waitForFocusChange || nowMs - lastVerifyAttemptMs < verifyRetryDelayMs)
                 return LiveResumeAction.Wait;
@@ -377,6 +380,7 @@ namespace Murmur.App.Core
             State = LivePauseState.Active;
             SafeForeignGeneration = verifiedForeignGeneration;
             RequiresPostReturnVerification = false;
+            settleMs = DefaultFocusSettleMs;
             ResetReturnTracking();
         }
 
@@ -410,6 +414,99 @@ namespace Murmur.App.Core
             verifyRetryDelayMs = 0;
             waitForFocusChange = false;
             VerifyAttempts = 0;
+        }
+    }
+
+    // After the user edited what was typed live, everything said until then is finished ("sealed") and
+    // theirs. The raw transcript goes on growing and changing, so the sealed part is found again in
+    // every later hypothesis by its words, never by its length. Pure.
+    internal static class LiveSeal
+    {
+        private const int MaxRespelledWords = 2;
+
+        // Where the sealed words end in raw, at a word boundary, or -1 when that cannot be told. A last
+        // word or two that now read differently ("ship", then "shop") are skipped: rather lose a word
+        // than bring a deleted one back.
+        internal static int FindEnd(string sealedText, string raw)
+        {
+            int sealedEnd, rawEnd;
+            LiveTypingReconciler.AlignWordTokens(sealedText, raw, out sealedEnd, out rawEnd);
+            int rest = Words(sealedText.Substring(sealedEnd)).Length;
+            if (rest == 0) return SkipWords(raw, rawEnd, 0);
+            if (rest > MaxRespelledWords)
+            {
+                if (!LiveTypingReconciler.TryAlignSuffixAnchor(sealedText, raw, sealedEnd, rawEnd, Int32.MaxValue, out sealedEnd, out rawEnd)) return -1;
+                rest = Words(sealedText.Substring(sealedEnd)).Length;
+            }
+            int end = SkipWords(raw, rawEnd, rest);
+            if (rest == 0) return end;
+            // "gonna go" that became "going to go" is one word longer.
+            string[] words = Words(sealedText), before = Words(raw.Substring(0, end)), after = Words(raw.Substring(end));
+            string last = Bare(words[words.Length - 1]);
+            return after.Length > 0 && Bare(after[0]) == last && (before.Length == 0 || Bare(before[before.Length - 1]) != last)
+                ? SkipWords(raw, end, 1) : end;
+        }
+
+        // The raw text behind everything typed so far: sealedText plus the words that typed came from.
+        // Null when they cannot be found. clean is the live clean-up, which drops fillers and stutters,
+        // so raw prefixes are tried until one cleans to the typed words.
+        internal static string Extend(string sealedText, string raw, string typed, Func<string, string> clean)
+        {
+            int start = FindEnd(sealedText, raw);
+            if (start < 0) return null;
+            while (start < raw.Length && Char.IsWhiteSpace(raw[start])) start++;
+            string rest = raw.Substring(start);
+            int estimate = FindEnd(typed, rest);
+            int end = estimate < 0 ? rest.Length : SkipWords(rest, estimate, 8);
+            for (int i = 0; i < 24 && end > 0; i++)
+            {
+                if (SameWords(typed, clean(rest.Substring(0, end)))) return raw.Substring(0, start + end);
+                while (end > 0 && !Char.IsWhiteSpace(rest[end - 1])) end--;
+                while (end > 0 && Char.IsWhiteSpace(rest[end - 1])) end--;
+            }
+            return estimate < 0 ? null : raw.Substring(0, start + estimate);
+        }
+
+        // Whether text was edited from known rather than being another text: most edits leave a longer
+        // run as it was, and a short rest must still begin like the original.
+        internal static bool SharesText(string text, string known)
+        {
+            const int Run = 12;
+            if (text.Length < Run) return text.Length > 0 && known.StartsWith(text, StringComparison.Ordinal);
+            for (int i = 0; i + Run <= text.Length; i++)
+                if (known.IndexOf(text.Substring(i, Run), StringComparison.Ordinal) >= 0) return true;
+            return false;
+        }
+
+        private static bool SameWords(string a, string b)
+        {
+            int aEnd, bEnd;
+            return LiveTypingReconciler.AlignWordTokens(a, b, out aEnd, out bEnd)
+                && String.IsNullOrWhiteSpace(a.Substring(aEnd)) && String.IsNullOrWhiteSpace(b.Substring(bEnd));
+        }
+
+        private static int SkipWords(string text, int index, int count)
+        {
+            while (index > 0 && index < text.Length && !Char.IsWhiteSpace(text[index])) index++;
+            for (; count > 0; count--)
+            {
+                int next = index;
+                while (next < text.Length && Char.IsWhiteSpace(text[next])) next++;
+                if (next == text.Length) break;
+                while (next < text.Length && !Char.IsWhiteSpace(text[next])) next++;
+                index = next;
+            }
+            return index;
+        }
+
+        private static string[] Words(string text)
+        {
+            return text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        private static string Bare(string word)
+        {
+            return word.Trim('.', ',', '!', '?', ';', ':', '"', '\u2026').ToLowerInvariant();
         }
     }
 
@@ -623,7 +720,7 @@ namespace Murmur.App.Core
                 else
                 {
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        target.WindowHandle, target.FocusHandle, 1, UiaPasswordCheck.DefaultTailTimeoutMilliseconds);
+                        target.WindowHandle, target.FocusHandle, 1, UiaPasswordCheck.DefaultTailTimeoutMilliseconds, false, true);
                     initialTail = tail;
                     bool tailReady = tail.Supported && !tail.TimedOut && !tail.IsPassword && tail.IdentityVerified;
                     if (tailReady) editorRuntimeId = tail.ElementRuntimeId;
