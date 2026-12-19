@@ -22,6 +22,12 @@ namespace Murmur.App.Audio
         void Close();
     }
 
+    // Optional on a capture backend: whether Windows itself has this microphone muted.
+    internal interface IMicMuteState
+    {
+        bool IsMuted();
+    }
+
     internal static class WasapiNative
     {
         public const int EDataFlowRender = 0;
@@ -46,6 +52,7 @@ namespace Murmur.App.Audio
         public const int ErrorNotFound = unchecked((int)0x80070490);
 
         public static readonly Guid IidAudioClient = new Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
+        public static readonly Guid IidAudioEndpointVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
         public static readonly Guid IidAudioCaptureClient = new Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
         public static readonly Guid PkeyDeviceFriendlyNameFmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
         public const uint PkeyDeviceFriendlyNamePid = 14;
@@ -75,6 +82,29 @@ namespace Murmur.App.Audio
 
             [PreserveSig]
             int UnregisterEndpointNotificationCallback(IntPtr pClient);
+        }
+
+        // Only GetMute is used; the methods before it keep its place in the table.
+        [ComImport]
+        [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IAudioEndpointVolume
+        {
+            void _RegisterControlChangeNotify();
+            void _UnregisterControlChangeNotify();
+            void _GetChannelCount();
+            void _SetMasterVolumeLevel();
+            void _SetMasterVolumeLevelScalar();
+            void _GetMasterVolumeLevel();
+            void _GetMasterVolumeLevelScalar();
+            void _SetChannelVolumeLevel();
+            void _SetChannelVolumeLevelScalar();
+            void _GetChannelVolumeLevel();
+            void _GetChannelVolumeLevelScalar();
+            void _SetMute();
+
+            [PreserveSig]
+            int GetMute(out int muted);
         }
 
         [ComImport]
@@ -254,7 +284,7 @@ namespace Murmur.App.Audio
 
     // Shared-mode, event-driven WASAPI capture on the default eCapture / eConsole endpoint.
     // All methods must be called from the single owning MTA capture thread.
-    internal sealed class WasapiCapture : IWasapiCapture
+    internal sealed class WasapiCapture : IWasapiCapture, IMicMuteState
     {
         private WasapiNative.IMMDeviceEnumerator enumerator;
         private WasapiNative.IMMDevice device;
@@ -378,6 +408,21 @@ namespace Murmur.App.Audio
                 started = true;
             }
             return hr;
+        }
+
+        public bool IsMuted()
+        {
+            object volume = null;
+            try
+            {
+                Guid iid = WasapiNative.IidAudioEndpointVolume;
+                int muted;
+                return device != null && device.Activate(ref iid, WasapiNative.ClsCtxAll, IntPtr.Zero, out volume) >= 0
+                    && volume != null && ((WasapiNative.IAudioEndpointVolume)volume).GetMute(out muted) >= 0 && muted != 0;
+            }
+            catch (COMException) { return false; }
+            catch (InvalidCastException) { return false; }
+            finally { if (volume != null) Marshal.ReleaseComObject(volume); }
         }
 
         public WasapiPacketStatus ReadNextPacket(ref byte[] buffer, out int byteCount, out int frameCount, out bool silent, out int hresult)

@@ -79,6 +79,12 @@ namespace Murmur.App.Ui
             return EnsureMeasureGraphics().MeasureString(text, GetCaptionFont(scale)).Width;
         }
 
+        // The exact advance width, without the side bearing MeasureTextWidth adds.
+        internal float MeasureAlertWidth(string text, float scale)
+        {
+            return EnsureMeasureGraphics().MeasureString(text, GetCaptionFont(scale), 10000, LiveFormat).Width;
+        }
+
         internal float MeasureLiveWordWidth(string text, float scale)
         {
             if (String.IsNullOrEmpty(text)) return 0f;
@@ -107,6 +113,9 @@ namespace Murmur.App.Ui
     // Shared by the real layered window and the offline frame capture.
     internal static class OverlayVisual
     {
+        internal const float PausedSignWidth = 18f;    // what the two amber bars add to the pill
+        private const float DotsTuck = 50f;
+        private const float DotCentre = 14.5f, DotRadius = 2.7f;
         private const float WarningRightPadding = 14f;
         private const float WarningMaxExtra = 228f; // keeps the widest warning pill inside the caption surface
 
@@ -148,6 +157,12 @@ namespace Murmur.App.Ui
 
         internal static void Pill(Graphics g, RectangleF bounds, float opacity, bool redAccent, OverlayDrawCache cache, float cornerRadius)
         {
+            Pill(g, bounds, opacity, redAccent, cache, cornerRadius, Color.Empty, 0f);
+        }
+
+        // tint colours the border while an alert shows.
+        internal static void Pill(Graphics g, RectangleF bounds, float opacity, bool redAccent, OverlayDrawCache cache, float cornerRadius, Color tint, float tintAmount)
+        {
             OverlayDrawCache c = GetCache(cache);
             float r = Math.Max(0f, Math.Min(bounds.Height / 2f, cornerRadius));
             Logo.FillRounded(c.PillPath, bounds, r);
@@ -155,6 +170,7 @@ namespace Murmur.App.Ui
             g.FillPath(c.Brush, c.PillPath);
             RectangleF border = bounds; border.Inflate(-0.5f, -0.5f);
             Color borderColor = redAccent ? Color.FromArgb(180, 56, 48) : Theme.Line;
+            if (tintAmount > 0f) borderColor = Mix(borderColor, tint, tintAmount);
             Logo.FillRounded(c.BorderPath, border, Math.Max(0f, Math.Min(border.Height / 2f, r - 0.5f)));
             c.Pen.Color = Colour(borderColor, opacity);
             c.Pen.Width = redAccent ? 1.25f : 1f;
@@ -177,12 +193,22 @@ namespace Murmur.App.Ui
             string caption, float[] bars, float youLevel, float themLevel, double seconds, float opacity, bool animate,
             OverlayDrawCache cache)
         {
+            Content(g, bounds, mode, compact, caption, bars, youLevel, themLevel, seconds, opacity, animate, cache,
+                animate ? OverlayMotion.Breath(seconds) : 0f, bounds);
+        }
+
+        // breath: how far the recording dot has swelled, 0..1. shape: the whole pill, which is wider than
+        // the content while it shows an alert.
+        internal static void Content(Graphics g, RectangleF bounds, OverlayMode mode, bool compact,
+            string caption, float[] bars, float youLevel, float themLevel, double seconds, float opacity, bool animate,
+            OverlayDrawCache cache, float breath, RectangleF shape)
+        {
             if (opacity <= 0f) return;
             OverlayDrawCache c = GetCache(cache);
             GraphicsState saved = g.Save();
             try
             {
-                Logo.FillRounded(c.PillPath, bounds, bounds.Height / 2f);
+                Logo.FillRounded(c.PillPath, shape, shape.Height / 2f);
                 g.SetClip(c.PillPath, CombineMode.Intersect);
                 g.TranslateTransform(bounds.X, bounds.Y);
                 float width = bounds.Width, height = bounds.Height;
@@ -195,10 +221,9 @@ namespace Murmur.App.Ui
                 }
                 if (mode == OverlayMode.Recording)
                 {
-                    float pulse = animate ? 1f + 0.08f * (float)Math.Sin(seconds * 4) : 1f;
-                    float radius = 2.7f * scale * pulse;
-                    c.Brush.Color = Colour(Theme.Recording, opacity);
-                    g.FillEllipse(c.Brush, 16f * scale - radius, cy - radius, radius * 2f, radius * 2f);
+                    float radius = DotRadius * scale * (1f + 0.20f * breath);
+                    c.Brush.Color = Colour(Theme.Recording, opacity * (animate ? 0.86f + 0.14f * breath : 1f));
+                    g.FillEllipse(c.Brush, DotCentre * scale - radius, cy - radius, radius * 2f, radius * 2f);
                     // A warning sits right of the dot and waveform, which keep their stock size.
                     float waveWidth = width;
                     if (!String.IsNullOrEmpty(caption))
@@ -283,6 +308,57 @@ namespace Murmur.App.Ui
                     new RectangleF(12f * scale, 0, Math.Max(0, width - 24f * scale), height), c.CaptionFormat);
             }
             finally { g.Restore(saved); }
+        }
+
+        // Where an alert's text starts, right of what a pill of this width already shows. Logical pixels.
+        internal static float AlertLead(OverlayMode mode, bool compact, float width)
+        {
+            if (compact) return 38f;                                                                  // the X or tick
+            if (mode == OverlayMode.Starting || mode == OverlayMode.Working) return (width - DotsTuck) / 2f + 23f; // the three dots
+            return width - 2f;                                                                        // waveform, or a meeting's level dots
+        }
+
+        // The three dots stand in the middle of their pill; beside an alert they move up to its left end.
+        internal static RectangleF Tucked(RectangleF body, OverlayMode mode, bool compact, float alertWidth, float scale)
+        {
+            if (!compact && alertWidth > 0f && (mode == OverlayMode.Starting || mode == OverlayMode.Working))
+                body.Width = Math.Max(40f * scale, body.Width - Math.Min(alertWidth, DotsTuck * scale));
+            return body;
+        }
+
+        internal static void AlertText(Graphics g, RectangleF shape, float left, PillAlertText alert, bool crossed, float slide, float opacity, float scale, OverlayDrawCache cache)
+        {
+            if (alert == null || opacity <= 0f) return;
+            GraphicsState saved = g.Save();
+            try
+            {
+                Logo.FillRounded(cache.PillPath, shape, shape.Height / 2f);
+                g.SetClip(cache.PillPath, CombineMode.Intersect);
+                float edge = left - 6f * scale; // it comes out from behind the content, never over it
+                g.SetClip(new RectangleF(edge, shape.Top, Math.Max(0f, shape.Right - edge), shape.Height), CombineMode.Intersect);
+                Font font = cache.GetCaptionFont(scale);
+                cache.Brush.Color = Colour(!alert.IsError ? Theme.Warning : crossed ? Theme.Text : Theme.Error, opacity);
+                float x = left - 14f * scale * slide, y = shape.Top + (shape.Height - font.GetHeight(g)) / 2f - scale; // centres the capitals, not the line box
+                g.DrawString(alert.Text, font, cache.Brush, slide == 0f ? (float)Math.Round(x) : x, (float)Math.Round(y), cache.LiveFormat);
+            }
+            finally { g.Restore(saved); }
+        }
+
+        // left: where the pill's own content ends.
+        internal static void PausedSign(Graphics g, float left, RectangleF shape, float scale, float opacity, OverlayDrawCache cache)
+        {
+            float bar = 2.5f * scale, height = 10f * scale, y = shape.Top + (shape.Height - height) / 2f;
+            cache.Brush.Color = Colour(Theme.Warning, opacity);
+            for (int i = 0; i < 2; i++)
+            {
+                Logo.FillRounded(cache.BarPath, new RectangleF(left + (i * 5f - 3f) * scale, y, bar, height), bar / 2f);
+                g.FillPath(cache.Brush, cache.BarPath);
+            }
+        }
+
+        private static Color Mix(Color a, Color b, float t)
+        {
+            return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
         }
 
         private static void Result(Graphics g, OverlayDrawCache c, float width, float height, bool success, float progress, float opacity)

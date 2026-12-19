@@ -397,6 +397,7 @@ namespace Murmur.App.Meetings
 
         public event Action<float, float> LevelsUpdated;
         public event Action<string> Warning;
+        public event Action OtherSideSilent; // once per meeting: the microphone heard speech, the call was silent for a minute
         public event Action<string> Diagnostic;
         public event Action<int> Finishing;
         public event Action<MeetingManifest, string> Finished;
@@ -845,6 +846,10 @@ namespace Murmur.App.Meetings
             {
                 silentLoopbackHintLogged = true;
                 Log("Hint: System audio loopback has been silent for over 60 s while microphone heard speech (check exclusive mode or protected audio).");
+                Action handler = OtherSideSilent;
+                if (handler == null) return;
+                try { handler(); }
+                catch (Exception) { }
             }
         }
 

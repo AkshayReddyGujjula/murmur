@@ -86,6 +86,9 @@ namespace Murmur.Tests.App
                 QueuedStartIsUsedOnce();
                 QueuedTakeReadsTheCaretLater();
                 SecondMeetingIsRefused();
+                PillAlertsReplaceTrayNotices();
+                PillAlertsOffIsTheOldWay();
+                PillAlertWordsMatchTheApp();
                 InterruptedTailPatchKeepsTheText();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
@@ -3726,6 +3729,161 @@ namespace Murmur.Tests.App
                 UiaPasswordCheck.WindowTitleOverride = null;
                 ResetLiveSeams();
             }
+        }
+
+        // The tray app with the real alert wiring; notices that would reach the tray are collected.
+        private static List<string> AlertRig(TakeHarness take, string folder, bool on)
+        {
+            List<string> notices = new List<string>();
+            take.Settings.PillAlerts = on;
+            take.App.TrayNoticeForTests = delegate(string title, string text) { notices.Add(title + ": " + text); };
+            Set(take.App, "_dataDir", folder);
+            take.Overlay.Explain = (Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>)Delegate.CreateDelegate(
+                typeof(Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>), take.App, typeof(TrayApp).GetMethod("ExplainResult", Private));
+            return notices;
+        }
+
+        private static string TempFolder()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-alerts-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        private static void PillAlertsReplaceTrayNotices()
+        {
+            string folder = TempFolder();
+            try
+            {
+                const string secret = @"C:\Users\someone\private model";
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_lastAsrError", AsrError.WorkerCrashed);
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: " + secret);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: Transcription failed, try again", "the pill says why");
+                    Check(notices.Count == 0, "and there is no tray notice for the same thing");
+                    Check(Get<string>(take.App, "_lastResultNotice").EndsWith(secret, StringComparison.Ordinal), "the tray menu keeps the full reason");
+                    List<Problem> problems = ProblemLog.Read(ProblemLog.PathIn(folder));
+                    Check(problems.Count == 1 && problems[0].Text == "Transcription failed, try again (WorkerCrashed)", "the list has the fixed text and the code");
+                    Check(take.Log.Contains("Alert TranscriptionFailed: Transcription failed, try again (WorkerCrashed)"), "so has the log");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    take.Speak(1);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && notices.Count == 0, "1 min left shows on the pill only");
+                    Call(take.App, "OnNoMicSound", 4, false);
+                    Check(!take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.MicSilent), "another take's microphone is ignored");
+                    Call(take.App, "OnNoMicSound", 5, false);
+                    Check(take.Overlay.AccessibleName == "Murmur: No sound from your microphone, is it muted?" && !take.Flag("_stopping"), "a silent microphone is reported and the take goes on");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    Check(take.Overlay.AccessibleName == "Murmur: Microphone is muted, turn it on in Windows", "muted in Windows says so");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: Click back into your text to continue", "other code shows an alert with one call");
+                    take.App.EndAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left", "and ends it");
+                    Call(take.App, "OnMicError", 5, "Microphone stopped delivering audio.");
+                    Check(take.Flag("_stopping") && take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Working
+                        && take.Overlay.AccessibleName == "Murmur: Microphone stopped, check it's connected" && notices.Count == 0, "a stopped microphone is explained while the take finishes");
+                    take.WaitForTakeEnd();
+                    Check(take.Overlay.AccessibleName.StartsWith("Murmur: ", StringComparison.Ordinal) && notices.Count == 0, "the failure after it is on the pill as well (got " + take.Overlay.AccessibleName + ")");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 6, "each is listed once (" + ProblemLog.Read(ProblemLog.PathIn(folder)).Count + ")");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: No microphone found, connect one" && notices.Count == 0,
+                        "a missing microphone ends the take with its reason");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "listed once");
+
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyUnknown;
+                    decision.Chord = PasteChord.CtrlShiftV;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null, null);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Done && notices.Count == 0 && take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.Copied), "copied but not pasted is explained");
+
+                    // Nothing on screen to stretch: the tray notice comes instead.
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Hidden, "");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(notices.Count == 1 && notices[0] == "Murmur: Live typing stopped, keep talking", "a hidden pill falls back to the tray");
+                    Set(take.App, "_overlayFailed", true);
+                    Set(take.App, "_takeId", 5);
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Hidden && !take.Overlay.AlertShowing, "a broken pill stays away");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Murmur.App.Meetings.MeetingSession meeting =
+                        (Murmur.App.Meetings.MeetingSession)FormatterServices.GetUninitializedObject(typeof(Murmur.App.Meetings.MeetingSession));
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("stateLock", Private).SetValue(meeting, new object());
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("state", Private).SetValue(meeting, Murmur.App.Meetings.MeetingSessionState.Recording);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Meeting, "01:02");
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    Check(!take.Overlay.AlertShowing, "an old meeting is ignored");
+                    Set(take.App, "_meeting", meeting);
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    take.Overlay.UpdateMeetingCaption("01:03");
+                    Check(take.Overlay.AccessibleName == "Murmur: Can't hear the others, check your sound output" && notices.Count == 0, "a silent other side is shown beside the clock");
+                    Set(take.App, "_meeting", null);
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void PillAlertsOffIsTheOldWay()
+        {
+            string folder = TempFolder();
+            try
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left" && !take.Overlay.AlertShowing, "the old warning on the pill");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(!take.Overlay.AlertShowing && notices.Count == 0, "what is new is only written down");
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: out of luck");
+                    Check(take.Overlay.AccessibleName == "Local transcription failed: out of luck" && !take.Overlay.AlertShowing, "a plain red X");
+                    Check(notices.Count == 1 && notices[0] == "Dictation failed: Local transcription failed: out of luck", "and the reason in a tray notice");
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyElevated;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null, null);
+                    Check(notices.Count == 2 && notices[1].StartsWith("Transcript copied: Windows blocks automatic paste", StringComparison.Ordinal) && !take.Overlay.AlertShowing, "so is a skipped paste");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 5, "the list is kept either way");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(notices.Count == 1 && notices[0].EndsWith(": Microphone could not be opened (error 2).", StringComparison.Ordinal)
+                        && take.Overlay.AccessibleName == "Microphone could not be opened (error 2).", "a missing microphone: the old text and one notice");
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        // The sentences the app really uses must all reach an alert, also after someone rewords them.
+        private static void PillAlertWordsMatchTheApp()
+        {
+            foreach (string failure in new[] { LiveTypingReconciler.EmptyLeftInPlaceMessage, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
+                MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
+                "No local model installed - see Settings > Models", "Local engine runtime not found - see Settings > Engine" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
+            foreach (string copied in new[] { LiveTypingReconciler.DivergedClipboardOnlyMessage, "Focus changed - final text copied", "Copied - press Ctrl+V to paste" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
+            foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
+                Check(Murmur.App.Ui.PillAlerts.Get(TrayApp.AlertFor(error)).IsError, "every engine error has a red alert: " + error);
         }
 
         private static void SecondMeetingIsRefused()

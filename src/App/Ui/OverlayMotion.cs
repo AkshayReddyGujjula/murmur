@@ -18,6 +18,27 @@ namespace Murmur.App.Ui
                 (Math.Cos(11.45 * seconds) + 16.4 / 11.45 * Math.Sin(11.45 * seconds)));
         }
 
+        // Any other damped spring, from rest at 0 to 1. damping < 1; speed is its undamped frequency.
+        internal static float Spring(double seconds, double damping, double speed)
+        {
+            if (seconds <= 0) return 0f;
+            if (seconds >= 1.2) return 1f;
+            double ring = speed * Math.Sqrt(1 - damping * damping);
+            return (float)(1 - Math.Exp(-damping * speed * seconds) * (Math.Cos(ring * seconds) + damping * speed / ring * Math.Sin(ring * seconds)));
+        }
+
+        // How fast that spring moves, as a share of its speed (at most about 0.5).
+        internal static float SpringSpeed(double seconds, double damping, double speed)
+        {
+            if (seconds <= 0 || seconds >= 1.2) return 0f;
+            double root = Math.Sqrt(1 - damping * damping);
+            return (float)(Math.Exp(-damping * speed * seconds) * Math.Sin(speed * root * seconds) / root);
+        }
+
+        // The recording dot: one calm breath every 2.3 s, 0 at rest to 1 fully in.
+        internal const double BreathSeconds = 2.3;
+        internal static float Breath(double seconds) { return (float)(0.5 - 0.5 * Math.Cos(seconds * Math.PI * 2 / BreathSeconds)); }
+
         internal static float Ease(double value)
         {
             float t = (float)Math.Max(0, Math.Min(1, value));

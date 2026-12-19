@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Local;
@@ -325,7 +327,10 @@ namespace Murmur.App.Settings
 
     internal sealed class GeneralPane : SettingsPane
     {
-        private CheckBox _autostart, _keepHistory;
+        private CheckBox _autostart, _keepHistory, _pillAlerts;
+        private ListView _problems;
+        private Button _copyProblems, _clearProblems;
+        private Label _noProblems;
         private ComboBox _placement;
         private NumericUpDown _limit;
         private Label _limitCaption, _limitInline;
@@ -357,6 +362,8 @@ namespace Murmur.App.Settings
             _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
             Row("Position", _placement);
+            _pillAlerts = Check("Show alerts on the recording pill", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.PillAlerts = on; }); });
+            Note("The pill opens to say what went wrong and what to do. When off, a failed take shows a red X and the reason is in the tray menu.");
             Section("History");
             _keepHistory = Check("Keep recent transcripts (encrypted, on this PC only)", delegate(bool on)
             {
@@ -381,8 +388,57 @@ namespace Murmur.App.Settings
             });
             Add(_clear);
             Section("Troubleshooting");
-            Add(MakeButton("Open logs folder", delegate { Host.OpenFolder(Host.DataDirectory); }));
-            Note("Logs never contain what you said.");
+            Label caption = Add(new Label { Text = "Recent problems", AutoSize = true, ForeColor = SettingsForm.Ink });
+            caption.Margin = new Padding(0, 0, 0, Host.Px(3));
+            _problems = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Height = Host.Px(150), AccessibleName = "Recent problems", HeaderStyle = ColumnHeaderStyle.Nonclickable };
+            _problems.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            _problems.Columns.Add("When", Host.Px(140));
+            _problems.Columns.Add("What happened", Host.Px(400));
+            Add(_problems);
+            _noProblems = NoteLabel("No problems so far.");
+            Add(_noProblems);
+            _copyProblems = MakeButton("Copy", delegate { CopyProblems(); });
+            _clearProblems = MakeButton("Clear", delegate
+            {
+                if (ProblemLog.Clear(ProblemsPath)) Host.ShowSaved("Cleared");
+                else Host.ShowError("Couldn't clear the list.");
+                ReloadProblems();
+            });
+            FlowLayoutPanel actions = Flow();
+            actions.Controls.Add(_copyProblems);
+            actions.Controls.Add(_clearProblems);
+            actions.Controls.Add(MakeButton("Open logs folder", delegate { Host.OpenFolder(Host.DataDirectory); }));
+            Add(actions);
+            Note("The list and the logs never contain what you said.");
+        }
+
+        private string ProblemsPath { get { return ProblemLog.PathIn(Host.DataDirectory); } }
+
+        private void ReloadProblems()
+        {
+            _problems.BeginUpdate();
+            _problems.Items.Clear();
+            foreach (Problem problem in ProblemLog.Read(ProblemsPath))
+                _problems.Items.Add(new ListViewItem(new string[] { problem.TimeUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture), problem.Text }));
+            _problems.EndUpdate();
+            bool any = _problems.Items.Count > 0;
+            _problems.Visible = any;
+            _noProblems.Visible = !any;
+            _copyProblems.Enabled = _clearProblems.Enabled = any;
+        }
+
+        private void CopyProblems()
+        {
+            string error;
+            if (ClipboardWriter.TrySetText(ProblemsText(_problems), Host.Current.PrivateClipboard, out error)) Host.ShowSaved("Copied");
+            else Host.ShowError("Couldn't copy: " + error);
+        }
+
+        internal static string ProblemsText(ListView list)
+        {
+            StringBuilder text = new StringBuilder();
+            foreach (ListViewItem item in list.Items) text.AppendLine(item.Text + "\t" + item.SubItems[1].Text);
+            return text.ToString();
         }
 
         public override void Reload()
@@ -392,6 +448,8 @@ namespace Murmur.App.Settings
             try { autostart = Autostart.IsEnabled(); } catch (Exception) { autostart = false; }
             _autostart.Checked = autostart;
             Select(_placement, s.Placement == OverlayPlacement.TopCenter ? 1 : 0);
+            _pillAlerts.Checked = s.PillAlerts;
+            ReloadProblems();
             _keepHistory.Checked = s.KeepHistory;
             SetNumber(_limit, s.HistoryLimit);
             SetHistoryLimitEnabled(s.KeepHistory);

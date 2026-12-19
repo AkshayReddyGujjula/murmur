@@ -44,6 +44,14 @@ namespace Murmur.Tests.App
                 CheckLiveCaptionSharesStockPill();
                 CheckCaptionLayoutMatchesClaudeMode();
                 CheckRecordingWarning();
+                CheckPillAlertTexts();
+                CheckPillAlertPriority();
+                CheckPillAlertsFitEveryScreen();
+                CheckPillAlertsLeaveThePillAsItWas();
+                CheckPillAlertResults();
+                CheckBreathingDot();
+                CheckPausedSign();
+                CheckPillWithoutAnimations();
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckTrayIconConstruction();
@@ -1353,6 +1361,390 @@ namespace Murmur.Tests.App
                 glide.SetLiveCaption("", "", 0);
                 Check(glide.Bounds == stacked && type.GetField("fadingBlock", fields).GetValue(glide) != null,
                     "a dropped caption fades out without moving the pill back down");
+            }
+        }
+
+        // ---- Pill alerts. No window is created: the overlay runs on a simulated screen and clock. ----
+
+        private sealed class PillRig : IDisposable
+        {
+            public readonly OverlayWindow Window;
+            public readonly OverlayFramePresenter Presenter = new OverlayFramePresenter(new FakeOverlayOps());
+            public readonly Rectangle Area;
+            public double Clock = 500;
+            public bool Audio;
+
+            public PillRig(Rectangle area, float scale)
+            {
+                Area = area;
+                Window = new OverlayWindow(Presenter);
+                Window.UseTestDisplay(area, scale, delegate { return Clock; });
+                Window.Fault += delegate(string message) { throw new Exception("overlay fault: " + message); };
+            }
+
+            public void Animate(bool on) { Field("animate").SetValue(Window, on); }
+            public static FieldInfo Field(string name) { return typeof(OverlayWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic); }
+            public PillAlertLayer Alerts { get { return (PillAlertLayer)Field("alerts").GetValue(Window); } }
+            public double Breath { get { return (double)Field("breath").GetValue(Window); } }
+            public RectangleF Pill { get { return Window.PillRect(Window.Width, Clock - (double)Field("testRestartedAt").GetValue(Window)); } }
+            public float Target { get { return ((SizeF)Field("targetSize").GetValue(Window)).Width; } }
+
+            public void Run(double seconds) { Run(seconds, null); }
+
+            public void Run(double seconds, Action eachFrame)
+            {
+                for (double end = Clock + seconds; Clock < end - 1e-6; )
+                {
+                    Clock += 1.0 / 60;
+                    if (Audio) Window.PushLevel(0.5f);
+                    Window.TickForTests();
+                    if (eachFrame != null) eachFrame();
+                }
+            }
+
+            public void Record()
+            {
+                Window.ShowMode(OverlayMode.Recording, "");
+                Animate(true);
+                Run(1);
+            }
+
+            public byte[] Pixels()
+            {
+                using (MemoryStream stream = new MemoryStream())
+                {
+                    Presenter.Frame.Save(stream, ImageFormat.Bmp);
+                    return stream.ToArray();
+                }
+            }
+
+            public void Dispose() { Window.Dispose(); }
+        }
+
+        private static readonly Rectangle PillScreen = new Rectangle(0, 0, 1920, 1032);
+
+        private static bool Same(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        private static void CheckPillAlertTexts()
+        {
+            List<string> seen = new List<string>();
+            foreach (PillAlert alert in Enum.GetValues(typeof(PillAlert)))
+            {
+                PillAlertText text = PillAlerts.Get(alert);
+                Check(text.Alert == alert && text.Text.Length >= 10 && text.Text.Length <= 52, alert + " has a short text");
+                Check(!text.Text.Contains("{") && !text.Text.EndsWith(".", StringComparison.Ordinal) && !text.Text.Contains("\u2014"), alert + " is worded like the others");
+                Check(!seen.Contains(text.Text), alert + " has its own text");
+                seen.Add(text.Text);
+                Check(text.Seconds >= 4 && text.Seconds <= 7, alert + " stays about four seconds, longer for longer text");
+                Check(!text.Stays || !text.IsError, alert + ": only warnings stay");
+            }
+            Check(!PillAlerts.Get(PillAlert.MeetingOtherSideSilent).IsError && PillAlerts.Get(PillAlert.NoSpeech).IsError, "amber ends where red begins");
+            Check(PillAlerts.Get(PillAlert.OneMinuteLeft).Stays && PillAlerts.Get(PillAlert.LiveTypingWaiting).Stays, "what is true for a while stays");
+            Check(PillAlerts.ForMessage(true, "Copied - press Ctrl+Shift+V to paste").Text == "Copied, press Ctrl+Shift+V", "the paste keys of the app in front are named");
+            Check(PillAlerts.ForMessage(true, "Copied - press Shift+Insert to paste \u00B7 input clipped").Text == "Copied, press Shift+Insert", "a note after it changes nothing");
+            Check(PillAlerts.Get(PillAlert.Copied, "my secret").Text == "Copied, press Ctrl+V", "only known keys get into a text");
+            foreach (string fine in new[] { "Copied", "Pasted", "Typed", "Copied \u00B7 transcribed locally", "Ctrl+Space to dictate", "", null })
+                Check(PillAlerts.ForMessage(true, fine) == null, "a normal result needs no alert: " + fine);
+            foreach (string hint in new[] { "Claude Code not found - open tray menu", "No local model - open Settings", "Shortcut unavailable - use tray menu" })
+                Check(PillAlerts.ForMessage(false, hint) == null, "a launch hint keeps its own words: " + hint);
+        }
+
+        private static void CheckPillAlertPriority()
+        {
+            PillAlertText minute = PillAlerts.Get(PillAlert.OneMinuteLeft), muted = PillAlerts.Get(PillAlert.MicMuted);
+            PillAlertText silent = PillAlerts.Get(PillAlert.MicSilent), stopped = PillAlerts.Get(PillAlert.MicStopped), copy = PillAlerts.Get(PillAlert.CouldntCopy);
+            PillAlertLayer layer = new PillAlertLayer();
+            Check(layer.Show(minute, 10, 0, true) && layer.Show(muted, 11, 0, true) && layer.Current == muted, "a newer warning replaces the old one");
+            Check(layer.Show(silent, 12, 0, true) && layer.Current == silent && !layer.Holds(PillAlert.MicMuted), "and the old one is gone");
+            Check(!layer.Tick(12 + silent.Seconds - 0.01, false, true) && layer.Tick(12 + silent.Seconds, false, true) && layer.Current == minute,
+                "what is still true comes back when the newer one has been read");
+            Check(!layer.Tick(5000, false, true), "and stays");
+            Check(layer.Show(stopped, 20, 0, true) && !layer.Show(muted, 21, 0, true) && layer.Current == stopped, "a warning does not replace an error");
+            Check(layer.Show(copy, 22, 0, true) && layer.Current == copy, "a newer error does");
+            Check(layer.Tick(22 + copy.Seconds, false, true) && layer.Current == muted, "the warning that waited gets its turn");
+            Check(layer.Tick(22 + copy.Seconds + muted.Seconds, false, true) && layer.Current == minute, "for its whole time, and then the one that stays");
+            Check(layer.End(PillAlert.OneMinuteLeft, 60, true) && layer.Current == null && !layer.End(PillAlert.OneMinuteLeft, 61, true), "until it is no longer true");
+            layer.Clear();
+            layer.Show(minute, 70, 0, true);
+            layer.Show(stopped, 71, 0, true);
+            Check(!layer.EndStanding(72, true) && layer.Current == stopped && !layer.Holds(PillAlert.OneMinuteLeft), "the end of a recording drops only what belonged to it");
+            Check(!layer.Show(stopped, 73, 0, true), "the same alert again does not start over");
+        }
+
+        private static void CheckPillAlertsFitEveryScreen()
+        {
+            Rectangle[] areas = { new Rectangle(0, 0, 1024, 728), new Rectangle(0, 0, 1366, 720), new Rectangle(-1920, -200, 1920, 1040), new Rectangle(2560, 0, 1280, 672), new Rectangle(0, 0, 2560, 1516) };
+            float[] scales = { 1f, 1.5f, 1.25f, 2f, 1.75f };
+            for (int i = 0; i < areas.Length; i++)
+                foreach (PillAlert alert in Enum.GetValues(typeof(PillAlert)))
+                    foreach (OverlayMode mode in new[] { OverlayMode.Recording, OverlayMode.Working, OverlayMode.Meeting, OverlayMode.Error })
+                        using (PillRig rig = new PillRig(areas[i], scales[i]))
+                        {
+                            string label = alert + " in " + mode + " at " + scales[i];
+                            rig.Window.PlaceAtTop = i % 2 == 0;
+                            if (mode == OverlayMode.Error) rig.Window.ShowResult(false, "");
+                            else rig.Window.ShowMode(mode, mode == OverlayMode.Meeting ? "1:23:45" : "");
+                            rig.Animate(true);
+                            if (mode == OverlayMode.Recording) rig.Window.SetLiveTypingPaused(true);
+                            rig.Run(1.5);
+                            float closed = rig.Pill.Width;
+                            Check(rig.Window.ShowAlert(PillAlerts.Get(alert)), label + " is shown");
+                            float widest = 0f;
+                            rig.Run(1.0, delegate
+                            {
+                                Check(areas[i].Contains(rig.Window.Bounds), label + " stays inside the work area");
+                                RectangleF pill = rig.Pill;
+                                Check(pill.Left >= 0f && pill.Right <= rig.Window.Width && pill.Top >= 0f && pill.Bottom <= rig.Window.Height, label + " stays on its surface");
+                                widest = Math.Max(widest, pill.Width);
+                            });
+                            rig.Run(0.4);
+                            using (OverlayDrawCache cache = new OverlayDrawCache())
+                            {
+                                float own = rig.Target / scales[i];
+                                float needed = (OverlayVisual.AlertLead(mode, mode == OverlayMode.Error, own) + (mode == OverlayMode.Recording ? OverlayVisual.PausedSignWidth : 0f) + 18f) * scales[i]
+                                    + cache.MeasureAlertWidth(PillAlerts.Get(alert).Text, scales[i]);
+                                Check(rig.Pill.Width >= needed - 1.5f, label + " has room for the whole text (" + rig.Pill.Width + " of " + needed + ")");
+                            }
+                            Check(widest - rig.Pill.Width >= (rig.Pill.Width - closed) * 0.08f || widest >= rig.Window.Width - 4f * scales[i] - 2f, label + " springs past its width and back (" + widest + " to " + rig.Pill.Width + ")");
+                        }
+        }
+
+        private static void CheckPillAlertsLeaveThePillAsItWas()
+        {
+            foreach (float scale in new[] { 1f, 1.25f, 1.75f, 2f })
+                using (PillRig rig = new PillRig(PillScreen, scale))
+                {
+                    rig.Record();
+                    rig.Animate(false);
+                    rig.Run(0.1);
+                    byte[] before = rig.Pixels();
+                    Rectangle bounds = rig.Window.Bounds;
+                    RectangleF pill = rig.Pill;
+                    pill.Offset(bounds.Location);
+                    rig.Animate(true);
+                    rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MicSilent));
+                    rig.Run(1.5);
+                    Check(rig.Window.Width > bounds.Width + 100 && (rig.Window.Width - bounds.Width) % 2 == 0, "the surface grows in even steps at " + scale);
+                    Check(rig.Window.AccessibleName == "Murmur: No sound from your microphone, is it muted?", "the alert is announced");
+                    RectangleF wide = rig.Pill;
+                    wide.Offset(rig.Window.Bounds.Location);
+                    Check(Math.Abs(wide.Left + wide.Right - pill.Left - pill.Right) < 0.01f && wide.Height == pill.Height && wide.Top == pill.Top, "it stays centred, at the same height");
+                    float left = wide.Left - (float)Math.Floor(wide.Left), stock = pill.Left - (float)Math.Floor(pill.Left);
+                    Check(Math.Abs(left - stock) < 0.01f, "and on the same pixels");
+                    rig.Run(6);
+                    Check(!rig.Window.AlertShowing && rig.Window.Bounds == bounds && rig.Window.AccessibleName == "", "afterwards the surface is the stock one again");
+                    rig.Animate(false);
+                    rig.Run(0.1);
+                    Check(Same(before, rig.Pixels()), "and so is every pixel at " + scale);
+                }
+            using (PillRig rig = new PillRig(PillScreen, 1.75f))
+            {
+                // The caption card keeps its place while the pill above it opens.
+                rig.Record();
+                rig.Window.SetLiveCaption("hello there", "friend", 0);
+                rig.Run(0.6);
+                Rectangle bounds = rig.Window.Bounds;
+                RectangleF card = rig.Window.CardRect(rig.Pill, rig.Window.Width);
+                rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MeetingOtherSideSilent));
+                rig.Run(1.3);
+                RectangleF after = rig.Window.CardRect(rig.Pill, rig.Window.Width);
+                Check(Math.Abs(after.Left + rig.Window.Left - card.Left - bounds.Left) < 0.01f && after.Top + rig.Window.Top == card.Top + bounds.Top && after.Size == card.Size,
+                    "an alert leaves the caption card alone");
+            }
+            using (PillRig rig = new PillRig(PillScreen, 1f))
+            {
+                Check(!rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MicSilent)) && rig.Window.Mode == OverlayMode.Hidden, "a hidden pill says that it could not show the alert");
+                rig.Window.SetLiveTypingPaused(true);
+                Check(!rig.Window.AlertShowing && rig.Presenter.Frame == null, "and draws nothing");
+            }
+        }
+
+        private static void CheckPillAlertResults()
+        {
+            Func<OverlayMode, string, bool, PillAlertText> explain = delegate(OverlayMode mode, string text, bool ended) { return PillAlerts.ForMessage(mode == OverlayMode.Done, text); };
+            using (PillRig rig = new PillRig(PillScreen, 1.75f))
+            {
+                rig.Window.Explain = explain;
+                rig.Record();
+                rig.Window.ShowMode(OverlayMode.Working, "");
+                rig.Run(0.5);
+                rig.Window.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
+                Check(rig.Window.AccessibleName == "Murmur: Couldn't copy, open Recent in the tray menu", "a failed take says why");
+                rig.Run(0.36);
+                Check(Math.Abs(rig.Pill.Width - rig.Target) < 6f && rig.Target == (float)Math.Round(OverlayMotion.Height * 1.75f), "first the red X is drawn in its circle");
+                rig.Run(0.6);
+                Check(rig.Pill.Width > rig.Target + 200f, "then the pill opens");
+                double seconds = PillAlerts.Get(PillAlert.CouldntCopy).Seconds;
+                rig.Run(seconds - 0.8);
+                Check(rig.Window.Mode == OverlayMode.Error, "it is there for its whole time, longer than the plain X");
+                rig.Run(0.5);
+                Check(rig.Window.Mode == OverlayMode.Hidden, "and then goes away as a whole");
+
+                rig.Window.ShowMode(OverlayMode.Starting, "");
+                rig.Window.ShowMode(OverlayMode.Error, "Claude Code not found");
+                Check(rig.Window.AlertShowing && rig.Target == (float)Math.Round(OverlayMotion.Height * 1.75f), "a refused start looks the same");
+                rig.Window.ShowMode(OverlayMode.Starting, "");
+                Check(!rig.Window.AlertShowing && rig.Alerts.Widest == 0f, "the next take starts with a plain pill");
+
+                // An alert from the recording is read to its end while the result comes in.
+                rig.Window.ShowMode(OverlayMode.Recording, "");
+                rig.Run(1);
+                rig.Window.ShowAlert(PillAlerts.Get(PillAlert.OneMinuteLeft));
+                rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MicStopped));
+                rig.Run(0.2);
+                rig.Window.ShowMode(OverlayMode.Working, "");
+                rig.Run(0.5);
+                rig.Window.ShowResult(true, "Pasted \u00B7 microphone stopped");
+                rig.Run(2);
+                Check(rig.Window.Mode == OverlayMode.Done && rig.Window.AccessibleName == "Murmur: Microphone stopped, check it's connected", "the tick waits for the alert");
+                rig.Run(3);
+                Check(rig.Window.Mode == OverlayMode.Hidden, "what stays only while recording does not keep the pill open");
+            }
+
+            // Without an explanation (the switch is off) results look and end exactly as before.
+            foreach (bool copied in new[] { true, false })
+                using (PillRig plain = new PillRig(PillScreen, 1.25f))
+                using (PillRig off = new PillRig(PillScreen, 1.25f))
+                {
+                    off.Window.Explain = delegate { return null; };
+                    foreach (PillRig rig in new[] { plain, off })
+                    {
+                        rig.Record();
+                        rig.Window.ShowResult(copied, "Couldn't copy - open Recent in the tray menu");
+                        rig.Run(0.7);
+                        Check(!rig.Window.AlertShowing && rig.Window.AccessibleName == "Couldn't copy - open Recent in the tray menu", "no alert");
+                    }
+                    Check(plain.Window.Bounds == off.Window.Bounds && Same(plain.Pixels(), off.Pixels()), "the same pixels");
+                    off.Run((copied ? OverlayState.DoneHideSeconds : OverlayState.ErrorHideSeconds) - 0.75);
+                    Check(off.Window.IsShowing, "shown as long as before");
+                    off.Run(0.1);
+                    Check(!off.Window.IsShowing, "and no longer");
+                }
+
+            // Long text without an alert is limited by the screen, no longer by a fixed width.
+            using (PillRig rig = new PillRig(PillScreen, 1f))
+            {
+                string sentence = "Claude needs one-time setup \u2014 open the tray menu and choose Account, then Run Claude first-time setup";
+                rig.Window.ShowMode(OverlayMode.Error, sentence);
+                using (OverlayDrawCache cache = new OverlayDrawCache())
+                    Check(rig.Target > 500f && rig.Target >= cache.MeasureTextWidth(sentence, 1f) + 24f, "a long error is shown whole");
+                rig.Window.ShowMode(OverlayMode.Error, sentence + sentence + sentence + sentence);
+                Check(rig.Target <= PillScreen.Width - 44 && PillScreen.Contains(rig.Window.Bounds), "and never wider than the screen");
+            }
+        }
+
+        private static int RedWidth(Bitmap frame)
+        {
+            int left = Int32.MaxValue, right = -1;
+            for (int x = 0; x < frame.Width; x++)
+                for (int y = 0; y < frame.Height; y++)
+                {
+                    Color c = frame.GetPixel(x, y);
+                    if (c.R > 60 && c.G < c.R / 2) { left = Math.Min(left, x); right = Math.Max(right, x); }
+                }
+            return right < 0 ? 0 : right - left + 1;
+        }
+
+        private static void CheckBreathingDot()
+        {
+            Check(OverlayMotion.Breath(0) == 0f && Math.Abs(OverlayMotion.Breath(OverlayMotion.BreathSeconds / 2) - 1f) < 0.001f
+                && OverlayMotion.BreathSeconds >= 2.0 && OverlayMotion.BreathSeconds <= 2.5, "one calm breath every 2 to 2.5 seconds");
+            using (PillRig rig = new PillRig(PillScreen, 4f))
+            {
+                rig.Record();
+                int rest = RedWidth(rig.Presenter.Frame);
+                Check(rig.Breath == 0, "without audio the dot stands still");
+                rig.Audio = true;
+                rig.Run(OverlayMotion.BreathSeconds / 2);
+                int full = RedWidth(rig.Presenter.Frame);
+                Check(full >= rest * 1.14f && full <= rest * 1.27f, "with audio it swells by about a fifth (" + rest + " to " + full + ")");
+                rig.Audio = false;
+                rig.Run(0.25);
+                double stopped = rig.Breath;
+                int held = RedWidth(rig.Presenter.Frame);
+                rig.Run(1.5);
+                Check(rig.Breath == stopped && RedWidth(rig.Presenter.Frame) == held, "when the packets stop it stands still");
+                rig.Audio = true;
+                rig.Run(0.1);
+                Check(rig.Breath > stopped && rig.Breath < stopped + 0.2, "and goes on from there");
+
+                // Full size: balanced against the waveform's right margin and well clear of its first bar.
+                float s = rig.Pill.Height / OverlayMotion.Height, radius = 2.7f * 1.2f;
+                int first = Int32.MaxValue, dotRight = 0;
+                Bitmap frame = rig.Presenter.Frame;
+                for (int x = 0; x < frame.Width / 2; x++)
+                {
+                    Color c = frame.GetPixel(x, frame.Height / 2);
+                    if (c.R > 200 && c.G > 200) first = Math.Min(first, x);
+                    else if (c.R > 60 && c.G < c.R / 2) dotRight = x;
+                }
+                Check(first - dotRight >= 7f * s, "the dot keeps its distance from the waveform (" + (first - dotRight) / s + ")");
+                Check(14.5f - radius > 10f && 14.5f - radius < 13f, "and its left margin matches the right one");
+            }
+        }
+
+        private static void CheckPausedSign()
+        {
+            foreach (float scale in new[] { 1f, 1.75f })
+                using (PillRig rig = new PillRig(PillScreen, scale))
+                {
+                    rig.Record();
+                    float stock = rig.Pill.Width;
+                    rig.Window.SetLiveTypingPaused(true);
+                    Check(rig.Window.AccessibleName == "Murmur recording, live typing paused", "the pause is announced");
+                    rig.Run(0.3);
+                    Check(rig.Pill.Width == stock, "a short pause shows nothing");
+                    rig.Window.SetLiveTypingPaused(false);
+                    rig.Run(1);
+                    Check(rig.Pill.Width == stock && rig.Window.AccessibleName == "", "and leaves nothing behind");
+                    rig.Window.SetLiveTypingPaused(true);
+                    rig.Run(1);
+                    Check(Math.Abs(rig.Pill.Width - stock - 18f * scale) < 0.01f, "a longer one adds 18 pixels");
+                    int edge = (int)(rig.Pill.Left + stock - 4f * scale);
+                    Check(WarningPixels(rig.Presenter.Frame, edge, rig.Window.Width) >= (int)(30 * scale * scale) && WarningPixels(rig.Presenter.Frame, 0, edge) == 0,
+                        "for two amber bars right of the waveform");
+                    rig.Window.ShowAlert(PillAlerts.Get(PillAlert.LiveTypingWaiting));
+                    rig.Run(1.3);
+                    Check(rig.Window.AccessibleName == "Murmur: Click back into your text to continue", "the alert comes after the sign");
+                    rig.Window.EndAlert(PillAlert.LiveTypingWaiting);
+                    rig.Run(1.3);
+                    Check(Math.Abs(rig.Pill.Width - stock - 18f * scale) < 0.01f, "and goes before it");
+                    rig.Window.ShowMode(OverlayMode.Working, "");
+                    rig.Run(1);
+                    Check(rig.Pill.Width == rig.Target && rig.Window.AccessibleName == "", "the sign ends with the recording");
+                    rig.Window.SetLiveTypingPaused(true);
+                    rig.Run(1);
+                    Check(rig.Pill.Width == rig.Target, "and cannot come back after it");
+                }
+        }
+
+        private static void CheckPillWithoutAnimations()
+        {
+            using (PillRig rig = new PillRig(PillScreen, 1.75f))
+            {
+                rig.Record();
+                rig.Animate(false);
+                rig.Run(0.1);
+                int rest = RedWidth(rig.Presenter.Frame);
+                rig.Audio = true;
+                rig.Run(OverlayMotion.BreathSeconds / 2);
+                Check(RedWidth(rig.Presenter.Frame) == rest, "animations off: no breathing");
+                rig.Audio = false;
+                float stock = rig.Pill.Width;
+                rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MicMuted));
+                float open = rig.Pill.Width;
+                Check(open > stock + 200f && rig.Alerts.Opacity(rig.Clock, false) == 1f && rig.Alerts.Slide(rig.Clock, false) == 0f, "the alert is there at once");
+                rig.Run(1, delegate { Check(rig.Pill.Width == open, "and nothing moves"); });
+                rig.Run(5);
+                Check(rig.Pill.Width == stock, "it goes at once as well");
+                rig.Window.SetLiveTypingPaused(true);
+                rig.Run(0.5);
+                Check(Math.Abs(rig.Pill.Width - stock - 31.5f) < 0.01f, "so does the paused sign");
             }
         }
     }
