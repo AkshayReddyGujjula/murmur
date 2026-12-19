@@ -2442,6 +2442,7 @@ namespace Murmur.Tests.App
             LivePreviewScheduler coverage = new LivePreviewScheduler(power, false);
             Check(coverage.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "coverage test start");
             Check(coverage.PlanNext(3350, 0, false, false).WindowStartMs == 0, "nominal window starts at the beginning");
+            coverage.RecordObservation(150.0, 3350.0, true, false);
             PreviewWindowPlan expanded = coverage.PlanNext(3900, 0, false, false);
             Check(expanded.ShouldRun && expanded.WindowStartMs == 0 && expanded.SampleCount == 62400, "window grows beyond 3.5 seconds without sliding");
             PreviewWindowPlan cap = coverage.PlanNext(4500, 0, false, false);
@@ -2514,6 +2515,76 @@ namespace Murmur.Tests.App
             accel.RecordObservation(80.0, 1100.0, true, false);   // dutyCooldown 178 ms, calibrationCount 1
             Check(!accel.PlanNext(849, 0, false, false).ShouldRun, "accelerator still honors max(200 ms, dutyCooldown) (199 < 200)");
             Check(accel.PlanNext(850, 0, false, false).ShouldRun, "accelerator fires the 2nd decode at 200 ms, before the 350 ms stride");
+
+            // The model is still loading when the take starts (first take after the idle unload, a slow or busy PC).
+            foreach (int ready in new[] { 5000, 8000, 12000, 25000, 35000 })
+            {
+                string hole = LateEngine(LocalModelTier.Cohere2B, AsrBackend.Vulkan, ready, 0.045);
+                Check(hole == "", "every word is committed when the engine is ready after " + ready + " ms: " + hole);
+                hole = LateEngine(LocalModelTier.CohereNano, AsrBackend.Cpu, ready, 0.077);
+                Check(hole == "", "and on the CPU profile: " + hole);
+            }
+
+            // The long first decode of a slow PC neither stops the preview nor delays the next one for seconds.
+            LivePreviewScheduler slow = new LivePreviewScheduler(power, false);
+            Check(slow.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "slow start test");
+            slow.PlanNext(600, 0, false, false);
+            PreviewWindowPlan catchUp = slow.PlanNext(20000, 0, false, false);
+            Check(catchUp.ShouldRun && catchUp.WindowStartMs == 0 && catchUp.WindowEndMs == 20000, "the first decode takes the whole take");
+            slow.RecordObservation(4000.0, 20000.0, true, false);
+            Check(!slow.DisabledForTake && slow.CurrentWindowMs == 3500 && slow.CurrentStrideMs < 1600, "one long decode does not count as a slow pace, stride=" + slow.CurrentStrideMs);
+            PreviewWindowPlan afterCatchUp = slow.PlanNext(24000, 19600, false, false);
+            Check(afterCatchUp.ShouldRun && afterCatchUp.WindowStartMs == 18600, "the next one takes what was said meanwhile, start=" + afterCatchUp.WindowStartMs);
+            PreviewWindowPlan normal = slow.PlanNext(25600, 23000, false, false);
+            Check(normal.ShouldRun && normal.WindowStartMs == 22000 && normal.WindowEndMs == 25600, "then the window is the normal one");
+
+            // Two sentences while the model loads, then silence: only a few long decodes.
+            LivePreviewScheduler quiet = new LivePreviewScheduler(power, false);
+            Check(quiet.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "silence after a late start");
+            quiet.PlanNext(600, 0, false, false);
+            int longOnes = 0;
+            for (int at = 9000; at < 29000; at += 360)
+            {
+                PreviewWindowPlan p = quiet.PlanNext(at, at < 9300 ? 0 : 5000, false, false);
+                if (!p.ShouldRun) continue;
+                quiet.RecordObservation(150.0, p.WindowEndMs - p.WindowStartMs, true, false);
+                if (p.WindowEndMs - p.WindowStartMs > 7000) longOnes++;
+            }
+            Check(longOnes <= 4, "silence does not make every window longer, long decodes=" + longOnes);
+
+            // A user who is silent first is no late start: the window slides as always.
+            LivePreviewScheduler silent = new LivePreviewScheduler(power, false);
+            Check(silent.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "silent start test");
+            for (int at = 600; at < 9000; at += 160)
+                if (silent.PlanNext(at, 0, false, false).ShouldRun) silent.CancelLastTrigger(at);
+            PreviewWindowPlan spoke = silent.PlanNext(9200, 0, false, false);
+            Check(spoke.ShouldRun && spoke.WindowStartMs == 4700, "silence at the start keeps the normal window, start=" + spoke.WindowStartMs);
+        }
+
+        // One word every 400 ms for 45 s, an engine that answers "busy" until it is ready; returns the words that were never committed.
+        private static string LateEngine(LocalModelTier tier, AsrBackend backend, int readyMs, double rtf)
+        {
+            LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+            string reason;
+            scheduler.BeginTake(tier, backend, 6000, false, out reason);
+            LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+            for (int now = 30; now <= 45000; now += 30)
+            {
+                PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                if (!plan.ShouldRun || now < readyMs) continue;
+                double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = Math.Max(100, audioMs * rtf);
+                List<AsrWord> heard = new List<AsrWord>();
+                for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
+                    if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, "w" + i));
+                now += (int)(runMs / 30) * 30;
+                scheduler.RecordObservation(runMs, audioMs, true, false);
+                if (scheduler.DisabledForTake) return scheduler.DisabledReason;
+                committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+            }
+            string[] got = committer.LatestHypothesisText.Split(' ');
+            for (int i = 0; i < got.Length; i++)
+                if (got[i] != "w" + i) return "word " + i + " is " + got[i];
+            return got.Length < 95 ? "only " + got.Length + " words" : "";
         }
 
         private static void TestPreviewAbortAtKeyUp()
