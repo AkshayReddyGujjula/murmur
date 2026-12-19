@@ -2214,7 +2214,7 @@ namespace Murmur.App
             if (decision != null && decision.Route == PasteRoute.RefusePassword)
             {
                 _log.Info("The " + what + " was not copied or pasted: the focused field is a password box.");
-                _lastResultNotice = "Not pasted into a password field - copy it from Recent";
+                _lastResultNotice = _unplacedText != null ? LiveTypingMessages.PasswordField : "Not pasted into a password field - copy it from Recent";
                 _overlay.ShowResult(false, "Not pasted into a password field");
                 if (_overlayFailed && _tray != null) _tray.Notify("Not pasted", "The focused field is a password box. Copy the transcript from Recent in the Murmur tray menu.");
                 CompleteTakeBackupDelivery(takeId, false);
@@ -2252,16 +2252,17 @@ namespace Murmur.App
             else
             {
                 _log.Info("Clipboard write failed: " + error);
-                _lastResultNotice = "Couldn't copy - open Recent to try again";
-                _overlay.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
-                if (_tray != null) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
+                bool part = _unplacedText != null;
+                _lastResultNotice = part ? LiveTypingMessages.CopyFailed : "Couldn't copy - open Recent to try again";
+                _overlay.ShowResult(false, part ? _lastResultNotice : "Couldn't copy - open Recent in the tray menu");
+                if (_tray != null && !part) _tray.Notify("Couldn't copy", "Open Recent in the Murmur tray menu to copy the transcript again.");
                 CompleteTakeBackupDelivery(takeId, false);
             }
         }
 
         private string CopiedNotice(string chord)
         {
-            return _unplacedText != null ? LiveTypingReconciler.MissingPartCopiedMessage : "Copied - press " + chord + " to paste";
+            return _unplacedText != null ? LiveTypingMessages.MissingPartCopied : "Copied - press " + chord + " to paste";
         }
 
         private void CancelPendingPaste()
@@ -2388,7 +2389,7 @@ namespace Murmur.App
                     if (caret != LiveRemainderCheck.Verified)
                     {
                         if (caret == LiveRemainderCheck.Unknown && ++unreadableCarets < MaxUnreadableCarets) return;
-                        RefuseUnverifiedRemainder(takeId, deliveredText, previous, target.WindowHandle);
+                        RefuseUnverifiedRemainder(takeId, deliveredText, previous, target.WindowHandle, caret, expectedTypedTail.Length);
                         return;
                     }
                 }
@@ -2422,13 +2423,13 @@ namespace Murmur.App
                     bool stillCopied = ClipboardWriter.HasMarker(target.ClipboardMarker);
                     bool password = error == AutoPaste.PasswordError;
                     CompleteTakeBackupDelivery(takeId, stillCopied && !password);
-                    _lastResultNotice = !stillCopied ? "Clipboard changed - copy the transcript from Recent"
+                    _lastResultNotice = !stillCopied ? (_unplacedText != null ? LiveTypingMessages.ClipboardChanged : "Clipboard changed - copy the transcript from Recent")
                         : password ? "Copied - not pasted into a password field" : CopiedNotice(chord);
                     _overlay.ShowResult(stillCopied, _lastResultNotice);
                     if (_tray != null)
                     {
                         if (!stillCopied)
-                            _tray.Notify("Clipboard changed", "The transcript is in Recent. Copy it again before pasting.");
+                            _tray.Notify("Clipboard changed", _unplacedText != null ? "Paste last gives the missing part again." : "The transcript is in Recent. Copy it again before pasting.");
                         else if (password)
                             _tray.Notify("Not pasted", "Automatic paste was skipped because the focused field is a password box.");
                         else

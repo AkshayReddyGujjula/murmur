@@ -1222,6 +1222,18 @@ namespace Murmur.App.Core
         }
     }
 
+    // What the user reads when a live-typed take does not simply end with its text in place.
+    public static class LiveTypingMessages
+    {
+        public const string Done = "Typed";
+        public const string MissingPartCopied = "Copied the missing part. Click at the end, then Ctrl+V";
+        public const string WholeTextCopied = "Couldn't tell what is missing - copied the whole text";
+        public const string LeftInPlace = "Typed text left in place - press Ctrl+Z to undo";
+        public const string ClipboardChanged = "Clipboard changed - use Paste last for the missing part";
+        public const string CopyFailed = "Couldn't copy - use Paste last for the missing part";
+        public const string PasswordField = "Not pasted into a password field - use Paste last for the rest";
+    }
+
     public enum ReconcileAction
     {
         DeliverNormally,
@@ -1253,9 +1265,6 @@ namespace Murmur.App.Core
         public const int MaxDirectAppendChars = 64;
         public const int VerifiedMaxTailFixChars = 80;
         public const int VerifiedMaxDirectAppendChars = 160;
-        public const string EmptyLeftInPlaceMessage = "Typed text left in place - press Ctrl+Z to undo";
-        public const string MissingPartCopiedMessage = "Copied the missing part. Click at the end, then Ctrl+V";
-        public const string WholeTextCopiedMessage = "Couldn't tell what is missing - copied the whole text";
         private const int MinAnchorWords = 3;
         private const int MaxAnchorSkippedWords = 2;
         private const int MinAnchorDriftWords = 4;
@@ -1444,7 +1453,7 @@ namespace Murmur.App.Core
                 if (final.Length == 0)
                 {
                     plan.Action = ReconcileAction.EmptyLeftInPlace;
-                    plan.OverlayMessage = EmptyLeftInPlaceMessage;
+                    plan.OverlayMessage = LiveTypingMessages.LeftInPlace;
                 }
                 else OfferMissingPart(plan, typed, final);
                 return plan;
@@ -1467,7 +1476,7 @@ namespace Murmur.App.Core
                 if (backspaces == 0 && !HasWords(remainder))
                 {
                     plan.Action = ReconcileAction.ExactMatch;
-                    plan.OverlayMessage = "Typed";
+                    plan.OverlayMessage = LiveTypingMessages.Done;
                     return plan;
                 }
                 if (backspaces == 0)
@@ -1481,7 +1490,7 @@ namespace Murmur.App.Core
                 else if (final.Length == 0)
                 {
                     plan.Action = ReconcileAction.EmptyLeftInPlace;
-                    plan.OverlayMessage = EmptyLeftInPlaceMessage;
+                    plan.OverlayMessage = LiveTypingMessages.LeftInPlace;
                 }
                 else OfferMissingPart(plan, typed, final);
                 return plan;
@@ -1490,7 +1499,7 @@ namespace Murmur.App.Core
             if (backspaces == 0 && remainder.Length == 0)
             {
                 plan.Action = ReconcileAction.ExactMatch;
-                plan.OverlayMessage = "Typed";
+                plan.OverlayMessage = LiveTypingMessages.Done;
                 return plan;
             }
 
@@ -1503,14 +1512,14 @@ namespace Murmur.App.Core
                     plan.Action = ReconcileAction.TailPatch;
                     plan.Backspaces = 0;
                     plan.TypeText = remainder;
-                    plan.OverlayMessage = "Typed";
+                    plan.OverlayMessage = LiveTypingMessages.Done;
                 }
                 else
                 {
                     // Multi-line or long remainder: deliver via normal paste path (respects clipboard restore).
                     plan.Action = ReconcileAction.PasteRemainder;
                     plan.PasteText = remainder;
-                    plan.OverlayMessage = "Typed";
+                    plan.OverlayMessage = LiveTypingMessages.Done;
                 }
                 return plan;
             }
@@ -1523,14 +1532,14 @@ namespace Murmur.App.Core
                 plan.Action = ReconcileAction.TailPatch;
                 plan.Backspaces = backspaces;
                 plan.TypeText = remainder;
-                plan.OverlayMessage = final.Length == 0 ? "No text" : "Typed";
+                plan.OverlayMessage = final.Length == 0 ? "No text" : LiveTypingMessages.Done;
                 return plan;
             }
 
             if (final.Length == 0)
             {
                 plan.Action = ReconcileAction.EmptyLeftInPlace;
-                plan.OverlayMessage = EmptyLeftInPlaceMessage;
+                plan.OverlayMessage = LiveTypingMessages.LeftInPlace;
                 return plan;
             }
 
@@ -1563,7 +1572,7 @@ namespace Murmur.App.Core
                 return plan;
             }
             plan.PreservedEarlierWording = true;
-            plan.OverlayMessage = "Typed";
+            plan.OverlayMessage = LiveTypingMessages.Done;
             plan.Action = missing.Length == 0 ? ReconcileAction.ExactMatch
                 : missing.Length <= maxDirectAppendChars && !ContainsLineBreakOrTab(missing) ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
             if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = missing;
@@ -1580,13 +1589,13 @@ namespace Murmur.App.Core
             if (missing != null && !HasWords(missing))
             {
                 plan.Action = ReconcileAction.ExactMatch;
-                plan.OverlayMessage = "Typed";
+                plan.OverlayMessage = LiveTypingMessages.Done;
                 return;
             }
             plan.Action = ReconcileAction.DivergedClipboardOnly;
             plan.WholeText = missing == null;
             plan.ClipboardText = missing ?? final;
-            plan.OverlayMessage = plan.WholeText ? WholeTextCopiedMessage : MissingPartCopiedMessage;
+            plan.OverlayMessage = plan.WholeText ? LiveTypingMessages.WholeTextCopied : LiveTypingMessages.MissingPartCopied;
         }
 
         // What has to follow the typed text to complete final, with the space that belongs before it, or
@@ -1641,7 +1650,7 @@ namespace Murmur.App.Core
                 plan.TypeText = tail;
             }
             plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
-            plan.OverlayMessage = "Typed";
+            plan.OverlayMessage = LiveTypingMessages.Done;
             return true;
         }
 

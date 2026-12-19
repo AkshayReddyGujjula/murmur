@@ -1878,13 +1878,16 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   rather repeats it. The caret is read once more at the end, also after live typing had stopped or a key or
   click came late (a match of at least 16 characters, or of the whole box): confirmed, the part goes in
   there; else `LeaveTextToUser`, the one place for all such endings, copies it ("Copied the missing part.
-  Click at the end, then Ctrl+V", `MissingPartCopiedMessage`), whatever `RestoreClipboardAfterPaste` says. A
+  Click at the end, then Ctrl+V", `LiveTypingMessages.MissingPartCopied`), whatever `RestoreClipboardAfterPaste` says. A
   lone full stop counts as nothing missing and leaves the clipboard alone. Only when the place cannot be
   found the whole text is copied ("Couldn't tell what is missing - copied the whole text",
-  `WholeTextCopiedMessage`). "Paste last" (`PasteLastText`) gives the part that is not in the document yet,
+  `LiveTypingMessages.WholeTextCopied`). A password field or a failed copy points to "Paste last", never to
+  Recent, which holds the whole text. "Paste last" (`PasteLastText`) gives the part that is not in the document yet,
   else what was said since the last edit, else the whole take; Recent always keeps the whole take. After a
-  partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`). Input in other
-  windows between key-up and the final text is no edit.
+  partial `SendInput` the record holds exactly the characters that went in (`AfterPartialSend`). Input
+  after key-up is settled by that last read, so a click in another window is no edit; a box that cannot be read
+  then gets nothing, as the user may have been in another tab. A password check that times out during live
+  typing pauses and looks again when the caret can be checked.
 - **Log.** Every pause, stop, resume, failed caret check and fallback logs a fixed reason code and character
   counts, never text: `Live typing paused|stopped (reason=…, typed=N)`, `Live typing caret not confirmed
   (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,

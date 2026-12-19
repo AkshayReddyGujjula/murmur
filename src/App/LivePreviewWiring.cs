@@ -334,6 +334,7 @@ namespace Murmur.App
                     _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId, out initialTail);
                     _liveTextAfterCaret = initialTail.TextAfter;
                     _liveTextAfterReadsLeft = MaxTextAfterReads;
+                    _liveCaretProblem = null;
                     if (_liveTypingEligible) CheckLiveTargetEditable(takeId, initialTail, ref editorRuntimeId);
                     _liveTarget = new LiveTypingTarget(_liveTarget.WindowHandle, _liveTarget.FocusHandle, _liveTarget.Decision,
                         _liveTarget.ProcessName, _liveTarget.ClassName, editorRuntimeId);
@@ -2026,13 +2027,7 @@ namespace Murmur.App
                 return;
             }
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect) _liveCaretUnverified = true;
-            if (!usable)
-            {
-                // Key-up, and the final text is still being made: input in other windows is no edit.
-                if (disposition != ForeignInputDisposition.VerifyOnTargetClick && !gate.IsPaused
-                    && gate.SafeForeignGeneration == info.Generation - 1) gate.CompleteResume(info.Generation);
-                return;
-            }
+            if (!usable) return; // the read at the end of the take decides
 
             // Clicking elsewhere without editing only waits for the caret to come back.
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick)
@@ -2132,6 +2127,12 @@ namespace Murmur.App
             if (result == LiveSendResult.Aborted)
             {
                 DeferLiveSendForForeignInput();
+                return true;
+            }
+            // A slow answer says nothing about the target: look again, as after a click.
+            if (result == LiveSendResult.UiaTimeout && CanVerifyLiveCaret && !_stopping)
+            {
+                EnterLiveTypingPendingClickVerify("PasswordCheckTimeout");
                 return true;
             }
             return (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged) && PauseForLostTarget();
@@ -2833,8 +2834,7 @@ namespace Murmur.App
                 if (plan.Action == ReconcileAction.RefusePassword)
                 {
                     _log.Info("Live typing reconciliation refused: password field.");
-                    _lastResultNotice = "Not pasted into a password field - copy it from Recent";
-                    _overlay.ShowResult(false, "Not pasted into a password field");
+                    NoteRefusedByPassword(typedText, final);
                     CompleteTakeBackupDelivery(id, false);
                 }
                 else if (plan.Action == ReconcileAction.EmptyLeftInPlace)
@@ -3037,15 +3037,14 @@ namespace Murmur.App
             if (sendResult == LiveSendResult.PasswordField)
             {
                 _log.Info("Live typing tail patch refused: password field.");
-                _lastResultNotice = "Not pasted into a password field - copy it from Recent";
-                _overlay.ShowResult(false, "Not pasted into a password field");
+                NoteRefusedByPassword(typedText, finalText);
                 CompleteTakeBackupDelivery(id, false);
                 return;
             }
             if (String.IsNullOrEmpty(finalText))
             {
                 _log.Info("Live typing erase fell back to notice (" + sendResult + "): " + patchError);
-                _lastResultNotice = LiveTypingReconciler.EmptyLeftInPlaceMessage;
+                _lastResultNotice = LiveTypingMessages.LeftInPlace;
                 _overlay.ShowResult(false, _lastResultNotice);
                 CompleteTakeBackupDelivery(id, true);
                 return;
@@ -3072,24 +3071,33 @@ namespace Murmur.App
             LeaveTextToUser(id, missing ?? finalText, missing == null, "FinalPatch" + sendResult, typedText.Length, note);
         }
 
+        // Never copied either, as the field may be a password box in front of other people.
+        private void NoteRefusedByPassword(string typedText, string finalText)
+        {
+            string missing = LiveTypingReconciler.MissingPart(typedText, finalText) ?? finalText;
+            _unplacedText = LiveTypingReconciler.HasWords(missing) ? missing : null;
+            _lastResultNotice = LiveTypingMessages.PasswordField;
+            _overlay.ShowResult(false, "Not pasted into a password field");
+        }
+
         // The one end for every take whose last words the document does not hold: they go on the clipboard
         // for the user to place, and "Paste last" gives the same. What was typed stays. Nothing is copied
         // when only punctuation is missing.
         private void LeaveTextToUser(int takeId, string text, bool whole, string reason, int typedChars, string note = "")
         {
             bool nothing = !whole && !LiveTypingReconciler.HasWords(text);
-            _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "Confirmed") + ", cut=" + (whole ? "NotFound" : "Found")
+            _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "None") + ", cut=" + (whole ? "NotFound" : "Found")
                 + ", typed=" + typedChars + ", missing=" + (text ?? "").Length + ").");
             CompleteTakeBackupDelivery(takeId, nothing);
             if (nothing)
             {
                 _lastResultNotice = null;
                 _unplacedText = null;
-                _overlay.ShowResult(true, "Typed" + note);
+                _overlay.ShowResult(true, LiveTypingMessages.Done + note);
                 return;
             }
             _unplacedText = text;
-            CopyFallbackAware(text, (whole ? LiveTypingReconciler.WholeTextCopiedMessage : LiveTypingReconciler.MissingPartCopiedMessage) + note);
+            CopyFallbackAware(text, (whole ? LiveTypingMessages.WholeTextCopied : LiveTypingMessages.MissingPartCopied) + note);
         }
 
         internal enum LiveRemainderCheck { Verified, Unknown, Mismatch }
@@ -3117,15 +3125,16 @@ namespace Murmur.App
         }
 
         // The remainder is on the clipboard already but must not be pasted: it stays there for the user.
-        private void RefuseUnverifiedRemainder(int takeId, string remainder, TakeTarget previous, IntPtr window)
+        private void RefuseUnverifiedRemainder(int takeId, string remainder, TakeTarget previous, IntPtr window, LiveRemainderCheck caret, int typedChars)
         {
+            _liveCaretProblem = caret.ToString();
             _log.Info("Auto-paste skipped: the caret is not confirmed after the text typed live.");
             // A remainder that holds no words is not worth the clipboard: put the user's own text back.
             _clipboardRestore.FinishPaste(LiveTypingReconciler.HasWords(remainder) ? PasteProgress.Skipped : PasteProgress.Sent, _log);
             _pendingDeliveryTakeId = 0; // settled below
             CancelPendingPaste();
             ScheduleReturn(previous, window);
-            LeaveTextToUser(takeId, remainder, false, "CaretAtPaste", 0);
+            LeaveTextToUser(takeId, remainder, false, "CaretAtPaste", typedChars);
         }
 
         private void CopyFallbackAware(string text, string overlayMessage)
@@ -3143,8 +3152,8 @@ namespace Murmur.App
             else
             {
                 _log.Info("Clipboard fallback write failed: " + error);
-                _lastResultNotice = "Couldn't copy - open Recent to try again";
-                _overlay.ShowResult(false, "Couldn't copy - open Recent in the tray menu");
+                _lastResultNotice = LiveTypingMessages.CopyFailed;
+                _overlay.ShowResult(false, _lastResultNotice);
             }
         }
 

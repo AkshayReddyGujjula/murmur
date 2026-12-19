@@ -1136,7 +1136,7 @@ namespace Murmur.Tests.App
             ReconcilePlan emptyShort = LiveTypingReconciler.Plan("hello world", "", false, true, false);
             Check(emptyShort.Action == ReconcileAction.TailPatch && emptyShort.Backspaces == 11 && emptyShort.TypeText == "" && emptyShort.ClipboardText == "", "short safe empty final erases with backspaces");
             ReconcilePlan emptyLong = LiveTypingReconciler.Plan(new string('a', 25), "", false, true, false);
-            Check(emptyLong.Action == ReconcileAction.EmptyLeftInPlace && emptyLong.ClipboardText == "" && emptyLong.OverlayMessage == LiveTypingReconciler.EmptyLeftInPlaceMessage, "long empty final leaves text in place without copying empty");
+            Check(emptyLong.Action == ReconcileAction.EmptyLeftInPlace && emptyLong.ClipboardText == "" && emptyLong.OverlayMessage == LiveTypingMessages.LeftInPlace, "long empty final leaves text in place without copying empty");
             ReconcilePlan emptyEmoji = LiveTypingReconciler.Plan("hi " + grin, "", false, true, false);
             Check(emptyEmoji.Action == ReconcileAction.EmptyLeftInPlace && emptyEmoji.ClipboardText == "", "empty final with surrogate never backspaces or copies empty");
             ReconcilePlan emptyFocusLost = LiveTypingReconciler.Plan("hello", "", true, false, false);
@@ -1856,7 +1856,7 @@ namespace Murmur.Tests.App
         private static void CheckOffers(ReconcilePlan plan, string text, bool whole, string name)
         {
             Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == text && plan.WholeText == whole && plan.Backspaces == 0
-                && plan.OverlayMessage == (whole ? LiveTypingReconciler.WholeTextCopiedMessage : LiveTypingReconciler.MissingPartCopiedMessage),
+                && plan.OverlayMessage == (whole ? LiveTypingMessages.WholeTextCopied : LiveTypingMessages.MissingPartCopied),
                 name + " (" + plan.Action + ", '" + plan.ClipboardText + "', " + plan.OverlayMessage + ")");
         }
 

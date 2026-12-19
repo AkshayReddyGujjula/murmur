@@ -118,7 +118,7 @@ namespace Murmur.Tests.App
 
         private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
         private static readonly List<string> Copied = new List<string>(); // instead of the clipboard
-        private const string MissingCopied = LiveTypingReconciler.MissingPartCopiedMessage;
+        private const string MissingCopied = LiveTypingMessages.MissingPartCopied;
 
         private static void Set(TrayApp app, string field, object value)
         {
@@ -241,7 +241,7 @@ namespace Murmur.Tests.App
         {
             List<string> captured = new List<string>();
             TrayApp app = NewSpeculativeApp(captured);
-            Set(app, "_liveTarget", new LiveTypingTarget(new IntPtr(111), new IntPtr(222), null, "chrome.exe", "Chrome_WidgetWin_1", "42.1"));
+            Set(app, "_liveTarget", new LiveTypingTarget(new IntPtr(111), new IntPtr(222), null, "chrome.exe", "Chrome_WidgetWin_1", "421.7"));
             try
             {
                 using (Timer typeTimer = new Timer())
@@ -252,7 +252,7 @@ namespace Murmur.Tests.App
                     Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "abc", "", false));
                     Check(captured.Count == 1 && !Get<bool>(app, "_liveTypingDiverged"), "a timed-out read carries no editor id and is not a different editor");
 
-                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { return new UiaTextTailResult(true, false, "hello world xyz", false, false, true, "42.1"); };
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { return new UiaTextTailResult(true, false, "hello world xyz", false, false, true, "421.7"); };
                     Call(app, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "abc", "", false));
                     Check(captured.Count == 2 && captured[1] == "3|abc", "the same editor allows the patch");
 
@@ -359,7 +359,7 @@ namespace Murmur.Tests.App
             public readonly ShortcutHook Hook;
             public IntPtr Foreground = FakeTarget, Focus = FakeFocus;
             public bool Modifier, MouseHeld, Selection, PasswordTail, TailTimesOut;
-            public string EditorId = "42.1";
+            public string EditorId = "421.7";
             public string After;            // what follows the caret; null: an editor that does not tell
             public long Now = 1000;
             public int TailReads;
@@ -608,7 +608,7 @@ namespace Murmur.Tests.App
                 Check(take.Text.EndsWith("at last yes", StringComparison.Ordinal), "normal live typing goes on afterwards");
                 string log = take.Log;
                 Check(log.IndexOf("Live typing resumed", StringComparison.Ordinal) > 0 && log.IndexOf("river", StringComparison.Ordinal) < 0
-                    && log.IndexOf("hello", StringComparison.Ordinal) < 0 && log.IndexOf("42.1", StringComparison.Ordinal) < 0,
+                    && log.IndexOf("hello", StringComparison.Ordinal) < 0 && log.IndexOf("421.7", StringComparison.Ordinal) < 0,
                     "no transcript text or editor id is logged");
             }
         }
@@ -701,6 +701,19 @@ namespace Murmur.Tests.App
                 take.Poll((int)LivePauseResumeGate.SlowVerifyRetryMs);
                 Check(!take.Paused, "a check that answers again resumes without leaving once more");
             }
+            // A password check that answers too late during a send says nothing about the target.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello", "");
+                take.TypeQueued();
+                take.FailNextSend = LiveSendResult.UiaTimeout;
+                Speak(take, "hello again");
+                Check(take.Paused && !take.Flag("_liveTypingDiverged") && take.Text == "hello", "a slow password check during a send only pauses");
+                take.Poll(30);
+                take.Poll(800);
+                take.Drain();
+                Check(!take.Paused && take.Text == "hello again", "and live typing goes on once the caret is confirmed (" + take.Text + ")");
+            }
             // The tick polls even while a decode is running.
             using (AwayHarness take = VerifiedTake())
             using (Murmur.App.Local.LocalTranscriber local = new Murmur.App.Local.LocalTranscriber(null))
@@ -726,7 +739,7 @@ namespace Murmur.Tests.App
                 take.Say("hello", "");
                 take.Return();
                 LiveTypingTarget bound = Get<LiveTypingTarget>(take.App, "_liveTarget");
-                Check(take.Text == "hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "42.1", "the return binds the focused editor");
+                Check(take.Text == "hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "421.7", "the return binds the focused editor");
             }
         }
 
@@ -745,7 +758,7 @@ namespace Murmur.Tests.App
                 take.MouseHeld = false;
                 take.Return();
                 Check(take.Paused && take.Text == "hello world", "another editor in the same window gets nothing");
-                take.EditorId = "42.1";
+                take.EditorId = "421.7";
                 take.Selection = true;
                 take.Poll(400);
                 Check(take.Paused && take.Text == "hello world", "a selection is never typed over");
@@ -929,7 +942,7 @@ namespace Murmur.Tests.App
                 if (String.IsNullOrWhiteSpace(text)) return take.Text;
                 if (!edited) return take.Text + text;
                 string before = Get<string>(take.App, "_takeTextBeforeCaret") ?? "";
-                Check(TrayApp.VerifyLiveRemainderTarget(FakeTarget, FakeFocus, before, "42.1") == TrayApp.LiveRemainderCheck.Verified, "the paste after an edit is checked");
+                Check(TrayApp.VerifyLiveRemainderTarget(FakeTarget, FakeFocus, before, "421.7") == TrayApp.LiveRemainderCheck.Verified, "the paste after an edit is checked");
                 return take.Text + text;
             }
             ReconcilePlan plan = (ReconcilePlan)Call(take.App, "PlanLiveReconciliation", typed, text);
@@ -1213,7 +1226,7 @@ namespace Murmur.Tests.App
                         Check(take.Paused && take.Text == "We went to the big ", tier + ", " + fault + ": nothing is typed");
                         // It clears up: the words that were missed follow.
                         take.Selection = take.TailTimesOut = false;
-                        take.EditorId = "42.1";
+                        take.EditorId = "421.7";
                         take.After = "";
                         take.Foreground = FakeTarget;
                         take.Poll(2000);
@@ -1347,7 +1360,7 @@ namespace Murmur.Tests.App
                     using (AwayHarness take = EditTake(tier))
                     {
                         Set(take.App, "_liveTextAfterReadsLeft", 1);
-                        Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "chrome.exe", "Chrome_WidgetWin_1", "42.1"));
+                        Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "chrome.exe", "Chrome_WidgetWin_1", "421.7"));
                         Speak(take, "hello big world");
                         take.After = "wrong";
                         if (fault == "other text") take.Edit("something else");
@@ -1424,7 +1437,7 @@ namespace Murmur.Tests.App
                 PressAndWait(take, Back);
                 Check(!take.Paused, "the edit is followed");
                 string log = take.Log;
-                foreach (string secret in new[] { "alpha", "foxtrot", "secretafter", "42.1" })
+                foreach (string secret in new[] { "alpha", "foxtrot", "secretafter", "421.7" })
                     Check(log.IndexOf(secret, StringComparison.Ordinal) < 0, "the log holds no text, context or id");
                 Check(UiaPasswordCheck.TryReadTailBeforeCaret(FakeTarget, FakeFocus, 32, 60, false).TextAfter == null, "ordinary reads do not ask for the text after the caret");
                 Check(UiaPasswordCheck.TryReadTailBeforeCaret(FakeTarget, FakeFocus, 32, 60, false, true).TextAfter == "secretafter", "a read for an edit does");
@@ -1482,6 +1495,9 @@ namespace Murmur.Tests.App
             foreach (string file in new[] { historyPath, historyPath + ".json" }) try { File.Delete(file); } catch (IOException) { }
         }
 
+        private static readonly string LongTake = "We begin with "
+            + String.Join(" ", Array.ConvertAll(new int[20], delegate { return "alpha and bravo and charlie and delta"; })) + " so this is the end";
+
         // Ends the take through the real delivery. Clipboard, SendInput and windows are replaced; automatic
         // paste is off, so everything that is not typed ends up in Copied.
         private static void Deliver(AwayHarness take, Murmur.App.Ui.OverlayWindow overlay, Murmur.App.Audio.MicLevelMeter mic, string raw,
@@ -1534,6 +1550,7 @@ namespace Murmur.Tests.App
                 new[] { "early words differ", said, said.Replace("harbour", "harbor").Replace("watched", "saw") + rest, rest },
                 new[] { "a word near the end differs", said, said.Replace("low over", "low above") + longRest, longRest },
                 new[] { "the last word grows", said + " and then we had break", said + rest, "fast near the market." },
+                new[] { "long take", LongTake, LongTake.Replace("We begin with", "He begins by") + rest, rest },
                 new[] { "a word more", said, said.Replace("this morning", "early in the morning") + rest, rest },
                 new[] { "nothing missing", said, said + ".", "." },
                 new[] { "nothing missing, early words differ", said, said.Replace("harbour", "harbor") + ".", "." },
@@ -1597,9 +1614,9 @@ namespace Murmur.Tests.App
                                 Check(Copied.Count <= 1 && (missing != "." || Copied.Count == 0), name + "nothing is copied when nothing is missing");
                                 string notice = Get<string>(take.App, "_lastResultNotice");
                                 // The paste of a long rest goes as far as the real clipboard's guard, and no further.
-                                bool pasted = copied.Length > 160 && notice != null && notice.StartsWith("Clipboard changed", StringComparison.Ordinal);
+                                bool pasted = copied.Length > 160 && notice == LiveTypingMessages.ClipboardChanged;
                                 Check(pasted || notice == (copied == "" ? null : MissingCopied), name + "and the message fits (" + notice + ")");
-                                bool untouched = ending == "clean" || ending == "slow box" || ending == "key after key-up, caret at the end" || ending.EndsWith("click elsewhere after key-up", StringComparison.Ordinal) || ending == "unreadable box" || ending == "partial insert";
+                                bool untouched = ending == "clean" || ending == "slow box" || ending == "key after key-up, caret at the end" || ending == "click elsewhere after key-up" || ending == "unreadable box" || ending == "partial insert";
                                 Check(!untouched || copied.Length == 0 || pasted, name + "a caret behind the text needs no clipboard");
                                 string paste = (string)Call(take.App, "PasteLastText");
                                 Check(paste == (copied != "" ? copied : edited ? "" : Get<string>(take.App, "_lastTranscript")), name + "Paste last (" + paste + ")");
@@ -1631,7 +1648,7 @@ namespace Murmur.Tests.App
                     Split(take);
                     Deliver(take, overlay, mic, "Nothing of the kind is in the final text at all.", -1, false);
                     Check(Copied.Count == 1 && Copied[0] == "Nothing of the kind is in the final text at all."
-                        && Get<string>(take.App, "_lastResultNotice") == LiveTypingReconciler.WholeTextCopiedMessage, "an unfound cut copies everything and says so");
+                        && Get<string>(take.App, "_lastResultNotice") == LiveTypingMessages.WholeTextCopied, "an unfound cut copies everything and says so");
                     Check(take.Log.IndexOf("cut=NotFound", StringComparison.Ordinal) > 0, "and logs it");
                 }
             }
@@ -2079,7 +2096,7 @@ namespace Murmur.Tests.App
                 take.EditorId = "42.9"; // another tab behind the same window handles
                 take.Return();
                 Check(take.Paused && take.Text == "hello world", "another tab gets nothing");
-                take.EditorId = "42.1";
+                take.EditorId = "421.7";
                 take.Selection = true;
                 take.Poll(400);
                 Check(take.Paused && take.Text == "hello world", "a selection is not overwritten");
@@ -2145,21 +2162,21 @@ namespace Murmur.Tests.App
             using (AwayHarness take = VerifiedTake())
             {
                 take.Document.Append("Dear team hello world");
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Verified, "caret after the typed text");
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello word", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "caret after other text");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "421.7") == TrayApp.LiveRemainderCheck.Verified, "caret after the typed text");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello word", "421.7") == TrayApp.LiveRemainderCheck.Mismatch, "caret after other text");
                 Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.9") == TrayApp.LiveRemainderCheck.Mismatch, "another editor");
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, null, "42.1") == TrayApp.LiveRemainderCheck.Unknown, "nothing to compare with");
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a box that should still be empty");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, null, "421.7") == TrayApp.LiveRemainderCheck.Unknown, "nothing to compare with");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "", "421.7") == TrayApp.LiveRemainderCheck.Mismatch, "a box that should still be empty");
                 take.Selection = true;
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a selection");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "421.7") == TrayApp.LiveRemainderCheck.Mismatch, "a selection");
                 take.Selection = false;
                 take.PasswordTail = true;
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Mismatch, "a password field");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "421.7") == TrayApp.LiveRemainderCheck.Mismatch, "a password field");
                 take.PasswordTail = false;
                 take.EditorId = null;
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "an editor without its id");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "421.7") == TrayApp.LiveRemainderCheck.Unknown, "an editor without its id");
                 take.TailTimesOut = true;
-                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "42.1") == TrayApp.LiveRemainderCheck.Unknown, "a read that timed out");
+                Check(TrayApp.VerifyLiveRemainderTarget(window, FakeFocus, "hello world", "421.7") == TrayApp.LiveRemainderCheck.Unknown, "a read that timed out");
             }
 
             const string refused = MissingCopied;
@@ -2182,7 +2199,7 @@ namespace Murmur.Tests.App
                         PasteDecision decision = new PasteDecision();
                         decision.Route = PasteRoute.Inject;
                         decision.Chord = PasteChord.CtrlV;
-                        Call(take.App, "BeginAutoPaste", new AutoPasteTarget(window, 0, Guid.NewGuid()), decision, false, null, null, " again", 5, "42.1",
+                        Call(take.App, "BeginAutoPaste", new AutoPasteTarget(window, 0, Guid.NewGuid()), decision, false, null, null, " again", 5, "421.7",
                             state == "unchecked" ? null : "hello world");
                         if (state == "verified")
                         {
@@ -2376,7 +2393,7 @@ namespace Murmur.Tests.App
                     take.Poll(400);
                     take.Drain();
                     LiveTypingTarget bound = Get<LiveTypingTarget>(take.App, "_liveTarget");
-                    Check(take.Text == "Dear team hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "42.1", "the next check binds the editor");
+                    Check(take.Text == "Dear team hello" && bound.FocusHandle == FakeFocus && bound.EditorRuntimeId == "421.7", "the next check binds the editor");
                 }
             }
         }
@@ -4587,7 +4604,7 @@ namespace Murmur.Tests.App
         // Whatever interrupts a tail patch that still waits for keys, its text is not lost.
         private static void InterruptedTailPatchKeepsTheText()
         {
-            LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "42.1");
+            LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "421.7");
             foreach (bool interrupted in new[] { true, false })
             {
                 using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
@@ -4793,7 +4810,7 @@ namespace Murmur.Tests.App
                     take.Say("hello world", "");
                     UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
                     {
-                        UiaTextTailResult tail = new UiaTextTailResult(true, false, "hello world", false, false, true, "42.1");
+                        UiaTextTailResult tail = new UiaTextTailResult(true, false, "hello world", false, false, true, "421.7");
                         tail.ValuePatternPresent = true;
                         tail.ValueIsReadOnly = turnedReadOnly;
                         return tail;
@@ -4947,7 +4964,7 @@ namespace Murmur.Tests.App
         // Keeps the clipboard busy, so a test can take the copy path without changing the user's clipboard.
         private static void DivergedTakeIsStillLearnedFrom()
         {
-            foreach (string editorId in new[] { "42.1", null })
+            foreach (string editorId in new[] { "421.7", null })
             {
                 using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
                 {
