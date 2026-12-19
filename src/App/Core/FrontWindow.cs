@@ -36,17 +36,20 @@ namespace Murmur.App.Core
         private readonly IWindowApi _api;
         private readonly Func<IntPtr, string> _classOf; // null for a hidden window
         private readonly uint _ownProcess;
+        private readonly Action _shellOpened;
         private WinEventProc _proc; // Windows holds only the pointer; this keeps the delegate alive
         private IntPtr _hook;
         private TakeTarget _last;
 
-        public FrontWindow() : this(TargetRestore.Native, ClassOf, GetCurrentProcessId()) { }
+        // shellOpened: the user went to the taskbar or another shell window, maybe to the tray icon.
+        public FrontWindow(Action shellOpened) : this(TargetRestore.Native, ClassOf, GetCurrentProcessId(), shellOpened) { }
 
-        internal FrontWindow(IWindowApi api, Func<IntPtr, string> classOf, uint ownProcess)
+        internal FrontWindow(IWindowApi api, Func<IntPtr, string> classOf, uint ownProcess, Action shellOpened)
         {
             _api = api;
             _classOf = classOf;
             _ownProcess = ownProcess;
+            _shellOpened = shellOpened;
         }
 
         // False when Windows refused the hook: the menu item then copies instead of pasting.
@@ -65,8 +68,10 @@ namespace Murmur.App.Core
             if (window == IntPtr.Zero) return;
             uint process = _api.ProcessOf(window);
             if (process == _ownProcess) return;
-            Kind kind = KindOf(_classOf(window));
-            if (kind == Kind.Shell) return;
+            string className = _classOf(window);
+            if (className == null) return; // already hidden again when Windows reported it
+            Kind kind = KindOf(className);
+            if (kind == Kind.Shell) { if (_shellOpened != null) _shellOpened(); return; }
             // On the desktop there is nothing to paste into, so an older window must not get the text.
             if (kind == Kind.Desktop) { _last = null; return; }
             // Focus stays unknown: the user may move to another field in that window before the menu opens.
@@ -78,7 +83,6 @@ namespace Murmur.App.Core
         {
             switch (className)
             {
-                case null: // already hidden again when Windows reported it
                 case "Shell_TrayWnd":
                 case "Shell_SecondaryTrayWnd":
                 case "NotifyIconOverflowWindow":

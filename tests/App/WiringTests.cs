@@ -4072,6 +4072,17 @@ namespace Murmur.Tests.App
                 take.Settings.PasteLastShortcut = ShortcutBinding.None;
                 Check(item().Text == "Paste last dictation", "no shortcut, no shortcut text");
 
+                Func<bool> micLine = delegate
+                {
+                    return ((List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu")).Exists(
+                        delegate(Murmur.App.Ui.TrayItem i) { return i.IsHeader && i.Text == "Microphone: Headset (WH-1000XM5)"; });
+                };
+                Check(!micLine() && TrayApp.MicHeader(null) == null && TrayApp.MicHeader(" ") == null, "no microphone line without a name");
+                Set(take.App, "_micName", "Headset (WH-1000XM5)");
+                Check(micLine(), "the menu names the microphone");
+                string shortened = TrayApp.MicHeader("Microphone Array (Intel\u00ae Smart Sound Technology for Digital Microphones)");
+                Check(shortened == "Microphone: Microphone Array (Intel\u00ae Smar\u2026", "a long name is shortened (got \"" + shortened + "\")");
+
                 // No window was in front: the text is copied, never pasted somewhere else.
                 WithBusyClipboard(delegate { Call(take.App, "PasteLastFromMenu"); });
                 Check(Get<string>(take.App, "_lastResultNotice") == "Couldn't copy - open Recent to try again", "a failed copy says so");

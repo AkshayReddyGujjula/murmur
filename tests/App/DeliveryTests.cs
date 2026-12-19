@@ -768,7 +768,8 @@ namespace Murmur.Tests.App
             api.Add(own, 99, 9000, IntPtr.Zero);
             IntPtr hidden = IntPtr.Zero;
             Func<IntPtr, string> classOf = delegate(IntPtr w) { return w == hidden ? null : w == taskbar ? "Shell_TrayWnd" : w == desktop ? "Progman" : "AppWindow"; };
-            FrontWindow front = new FrontWindow(api, classOf, 99);
+            int shellOpened = 0;
+            FrontWindow front = new FrontWindow(api, classOf, 99, delegate { shellOpened++; });
             string why;
             Check(!front.TryBringBack(false, out why) && why != null && api.Activations == 0, "with no window known nothing is brought back");
             front.Note(Browser);
@@ -777,6 +778,7 @@ namespace Murmur.Tests.App
             front.Note(own);
             front.Note(IntPtr.Zero);
             Check(front.Last.Window == Editor && front.Last.ProcessId == 10 && front.Last.ProcessStart == 1000, "the taskbar and Murmur's own menu do not replace the window");
+            Check(shellOpened == 1, "the way to the taskbar is reported once");
             api.Front = taskbar;
             Check(front.TryBringBack(false, out why) && api.Front == Editor && api.FocusOf(Editor) == EditorBox, "the window comes back with its own focus");
 
@@ -803,7 +805,7 @@ namespace Murmur.Tests.App
             foreach (string shell in new[] { "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow" })
                 Check(FrontWindow.KindOf(shell) == FrontWindow.Kind.Shell, shell + " is passed through on the way to the icon");
             Check(FrontWindow.KindOf("CabinetWClass") == FrontWindow.Kind.App && FrontWindow.KindOf("") == FrontWindow.Kind.App, "Explorer folders and unknown windows count as apps");
-            using (FrontWindow real = new FrontWindow()) Check(real.Start(), "Windows accepts the hook");
+            using (FrontWindow real = new FrontWindow(null)) Check(real.Start(), "Windows accepts the hook");
         }
 
         private static void TestTargetRestore()

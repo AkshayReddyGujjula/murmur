@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Murmur.App.Core;
 using Murmur.App.Ui;
 
@@ -6,17 +7,45 @@ namespace Murmur.App
 {
     internal sealed partial class TrayApp
     {
+        private const int MicNameLength = 30;
         private FrontWindow _front;
+        private string _micName;       // last known name of the microphone Murmur records from, or null
+        private int _micNameReading;   // 1 while a read runs
 
         private void StartFrontWindow()
         {
-            _front = new FrontWindow();
+            _front = new FrontWindow(RefreshMicName); // on the way to the tray icon, so the menu opens with a fresh name
             if (!_front.Start()) _log.Info("Windows does not report window changes; Paste last dictation in the tray menu only copies.");
         }
 
         private void StopFrontWindow()
         {
             if (_front != null) { _front.Dispose(); _front = null; }
+        }
+
+        // Asking Windows can take seconds, so it happens on a pool thread and the menu shows the last answer.
+        private void RefreshMicName()
+        {
+            if (_disposed || Interlocked.Exchange(ref _micNameReading, 1) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    bool missing, handsFree;
+                    string name = Murmur.App.Setup.MicDevice.DefaultCapture(out missing, out handsFree);
+                    if (missing || !String.IsNullOrEmpty(name)) Volatile.Write(ref _micName, missing ? null : name); // no answer: keep the last name
+                }
+                catch (Exception) { }
+                finally { Interlocked.Exchange(ref _micNameReading, 0); }
+            });
+        }
+
+        // Null without a known microphone: the menu then has no such line.
+        internal static string MicHeader(string name)
+        {
+            name = name == null ? "" : name.Trim();
+            if (name.Length == 0) return null;
+            return "Microphone: " + (name.Length <= MicNameLength ? name : name.Substring(0, MicNameLength - 1).TrimEnd() + "\u2026");
         }
 
         private TrayItem PasteLastItem()

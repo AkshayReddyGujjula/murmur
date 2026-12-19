@@ -1127,7 +1127,8 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 `ModelPaths.DefaultRoot(AppDataLocation.Root)` = `<data>\models`. Relative or multi-line values
 load as the default.
 
-The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent, Paste last dictation,
+The tray menu keeps only: status headers (one names the microphone Murmur records from, read in the
+background and shown from the last answer), Start/Stop/Cancel dictation, Auto paste, Recent, Paste last dictation,
 Settings…, Update Murmur (Update to X once a check found X), Run setup…, Install Claude Code
 (when missing), Account (sign in, first-time setup, restart Claude engine), Quit.
 

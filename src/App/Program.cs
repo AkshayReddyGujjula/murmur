@@ -976,6 +976,7 @@ namespace Murmur.App
             // Vulkan shaders before take #1 (Astra E2: never with Unknown facts).
             if (LocalAllowed) KickHardwareFactsRefresh(true);
             StartFrontWindow();
+            RefreshMicName();
             _tray = new TrayIcon(BuildMenu);
             _tray.SetState(false, "Murmur");
             _trayRetry = new System.Windows.Forms.Timer();
@@ -4252,6 +4253,8 @@ namespace Murmur.App
             menu.Add(Header("Murmur  ·  " + (ClaudeAllowed ? StatusText(CurrentEngineState()) : "Local engine")));
             menu.Add(Header(_hotkeyReady ? ShortcutLabel() + " to dictate" : "Shortcut unavailable - change it in Settings"));
             if (_hookFallback) menu.Add(Header("Hold-to-talk unavailable; using toggle"));
+            string microphone = MicHeader(_micName);
+            if (microphone != null) menu.Add(Header(microphone));
             if (IsMeetingRecording) menu.Add(Header("Meeting recording · " + FormatMeetingClock(_meeting.Elapsed)));
             else if (IsMeetingFinishing) menu.Add(Header("Finishing meeting transcript…"));
             if (!String.IsNullOrEmpty(_lastResultNotice)) menu.Add(Header(_lastResultNotice));
