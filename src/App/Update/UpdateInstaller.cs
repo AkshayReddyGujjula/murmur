@@ -8,7 +8,7 @@ namespace Murmur.App.Update
     // Replaces the installed Murmur.exe while it runs. Windows lets a running program be replaced this
     // way (its speech worker too), so no helper process is needed: the tray swaps the files and quits as
     // usual, then Main starts the new version and goes back to the old one if the new tray doesn't come up.
-    // File.Replace is one step, so Murmur.exe is always the old or the new version, never missing.
+    // File.Replace is one call into Windows, so no step of Murmur's own leaves Murmur.exe missing.
     internal sealed class UpdateInstaller
     {
         internal const int StartTimeoutMs = 60000;
@@ -41,14 +41,17 @@ namespace Murmur.App.Update
             });
         }
 
-        // Puts Murmur.previous.exe back.
+        // Puts the old version back, from a copy: Murmur.previous.exe is the running old tray itself here,
+        // and Windows does not let File.Replace move a running program into place.
         internal void Restore()
         {
-            try { Retry(delegate { if (ExeExists) Replace(_previous, _exe, _next); else PutBack(); }); }
+            Retry(delegate { Write(_copy, File.ReadAllBytes(_previous)); });
+            Action back = delegate { if (ExeExists) Replace(_copy, _exe, _next); else Move(_copy, _exe); };
+            try { Retry(back); }
             catch (Exception)
             {
                 if (ExeExists) throw;
-                PutBack();
+                back();
             }
             try { File.Delete(_next); }
             catch (Exception) { } // only a leftover; the next update overwrites it

@@ -533,7 +533,7 @@ namespace Murmur.Tests.App
                     catch (KilledException) { killed = true; }
                     string now = File.Exists(exe) ? File.ReadAllText(exe) : "missing";
                     Check(now == "old" || now == "new", (goingBack ? "going back" : "update") + " killed at point " + kill + ": Murmur.exe is " + now);
-                    Check(killed == (kill < (goingBack ? 2 : 4)), "every step was cut off once");
+                    Check(killed == (kill < 4), "every step was cut off once");
                 }
         }
 
@@ -588,9 +588,13 @@ namespace Murmur.Tests.App
                     bool refused = false;
                     try { new UpdateInstaller(folder) { Sleep = delegate { } }.Install(release050); } catch (IOException) { refused = true; }
                     Check(refused && EmbeddedVersion.Read(File.ReadAllBytes(exe)) == "0.4.0", "a second update while the old one still runs changes nothing");
+                    // Going back is done by the old tray itself: its program file is Murmur.previous.exe then.
+                    new UpdateInstaller(folder).Restore();
+                    Check(!tray.HasExited && Releases.Sha256(File.ReadAllBytes(exe)) == Releases.Sha256(File.ReadAllBytes(Self)), "the old version goes back while it still runs");
                 }
                 finally { tray.Kill(); worker.Kill(); tray.WaitForExit(); worker.WaitForExit(); }
             }
+            new UpdateInstaller(folder).Install(release040);
             new UpdateInstaller(folder).Install(release050);
             Check(EmbeddedVersion.Read(File.ReadAllBytes(exe)) == "0.5.0" && EmbeddedVersion.Read(File.ReadAllBytes(Path.Combine(folder, "Murmur.previous.exe"))) == "0.4.0", "the next update keeps only the last version as backup");
         }
@@ -624,7 +628,7 @@ namespace Murmur.Tests.App
             Check(ok == !undone, part + ": result. " + String.Join(" ", log));
             byte[] installed = File.ReadAllBytes(exe);
             Check(Releases.Sha256(installed) == Releases.Sha256(undone ? old : next), part + ": the right version is installed");
-            Check(undone == !File.Exists(Path.Combine(folder, "Murmur.previous.exe")), part + ": backup");
+            Check(Releases.Sha256(File.ReadAllBytes(Path.Combine(folder, "Murmur.previous.exe"))) == Releases.Sha256(old), part + ": backup");
             if (part == "hang") Check(Ended(Int32.Parse(File.ReadAllText(Path.Combine(folder, "pid.txt")))), "the hung new version was ended");
             for (int i = 0; undone && i < 100 && !(File.Exists(started) && File.ReadAllText(started).Contains(StartupArguments.UpdateFailedSwitch)); i++) Thread.Sleep(50);
             Thread.Sleep(100);
