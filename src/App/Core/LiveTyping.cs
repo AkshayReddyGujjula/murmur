@@ -525,6 +525,24 @@ namespace Murmur.App.Core
             return estimate < 0 ? null : raw.Substring(0, start + estimate);
         }
 
+        // How many characters of typed stand at the end of shown, when at least its last one is missing, or -1.
+        // before is what stood there when typing began. All that shown holds must fit, and in one way only.
+        internal static int ShownChars(string before, string typed, string shown)
+        {
+            string expected = PlainChars(before + typed);
+            shown = PlainChars(shown);
+            int found = -1;
+            for (int n = typed.Length; n > 0; n--)
+            {
+                int end = before.Length + n, length = Math.Min(end, shown.Length);
+                if ((length < 16 && end != shown.Length)
+                    || String.CompareOrdinal(expected, end - length, shown, shown.Length - length, length) != 0) continue;
+                if (found >= 0 || n == typed.Length) return -1;
+                found = n;
+            }
+            return found;
+        }
+
         // False when nothing stands before end or a sentence closes there: the next capital is then only the
         // one every transcript or sentence starts with.
         internal static bool IsInSentence(string raw, int end)
@@ -1183,6 +1201,15 @@ namespace Murmur.App.Core
             string typed = TypedText ?? "";
             if (!typed.StartsWith(next, StringComparison.Ordinal)) return;
             SetCommittedBoundary(next);
+        }
+
+        // The document holds only the first length characters of what was typed.
+        internal void Truncate(int length)
+        {
+            if (TypedText.Length <= length) return;
+            TypedText = TypedText.Substring(0, length);
+            if (CommittedText.Length > length) SetCommittedBoundary(TypedText);
+            if (lockedTypedLength > length) lockedTypedLength = lockedDesiredLength = 0;
         }
 
         // Applies exactly what SendInput sent: remove backspaces from the current typed tail

@@ -76,6 +76,7 @@ namespace Murmur.Tests.App
                 EditsMadeWithTheMouse();
                 BoxesAsChromeReportsThem();
                 BoxThatHidesItsText();
+                WordsLostWhileLeaving();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
                 EveryEndingKeepsTheTextOnce();
@@ -1548,6 +1549,106 @@ namespace Murmur.Tests.App
         }
 
         // The background read, then its result on the UI thread.
+        // Words sent right before Alt+Tab never arrive, though SendInput took them.
+        private static void WordsLostWhileLeaving()
+        {
+            const string said = "we walked to the old harbour this morning";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string there in new[] { "we walked to the old harbour", "we walked to the old harb", "we walked to the old harbour " })
+                {
+                    foreach (string how in new[] { "Alt+Tab", "click", "two clicks", "key", "key not seen yet", "at the end", "arrives late", "arrives in parts" })
+                    {
+                        using (AwayHarness take = EditTake(tier, "Dear Ann, ", " Regards"))
+                        {
+                            string name = tier + ", " + how + ", '" + there + "': ";
+                            Speak(take, said);
+                            string typed = take.Text;
+                            take.Leave();
+                            take.Edit("Dear Ann, " + there);
+                            take.Say(said + " and then", "");
+                            take.Foreground = FakeTarget;
+                            if (how.IndexOf("click", StringComparison.Ordinal) >= 0) take.Click(FakeTarget, true);
+                            if (how == "two clicks") take.Click(FakeTarget, true);
+                            if (how == "key") take.Key(Back);
+                            bool kept = how != "two clicks" && how != "key" && how != "key not seen yet";
+                            if (how != "at the end")
+                            {
+                                take.Poll(30);
+                                take.Poll(150);
+                                if (how != "key" && how != "two clicks") Check(take.Paused && take.Recorded == said, name + "one look is not enough, the words may be on their way");
+                                if (how == "arrives late") take.Edit(typed);
+                                if (how == "arrives in parts") take.Edit("Dear Ann, we walked to the old harbour th");
+                                if (how == "key not seen yet") InvokeHookKeyboardForWiring(take.Hook, Back);
+                                take.Poll(360);
+                                if (how == "arrives in parts") Check(take.Paused, name + "what is still changing is not settled");
+                                if (how == "key not seen yet") Check(take.Paused && take.Recorded == said, name + "a key that nobody looked at yet may have deleted them");
+                                if (how == "key not seen yet") continue;
+                                take.Poll(800);
+                                take.Poll(800);
+                                take.Drain();
+                                if (kept) Check(take.Text == "Dear Ann, " + said + " and then" && take.Recorded == said + " and then", name + "the missing words follow (" + take.Text + ")");
+                                else Check(take.Text.IndexOf("morning", StringComparison.Ordinal) < 0, name + "deleted words stay out (" + take.Text + ")");
+                                if (kept && how != "arrives late") Check(take.Log.IndexOf("never arrived", StringComparison.Ordinal) > 0 && take.Log.IndexOf("harb", StringComparison.Ordinal) < 0, name + "logged without the words");
+                            }
+                            string end = Final(take, "We walked to the old harbour this morning and then home.");
+                            string whole = kept ? " this morning and then home." : " and then home.";
+                            Check(end.Replace("We walked", "we walked").EndsWith(whole, StringComparison.Ordinal) && end.IndexOf(">>", StringComparison.Ordinal) < 0
+                                && (!kept || end.ToLowerInvariant() == ("Dear Ann, " + said + " and then home.").ToLowerInvariant()), name + "and the end is right [" + end + "]");
+                        }
+                    }
+                }
+                // The queue was inside a word, with more words waiting.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    string words = "pneumonoultramicroscopicsilicovolcanoconiosis two three";
+                    take.Say(words, "");
+                    string typed = take.Text;
+                    Check((Get<string>(take.App, "_liveTypeWord") != null) == (tier == LiveTargetTier.TierC_CommittedOnly), tier + ": the queue stopped inside the word");
+                    take.Leave();
+                    take.Edit(typed.Substring(0, typed.Length - 5));
+                    take.Return();
+                    take.Poll(400);
+                    take.Poll(400);
+                    take.Drain();
+                    Check(take.Text == words && take.Recorded == words, tier + ": a queue inside a word goes on (" + take.Text + ", " + typed + ")");
+                }
+                // After live typing has stopped nobody follows the input any more: the end may be deleted.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, said);
+                    Set(take.App, "_liveTypingDiverged", true);
+                    take.Edit("we walked to the old harbour");
+                    string end = Final(take, said + " and then home.");
+                    Check(end == "we walked to the old harbour>> and then home.", tier + ": after a stop nothing is typed again [" + end + "]");
+                }
+                // Deleted with the mouse, without ever leaving: an edit, even when just the end is gone.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, said);
+                    take.Click(FakeTarget, true);
+                    take.Edit("we walked to the old harbour");
+                    take.Poll(30);
+                    for (int i = 0; i < 4; i++) take.Poll(500);
+                    take.Drain();
+                    Speak(take, said + " and then");
+                    Check(take.Text == "we walked to the old harbour and then", tier + ": words deleted with the mouse stay out (" + take.Text + ")");
+                }
+                // An emptied box is a sent message, not lost words.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Speak(take, said);
+                    take.Leave();
+                    take.Edit("");
+                    take.Say(said + " and then", "");
+                    take.Return();
+                    take.Poll(800);
+                    take.Poll(800);
+                    Check(take.Paused && take.Text == "", tier + ": nothing is typed again into an empty box (" + take.Text + ")");
+                }
+            }
+        }
+
         // VS Code reads as the first letter of "The editor is not accessible" whatever stands in it.
         private static void BoxThatHidesItsText()
         {
@@ -1767,7 +1868,7 @@ namespace Murmur.Tests.App
                 new[] { "nothing missing", said, said + ".", "." },
                 new[] { "nothing missing, early words differ", said, said.Replace("harbour", "harbor") + ".", "." },
             };
-            string[] endings = { "clean", "caret moved", "away", "away and back elsewhere", "another box", "click elsewhere after key-up", "arrow after key-up",
+            string[] endings = { "clean", "caret moved", "away", "away and back elsewhere", "words lost while leaving", "another box", "click elsewhere after key-up", "arrow after key-up",
                 "key after key-up, caret at the end", "slow box", "silent box", "unreadable box", "unreadable box, click elsewhere after key-up", "key in an unreadable box", "click in an unreadable box", "partial insert", "partial final patch", "key during the final patch" };
             using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
             using (Murmur.App.Audio.MicLevelMeter mic = new Murmur.App.Audio.MicLevelMeter(new Murmur.App.Audio.TakeAudioBuffer()))
@@ -1800,6 +1901,12 @@ namespace Murmur.Tests.App
                                 }
                                 if (ending == "caret moved") { take.Click(FakeTarget, true); Split(take); }
                                 if (ending.StartsWith("away", StringComparison.Ordinal)) take.Leave();
+                                if (ending == "words lost while leaving")
+                                {
+                                    take.Leave();
+                                    take.Edit(typed.Substring(0, typed.Length - 10));
+                                    take.Foreground = FakeTarget;
+                                }
                                 if (ending == "away and back elsewhere") { take.Foreground = FakeTarget; Split(take); }
                                 if (ending == "another box") { take.Leave(); take.Foreground = FakeTarget; take.EditorId = "42.9"; }
                                 Set(take.App, "_stopping", true);
@@ -1821,6 +1928,12 @@ namespace Murmur.Tests.App
                                 string all = take.Text + take.After + copied;
                                 string whole = typed + missing;
                                 if (copied == "" && missing == ".") all = all.TrimEnd('.') + ".";
+                                if (ending == "words lost while leaving")
+                                {
+                                    // They are typed again in the final wording, and with them perhaps what is near them.
+                                    if (text[0] == "a word near the end differs") whole = typed.Substring(0, typed.Length - 10) + " above the water" + missing;
+                                    if (all == final) { whole = all; box = ""; }
+                                }
                                 Check(all == whole, name + "box and clipboard hold it once (" + take.Text + take.After + ">>" + copied + ")");
                                 Check((take.Text + take.After).StartsWith(box, StringComparison.Ordinal), name + "what was typed stays");
                                 Check(Copied.Count <= 1 && (missing != "." || Copied.Count == 0), name + "nothing is copied when nothing is missing");

@@ -1879,6 +1879,13 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   start. A read that times out means "try again": the next check while speaking, up to 600 ms at take end.
   Non-breaking spaces and curly quotes count as the plain ones when the typed text is compared. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
+  Words sent just before the user switches away may never reach the box (`AfterLostWords`). When nothing was
+  pressed in the target, at most one click brought the window back and the text after the caret is unchanged, a
+  box that shows exactly the typed text without its last part is believed: the record is cut to what is there
+  (`DropLostWords`, `LiveSeal.ShownChars`) and the missing part is typed again by the usual catch-up, or by the
+  last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late,
+  and the match must be at least 16 characters or the whole box, and possible in one place only. Keys, further
+  clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** With
   `UseVoiceCommands` off (the default) no command or cue is looked for, so none can hold or stop live typing;
   only `Anywhere` snippets and trailing fillers are. With it on: voice commands
@@ -1949,8 +1956,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   counts, never text: `Live typing paused|stopped (reason=…, typed=N)`, `Live typing caret not confirmed
   (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,
   `EmptyBox`, `OtherText`, `OtherPlace`, …; in the fallback line also `NotChecked` when the box was not read and
-  `Confirmed`), `Live typing resumed (reason=AfterTypedText|AfterEditedText)` and `Live typing
-  fallback (reason=…, caret=…, cut=Found|NotFound, typed=N, missing=M)`.
+  `Confirmed`), `Live typing resumed (reason=AfterTypedText|AfterEditedText|AfterLostWords)`, `Live
+  typing: the last N of M characters never arrived.` and `Live typing fallback (reason=…, caret=…,
+  cut=Found|NotFound, typed=N, missing=M)`.
 - **Caret, context vocabulary & correction learning.** `CaretInsertionFormatter.FormatForCaret` (setting
   `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail
   only when it is verified, non-password and the delivery target is still the start window/focus; code,

@@ -1966,6 +1966,34 @@ namespace Murmur.Tests.App
             // A replacement rule makes one typed word of three spoken ones.
             Check(LiveSeal.Extend("", "we met in new york city and went home", "we met in NYC", delegate(string raw) { return raw.Replace("new york city", "NYC"); }) == "we met in new york city",
                 "the spoken words behind a replaced last word are found");
+            foreach (string[] c in new[] {
+                // before | typed | shown | characters of typed that are there
+                new[] { "Dear Ann, ", "we walked to the harbour", "Dear Ann, we walked to", "12" },
+                new[] { "Dear Ann, ", "we walked to the harbour", "walked to", "-1" },            // short, and not the whole box
+                new[] { "", "we walked to the harbour", "we walk", "7" },
+                new[] { "a", "we walked to the harbour", "other words before we walked to the har", "-1" },
+                new[] { "", "we walked to the harbour", "we walked to the harbour", "-1" },
+                new[] { "", "we walked to the harbour", "we talked to the", "-1" },
+                new[] { "", "we walked to the harbour", "", "-1" },
+                new[] { "", "ab ab ab ab ab ab ab ab ab ab ab ab", "b ab ab ab ab ab ab ab", "-1" }, // several places fit
+                new[] { "", "we walked\u2019 to the harbour", "we walked'\u00A0to", "13" } })
+                Check(LiveSeal.ShownChars(c[0], c[1], c[2]).ToString() == c[3], "shown of '" + c[1] + "' in '" + c[2] + "': " + LiveSeal.ShownChars(c[0], c[1], c[2]));
+            LiveSpeculativePatcher shortened = new LiveSpeculativePatcher("we walked to", "we walked to the old harbour");
+            shortened.Truncate(6);
+            Check(shortened.TypedText == "we wal" && shortened.CommittedText == "we wal", "lost words leave the record");
+            bool rewound;
+            LivePatchPlan again = shortened.PlanUpdate("we walked to the old harbour", "", LiveTargetTier.TierA_Verified, true, out rewound);
+            Check(!rewound && again.Backspaces == 0 && again.InsertText == "ked to the old harbour", "and are planned again");
+            // The place up to which an earlier wording was accepted goes with the words it stood in.
+            LiveSpeculativePatcher locked = new LiveSpeculativePatcher("the colour of the harbour we saw", "the colour of the harbour we saw");
+            LivePatchPlan first = locked.PlanUpdate("The colour of the harbour we saw today", "", LiveTargetTier.TierB_Guarded, true, out rewound);
+            Check(!rewound && first.Backspaces == 0 && first.InsertText == " today", "an earlier capital stays (" + first.Backspaces + "," + first.InsertText + ")");
+            locked.RecordApplied(first.Backspaces, first.InsertText);
+            locked.Truncate(13);
+            LivePatchPlan further = locked.PlanUpdate("The colour of the harbour we saw today", "", LiveTargetTier.TierB_Guarded, true, out rewound);
+            Check(!rewound && further.Backspaces == 0 && further.InsertText == " the harbour we saw today", "and the rest is typed behind it (" + rewound + "," + further.Backspaces + "," + further.InsertText + ")");
+            shortened.Truncate(50);
+            Check(shortened.TypedText == "we wal", "nothing is added");
             Check(LiveSeal.FindEnd("we went to the big ship", "we went") == 7, "a text that became shorter has nothing to follow");
         }
 

@@ -93,6 +93,10 @@ namespace Murmur.App
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
+        private bool _liveTargetAway;             // ... and another window was in front
+        private int _liveTargetClicks;            // ... and clicks in the target
+        private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
+        private long _liveShownAtMs;              // and when it did so first
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
         private Func<long> _livePauseClockOverride;
@@ -2028,7 +2032,11 @@ namespace Murmur.App
                 if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
                 return;
             }
-            if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect) _liveCaretUnverified = true;
+            if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect)
+            {
+                _liveCaretUnverified = true;
+                _liveTargetClicks++;
+            }
             if (!usable) return; // the read at the end of the take decides
 
             // Clicking elsewhere without editing only waits for the caret to come back.
@@ -2044,7 +2052,7 @@ namespace Murmur.App
 
         private void EnterLiveTypingPauseAway(string reason = "FocusLeft")
         {
-            _liveTargetLeft = true;
+            _liveTargetLeft = _liveTargetAway = true;
             SuspendLiveTypingInput();
             PauseGate.EnterPausedAway(true);
             NoteLiveTypingPaused(reason, CanVerifyLiveCaret ? "will catch up on return."
@@ -2359,6 +2367,16 @@ namespace Murmur.App
             if (CurrentForeignGeneration() != candidateGen || UnicodeTextInjector.IsModifierHeld()
                 || UnicodeTextInjector.IsMouseButtonHeld() || !IsLiveTargetInFront(candidateTarget, out focusNow)) return;
 
+            if (place == LiveCaretPlace.AfterLostWords)
+            {
+                if (!DropLostWords(tail))
+                {
+                    gate.OnVerifyDifferentEditorOrSelection(PauseClockMs()); // look again soon
+                    return;
+                }
+                typedText = _liveTypedBuilder.ToString();
+                verifiedChars = tail.TailText.Length;
+            }
             if (place == LiveCaretPlace.AfterEditedText && !SealLiveTake(tail.TailText))
             {
                 NoteCaretProblem("WordsNotFound");
@@ -2366,7 +2384,7 @@ namespace Murmur.App
                 return;
             }
             if (tail.TextAfter != null) _liveTextAfterCaret = tail.TextAfter;
-            _liveTargetEdited = _liveTargetLeft = false;
+            ForgetInputInTarget();
             _liveWordsSeen |= typedText.Length >= 12;
             NoteLiveTypedRaw();
             _liveTarget = candidateTarget;
@@ -2395,7 +2413,57 @@ namespace Murmur.App
 
         private const int PatientReadMs = 600;
 
-        private enum LiveCaretPlace { Unknown, Elsewhere, AfterTypedText, AfterEditedText }
+        private enum LiveCaretPlace { Unknown, Elsewhere, AfterTypedText, AfterEditedText, AfterLostWords }
+
+        private void ForgetInputInTarget()
+        {
+            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = false;
+            _liveTargetClicks = 0;
+            _liveShownChars = -1;
+        }
+
+        // Words sent in the moment before Alt+Tab may never reach the box. Then exactly the last part of the
+        // typed text is missing: how many characters are there, or -1. Never after a key, or after more than
+        // the one click that brought the target back, as the user may have deleted them; and never when the
+        // shown text could be more than one place in the typed text.
+        private int ShownTypedChars(UiaTextTailResult tail)
+        {
+            if (!tail.Supported || tail.HasSelection || _liveTargetEdited || _liveTypingDiverged || _liveTargetClicks > (_liveTargetAway ? 1 : 0)
+                || _liveTextAfterCaret == null || !FollowsSameText(tail)) return -1;
+            return LiveSeal.ShownChars(_takeTextBeforeCaret ?? "", _liveTypedBuilder.ToString(), tail.TailText);
+        }
+
+        // The record becomes what is really there, and the usual catch-up types the rest. False while the words
+        // may still be on their way: two reads some time apart must show the same.
+        private bool DropLostWords(UiaTextTailResult tail, bool waited = false)
+        {
+            // Input that is not classified yet may be an edit.
+            int shown = CurrentForeignGeneration() > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration) ? -1 : ShownTypedChars(tail);
+            long now = PauseClockMs();
+            bool settled = shown == _liveShownChars && (waited || now - _liveShownAtMs >= LostWordsMs);
+            if (shown != _liveShownChars) _liveShownAtMs = now;
+            _liveShownChars = shown;
+            if (shown < 0 || !settled) return false;
+            string typed = _liveTypedBuilder.ToString(), lost = typed.Substring(shown);
+            _log.Info("Live typing: the last " + lost.Length + " of " + typed.Length + " characters never arrived.");
+            _liveTypedBuilder.Length = shown;
+            _liveShownChars = -1;
+            if (_livePatcher != null) _livePatcher.Truncate(shown);
+            if (!_liveUseSpeculative)
+            {
+                // The queue goes on inside the word where the box ends.
+                if (_liveTypeWord != null) lost += _liveTypeWord.Substring(_liveTypeOffset);
+                string[] waiting = _liveTypeQueue.ToArray();
+                _liveTypeQueue.Clear();
+                _liveTypeQueue.Enqueue(lost);
+                for (int i = _liveTypeWord != null ? 1 : 0; i < waiting.Length; i++) _liveTypeQueue.Enqueue(waiting[i]);
+                _liveTypeWord = lost;
+                _liveTypeOffset = 0;
+            }
+            return true;
+        }
+
+        private const int LostWordsMs = 300;
 
         // One read of the box: is the caret where live typing left it, or at the end of a dictation that
         // the user has edited? Changes nothing. Another pane, tab or a selection is Elsewhere: the user
@@ -2404,8 +2472,9 @@ namespace Murmur.App
         {
             verifiedChars = -1;
             string typedText = _liveTypedBuilder.ToString();
-            int tailChars = LiveCaretMayHaveMoved ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
-            tail = ReadLiveTail(focus, tailChars, LiveCaretMayHaveMoved || typedText.Length == 0, patient);
+            bool wide = LiveCaretMayHaveMoved || _liveTargetAway;
+            int tailChars = wide ? UiaPasswordCheck.MaxTailChars : typedText.Length > 0 ? TailProbeChars(typedText) : 64;
+            tail = ReadLiveTail(focus, tailChars, wide || typedText.Length == 0, patient);
             if (tail.IsPassword || tail.TimedOut || !tail.Supported || !tail.IdentityVerified
                 || (!String.IsNullOrEmpty(_liveTarget.EditorRuntimeId) && String.IsNullOrEmpty(tail.ElementRuntimeId)))
                 return LiveCaretPlace.Unknown;
@@ -2413,6 +2482,7 @@ namespace Murmur.App
                 return LiveCaretPlace.Elsewhere;
             LiveCaretPlace otherwise = IsCaretAfterEditedText(tail) ? LiveCaretPlace.AfterEditedText : LiveCaretPlace.Elsewhere;
             if (LiveCaretMayHaveMoved && !FollowsSameText(tail)) return otherwise;
+            if (typedText.Length > 0 && ShownTypedChars(tail) > 0) return LiveCaretPlace.AfterLostWords;
             if (typedText.Length == 0)
                 return !_liveTargetEdited && CaretStillAtTakeStart(tail.TailText) ? LiveCaretPlace.AfterTypedText : otherwise;
             bool tailVerified;
@@ -2781,8 +2851,9 @@ namespace Murmur.App
             if (targetValid && !targetPassword && !focusLost && typedText.Length > 0 && _liveTarget != null)
             {
                 bool mayHaveMoved = LiveCaretMayHaveMoved || inputDiverged;
-                UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, mayHaveMoved ? UiaPasswordCheck.MaxTailChars
-                    : Math.Min(Math.Max(typedText.Length, 32), 160), mayHaveMoved, true);
+                bool wide = mayHaveMoved || _liveTargetAway;
+                UiaTextTailResult tail = ReadLiveTail(_liveTarget.FocusHandle, wide ? UiaPasswordCheck.MaxTailChars
+                    : Math.Min(Math.Max(typedText.Length, 32), 160), wide, true);
                 bool tailVerified;
                 bool tailDiverged;
                 int tailVerifiedChars;
@@ -2793,6 +2864,17 @@ namespace Murmur.App
                 bool enough = !inputDiverged || (!ImeState.IsComposing(_liveTarget.FocusHandle)
                     && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim()));
                 bool samePlace = !mayHaveMoved || FollowsSameText(tail);
+                if (!tailVerified && tail.IdentityVerified && UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)
+                    && ShownTypedChars(tail) > 0)
+                {
+                    if (!DropLostWords(tail))
+                    {
+                        Thread.Sleep(LostWordsMs);
+                        tail = ReadLiveTail(_liveTarget.FocusHandle, UiaPasswordCheck.MaxTailChars, true, true);
+                        DropLostWords(tail, true);
+                    }
+                    if (_liveTypedBuilder.Length < typedText.Length) return PlanLiveReconciliation(_liveTypedBuilder.ToString(), final);
+                }
                 if (tailVerified && editable && enough && samePlace)
                 {
                     _liveCaretProblem = null;
@@ -2845,6 +2927,7 @@ namespace Murmur.App
             string typedText = _liveTypedBuilder.ToString();
             string final = finalText ?? "";
             ReconcilePlan plan = PlanLiveReconciliation(typedText, final);
+            typedText = _liveTypedBuilder.ToString(); // lost words are no longer in it
             if (plan.Action == ReconcileAction.DeliverNormally)
                 return false;
             // What stands before the caret after an edit is not known here, so the new words bring their space.
@@ -3273,7 +3356,7 @@ namespace Murmur.App
             _liveTextAfterCaret = _liveEmptyTextAfter = null;
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterReadAtMs = 0;
-            _liveTargetEdited = _liveTargetLeft = false;
+            ForgetInputInTarget();
             _livePausedAwayLogged = false;
             _liveTakeStartForeignGeneration = 0;
             _liveLastClassifiedForeignGeneration = 0;
