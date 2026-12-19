@@ -95,9 +95,11 @@ namespace Murmur.App
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
-        private bool _liveTargetAway;             // ... and another window was in front, not just a menu or dialog of this one
+        private bool _liveTargetAway;             // ... and another app was in front, not just a menu or dialog of this one
         private bool _liveTextStillHere;          // ... but a read has shown the same text since then
         private bool _liveSentByEnter;            // ... and the last key that could empty the box was Enter, pressed in this text
+        private bool _liveEnterLast;              // ... and the very last key or click was Enter
+        private bool _liveOnNewLine;              // the last seal was on a new line that the box does not report before the caret
         private int _liveTargetClicks;            // ... and clicks in the target
         private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
         private long _liveShownAtMs;              // and when it did so first
@@ -2090,6 +2092,7 @@ namespace Murmur.App
                 NoteInputInTarget(!key || edits || ShortcutHook.IsCaretKey(info));
                 if (edits) _liveEditKeyAtMs = PauseClockMs();
                 else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
+                _liveEnterLast = info.Vk == 0x0D;
                 if (info.Vk == 0x0D) _liveSentByEnter |= !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
                 else if (edits && info.Vk != 0x08 && info.Vk != 0x2E) _liveSentByEnter = false; // those two leave an empty box empty
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
@@ -2131,12 +2134,15 @@ namespace Murmur.App
             _liveTextStillHere = false;
         }
 
-        // What is chosen in a menu of the target, like Undo, is an edit and no trip to another window.
+        // What is chosen in a menu of the target, like Undo, is an edit and no trip to another window. Chrome's menu
+        // has no owner, so every window of the same process counts as the target's own.
         private void NoteLiveTargetAway()
         {
             if (_liveTargetAway || _liveTarget == null) return;
-            IntPtr front = QueryLiveForeground(), target = _liveTarget.WindowHandle;
-            _liveTargetAway = front != IntPtr.Zero && front != target && !ShortcutHook.IsOwnedBy(front, target);
+            IntPtr front = QueryLiveForeground();
+            if (front == IntPtr.Zero || front == _liveTarget.WindowHandle) return;
+            uint process = TargetRestore.Native.ProcessOf(front);
+            _liveTargetAway = process == 0 || process != TargetRestore.Native.ProcessOf(_liveTarget.WindowHandle);
         }
 
         private void EnterLiveTypingPendingClickVerify(string reason, bool afterKey = false)
@@ -2514,7 +2520,7 @@ namespace Murmur.App
                 typedText = _liveTypedBuilder.ToString();
                 verifiedChars = tail.TailText.Length;
             }
-            if (place == LiveCaretPlace.AfterEditedText && !SealLiveTake(tail.TailText))
+            if (place == LiveCaretPlace.AfterEditedText && !SealLiveTake(tail.TailText, IsOnUnreportedLine(tail)))
             {
                 NoteCaretProblem("WordsNotFound");
                 KeepPausedForCaret(true);
@@ -2557,7 +2563,7 @@ namespace Murmur.App
 
         private void ForgetInputInTarget()
         {
-            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = false;
+            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = _liveEnterLast = false;
             _liveTargetClicks = _liveCaretMoves = _liveCaretExcused = 0;
             _liveShownChars = -1;
             _liveEditKeyAtMs = _liveWordsAtEdit = 0;
@@ -2568,6 +2574,7 @@ namespace Murmur.App
         private void NoteInputInTarget(bool goesBack)
         {
             _liveCaretUnverified = true;
+            _liveEnterLast = false;
             _liveTargetInputAtMs = PauseClockMs();
             _liveWordsAtRest = LiveWordCount();
             _liveCaretMoves = _liveCaretExcused = 0;
@@ -2823,9 +2830,19 @@ namespace Murmur.App
             VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out verifiedChars);
             // After keys, a word or two could just as well stand elsewhere in the text.
             if (tailVerified && (!_liveTargetEdited || typedText.Length >= 16 || otherwise == LiveCaretPlace.AfterEditedText))
-                return LiveCaretPlace.AfterTypedText;
+                return IsOnUnreportedLine(tail) ? LiveCaretPlace.AfterEditedText : LiveCaretPlace.AfterTypedText;
             verifiedChars = -1;
             return otherwise;
+        }
+
+        // An empty paragraph (ProseMirror) reads as if the caret were still at the end of the line above. Only the
+        // line break that Enter has put behind it shows that it is not.
+        private bool IsOnUnreportedLine(UiaTextTailResult tail)
+        {
+            string after = tail.TextAfter, known = _liveTextAfterCaret;
+            if (!_liveEnterLast || after == null || known == null || after == known) return false;
+            int lineBreak = after.StartsWith("\r\n", StringComparison.Ordinal) ? 2 : after.StartsWith("\n", StringComparison.Ordinal) ? 1 : 0;
+            return lineBreak > 0 && known.StartsWith(after.Substring(lineBreak), StringComparison.Ordinal);
         }
 
         // A key or a click in the target since the caret was last confirmed.
@@ -2921,7 +2938,7 @@ namespace Murmur.App
         // What was said and typed so far belongs to the user now. What comes next is typed like a new
         // take at the caret, so no later patch can reach into the user's edit. False, with nothing
         // changed, when the typed words cannot be found in the transcript.
-        private bool SealLiveTake(string textBeforeCaret)
+        private bool SealLiveTake(string textBeforeCaret, bool onNewLine)
         {
             if (_liveTypedBuilder.Length > 0)
             {
@@ -2935,6 +2952,7 @@ namespace Murmur.App
             _liveQueuedCommittedText = "";
             if (_livePatcher != null) _livePatcher = new LiveSpeculativePatcher();
             _takeTextBeforeCaret = LiveSeal.TrimBox(textBeforeCaret).Length == 0 ? "" : textBeforeCaret;
+            _liveOnNewLine = onNewLine;
             bool ignored;
             UpdateLiveSnapshot(true, out ignored);
             return true;
@@ -2963,7 +2981,7 @@ namespace Murmur.App
                 if (!_liveTargetEdited && !atEnd && !LiveTakeSealed) return false; // only clicked
                 if (atEnd || (_liveTargetEdited && place != LiveCaretPlace.AfterTypedText))
                 {
-                    bool found = SealLiveTake(atEnd ? tail.TailText : null);
+                    bool found = SealLiveTake(atEnd ? tail.TailText : null, atEnd && IsOnUnreportedLine(tail));
                     _liveTypingDiverged = !atEnd; // the new words are only offered
                     if (!found)
                     {
@@ -3738,7 +3756,7 @@ namespace Murmur.App
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = false;
+            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             ShowLiveTypingPaused(false);

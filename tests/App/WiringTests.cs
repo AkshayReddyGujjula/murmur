@@ -73,6 +73,7 @@ namespace Murmur.Tests.App
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
                 SentMessages();
+                NewParagraphNeedsNoSpace();
                 HarmlessKeyAtTheEnd();
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
@@ -1468,6 +1469,41 @@ namespace Murmur.Tests.App
             }
         }
 
+        // ProseMirror reports the empty paragraph after Enter only behind the caret. Words there need no space; a
+        // box that ignored Enter, and a caret that went back, still do.
+        private static void NewParagraphNeedsNoSpace()
+        {
+            const string said = "please send the report to Mark", more = said + " Then call Anna";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { "", "\n\nRegards, Ann", " " + LongRest.Substring(0, 63) })
+                foreach (string how in new[] { "Enter", "Enter at the end", "Enter ignored", "Enter, then back" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", after))
+                    {
+                        string name = tier + ", " + after.Length + " after, " + how + ": ";
+                        Speak(take, said);
+                        take.Key(Enter);
+                        if (how != "Enter ignored") take.After = "\n" + after;
+                        if (how == "Enter, then back") take.Key(LeftKey);
+                        string first;
+                        if (how == "Enter at the end") first = Final(take, more + ".").Substring(said.Length);
+                        else
+                        {
+                            take.Poll(30);
+                            for (int i = 0; i < 2; i++) take.Poll(800);
+                            Speak(take, more);
+                            if (!take.Paused) take.Drain();
+                            first = take.Text.Substring(said.Length);
+                        }
+                        bool space = how == "Enter ignored" || (how == "Enter, then back" && after == "");
+                        if (how == "Enter, then back" && after != "") continue; // what follows has changed: it depends on the rest
+                        Check(first.StartsWith(space ? " " : "Then", StringComparison.Ordinal), name + (space ? "a space" : "no space") + " [" + first + "]");
+                    }
+                }
+            }
+        }
+
         // A key right before or after key-up that leaves the caret at the end is no reason to copy the rest, also
         // after an earlier edit.
         private static void HarmlessKeyAtTheEnd()
@@ -1564,21 +1600,21 @@ namespace Murmur.Tests.App
             }
         }
 
+        [DllImport("user32.dll")] private static extern IntPtr GetDesktopWindow();
+
         // Cut or Delete in the context menu, or a dragged selection: no key is ever pressed.
         private static void EditsMadeWithTheMouse()
         {
             using (Form window = new Form())
-            using (Form dialog = new Form { Owner = window })
-            using (Form submenu = new Form { Owner = dialog })
-            using (Form another = new Form())
+            using (Form menu = new Form())
             using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
             {
                 Set(take.App, "_liveTarget", new LiveTypingTarget(window.Handle, IntPtr.Zero, null, "app.exe", "Edit", "421.7"));
-                foreach (Form front in new[] { window, dialog, submenu, another })
+                foreach (IntPtr front in new[] { IntPtr.Zero, window.Handle, menu.Handle, GetDesktopWindow() })
                 {
-                    take.Foreground = front.Handle;
+                    take.Foreground = front;
                     Call(take.App, "NoteLiveTargetAway");
-                    Check(take.Flag("_liveTargetAway") == (front == another), "a menu or dialog belongs to its window");
+                    Check(take.Flag("_liveTargetAway") == (front == GetDesktopWindow()), "only a window of another process is another app");
                 }
             }
             foreach (LiveTargetTier tier in Tiers)
@@ -2171,7 +2207,7 @@ namespace Murmur.Tests.App
             const string said = "we walked to the old harbour this morning", more = said + " and then home";
             foreach (LiveTargetTier tier in Tiers)
             {
-                foreach (string what in new[] { "click at the end", "edit", "keys go on", "slow keys go on", "away", "stuck, then click", "stuck, then away", "stuck, then key", "stuck, take ends", "stuck, take is dropped", "stuck, other message", "stuck, box not known",
+                foreach (string what in new[] { "click at the end", "edit", "keys go on", "slow keys go on", "longer wait", "away", "stuck, then click", "stuck, then away", "stuck, then key", "stuck, take ends", "stuck, take is dropped", "stuck, other message", "stuck, box not known",
                     "nothing said", "key in an unreadable box", "stopped twice", "stop before words", "password", "stop at the end" })
                 {
                     using (AwayHarness take = EditTake(tier, "", " Regards"))
@@ -2287,6 +2323,17 @@ namespace Murmur.Tests.App
                                     Check(Signs(take) == "bars ", name + "no request while keys come (" + Signs(take) + ")");
                                 }
                             }
+                        }
+                        else if (what == "longer wait")
+                        {
+                            Set(take.App, "_liveEditDisturbed", true);
+                            take.Key(Back);
+                            take.Document.Length -= 8;
+                            take.Poll(30);
+                            take.Say(more, "");
+                            for (int i = 0; i < 39; i++) { take.Poll(100); Check(Signs(take) == "bars ", name + "nobody is asked while Murmur waits on purpose (" + i + ")"); }
+                            take.Poll(400);
+                            Check(!take.Paused && Signs(take) == "", name + "and on");
                         }
                         else if (what == "away")
                         {

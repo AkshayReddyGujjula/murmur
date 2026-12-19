@@ -70,7 +70,7 @@ namespace Murmur.App.Core
         private const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
         private const int SilenceMs = 1500, ReinstallMs = 5 * 60 * 1000;
         private const int MaxForeignInputDetails = 64;
-        private const uint GA_ROOT = 2, GW_OWNER = 4;
+        private const uint GA_ROOT = 2;
 
         private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
@@ -93,7 +93,6 @@ namespace Murmur.App.Core
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
         [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
         [DllImport("user32.dll", SetLastError = true)] private static extern int MapWindowPoints(IntPtr from, IntPtr to, ref RECT points, uint count);
         [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -539,13 +538,6 @@ namespace Murmur.App.Core
                 return ForeignInputDisposition.PauseAway;
             if (isTierA) return ForeignInputDisposition.VerifyOnTargetClick;
             return clickInTargetClientRect ? ForeignInputDisposition.DivergeTargetEdit : ForeignInputDisposition.PauseAway;
-        }
-
-        // A menu or dialog that belongs to owner.
-        internal static bool IsOwnedBy(IntPtr window, IntPtr owner)
-        {
-            do window = GetWindow(window, GW_OWNER); while (window != IntPtr.Zero && window != owner);
-            return window != IntPtr.Zero;
         }
 
         // Call on the UI thread. The hook reports per-monitor screen coordinates.

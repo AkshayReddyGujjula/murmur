@@ -1881,7 +1881,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveSeal.FindEnd`, see "The missing part"); when it cannot be found nothing is typed. At take end the caret is checked once more
   if an edit is still pending, and only the part after the seal goes through the text rules and delivery. Its
   first word keeps its capital, live and final, unless the transcript before the cut ends a sentence
-  (`LiveSeal.IsInSentence`, `FormatForCaret(keepCapital)`). At the end,
+  (`LiveSeal.IsInSentence`, `FormatForCaret(keepCapital)`). An empty paragraph after Enter can read as if the caret
+  were still on the line above (ProseMirror): when Enter was the last key and a new line break follows the
+  caret, the words get no space (`IsOnUnreportedLine`). At the end,
   nothing said since leaves the box and the clipboard alone; with nothing on screen since, the paste first
   checks that the caret still follows the text the edit left (or that the box is still empty); a caret
   elsewhere gets nothing and only the new words are offered; with an unfound seal the whole text is (both as
@@ -1903,8 +1905,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveSeal.PlainChars`), as Chrome changes a space next to the caret. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
   Words sent just before the user switches away may never reach the box (`AfterLostWords`). When nothing was
-  pressed in the target, at most one click brought the window back (any click counts as an edit when only a menu or
-  dialog of the target was in front, `ShortcutHook.IsOwnedBy`: Undo can be chosen there) and the text after the caret is unchanged, a
+  pressed in the target, at most one click brought the window back (any click counts as an edit when only
+  windows of the target's own process were in front: Undo can be chosen in its menu) and the text after the caret is unchanged, a
   box that shows exactly the typed text without its last part is believed: the record is cut to what is there
   (`DropLostWords`, `LiveSeal.ShownChars`) and the missing part is typed again by the usual catch-up, or by the
   last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late

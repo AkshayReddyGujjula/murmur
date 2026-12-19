@@ -3030,14 +3030,14 @@ namespace Murmur.App
         private string FormatTextForTakeCaret(string text)
         {
             if (String.IsNullOrWhiteSpace(text) || _settings == null || _takeTextBeforeCaret == null) return text;
+            string before = _takeTextBeforeCaret + (_liveOnNewLine ? "\n" : "");
             if (!_settings.CaretAwareInsertion || IsVerbatimTake())
             {
                 // Words after an edit never run into the word before them.
-                string before = _takeTextBeforeCaret;
                 return LiveTakeSealed && before.Length > 0 && !Char.IsWhiteSpace(before[before.Length - 1])
                     && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? " " + text : text;
             }
-            return CaretInsertionFormatter.FormatForCaret(text, _takeTextBeforeCaret, false, _textRules, LiveTakeSealed && _liveCutInSentence);
+            return CaretInsertionFormatter.FormatForCaret(text, before, false, _textRules, LiveTakeSealed && _liveCutInSentence);
         }
 
         // Stop pressed on a local take (or a take that moved to the local engine).
