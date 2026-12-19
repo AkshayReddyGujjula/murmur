@@ -93,6 +93,14 @@ namespace Murmur.Tests.App
                     Console.Error.Write(new string('e', 400000));
                     Console.Out.Write(new string('o', 400000));
                     return 3;
+                case "warn": // warnings go to stderr and must not hide the answer on stdout
+                    Console.Error.Write("warning: something odd happened\n");
+                    Console.Out.Write("v0.4.0\n");
+                    return 0;
+                case "notice": // gh's own "a new version of gh" notice, on stderr
+                    Console.Error.Write("A new version of gh is available: v2.99.0\nTo upgrade, run: gh upgrade\n");
+                    Console.Out.Write("v0.4.0\n");
+                    return 0;
                 case "hang":
                     Thread.Sleep(60000);
                     return 0;
@@ -273,6 +281,13 @@ namespace Murmur.Tests.App
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "echo");
                 GhResult result = cli.Run("api \"a b\" c", 20000);
                 Check(result.Ok && result.Output.Replace("\r", "") == "api|a b|c\n11false no input", "gh gets its arguments, quiet settings and no input: " + result.Output);
+                foreach (string mode in new[] { "warn", "notice" })
+                {
+                    Environment.SetEnvironmentVariable("MURMUR_TEST_GH", mode);
+                    result = cli.Run("x", 20000);
+                    Check(result.Ok && result.Output.Replace("\r", "").Trim() == "v0.4.0" && result.Error.Length > 0, "gh's " + mode + " on stderr does not hide its answer");
+                    Check(new Releases(cli.Run).Latest().Text == "0.4.0", "the version is still read when gh prints a " + mode);
+                }
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "flood");
                 result = cli.Run("x", 20000);
                 Check(!result.Ok && result.ExitCode == 3 && result.Output.Length == 400000 && result.Error.Length == 400000, "large output on both pipes does not block");
@@ -327,6 +342,8 @@ namespace Murmur.Tests.App
             Check(LookupFailure(Error(1, "gh: Server Error (HTTP 502)")) == UpdateFailure.CheckFailed, "GitHub trouble");
             foreach (string tag in new[] { "", "null", "0.4.0", "v0.4", "v0.4.0-beta.1", "v0.4.0\nv0.5.0" })
                 Check(LookupFailure(new GhResult { Output = tag }) == UpdateFailure.CheckFailed, "unusable tag '" + tag + "' is a failed check");
+            foreach (string json in new[] { "{\"tag_name\":", "{\"message\":\"Not Found\"}\n", "{\"tag_name\":\"v0.4.0\"}\n" })
+                Check(LookupFailure(new GhResult { Output = json }) == UpdateFailure.CheckFailed, "broken or unextracted JSON is a failed check, never up to date: '" + json + "'");
         }
 
         private static void CheckDownload()
@@ -335,6 +352,16 @@ namespace Murmur.Tests.App
             Check(EmbeddedVersion.Read(Encoding.ASCII.GetBytes("<html>")) == null && EmbeddedVersion.Read(File.ReadAllBytes(Self)) == null, "no embedded version");
             // In the real tray the running program and the download are both called Murmur.
             Check(EmbeddedVersion.Read(BuildRelease("0.6.0", Assembly.GetExecutingAssembly().GetName().Name)) == "0.6.0", "a download with the running program's own assembly name");
+            // A download folder that cannot be created (its parent is a file) fails cleanly.
+            string notdir = Path.Combine(Folder("notdir"), "file.txt");
+            File.WriteAllText(notdir, "x");
+            try
+            {
+                new Releases(delegate(string a, int t) { return new GhResult(); }).Download(ReleaseVersion.Parse("0.4.0"), Path.Combine(notdir, "updates"));
+                Check(false, "an unwritable download folder");
+            }
+            catch (UpdateException error) { Check(error.Failure == UpdateFailure.DownloadFailed, "an unwritable download folder is a failed download"); }
+
             Rig rig = new Rig();
             rig.Service.UpdateNow();
             Check(rig.Commands.Count == 2 && rig.Commands[0] == "api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name", "the lookup command");
@@ -368,7 +395,20 @@ namespace Murmur.Tests.App
             Fails(new Rig { Lookup = new GhResult { TimedOut = true } }, "took too long", 0);
             Fails(new Rig { Lookup = Error(1, "gh: Server Error (HTTP 500)") }, "couldn't check for a new version", 0);
             Fails(new Rig { Download = new GhResult { TimedOut = true } }, "took too long", 0);
+            Fails(new Rig { Download = Error(1, "gh: Bad credentials (HTTP 401)") }, "isn't signed in", 1); // the sign-in expired during the download
             Fails(new Rig { Download = Error(1, "no assets match the file pattern") }, "couldn't be downloaded", 0);
+            Fails(new Rig { Download = Error(1, "write Murmur-Setup.exe: no space left on device") }, "couldn't be downloaded", 0);
+            Fails(new Rig { Tag = "0.4.0" }, "couldn't check for a new version", 0); // a tag without "v"
+            byte[] cut = new byte[release040.Length / 2];
+            Array.Copy(release040, cut, cut.Length);
+            Fails(new Rig { Exe = cut }, "damaged or wrong", 0); // cut in half, but with its own correct checksum
+            byte[] release010 = BuildRelease("0.10.0");
+            rig = new Rig("0.9.0") { Tag = "v0.10.0", Exe = release010 };
+            rig.Service.UpdateNow();
+            Check(rig.Installed == Convert.ToBase64String(release010) && rig.Restarts == 1, "0.10.0 is newer than 0.9.0 at the click");
+            rig = new Rig("0.10.0") { Tag = "v0.9.0" };
+            rig.Service.UpdateNow();
+            Check(rig.Last == "Murmur is up to date: You have the newest version, 0.10.0." && rig.OldInstalled, "0.9.0 is not offered to 0.10.0");
             Fails(new Rig { Download = new GhResult() }, "couldn't be downloaded", 0); // success, but no file
             Fails(new Rig { Hash = new string('0', 64) }, "damaged or wrong", 0);
             Fails(new Rig { Hash = "" }, "damaged or wrong", 0);
