@@ -59,6 +59,10 @@ namespace Murmur.App.Ui
         private SizeF cardSize, cardTarget;     // eased caption card size; Empty while no card is drawn
         private LiveCaptionBlock fadingBlock;   // last caption block, fading out after the caption was dropped
         private double fadingSince;
+        private LiveCaptionBlock paintedBlock;  // the card that is in the frame already and no longer moves, or null
+        private RectangleF paintedCard;
+        private Bitmap paintedFrame;
+        private bool keepCard;                  // this frame leaves that card as it is
         private bool stackReserved;             // keeps the caption surface (and pill position) for the rest of the take
         private float liftFrom;                 // pill glide: starts this many pixels lower and eases to the top slot
         private double liftSince;
@@ -739,9 +743,19 @@ namespace Murmur.App.Ui
             {
                 presenter.EnsureFrame(width, height);
                 Graphics graphics = presenter.FrameGraphics;
+                // A caption card that stands still stays in the frame; only the pill above it is drawn again.
+                RectangleF card = CardAtRest(width, seconds);
+                keepCard = !card.IsEmpty && paintedBlock == liveBlock && paintedCard == card && paintedFrame == presenter.Frame;
+                int rows = keepCard ? (int)card.Top - 2 : height;
+                if (keepCard) graphics.SetClip(new Rectangle(0, 0, width, rows));
                 graphics.Clear(Color.Transparent);
                 DrawVisual(graphics, width, height, seconds);
-                presenter.Present(target, Left, Top);
+                graphics.ResetClip();
+                presenter.Present(target, Left, Top, rows);
+                paintedBlock = card.IsEmpty ? null : liveBlock;
+                paintedCard = card;
+                paintedFrame = presenter.Frame;
+                keepCard = false;
             }
             catch (Exception error)
             {
@@ -773,6 +787,17 @@ namespace Murmur.App.Ui
             {
                 // A logging or tray handler must never take the UI thread down with it.
             }
+        }
+
+        // Where the caption card is drawn once nothing in it moves or fades any more, else Empty.
+        private RectangleF CardAtRest(int width, double seconds)
+        {
+            if (liveBlock == null || targetSize.Width <= 0 || cardSize != cardTarget || seconds - liveCaptionAt < CaptionFadeSeconds
+                || state.Mode != OverlayMode.Recording || OverlayMotion.EntranceOpacity(previousMode == OverlayMode.Hidden, seconds, animate) < 1f) return RectangleF.Empty;
+            foreach (LiveCaptionLine line in liveBlock.Lines)
+                foreach (LiveWordPlacement word in line.Words)
+                    if (animate && seconds - word.AppearedAt < LiveCaptionAnimator.WordFadeSeconds) return RectangleF.Empty;
+            return CardRect(PillRect(width, seconds), width);
         }
 
         private void DrawVisual(Graphics graphics, int width, int height, double seconds)
@@ -825,7 +850,7 @@ namespace Murmur.App.Ui
             }
 
             LiveCaptionBlock block = liveBlock ?? fadingBlock;
-            if (block != null && !cardSize.IsEmpty)
+            if (block != null && !cardSize.IsEmpty && !keepCard)
             {
                 RectangleF card = CardRect(anchor, width);
                 float fade = liveBlock != null

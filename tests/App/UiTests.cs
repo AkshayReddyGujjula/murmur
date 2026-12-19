@@ -43,6 +43,7 @@ namespace Murmur.Tests.App
                 CheckLiveCaptionTailParity();
                 CheckLiveCaptionSharesStockPill();
                 CheckCaptionLayoutMatchesClaudeMode();
+                CheckCaptionCardAtRestIsNotDrawnAgain();
                 CheckRecordingWarning();
                 CheckPillAlertTexts();
                 CheckPillAlertPriority();
@@ -1489,6 +1490,52 @@ namespace Murmur.Tests.App
             if (a.Length != b.Length) return false;
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
             return true;
+        }
+
+        // A caption card that stands still stays in the frame, and every frame still looks exactly like
+        // one that was drawn from scratch.
+        private static void CheckCaptionCardAtRestIsNotDrawnAgain()
+        {
+            foreach (float scale in new[] { 1f, 1.75f })
+                using (PillRig kept = new PillRig(PillScreen, scale))
+                using (PillRig fresh = new PillRig(PillScreen, scale))
+                {
+                    FieldInfo painted = PillRig.Field("paintedBlock");
+                    int frame = 0, atRest = 0;
+                    foreach (PillRig rig in new[] { kept, fresh })
+                    {
+                        rig.Audio = true;
+                        rig.Record();
+                    }
+                    string[] said = { "We meet", "We meet at the harbour", "We meet at the harbour office and then walk along the coast until the rain",
+                        "We meet at the harbour office and then walk along the coast until the rain stops", "" };
+                    for (int step = 0; step < said.Length; step++)
+                    {
+                        kept.Window.SetLiveCaption(said[step], step < 3 ? "maybe" : "", 350);
+                        fresh.Window.SetLiveCaption(said[step], step < 3 ? "maybe" : "", 350);
+                        if (step == 3) foreach (PillRig rig in new[] { kept, fresh }) rig.Window.ShowAlert(PillAlerts.Get(PillAlert.MicMuted));
+                        for (int i = 0; i < 50; i++, frame++)
+                        {
+                            painted.SetValue(fresh.Window, null);
+                            if (painted.GetValue(kept.Window) != null) atRest++;
+                            kept.Run(1.0 / 60);
+                            fresh.Run(1.0 / 60);
+                            Check(Same(kept.Pixels(), fresh.Pixels()) && Same(kept.Presenter.PackedScratch, fresh.Presenter.PackedScratch),
+                                "frame " + frame + " at " + scale + " looks like one drawn from scratch");
+                        }
+                    }
+                    Check(atRest > 60, "the card is at rest in many frames (" + atRest + " of " + frame + ")");
+
+                    kept.Window.SetLiveCaption("We meet at the harbour", "", 350);
+                    kept.Run(1);
+                    int x = kept.Window.Width / 2, y = kept.Window.Height - (int)(30 * scale);
+                    kept.Presenter.Frame.SetPixel(x, y, Color.Magenta);
+                    kept.Run(0.2);
+                    Check(kept.Presenter.Frame.GetPixel(x, y).ToArgb() == Color.Magenta.ToArgb(), "a card at rest is not drawn again");
+                    kept.Window.SetLiveCaption("We meet at the harbour now", "", 350);
+                    kept.Run(1.0 / 60);
+                    Check(kept.Presenter.Frame.GetPixel(x, y).ToArgb() != Color.Magenta.ToArgb(), "a new word draws it again");
+                }
         }
 
         private static void CheckPillAlertTexts()
