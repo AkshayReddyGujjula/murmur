@@ -84,6 +84,8 @@ namespace Murmur.App.Local
         private string disabledReason = "";
         private int backoffSteps;
         private bool lateStart;   // the engine was not ready when the take outgrew the window: catch up from the start
+        private long lastWindowEndMs;
+        private long silentUpToMs;   // while catching up: nothing was said before this
 
         // powerProvider/allowOnBattery stay in the signature for existing callers but are no
         // longer polled: CheckPower always passes, so runtime power reads (GetSystemPowerStatus)
@@ -228,6 +230,7 @@ namespace Murmur.App.Local
             silenceCooldownUntilAudioMs = totalAudioMs + 150;
             lastTriggeredAudioMs = previousTriggeredAudioMs;
             previousTriggeredAudioMs = 0;
+            if (lateStart) silentUpToMs = lastWindowEndMs;
         }
 
         // Plans the next rolling audio window, or returns ShouldRun=false with a skip reason.
@@ -287,6 +290,8 @@ namespace Murmur.App.Local
             if (lastTriggeredAudioMs > 0 && !late && uncommittedMs >= MaxWindowMs
                 && lastTriggeredAudioMs - committedEndMs < MaxWindowMs)
                 startMs = Math.Min(startMs, Math.Max(0, committedEndMs));
+            // Or the same silent 30 seconds would be planned for ever.
+            if (lateStart) startMs = Math.Max(startMs, silentUpToMs - profile.OverlapMs);
             if (startMs >= totalAudioMs)
             {
                 plan.SkipReason = "Empty window.";
@@ -309,7 +314,7 @@ namespace Murmur.App.Local
             lastTriggeredAudioMs = totalAudioMs;
             plan.ShouldRun = true;
             plan.WindowStartMs = startMs;
-            plan.WindowEndMs = lateStart ? endSample * 1000L / TranscribeRequest.SampleRate : totalAudioMs;
+            plan.WindowEndMs = lastWindowEndMs = lateStart ? endSample * 1000L / TranscribeRequest.SampleRate : totalAudioMs;
             plan.StartSample = startSample;
             plan.SampleCount = count;
             return plan;
@@ -450,6 +455,7 @@ namespace Murmur.App.Local
             disabledReason = "";
             backoffSteps = 0;
             lateStart = false;
+            lastWindowEndMs = silentUpToMs = 0;
         }
 
         private void Disable(string reason)

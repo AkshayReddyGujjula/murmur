@@ -2559,6 +2559,45 @@ namespace Murmur.Tests.App
                 if (silent.PlanNext(at, 0, false, false).ShouldRun) silent.CancelLastTrigger(at);
             PreviewWindowPlan spoke = silent.PlanNext(9200, 0, false, false);
             Check(spoke.ShouldRun && spoke.WindowStartMs == 4700, "silence at the start keeps the normal window, start=" + spoke.WindowStartMs);
+            TestLateEngineAfterSilence();
+        }
+
+        // Nothing is said for longer than the longest window, and then the engine is late or its first decode is aborted.
+        private static void TestLateEngineAfterSilence()
+        {
+            foreach (int silence in new[] { 8000, 29000, 32000, 45000, 100000 })
+            foreach (int lateMs in new[] { 0, 2000, 12000 }) // 0: ready, but the first decode is aborted
+            foreach (bool cpu in new[] { false, true })
+            {
+                string name = " (" + silence + " ms of silence, engine late by " + lateMs + " ms, " + (cpu ? "CPU" : "GPU") + ")", reason;
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(cpu ? LocalModelTier.CohereNano : LocalModelTier.Cohere2B, cpu ? AsrBackend.Cpu : AsrBackend.Vulkan, 6000, false, out reason);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int firstDecodeMs = 0, tries = 0;
+                for (int now = 30; now <= silence + 30000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    if (plan.WindowEndMs <= silence)
+                    {
+                        scheduler.CancelLastTrigger(now);
+                        continue;
+                    }
+                    if (tries++ == 0 || now < silence + lateMs) continue;
+                    if (firstDecodeMs == 0) firstDecodeMs = now;
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; silence + i * 400 + 350 <= plan.WindowEndMs; i++)
+                        if (silence + i * 400 >= plan.WindowStartMs) heard.Add(Word(silence + i * 400, silence + i * 400 + 350, "w" + i));
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = Math.Max(100, audioMs * (cpu ? 0.077 : 0.045));
+                    now += (int)(runMs / 30) * 30;
+                    scheduler.RecordObservation(runMs, audioMs, true, false);
+                    committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                }
+                Check(firstDecodeMs > 0 && firstDecodeMs <= silence + lateMs + 1000, "a decode starts soon after the first sound: " + (firstDecodeMs - silence) + " ms" + name);
+                string[] got = committer.LatestHypothesisText.Split(' ');
+                for (int i = 0; i < got.Length; i++) Check(got[i] == "w" + i, "word " + i + " is " + got[i] + name);
+                Check(got.Length > 60, "live words go on: " + got.Length + name);
+            }
         }
 
         // One word every 400 ms for 45 s, an engine that answers "busy" until it is ready; returns the words that were never committed.
