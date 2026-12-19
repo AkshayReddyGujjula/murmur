@@ -185,6 +185,8 @@ namespace Murmur.App.Settings
         private readonly Timer _timeout = new Timer { Interval = 30000 };
         private ShortcutBinding _binding = ShortcutBinding.None;
         private bool _recording;
+        private const string IdleHint = " — click to record", RecordingHint = "Press keys…  (Esc cancels)";
+        private const int SidePadding = 8;
         public bool AllowNone;
         public event Action<ShortcutBinding> Recorded;
 
@@ -206,8 +208,22 @@ namespace Murmur.App.Settings
             {
                 _binding = value ?? ShortcutBinding.None;
                 AccessibleDescription = "Current shortcut: " + _binding.Label + ". Press Enter to record a new one.";
+                FitText();
                 Invalidate();
             }
+        }
+
+        // As wide as the longer of its two texts, so neither is cut at any scaling.
+        private void FitText()
+        {
+            int idle = TextRenderer.MeasureText(_binding.Label, Font).Width + TextRenderer.MeasureText(IdleHint, Font).Width;
+            Width = Math.Max(idle, TextRenderer.MeasureText(RecordingHint, Font).Width) + 2 * SidePadding;
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            FitText();
         }
 
         public bool IsRecording { get { return _recording; } }
@@ -305,10 +321,10 @@ namespace Murmur.App.Settings
             Color line = Focused || _recording ? Theme.LineStrong : Theme.Line;
             using (Pen pen = new Pen(line, Focused || _recording ? 2f : 1f))
                 e.Graphics.DrawRectangle(pen, Focused || _recording ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
-            Rectangle area = new Rectangle(8, 0, Width - 16, Height);
+            Rectangle area = new Rectangle(SidePadding, 0, Width - 2 * SidePadding, Height);
             if (_recording)
             {
-                TextRenderer.DrawText(e.Graphics, "Press keys…  (Esc cancels)", Font, area,
+                TextRenderer.DrawText(e.Graphics, RecordingHint, Font, area,
                     SettingsForm.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             }
             else
@@ -319,10 +335,8 @@ namespace Murmur.App.Settings
                 TextRenderer.DrawText(e.Graphics, text, Font, area,
                     SettingsForm.Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
                 int textWidth = TextRenderer.MeasureText(e.Graphics, text, Font).Width;
-                string hint = " — click to record";
-                if (textWidth + TextRenderer.MeasureText(e.Graphics, hint, Font).Width > area.Width) hint = " — click";
-                TextRenderer.DrawText(e.Graphics, hint, Font,
-                    new Rectangle(8 + textWidth, 0, Math.Max(0, Width - 16 - textWidth), Height),
+                TextRenderer.DrawText(e.Graphics, IdleHint, Font,
+                    new Rectangle(area.X + textWidth, 0, Math.Max(0, area.Width - textWidth), Height),
                     SettingsForm.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
             }
         }
@@ -507,8 +521,9 @@ namespace Murmur.App.Settings
                 else _dictation.Focus();
             });
             _preset.Width = Host.Px(170);
-            Row("Shortcut", _dictation, _preset, Inline("preset"));
-            Note("Click the left box and press the keys you want. The right box picks a preset. A modifier on its own works too, for example Right Ctrl. Esc cancels.");
+            Row("Shortcut", _dictation);
+            Row("Preset", _preset);
+            Note("Click the first box and press the keys you want, or pick a preset. A modifier on its own works too, for example Right Ctrl. Esc cancels.");
             _mode = Combo("Shortcut mode", new string[] { "Hybrid", "Hold to talk", "Press to start and stop" }, delegate(int index)
             {
                 ShortcutMode mode = index == 0 ? ShortcutMode.Hybrid : index == 1 ? ShortcutMode.Hold : ShortcutMode.Toggle;
@@ -544,7 +559,7 @@ namespace Murmur.App.Settings
         private RecorderBox Recorder(string name, bool allowNone)
         {
             RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name };
-            box.Size = new Size(Host.Px(200), Font.Height + Host.Px(12));
+            box.Height = Font.Height + Host.Px(12);
             return box;
         }
 

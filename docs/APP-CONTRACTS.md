@@ -1132,8 +1132,8 @@ suffix or note belonging to a disabled control dims with it (`Theme.DisabledText
 is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
 problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
 draws the last 29 days in Muted, today in Link blue with a "today" caption under the axis; the Shortcuts preset
-combo carries an inline "preset" suffix and an idle `RecorderBox` shows a muted "— click to record" hint after
-its binding; Text's Remove selected buttons enable only when a real (non-new) row is selected, the tab control
+combo has its own row below the shortcut, and an idle `RecorderBox` shows a muted "— click to record" hint after
+its binding and is as wide as that text needs; Text's Remove selected buttons enable only when a real (non-new) row is selected, the tab control
 is tall enough for the Vocabulary button bar to wrap its fifth button onto a second row, and the read-only Test
 output is drawn in Muted on Sidebar so it cannot be mistaken for the editable input; History's preview shows a
 scrollbar only when a transcript is selected, and the empty search cue banner is repainted in Muted (the native

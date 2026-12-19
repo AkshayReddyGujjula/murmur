@@ -52,6 +52,7 @@ namespace Murmur.Tests.App
                 CheckWave2Settings();
                 CheckCorrectionReviewExample();
                 CheckSettingsFitTheScreen();
+                CheckShortcutBoxShowsItsWholeText();
                 CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
                 CheckPaneHelpers();
@@ -402,6 +403,32 @@ namespace Murmur.Tests.App
                 SettingsForm.WorkAreaOverride = null;
                 Directory.Delete(folder, true);
             }
+        }
+
+        // The box draws the same as one with room to spare: nothing is shortened.
+        private static void CheckShortcutBoxShowsItsWholeText()
+        {
+            foreach (float scale in new[] { 1f, 1.5f, 2f })
+                foreach (string keys in new[] { "None", "RCtrl", "Ctrl+Space", "Ctrl+Alt+Shift+PageDown" })
+                    foreach (bool recording in new[] { false, true })
+                        using (Font font = new Font("Segoe UI", 10f * scale))
+                        using (RecorderBox box = new RecorderBox { Font = font, Height = font.Height + 12, Binding = ShortcutBinding.Parse(keys) })
+                        {
+                            typeof(RecorderBox).GetField("_recording", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(box, recording);
+                            int width = box.Width;
+                            using (Bitmap own = new Bitmap(width, box.Height), roomy = new Bitmap(width + 400, box.Height))
+                            {
+                                box.DrawToBitmap(own, new Rectangle(0, 0, width, box.Height));
+                                box.Width = width + 400;
+                                box.DrawToBitmap(roomy, new Rectangle(0, 0, width + 400, box.Height));
+                                bool same = true;
+                                for (int x = 4; x < width + 396; x++)
+                                    for (int y = 4; y < box.Height - 4; y++)
+                                        if (roomy.GetPixel(x, y) != (x < width - 4 ? own.GetPixel(x, y) : roomy.GetPixel(width + 390, y))) same = false;
+                                Check(same, "a shortcut box shows its whole text: " + keys + " at " + scale + (recording ? " while recording" : "") + " in " + width);
+                            }
+                            typeof(RecorderBox).GetField("_recording", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(box, false);
+                        }
         }
 
         private static void CheckCorrectionReviewExample()

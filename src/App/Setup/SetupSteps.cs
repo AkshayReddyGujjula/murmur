@@ -209,7 +209,7 @@ namespace Murmur.App.Setup
         protected RecorderBox Recorder(string name, bool allowNone)
         {
             RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, Font = Host.BodyFont };
-            box.Size = new Size(Host.Px(220), Host.BodyFont.Height + Host.Px(8));
+            box.Height = Host.BodyFont.Height + Host.Px(8);
             return box;
         }
 
