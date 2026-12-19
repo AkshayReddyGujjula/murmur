@@ -41,6 +41,7 @@ namespace Murmur.Tests.App
                 TestExportFormats();
                 TestCliParsingAndExits();
                 TestJobWithFakeTranscriber();
+                TestQuietFileTrimsOverlap();
                 TestCancel();
                 TestScratchLocationAndSweep();
                 TestMeetingRetryPolicy();
@@ -369,6 +370,7 @@ namespace Murmur.Tests.App
             private readonly bool ready;
             public int Calls;
             public Action OnTranscribe;
+            public string[] Texts;
 
             public FakeTranscriber() : this(true) { }
             public FakeTranscriber(bool ready) { this.ready = ready; }
@@ -385,7 +387,7 @@ namespace Murmur.Tests.App
                 if (OnTranscribe != null) OnTranscribe();
                 FileTranscribeOutcome outcome = new FileTranscribeOutcome();
                 outcome.Ok = true;
-                outcome.Text = "chunk speech " + Calls;
+                outcome.Text = Texts != null ? Texts[Calls - 1] : "chunk speech " + Calls;
                 outcome.ModelId = "fake-model";
                 outcome.RunMs = 50;
                 return outcome;
@@ -450,6 +452,22 @@ namespace Murmur.Tests.App
             // Unique stem: running again next to the same source must not clobber the first run.
             FileTranscriptionResult second = RunJob(new FakeTranscriber(), wav, dir, null);
             Check(second.Ok && second.OutputPaths[0] != result.OutputPaths[0], "second run gets a fresh stem");
+        }
+
+        // Too quiet for the chunker: the 25 s tiles read past each edge, so both hear the boundary words.
+        private static void TestQuietFileTrimsOverlap()
+        {
+            string dir = Path.Combine(scratch, "quiet");
+            Directory.CreateDirectory(dir);
+            string wav = Path.Combine(dir, "quiet.wav");
+            using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav)) WriteSeconds(writer, 30, false);
+
+            FakeTranscriber fake = new FakeTranscriber();
+            fake.Texts = new[] { "one two three", "two three four" };
+            FileTranscriptionResult result = RunJob(fake, wav, dir, null);
+            Check(result.Ok && fake.Calls == 2, "a quiet 30 s file is transcribed as two tiles (got " + fake.Calls + ")");
+            Check(result.Segments.Count == 2 && result.Segments[0].Text == "one two three" && result.Segments[1].Text == "four",
+                "words heard by both tiles appear once");
         }
 
         private static void WriteSeconds(CrashSafeWavWriter writer, int seconds, bool loud)

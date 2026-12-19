@@ -461,14 +461,13 @@ namespace Murmur.Transport
 
                 if (!Native.CreatePipe(out inputRead, out inputWrite, ref inherit, 0))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe failed for terminal input.");
+                _inputWrite = inputWrite;
                 if (!Native.CreatePipe(out outputRead, out outputWrite, ref inherit, 0))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe failed for terminal output.");
+                _outputRead = outputRead;
                 if (!Native.SetHandleInformation(inputWrite, HandleFlagInherit, 0) ||
                     !Native.SetHandleInformation(outputRead, HandleFlagInherit, 0))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation failed.");
-
-                _inputWrite = inputWrite;
-                _outputRead = outputRead;
 
                 Coord size = new Coord();
                 size.X = TerminalColumns;

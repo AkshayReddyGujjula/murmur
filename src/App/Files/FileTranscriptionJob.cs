@@ -369,7 +369,7 @@ namespace Murmur.App.Files
                 spec.CoreEndSample = end;
                 spec.ReadStartSample = Math.Max(0, start - pad);
                 spec.ReadSampleCount = (int)(Math.Min(totalSamples, end + pad) - spec.ReadStartSample);
-                spec.ContiguousWithPrevious = false;
+                spec.ContiguousWithPrevious = start > 0; // the reads overlap, so repeated words are trimmed
                 specs.Add(spec);
             }
             return specs;

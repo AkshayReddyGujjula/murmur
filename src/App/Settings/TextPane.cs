@@ -235,11 +235,7 @@ namespace Murmur.App.Settings
                 _corrections.Checked = rules.FixSelfCorrections;
                 _fuzzy.Checked = rules.FuzzyVocabulary;
                 _technical.Checked = rules.FormatTechnicalText;
-                AppSettings current = Host.Current;
-                _caretAware.Checked = current != null && current.CaretAwareInsertion;
-                _contextVocab.Checked = current != null && current.ContextVocabulary;
-                _autoLearn.Checked = current != null && current.AutoLearnCorrections;
-                Select(_punctuationMode, PunctuationIndex(current == null ? PunctuationMode.Balanced : current.PunctuationMode));
+                ShowCurrentSettings();
                 _replacements.Rows.Clear();
                 foreach (ReplacementRule rule in rules.Replacements) _replacements.Rows.Add(rule.From, rule.To, rule.Enabled);
                 _vocabulary.Rows.Clear();
@@ -255,10 +251,25 @@ namespace Murmur.App.Settings
             RunTest();
         }
 
+        // The controls that come from settings.ini. Callers hold Host.Loading, so nothing is saved back.
+        private void ShowCurrentSettings()
+        {
+            AppSettings current = Host.Current;
+            _caretAware.Checked = current != null && current.CaretAwareInsertion;
+            _contextVocab.Checked = current != null && current.ContextVocabulary;
+            _autoLearn.Checked = current != null && current.AutoLearnCorrections;
+            Select(_punctuationMode, PunctuationIndex(current == null ? PunctuationMode.Balanced : current.PunctuationMode));
+        }
+
         public override void OnExternalChange(bool settingsChanged)
         {
-            if (settingsChanged) { Reload(); return; }
-            if (!_invalid && SettingsForm.Stamp(Host.TextRulesPath) != _stamp) Reload();
+            if (_invalid)
+            {
+                // Reloading the grids would lose the unsaved row.
+                if (settingsChanged) { ShowCurrentSettings(); RunTest(); }
+                return;
+            }
+            if (settingsChanged || SettingsForm.Stamp(Host.TextRulesPath) != _stamp) Reload();
         }
 
         private void Save()
@@ -322,7 +333,7 @@ namespace Murmur.App.Settings
             {
                 string trigger = Cell(row, 0), text = Cell(row, 1);
                 string problem = Phrase(trigger, "the phrase to say")
-                    ?? (text.Length == 0 ? "add the snippet text (double-click Text)" : text.Length > TextRules.MaxSnippetLength ? "a snippet is longer than " + TextRules.MaxSnippetLength + " characters" : null);
+                    ?? (String.IsNullOrWhiteSpace(text) ? "add the snippet text (double-click Text)" : text.Length > TextRules.MaxSnippetLength ? "a snippet is longer than " + TextRules.MaxSnippetLength + " characters" : null);
                 if (Mark(row, problem, ref error)) continue;
                 object anywhere = row.Cells[3].Value;
                 rules.Snippets.Add(new SnippetRule { Trigger = trigger.Trim(), Text = text, Enabled = On(row), Anywhere = anywhere is bool && (bool)anywhere });

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Serialization;
 using System.Text;
 using System.Windows.Forms;
 using Murmur.App;
@@ -52,6 +53,7 @@ namespace Murmur.Tests.App
                 CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
                 CheckPaneHelpers();
+                CheckTextPaneUnsavedRows();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -122,6 +124,43 @@ namespace Murmur.Tests.App
                 "an empty output folder reads as an instruction");
             Check(FilesPane.OutputFolderText(false, @"D:\out") == @"Transcripts are saved in: D:\out",
                 "a chosen output folder is named in the label");
+        }
+
+        // The host is never constructed: its constructor points at the real rules file and opens a pane.
+        private static void CheckTextPaneUnsavedRows()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            SettingsForm host = (SettingsForm)FormatterServices.GetUninitializedObject(typeof(SettingsForm));
+            GC.SuppressFinalize(host);
+            typeof(SettingsForm).GetField("_dpi", flags).SetValue(host, 96);
+            typeof(SettingsForm).GetField("TextRulesPath", flags).SetValue(host,
+                Path.Combine(Path.GetTempPath(), "murmur-no-rules-" + Guid.NewGuid().ToString("N") + ".json"));
+            host.Loading = true; // nothing is saved and no running app is notified
+            host.Current = new AppSettings { CaretAwareInsertion = false };
+            using (TextPane pane = new TextPane(host))
+            {
+                pane.Build();
+                pane.Reload();
+                DataGridView snippets = (DataGridView)typeof(TextPane).GetField("_snippets", flags).GetValue(pane);
+                snippets.Rows.Add("my address", " \n ", true, false);
+                object[] collected = { null };
+                TextRules rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
+                Check(rules.Snippets.Count == 0 && collected[0] != null && ((string)collected[0]).Contains("add the snippet text"),
+                    "snippet text of only spaces and newlines is reported, not shown as saved");
+
+                typeof(TextPane).GetField("_invalid", flags).SetValue(pane, true);
+                host.Current = new AppSettings { CaretAwareInsertion = true, PunctuationMode = PunctuationMode.Minimal };
+                pane.OnExternalChange(true);
+                Check(snippets.Rows.Count == 2 && (string)snippets.Rows[0].Cells[0].Value == "my address",
+                    "an outside settings change keeps the unsaved row");
+                Check(((CheckBox)typeof(TextPane).GetField("_caretAware", flags).GetValue(pane)).Checked
+                    && ((ComboBox)typeof(TextPane).GetField("_punctuationMode", flags).GetValue(pane)).SelectedIndex == TextPane.PunctuationIndex(PunctuationMode.Minimal),
+                    "an outside settings change still updates the controls from settings.ini");
+
+                typeof(TextPane).GetField("_invalid", flags).SetValue(pane, false);
+                pane.OnExternalChange(true);
+                Check(snippets.Rows.Count == 1, "without an unsaved row the grids reload as before");
+            }
         }
 
         private static void CheckFilesDefaults()

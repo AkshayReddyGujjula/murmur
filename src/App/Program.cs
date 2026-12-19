@@ -1841,7 +1841,7 @@ namespace Murmur.App
                 _resultNote = (_resultNote ?? "") + " · continued at 15 min";
                 _queuedStart = true;
                 _queuedByCap = true;
-                _continueTarget = _takeTarget; // whatever window is in front when it starts
+                _continueTarget = _takeTarget; // the continued take keeps this window even if another one is in front when it starts
             }
             else
             {

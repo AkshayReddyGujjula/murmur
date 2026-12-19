@@ -152,7 +152,6 @@ namespace Murmur.App
                 using (Button close = new Button())
                 {
                     dialog.Text = "Murmur";
-                    dialog.ClientSize = new System.Drawing.Size(520, 240);
                     dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
                     dialog.MaximizeBox = false; dialog.MinimizeBox = false;
                     dialog.StartPosition = FormStartPosition.CenterScreen;
@@ -164,7 +163,9 @@ namespace Murmur.App
                     message.ScrollBars = ScrollBars.Vertical;
                     message.SetBounds(16, 16, 488, 170);
                     close.Text = "OK"; close.DialogResult = DialogResult.OK;
-                    close.SetBounds(424, 198, 80, 28);
+                    int closeHeight = Math.Max(28, font.Height + 10);
+                    close.SetBounds(424, 198, 80, closeHeight);
+                    dialog.ClientSize = new System.Drawing.Size(520, 198 + closeHeight + 14);
                     dialog.Controls.Add(message); dialog.Controls.Add(close);
                     Darken(dialog);
                     dialog.AcceptButton = close; dialog.CancelButton = close;
@@ -203,15 +204,20 @@ namespace Murmur.App
                     int labelWidth = clientWidth - 32;
                     int labelHeight = TextRenderer.MeasureText(text ?? "", font,
                         new System.Drawing.Size(labelWidth, 10000), TextFormatFlags.WordBreak).Height;
-                    labelHeight = Math.Max(font.Height, Math.Min(labelHeight, 280));
+                    int buttonHeight = Math.Max(30, font.Height + 12);
+                    // The font grows with display scaling, so only the screen limits the text.
+                    dialog.ClientSize = new System.Drawing.Size(clientWidth, 100);
+                    int titleBar = dialog.Height - dialog.ClientSize.Height;
+                    int room = Screen.FromPoint(Control.MousePosition).WorkingArea.Height - titleBar - (16 + 12 + buttonHeight + 16);
+                    labelHeight = Math.Max(font.Height, Math.Min(labelHeight, room));
                     int buttonsY = 16 + labelHeight + 12;
-                    dialog.ClientSize = new System.Drawing.Size(clientWidth, buttonsY + 30 + 16);
+                    dialog.ClientSize = new System.Drawing.Size(clientWidth, buttonsY + buttonHeight + 16);
                     message.Text = text;
                     message.SetBounds(16, 16, labelWidth, labelHeight);
                     accept.Text = yes; accept.DialogResult = DialogResult.Yes;
-                    accept.SetBounds(clientWidth - 16 - declineWidth - 8 - acceptWidth, buttonsY, acceptWidth, 30);
+                    accept.SetBounds(clientWidth - 16 - declineWidth - 8 - acceptWidth, buttonsY, acceptWidth, buttonHeight);
                     decline.Text = no; decline.DialogResult = DialogResult.No;
-                    decline.SetBounds(clientWidth - 16 - declineWidth, buttonsY, declineWidth, 30);
+                    decline.SetBounds(clientWidth - 16 - declineWidth, buttonsY, declineWidth, buttonHeight);
                     dialog.Controls.Add(message); dialog.Controls.Add(accept); dialog.Controls.Add(decline);
                     Darken(dialog);
                     dialog.AcceptButton = accept; dialog.CancelButton = decline;
