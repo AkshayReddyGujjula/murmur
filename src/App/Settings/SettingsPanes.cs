@@ -36,6 +36,15 @@ namespace Murmur.App.Settings
         public abstract void Reload();
         public virtual void OnExternalChange(bool settingsChanged) { if (settingsChanged) Reload(); }
 
+        // In a window narrower than its longest row the page also scrolls sideways.
+        internal void KeepRowsReachable()
+        {
+            int widest = 0;
+            foreach (Control row in Stack.Controls)
+                if (row is FlowLayoutPanel) widest = Math.Max(widest, row.PreferredSize.Width);
+            AutoScrollMinSize = new Size(widest, 0); // the free space behind the last control makes up for the page's own
+        }
+
         protected T Add<T>(T control) where T : Control
         {
             if (control.Margin == DefaultMargin) control.Margin = new Padding(0, Host.Px(3), 0, Host.Px(3));

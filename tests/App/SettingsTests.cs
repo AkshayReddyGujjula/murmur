@@ -365,9 +365,33 @@ namespace Murmur.Tests.App
                     screen = new Rectangle(0, 0, 950, 600);
                     typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
                     fits("on a lower screen with the same scaling");
+                    // Not Models: it starts this program again to read the hardware.
+                    Action<bool> rows = delegate(bool narrow)
+                    {
+                        foreach (string page in new[] { "General", "Shortcuts", "Paste", "History" })
+                        {
+                            form.ShowPaneByName(page);
+                            foreach (Control control in Descendants(form))
+                            {
+                                SettingsPane pane = control as SettingsPane;
+                                if (pane == null || pane.AccessibleName != page + " settings") continue;
+                                pane.PerformLayout();
+                                Check(pane.AutoScrollMinSize.Width > pane.ClientSize.Width == narrow, page + ": scrolls sideways only in a narrow window (" + pane.AutoScrollMinSize.Width + " of " + pane.ClientSize.Width + ")");
+                                foreach (Control row in Descendants(pane))
+                                    if (row is FlowLayoutPanel && row.Parent.Parent == pane && row.Controls.Count > 0)
+                                    {
+                                        int end = row.Left + row.Controls[row.Controls.Count - 1].Right;
+                                        Check(end <= pane.DisplayRectangle.Right, page + ": a long row can be scrolled to its end (" + end + " of " + pane.DisplayRectangle.Right + ")");
+                                    }
+                            }
+                        }
+                        form.ShowPaneByName("General");
+                    };
+                    rows(true);
                     screen = new Rectangle(0, 0, 1000, 700);
                     scaling(96);
                     Check(form.Size == normal, "back at 100% it has its normal size: " + form.Size);
+                    rows(false);
                     form.Size = new Size(normal.Width + 50, normal.Height + 40);
                     typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
                     Check(form.Size == new Size(normal.Width + 50, normal.Height + 40), "a size the user chose stays");

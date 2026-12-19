@@ -299,6 +299,7 @@ namespace Murmur.App.Settings
                 try { pane.Build(); pane.Reload(); }
                 finally { Loading = false; }
                 Theme.StyleTree(pane);
+                pane.KeepRowsReachable();
                 _panes[index] = pane;
             }
             for (int i = 0; i < _panes.Length; i++)
