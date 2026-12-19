@@ -719,6 +719,22 @@ namespace Murmur.Tests.App
             Check(Restarted("crash", true, 20000) == "--updated,--update-failed", "a new version that crashes is undone");
             Check(Restarted("hang", true, 1500) == "--updated,--update-failed", "a new version that never comes up is ended and undone");
             Check(Restarted("not a program", true, 20000) == "--update-failed", "a new version Windows can't start is undone");
+
+            // When even putting the old version back fails, the log names the backup file only:
+            // the full path carries the Windows user name.
+            string folder = Folder("restore-log"), exe = Path.Combine(folder, "Murmur.exe");
+            byte[] old = File.ReadAllBytes(Self), next = Append(old, 7);
+            File.WriteAllBytes(exe, old);
+            Environment.SetEnvironmentVariable("MURMUR_TEST_START", "crash");
+            List<string> restoreLog = new List<string>();
+            UpdateInstaller installer = new UpdateInstaller(folder) { Sleep = delegate { } };
+            installer.Install(next);
+            installer.Write = delegate(string path, byte[] bytes) { throw new IOException("disk full"); };
+            using (EventWaitHandle ready = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\Murmur.Test." + Guid.NewGuid().ToString("N")))
+                Check(!installer.Restart(ready, 20000, restoreLog.Add), "a failed restore is reported");
+            string restoreText = String.Join("\n", restoreLog);
+            Check(restoreText.Contains("Murmur.previous.exe"), "the restore failure names the backup file: " + restoreText);
+            Check(!restoreText.Contains(folder), "the restore failure does not log the install folder: " + restoreText);
         }
 
         // Runs the real last step with stand-ins; returns how Murmur.exe was started, in order.
