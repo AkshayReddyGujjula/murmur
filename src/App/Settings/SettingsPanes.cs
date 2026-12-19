@@ -392,8 +392,9 @@ namespace Murmur.App.Settings
             caption.Margin = new Padding(0, 0, 0, Host.Px(3));
             _problems = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Height = Host.Px(150), AccessibleName = "Recent problems", HeaderStyle = ColumnHeaderStyle.Nonclickable };
             _problems.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
-            _problems.Columns.Add("When", Host.Px(140));
+            _problems.Columns.Add("When", Host.Px(120));
             _problems.Columns.Add("What happened", Host.Px(400));
+            _problems.ClientSizeChanged += delegate { _problems.Columns[1].Width = Math.Max(Host.Px(200), _problems.ClientSize.Width - _problems.Columns[0].Width); };
             Add(_problems);
             _noProblems = NoteLabel("No problems so far.");
             Add(_noProblems);
