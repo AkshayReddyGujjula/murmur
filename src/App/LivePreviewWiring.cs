@@ -111,8 +111,11 @@ namespace Murmur.App
         private bool _livePauseSeen;              // the user paused, and has not touched the text since speaking on
         private int _liveWordsAtPause;            // how many words there were in that pause
         private long _liveEditKeyAtMs;            // when the last key that edits came; 0: none, or Enter since
-        private long _liveCaretReturnedAtMs;      // when the caret was put back last; 0: never
-        private bool _liveCaretReturnOff;         // the user went on editing after that: never again in this take
+        private long _liveWentOnAtMs;             // when live typing went on after an edit or put the caret back; 0: never
+        private int _liveTypedWhenWentOn;         // how much was typed then; -1: the caret was put back
+        private bool _liveEditDisturbed;          // the user was not finished then: longer waits, and the caret stays, in this take
+        private int _liveWordsAtEdit;             // how many words had been heard when this edit began; 0: there is none
+        private bool _liveSpokeWhileEditing;      // and more came before its last key or click
         private bool _livePauseShown;             // the pill shows the paused bars
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
@@ -2175,7 +2178,7 @@ namespace Murmur.App
         // seconds the caret was neither found at the end of the dictation nor put back there.
         private void CheckLiveTypingWaiting()
         {
-            if (!PauseGate.IsPaused || !IsLiveTypingUsable() || !CanVerifyLiveCaret || LiveWordCount() <= _liveWordsAtRest
+            if (!PauseGate.IsPaused || !IsLiveTypingUsable() || !CanVerifyLiveCaret || LiveWordCount() <= _liveWordsAtRest || LiveEditGoesOn()
                 || QueryLiveForeground() != _liveTarget.WindowHandle) ShowLiveTypingWaiting(false);
             else if (_liveWaitingSinceMs < 0) _liveWaitingSinceMs = PauseClockMs();
             else if (PauseClockMs() - _liveWaitingSinceMs >= LiveWaitingAlertMs) ShowLiveTypingWaiting(true);
@@ -2489,6 +2492,11 @@ namespace Murmur.App
                 return;
             }
             if (tail.TextAfter != null) _liveTextAfterCaret = IsEmptyBox(tail) ? "" : tail.TextAfter; // a label goes with the first letter
+            if (_liveEditKeyAtMs > 0 || _liveCaretMoves > 0)
+            {
+                _liveWentOnAtMs = PauseClockMs();
+                _liveTypedWhenWentOn = _liveCaretMoves > 0 ? -1 : _liveTypedBuilder.Length;
+            }
             ForgetInputInTarget();
             _liveWordsSeen |= typedText.Length >= 12;
             NoteLiveTypedRaw();
@@ -2523,7 +2531,8 @@ namespace Murmur.App
             _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = false;
             _liveTargetClicks = _liveCaretMoves = _liveCaretExcused = 0;
             _liveShownChars = -1;
-            _liveEditKeyAtMs = 0;
+            _liveEditKeyAtMs = _liveWordsAtEdit = 0;
+            _liveSpokeWhileEditing = false;
         }
 
         // goesBack: a click or key that leads back into the text or changes it, unlike Enter or Ctrl+C.
@@ -2535,12 +2544,15 @@ namespace Murmur.App
             _liveCaretMoves = _liveCaretExcused = 0;
             // Who was speaking on already when this came, is editing while speaking: that takes a new pause.
             if (LiveWordCount() > _liveWordsAtPause) _livePauseSeen = false;
-            if (!goesBack || _liveCaretReturnOff || _liveCaretReturnedAtMs == 0 || _liveTargetInputAtMs - _liveCaretReturnedAtMs >= LiveReturnRegretMs) return;
-            _liveCaretReturnOff = true;
-            _log.Info("Live typing leaves the caret alone for the rest of this take (reason=InputAfterReturn).");
+            if (_liveWordsAtEdit == 0) _liveWordsAtEdit = _liveWordsHeard;
+            else if (_liveWordsHeard > _liveWordsAtEdit) _liveSpokeWhileEditing = true;
+            if (!goesBack || _liveEditDisturbed || _liveWentOnAtMs == 0 || _liveTargetInputAtMs - _liveWentOnAtMs >= LiveRegretMs
+                || _liveTypedBuilder.Length == _liveTypedWhenWentOn) return;
+            _liveEditDisturbed = true;
+            _log.Info("Live typing waits longer after edits for the rest of this take and leaves the caret alone (reason=InputAfterResume).");
         }
 
-        private const int SpeechPauseMs = 1200, LiveReturnRegretMs = 3000;
+        private const int SpeechPauseMs = 1200, LiveRegretMs = 3000;
 
         // Notices that the user has stopped speaking: the recognizer looked at 1.2 s of audio after the last
         // new word and found no other one. Measured in audio and not in time, as a slow or busy PC brings no
@@ -2570,14 +2582,15 @@ namespace Murmur.App
             return _livePauseSeen && (LiveWordCount() >= before + 2 || LiveSeal.Words(_liveLastRawCommitted ?? "").Length > before);
         }
 
-        // Speech that never stopped says nothing about the edit, and the next letter may come in a second: longer
-        // quiet is needed then before anything is typed behind it.
+        // Who speaks while editing may need two seconds for the next letter, and a pause in that speech says
+        // nothing about the edit: longer quiet is needed then before anything is typed behind it.
         private bool LiveEditGoesOn()
         {
-            return !_livePauseSeen && _liveEditKeyAtMs > 0 && PauseClockMs() - _liveEditKeyAtMs < LiveEditWhileSpeakingMs;
+            int wait = _liveEditDisturbed ? LiveEditDisturbedMs : _liveSpokeWhileEditing || !_livePauseSeen ? LiveEditWhileSpeakingMs : 0;
+            return _liveEditKeyAtMs > 0 && PauseClockMs() - _liveEditKeyAtMs < wait;
         }
 
-        private const int LiveEditWhileSpeakingMs = 1500;
+        private const int LiveEditWhileSpeakingMs = 2500, LiveEditDisturbedMs = 4000;
 
         private bool LiveTargetAtRest()
         {
@@ -2599,7 +2612,8 @@ namespace Murmur.App
         // goes on. Nothing is typed here: the next checks resume when they find the caret in its place.
         private void ReturnLiveCaret(IntPtr focus, UiaTextTailResult tail, long generation)
         {
-            if (_stopping || _liveCaretMoves > MaxCaretMoves || _liveCaretReturnOff || !_liveHasLatestUpdate || !LiveUserSpeaksAgain() || !MayReturnLiveCaret(tail, LiveCaretReturnRestMs)) return;
+            if (_stopping || _liveCaretMoves > MaxCaretMoves || _liveEditDisturbed || !_liveHasLatestUpdate || !LiveUserSpeaksAgain()
+                || !MayReturnLiveCaret(tail, _liveSpokeWhileEditing ? LiveEditWhileSpeakingMs : LiveCaretReturnRestMs)) return;
             if (++_liveCaretMoves > MaxCaretMoves)
             {
                 _log.Info("Live typing stays paused: the caret did not go back (tries=" + MaxCaretMoves + ").");
@@ -2626,7 +2640,7 @@ namespace Murmur.App
         private LiveCaretPlace ReturnLiveCaretAtEnd(string raw, ref UiaTextTailResult tail)
         {
             long generation = CurrentForeignGeneration();
-            if (_liveTypingDiverged || _liveCaretReturnOff || _queuedByCap || generation > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration)
+            if (_liveTypingDiverged || _liveEditDisturbed || _queuedByCap || generation > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration)
                 || !MayReturnLiveCaret(tail, LiveCaretReturnAtEndRestMs) || !HasUntypedWords(raw)) return LiveCaretPlace.Elsewhere;
             // The stop shortcut may still be held.
             for (int i = 0; i < 40 && UnicodeTextInjector.IsModifierHeld(); i++) Thread.Sleep(25);
@@ -2707,7 +2721,8 @@ namespace Murmur.App
             // A slow box or a held key was no try, but a hung app is not asked for ever.
             if ((result == CaretMove.Timeout || result == CaretMove.Interrupted) && _liveCaretMoves > 0 && ++_liveCaretExcused <= MaxCaretExcused) _liveCaretMoves--;
             if (result != CaretMove.Selected && result != CaretMove.CtrlEnd) return false;
-            _liveCaretReturnedAtMs = PauseClockMs();
+            _liveWentOnAtMs = PauseClockMs();
+            _liveTypedWhenWentOn = -1;
             return true;
         }
 
@@ -3692,8 +3707,8 @@ namespace Murmur.App
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = _liveCaretReturnOff = _livePauseSeen = _liveWordsSeen = false;
-            _liveCaretReturnedAtMs = _liveLastWordHeardMs = 0;
+            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = false;
+            _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             ShowLiveTypingPaused(false);
             _livePausedAwayLogged = _liveStopShown = false;

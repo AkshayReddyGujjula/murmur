@@ -998,14 +998,14 @@ namespace Murmur.Tests.App
             if (!take.Paused) take.TypeQueued();
         }
 
-        // Keys, then quiet, then the polls that read the box: after 0.7 s, or 1.5 s when speech never stopped.
+        // Keys, then quiet, then the polls that read the box: after 0.7 s, 2.5 s when speech never stopped, or 4 s.
         private static void PressAndWait(AwayHarness take, params int[] keys)
         {
             foreach (int key in keys) take.Key(key);
             Check(take.Paused && !take.Flag("_liveTypingDiverged"), "a key in a box that can be read only pauses");
             take.Poll(30);
             take.Poll(800);
-            if (take.Paused) take.Poll(800);
+            for (int i = 0; i < 4 && take.Paused; i++) take.Poll(800);
             if (!take.Paused) take.Drain();
         }
 
@@ -1345,7 +1345,7 @@ namespace Murmur.Tests.App
                     take.Key(Back);
                     take.PasswordTail = true;
                     take.Poll(30);
-                    take.Poll(1600);
+                    take.Poll(2600);
                     Check(take.Flag("_liveTypingPasswordDetected"), tier + ": a password box ends live typing");
                 }
             }
@@ -1786,8 +1786,7 @@ namespace Murmur.Tests.App
                                 if (how == "arrives in parts") Check(take.Paused, name + "what is still changing is not settled");
                                 if (how == "key not seen yet") Check(take.Paused && take.Recorded == said, name + "a key that nobody looked at yet may have deleted them");
                                 if (how == "key not seen yet") continue;
-                                take.Poll(800);
-                                take.Poll(800);
+                                for (int i = 0; i < 3; i++) take.Poll(800);
                                 take.Drain();
                                 if (kept) Check(take.Text == "Dear Ann, " + said + " and then" && take.Recorded == said + " and then", name + "the missing words follow (" + take.Text + ")");
                                 else Check(take.Text.IndexOf("morning", StringComparison.Ordinal) < 0, name + "deleted words stay out (" + take.Text + ")");
@@ -2058,7 +2057,7 @@ namespace Murmur.Tests.App
                             if (how != "only seen at the end")
                             {
                                 take.Poll(30);
-                                for (int i = 0; i < 2 && take.Paused; i++) take.Poll(800);
+                                for (int i = 0; i < 4 && take.Paused; i++) take.Poll(800);
                                 if (how == "same words elsewhere") { Check(take.Paused, name + "not the place"); continue; }
                                 Check(!take.Paused && take.CaretMoves == 0, name + "goes on right there");
                                 take.Drain();
@@ -2133,7 +2132,7 @@ namespace Murmur.Tests.App
                             take.Select = null;
                             take.Click(FakeTarget, true);
                             SpeakAgain(take, more + " before dark");
-                            take.Poll(400);
+                            for (int i = 0; i < 4; i++) take.Poll(400); // they spoke between the two clicks
                             take.Drain();
                             Check(take.Text == more + " before dark" && take.After == after, name + "a new click starts anew (" + take.Text + "|" + take.After + ")");
                         }
@@ -2329,6 +2328,17 @@ namespace Murmur.Tests.App
             }
         }
 
+        // Time passes and the recognizer hears nothing new.
+        private static void StaySilent(AwayHarness take, int ms)
+        {
+            for (int at = 0; at < ms; at += 100)
+            {
+                take.Poll(100);
+                if (at % 400 == 300) take.Quiet(0);
+                if (!take.Paused) take.Drain();
+            }
+        }
+
         // Edits always win. Whoever corrects a word slowly while speaking goes on, is never pulled away and
         // never finds words between their own letters; the words follow when they speak again or stop the take.
         private static void EditsWinOverSpeech()
@@ -2376,21 +2386,23 @@ namespace Murmur.Tests.App
                     }
                 }
                 // Corrected by hand at the end of the text: nothing is typed between the letters.
-                foreach (int between in new[] { 600, 800, 1100, 1400 })
+                foreach (int between in new[] { 600, 800, 1000, 1200, 2000, 2400 })
+                foreach (bool pause in new[] { false, true })
                 {
                     using (AwayHarness take = EditTake(tier))
                     {
-                        string name = tier + ", at the end, a key every " + between + " ms: ";
+                        string name = tier + ", at the end, a key every " + between + " ms" + (pause ? ", silent after the third: " : ": ");
+                        int letters = 0;
                         int words = 7;
                         Speak(take, FirstWords(all, words));
                         Check(take.Text.EndsWith("Mark", StringComparison.Ordinal), name + take.Text);
                         foreach (char letter in "\b\b\b\bAnna")
                         {
                             Press(take, letter);
-                            SpeakOn(take, all, ref words, between);
+                            if (pause && ++letters > 3) StaySilent(take, between); else SpeakOn(take, all, ref words, between);
                         }
                         Check(take.Text == "please share the big report to Anna", name + "only the user's letters (" + take.Text + ")");
-                        take.Poll(1000);
+                        take.Poll(2500);
                         take.Drain();
                         Check(take.Text == "please share the big report to Anna" + FirstWords(all, words).Substring("please share the big report to Mark".Length), name + "then the words follow (" + take.Text + ")");
                     }
@@ -2408,6 +2420,62 @@ namespace Murmur.Tests.App
                         take.Poll(30);
                         take.Poll(720);
                         Check(take.Paused == (how == "neither"), tier + ", " + how + ": 0.7 s are enough unless speech went on");
+                    }
+                }
+                // The same in the middle: a pause while the user still types does not call the caret.
+                foreach (int between in new[] { 800, 1400, 2000 })
+                {
+                    using (AwayHarness take = EditTake(tier, "", " Regards"))
+                    {
+                        string name = tier + ", in the middle, a key every " + between + " ms, speaking, silent, speaking: ";
+                        int words = 7, letters = 0;
+                        Speak(take, FirstWords(all, words));
+                        take.Click(FakeTarget, true);
+                        take.PlaceCaret("please share the big".Length);
+                        foreach (char letter in "\b\b\bsmaller")
+                        {
+                            Press(take, letter);
+                            if (++letters < 3 || letters == 10) SpeakOn(take, all, ref words, between); else StaySilent(take, between);
+                        }
+                        Check(take.CaretMoves == 0 && take.Text == "please share the smaller", name + "only the user's letters (" + take.Text + ")");
+                    }
+                }
+                // Typed on too early: the user goes on editing at once, so longer quiet is needed from then on.
+                foreach (string how in new[] { "letter", "arrow", "click", "Ctrl+C", "Enter", "letter later", "letter before any word" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", " + how + " after typing went on: ", said = "we went to the big ship";
+                        Speak(take, said);
+                        take.Quiet(1300);
+                        Press(take, '\b');
+                        take.Poll(30);
+                        take.Poll(720);
+                        Check(!take.Paused, name + "0.7 s after the edit");
+                        if (how != "letter before any word") Speak(take, said + " and then");
+                        take.Poll(how == "letter later" ? 3000 : 1000);
+                        if (how == "click") take.Click(FakeTarget, true);
+                        else if (how == "arrow") take.Key(LeftKey);
+                        else if (how == "Ctrl+C") take.Key(0x43, AwayHarness.Ctrl);
+                        else if (how == "Enter") { take.Key(Enter); take.Document.Append("\n"); }
+                        else Press(take, 'x');
+                        take.Poll(30);
+                        for (int i = 0; i < 4; i++) take.Poll(800);
+                        Check(!take.Paused || how == "letter", name + "on again");
+                        for (int i = 0; i < 2; i++) take.Poll(800);
+                        take.Drain();
+                        Check(!take.Paused, name + "also after the longer wait");
+                        take.Now += 5000;
+                        take.Quiet(1300);
+                        Press(take, '\b');
+                        take.Poll(30);
+                        take.Poll(3900);
+                        bool longer = how == "letter" || how == "arrow" || how == "click";
+                        Check(take.Paused == longer, name + (longer ? "four seconds from now on" : "no longer wait"));
+                        take.Poll(200);
+                        take.Poll(400);
+                        Check(!take.Paused, name + "then it goes on");
+                        Check((take.Log.IndexOf("reason=InputAfterResume", StringComparison.Ordinal) > 0) == longer, name + "logged");
                     }
                 }
             }
@@ -2594,6 +2662,7 @@ namespace Murmur.Tests.App
                                 Speak(take, spoken);
                                 text = take.Text;
                                 Check(!take.Paused && text == "we walked to the old harbour this and then we went to the market", name + "sealed (" + text + ")");
+                                take.Quiet(3000);
                             }
                             take.Click(FakeTarget, true);
                             take.PlaceCaret(20);
