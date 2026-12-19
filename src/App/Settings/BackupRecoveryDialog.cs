@@ -55,7 +55,7 @@ namespace Murmur.App.Settings
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
             TableLayoutPanel layout = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(Px(14)) };
-            int width = Px(560);
+            int width = Px(620); // all buttons fit on one row
             layout.Controls.Add(new Label
             {
                 Text = "Recover a backup recording by transcribing it here. The text stays in this window for you to copy — " +
@@ -69,7 +69,7 @@ namespace Murmur.App.Settings
             list = new ListView { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Width = width, Height = Px(180), AccessibleName = "Backup recordings", HeaderStyle = ColumnHeaderStyle.Nonclickable };
             list.Columns.Add("Recorded", Px(170));
             list.Columns.Add("Duration", Px(90));
-            list.Columns.Add("Status", Px(150));
+            list.Columns.Add("Status", Px(180));
             list.Columns.Add("Size", Px(100));
             list.SelectedIndexChanged += delegate { UpdateButtons(); };
             layout.Controls.Add(list);
@@ -119,18 +119,7 @@ namespace Murmur.App.Settings
 
         private int Px(int value)
         {
-            float dpi = 96f;
-            try
-            {
-                int deviceDpi = DeviceDpi;
-                if (deviceDpi > 0) dpi = deviceDpi;
-                else if (IsHandleCreated)
-                {
-                    using (Graphics graphics = Graphics.FromHwnd(Handle)) dpi = graphics.DpiX;
-                }
-            }
-            catch (Exception) { }
-            return (int)Math.Round(value * dpi / 96.0);
+            return (int)Math.Round(value * SettingsForm.SystemDpi() / 96.0);
         }
 
         private Button MakeButton(string text, EventHandler click)

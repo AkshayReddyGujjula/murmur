@@ -727,6 +727,13 @@ namespace Murmur.App.Ui
             catch (Exception) { }
         }
 
+        // Control.DeviceDpi stays 96 without an app.config, whatever the display scaling.
+        private static int WindowDpi(IntPtr window)
+        {
+            try { return Math.Max(96, (int)GetDpiForWindow(window)); }
+            catch (EntryPointNotFoundException) { return 96; } // before Windows 10 1607
+        }
+
         private static float DpiScale(Control control)
         {
             try
@@ -1480,6 +1487,9 @@ namespace Murmur.App.Ui
         }
 
         [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr window);
+
+        [DllImport("user32.dll")]
         private static extern bool GetComboBoxInfo(IntPtr window, ref COMBOBOXINFO info);
 
         // Owner-draws the combo dropdown button and the whole control border, which
@@ -1553,10 +1563,11 @@ namespace Murmur.App.Ui
                 }
                 Color face = enabled ? Raised : DisabledSurface;
                 Color edge = enabled ? LineStrong : DisabledBorder;
-                // The native button face has a 2px light edge on its left that
-                // rcButton does not include; widen the face to cover it.
-                button.X -= 2;
-                button.Width += 2;
+                // The native button is wider than rcButton says: by a 2px light edge, and by the
+                // whole display scaling (rcButton stays at its 100% width). Cover all of it.
+                int width = Math.Max(button.Width + 2, (int)Math.Ceiling(19 * WindowDpi(combo.Handle) / 96.0));
+                button.X = button.Right - width;
+                button.Width = width;
                 using (SolidBrush brush = new SolidBrush(face)) graphics.FillRectangle(brush, button);
                 using (Pen pen = new Pen(edge)) graphics.DrawRectangle(pen, button.X, button.Y, Math.Max(0, button.Width - 1), Math.Max(0, button.Height - 1));
                 int cx = button.X + button.Width / 2;
