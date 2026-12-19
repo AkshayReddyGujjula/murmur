@@ -72,6 +72,7 @@ namespace Murmur.Tests.App
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
+                SentMessages();
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
                 BoxesAsChromeReportsThem();
@@ -1394,6 +1395,69 @@ namespace Murmur.Tests.App
                 PressAndWait(take, Back);
                 Speak(take, "We went to the big ship and then");
                 Check(Final(take, "We went to the big ship and then home.") == "We went to the big and then home.", "spacing after an edit without caret-aware insertion");
+            }
+        }
+
+        // A message sent with Enter leaves an empty box, and the next words go there, whatever the user did in
+        // between. A box that became empty in another way could be another conversation.
+        private static void SentMessages()
+        {
+            const string said = "please send the report", more = said + " Thanks for the quick answer";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string label in new[] { "", "T" })
+                {
+                    foreach (string how in new[] { "Enter", "Enter, click", "Enter, away", "Enter, Ctrl+K", "Enter, click later", "click, Enter",
+                        "only a click", "Backspace, click", "Shift+Enter, click", "Ctrl+K, name, Enter", "Enter, other box" })
+                    {
+                        using (AwayHarness take = EditTake(tier))
+                        {
+                            string name = tier + ", " + how + ", label '" + label + "': ";
+                            bool goesOn = how.StartsWith("Enter", StringComparison.Ordinal) && how != "Enter, other box" || how == "click, Enter";
+                            Speak(take, said);
+                            if (how == "click, Enter")
+                            {
+                                take.Click(FakeTarget, true);
+                                take.PlaceCaret(6);
+                                take.Poll(30);
+                                take.Poll(800);
+                                Check(take.Paused, name + "the click pauses");
+                            }
+                            if (how == "Ctrl+K, name, Enter") { take.Key(0x4B, AwayHarness.Ctrl); take.Key(0x41); }
+                            take.Edit("", label);
+                            if (how.IndexOf("Enter", StringComparison.Ordinal) >= 0)
+                            {
+                                if (how.StartsWith("Shift", StringComparison.Ordinal)) take.Key(Enter, 0x10); else take.Key(Enter);
+                            }
+                            if (how == "Backspace, click") take.Key(Back);
+                            if (how == "Enter, click later") { take.Poll(30); take.Poll(800); Check(!take.Paused, name + "goes on before the click"); }
+                            if (how.IndexOf("click", StringComparison.Ordinal) > 0) take.Click(FakeTarget, true);
+                            if (how == "Enter, Ctrl+K") take.Key(0x4B, AwayHarness.Ctrl);
+                            if (how == "Enter, away") { take.Leave(); take.Foreground = FakeTarget; }
+                            if (how == "Enter, other box") { take.Click(FakeTarget, true); take.EditorId = "42.9"; }
+                            take.Poll(30);
+                            take.Poll(800);
+                            if (!goesOn)
+                            {
+                                take.Poll(800);
+                                Speak(take, more);
+                                for (int i = 0; i < 4; i++) take.Poll(400);
+                                Check(take.Paused && take.Text == "", name + "nothing is typed (" + take.Text + ")");
+                                continue;
+                            }
+                            Check(!take.Paused, name + "the emptied box is recognized");
+                            take.Drain();
+                            take.AfterSend = delegate { take.After = ""; }; // the label goes with the first letter
+                            Speak(take, more);
+                            Check(take.Text == "Thanks for the quick answer" && take.After == "", name + "the next message (" + take.Text + "|" + take.After + ")");
+                            // And an edit in it is followed like any other.
+                            take.Edit("Thanks for the quick ");
+                            PressAndWait(take, Back);
+                            Speak(take, more + " and see you");
+                            Check(take.Text == "Thanks for the quick and see you", name + "also after an edit (" + take.Text + ")");
+                        }
+                    }
+                }
             }
         }
 

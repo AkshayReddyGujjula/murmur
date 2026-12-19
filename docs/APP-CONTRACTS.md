@@ -1856,7 +1856,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   click; otherwise the caret must be at the end of the dictation, which is where the text after it is what it
   was at take start, and the text before it must share a run with the dictation. An emptied box (a sent
   message) counts only when nothing but typing, editing or caret keys happened in it
-  (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box.
+  (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box; or when
+  the last key that can empty it was Enter, pressed in the dictation (`_liveSentByEnter`), or it was empty when
+  live typing last stood in it: then a click, chord or another window in between does not matter. A message
+  sent with the mouse after a click stays paused. What an empty box shows behind the caret is its label and is
+  not remembered.
   A click in the target allows the same proof as a key, as cutting, deleting and dragging need no key; a click
   that changed nothing is no edit. The same sentence can stand in a box twice, so after any key or click in the
   target (`LiveCaretMayHaveMoved`) the typed text alone proves nothing: the text after the caret must be the

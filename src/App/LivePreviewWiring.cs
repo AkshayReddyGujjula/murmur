@@ -95,6 +95,8 @@ namespace Murmur.App
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
         private bool _liveTargetAway;             // ... and another window was in front, not just a menu or dialog of this one
+        private bool _liveTextStillHere;          // ... but a read has shown the same text since then
+        private bool _liveSentByEnter;            // ... and the last key that could empty the box was Enter, pressed in this text
         private int _liveTargetClicks;            // ... and clicks in the target
         private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
         private long _liveShownAtMs;              // and when it did so first
@@ -2050,8 +2052,9 @@ namespace Murmur.App
                 NoteInputInTarget(!key || edits || ShortcutHook.IsCaretKey(info));
                 if (edits) _liveEditKeyAtMs = PauseClockMs();
                 else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
+                if (edits || info.Vk == 0x0D) _liveSentByEnter = !edits && !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
-                else _liveTargetLeft = true;
+                else NoteLiveTargetLeft();
                 if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
                 return;
             }
@@ -2065,7 +2068,7 @@ namespace Murmur.App
             // Clicking elsewhere without editing only waits for the caret to come back.
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick)
             {
-                _liveTargetLeft = true;
+                NoteLiveTargetLeft();
                 EnterLiveTypingPendingClickVerify("Click");
             }
             else if (disposition == ForeignInputDisposition.PauseAway) EnterLiveTypingPauseAway("SwitchingAway");
@@ -2075,12 +2078,18 @@ namespace Murmur.App
 
         private void EnterLiveTypingPauseAway(string reason = "FocusLeft")
         {
-            _liveTargetLeft = true;
+            NoteLiveTargetLeft();
             NoteLiveTargetAway();
             SuspendLiveTypingInput();
             PauseGate.EnterPausedAway(true);
             NoteLiveTypingPaused(reason, CanVerifyLiveCaret ? "will catch up on return."
                 : "the caret cannot be checked there, so the final pass delivers the rest.");
+        }
+
+        private void NoteLiveTargetLeft()
+        {
+            _liveTargetLeft = true;
+            _liveTextStillHere = false;
         }
 
         // What is chosen in a menu of the target, like Undo, is an edit and no trip to another window.
@@ -2443,6 +2452,8 @@ namespace Murmur.App
             }
             if (place == LiveCaretPlace.Elsewhere)
             {
+                _liveTextStillHere = UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)
+                    && LiveSeal.SharesText(LiveSeal.PlainChars(LiveSeal.TrimBox(tail.TailText + tail.TextAfter)), KnownLiveText());
                 KeepPausedForCaret(typedText.Length > 0);
                 ReturnLiveCaret(focus, tail, candidateGen);
                 return;
@@ -2470,7 +2481,7 @@ namespace Murmur.App
                 KeepPausedForCaret(true);
                 return;
             }
-            if (tail.TextAfter != null) _liveTextAfterCaret = tail.TextAfter;
+            if (tail.TextAfter != null) _liveTextAfterCaret = IsEmptyBox(tail) ? "" : tail.TextAfter; // a label goes with the first letter
             ForgetInputInTarget();
             _liveWordsSeen |= typedText.Length >= 12;
             NoteLiveTypedRaw();
@@ -2502,7 +2513,7 @@ namespace Murmur.App
 
         private void ForgetInputInTarget()
         {
-            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = false;
+            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = false;
             _liveTargetClicks = _liveCaretMoves = 0;
             _liveShownChars = -1;
             _liveEditKeyAtMs = 0;
@@ -2651,7 +2662,7 @@ namespace Murmur.App
             bool stopping = _stopping;
             IntPtr window = _liveTarget.WindowHandle;
             string editor = _liveTarget.EditorRuntimeId, after = _liveTextAfterCaret, expected = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(after));
-            string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
+            string known = KnownLiveText();
             int least = _liveWordsSeen ? 1 : 12;
             return delegate
             {
@@ -2791,11 +2802,17 @@ namespace Murmur.App
             // No read has shown the typed words yet, so this one has to.
             if (!_liveWordsSeen && (before.Length < 12 || !LiveSeal.SharesText(before, LiveSeal.PlainChars(_liveTypedBuilder.ToString())))) return false;
             // An emptied box (a message was sent) looks like any other empty box, so it counts only when
-            // the user did nothing but type in it.
-            if (IsEmptyBox(tail)) return !_liveTargetLeft;
+            // the user did nothing but type in it, or Enter had emptied it before they went elsewhere and came back.
+            string known = KnownLiveText();
+            bool sameBox = !_liveTargetLeft || _liveSentByEnter || (LiveTakeSealed && known.Length == 0);
+            if (IsEmptyBox(tail)) return sameBox;
             if (!FollowsSameText(tail)) return false;
-            string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
-            return before.Length == 0 || known.Length == 0 ? !_liveTargetLeft : LiveSeal.SharesText(before, known);
+            return before.Length == 0 || known.Length == 0 ? sameBox : LiveSeal.SharesText(before, known);
+        }
+
+        private string KnownLiveText()
+        {
+            return LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
         }
 
         // Nothing before the caret, and after it at most one character (the label's first letter), or
