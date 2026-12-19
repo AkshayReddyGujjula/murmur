@@ -88,6 +88,7 @@ namespace Murmur.App
         private string _liveEmptyTextAfter;       // the same at take start, when nothing stood before the caret; else null
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
         private long _liveTextAfterReadAtMs;      // when the next such read is due; 0: not set
+        private bool _liveWordsSeen;              // a read has shown the typed words: the box tells its real text
         private bool _liveCutInSentence;          // the transcript goes on inside a sentence after the sealed part
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
@@ -2225,11 +2226,27 @@ namespace Murmur.App
                 || !tail.Supported || tail.TimedOut || tail.IsPassword || tail.HasSelection || !tail.IdentityVerified || tail.TextAfter == null
                 || String.IsNullOrEmpty(tail.ElementRuntimeId)
                 || !UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)) return;
-            string end = typed.Substring(Math.Max(0, typed.Length - 32));
-            if (LiveSeal.PlainChars(tail.TailText).IndexOf(LiveSeal.PlainChars(end), StringComparison.Ordinal) < 0) return;
+            if (!ShowsTypedWords(tail.TailText, typed) && !ShowsTypedWords(tail.TailText, _liveTypedBuilder.ToString()))
+            {
+                // Words may still be on their way, so only the last try decides. VS Code shows every reader
+                // "The editor is not accessible" instead of its text: such a box is not followed in this take.
+                if (_liveTextAfterReadsLeft > 0) return;
+                _liveTextAfterCaret = null;
+                NoteCaretProblem("WordsNotReadable");
+                return;
+            }
+            _liveWordsSeen = true;
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterCaret = tail.TextAfter;
             if (String.IsNullOrEmpty(_liveTarget.EditorRuntimeId)) _liveTarget = LiveTargetWithFocus(_liveTarget.FocusHandle, tail.ElementRuntimeId);
+        }
+
+        // The typed text before the caret, or a long end of it with newer words behind.
+        private static bool ShowsTypedWords(string tailText, string typed)
+        {
+            string shown = LiveSeal.PlainChars(tailText), end = LiveSeal.PlainChars(typed.Substring(Math.Max(0, typed.Length - 32))).Trim();
+            return end.Length > 0 && (LiveSeal.TrimBoxEnd(shown).EndsWith(end, StringComparison.Ordinal)
+                || (end.Length >= 12 && shown.IndexOf(end, StringComparison.Ordinal) >= 0));
         }
 
         private void StopLiveTypingForLostTarget(string reason)
@@ -2350,6 +2367,7 @@ namespace Murmur.App
             }
             if (tail.TextAfter != null) _liveTextAfterCaret = tail.TextAfter;
             _liveTargetEdited = _liveTargetLeft = false;
+            _liveWordsSeen |= typedText.Length >= 12;
             NoteLiveTypedRaw();
             _liveTarget = candidateTarget;
             // The caret was never read at take start (the user left at once): this read takes its place.
@@ -2430,11 +2448,13 @@ namespace Murmur.App
         private bool IsCaretAfterEditedText(UiaTextTailResult tail)
         {
             if (!LiveCaretMayHaveMoved || tail.TextAfter == null || _liveTextAfterCaret == null) return false;
+            string before = LiveSeal.PlainChars(LiveSeal.TrimBox(tail.TailText));
+            // No read has shown the typed words yet, so this one has to.
+            if (!_liveWordsSeen && (before.Length < 12 || !LiveSeal.SharesText(before, LiveSeal.PlainChars(_liveTypedBuilder.ToString())))) return false;
             // An emptied box (a message was sent) looks like any other empty box, so it counts only when
             // the user did nothing but type in it.
             if (IsEmptyBox(tail)) return !_liveTargetLeft;
             if (!FollowsSameText(tail)) return false;
-            string before = LiveSeal.PlainChars(LiveSeal.TrimBox(tail.TailText));
             string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
             return before.Length == 0 || known.Length == 0 ? !_liveTargetLeft : LiveSeal.SharesText(before, known);
         }

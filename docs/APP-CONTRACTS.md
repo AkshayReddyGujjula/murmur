@@ -1872,7 +1872,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveSeal.TrimBox`, `IsEmptyBox`): it reads as a line break, an object mark or the first letter of its label.
   What follows the caret is therefore read again once per take, in the background, 300 ms after the first
   words (`ReadTextAfterFirstWords`, at most three tries, used only when the box shows those words and nothing
-  was pressed meanwhile); it also supplies the editor id when a freshly started browser gave none at take
+  was pressed meanwhile). A box that still does not show them at the last try (VS Code without accessibility
+  support reads as the first letter of its "The editor is not accessible" label) counts as one that cannot be
+  read for the rest of the take (`WordsNotReadable`); before any such read the check after an edit must show at
+  least 12 typed characters itself. The read also supplies the editor id when a freshly started browser gave none at take
   start. A read that times out means "try again": the next check while speaking, up to 600 ms at take end.
   Non-breaking spaces and curly quotes count as the plain ones when the typed text is compared. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.

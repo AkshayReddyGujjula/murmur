@@ -75,6 +75,7 @@ namespace Murmur.Tests.App
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
                 BoxesAsChromeReportsThem();
+                BoxThatHidesItsText();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
                 EveryEndingKeepsTheTextOnce();
@@ -909,6 +910,7 @@ namespace Murmur.Tests.App
             take.Edit(before, after);
             Set(take.App, "_takeTextBeforeCaret", before);
             Set(take.App, "_liveTextAfterCaret", after);
+            Set(take.App, "_liveWordsSeen", true);
             return take;
         }
 
@@ -1505,7 +1507,7 @@ namespace Murmur.Tests.App
                         take.Poll(400);
                         if (fault == "key") InvokeHookKeyboardForWiring(take.Hook, LeftKey);
                         WaitForTailReads(take, 1);
-                        Check(Get<string>(take.App, "_liveTextAfterCaret") == "", tier + ", " + fault + ": the read is not used");
+                        Check(Get<string>(take.App, "_liveTextAfterCaret") == (fault == "other text" ? null : ""), tier + ", " + fault + ": the read is not used");
                     }
                 }
             }
@@ -1546,6 +1548,80 @@ namespace Murmur.Tests.App
         }
 
         // The background read, then its result on the UI thread.
+        // VS Code reads as the first letter of "The editor is not accessible" whatever stands in it.
+        private static void BoxThatHidesItsText()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string box in new[] { "hidden", "slow to show", "good" })
+                {
+                    using (AwayHarness take = EditTake(tier, box == "hidden" ? "T" : "", box == "hidden" ? "he editor" : ""))
+                    {
+                        string name = tier + ", " + box + ": ";
+                        Set(take.App, "_liveWordsSeen", false);
+                        Set(take.App, "_liveTextAfterReadsLeft", 3);
+                        Speak(take, "hello big");
+                        string typed = take.Text;
+                        for (int read = 1; read <= 3; read++)
+                        {
+                            take.Edit(box == "hidden" ? "T" : box == "slow to show" && read < 3 ? "hel" : typed);
+                            take.Poll(2000);
+                            take.Poll(400);
+                            if (box == "good" && read > 1) break;
+                            WaitForTailReads(take, read);
+                            Check(box != "hidden" || read == 3 || Get<string>(take.App, "_liveTextAfterCaret") != null, name + "only the last look decides");
+                        }
+                        Check(Get<string>(take.App, "_liveTextAfterCaret") == (box == "hidden" ? null : ""), name + "trusted only with the typed words in sight");
+                        Check(take.Flag("_liveWordsSeen") == (box != "hidden"), name + "and remembered");
+                        Check((take.Log.IndexOf("reason=WordsNotReadable", StringComparison.Ordinal) > 0) == (box == "hidden"), name + "and logged");
+                        if (box != "hidden") continue;
+                        take.Key(Back);
+                        Check(take.Flag("_liveTypingDiverged"), name + "a key ends live typing as in any box that cannot be read");
+                    }
+                }
+                // A key before that look: the read after the edit must show the typed words itself.
+                foreach (string box in new[] { "T", "We went to the big " })
+                {
+                    using (AwayHarness take = EditTake(tier, box == "T" ? "T" : "", box == "T" ? "he editor" : ""))
+                    {
+                        Set(take.App, "_liveWordsSeen", false);
+                        Speak(take, "We went to the big ship");
+                        take.Edit(box);
+                        PressAndWait(take, Back);
+                        Speak(take, "We went to the big ship and then");
+                        Check(take.Text == (box == "T" ? "T" : "We went to the big and then"), tier + ": an early key in a box that reads \"" + box + "\" (" + take.Text + ")");
+                        if (box == "T") continue;
+                        take.Edit("We went to the big and ");
+                        PressAndWait(take, Back);
+                        Speak(take, "We went to the big ship and then home");
+                        Check(take.Text == "We went to the big and home", tier + ": and a second edit soon after (" + take.Text + ")");
+                    }
+                }
+                // A word or two that stand in the middle of the text could be anybody's.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Set(take.App, "_liveWordsSeen", false);
+                    Set(take.App, "_liveTextAfterReadsLeft", 1);
+                    Speak(take, "go");
+                    take.Edit("they go there");
+                    take.Poll(30);
+                    take.Poll(400);
+                    WaitForTailReads(take, 1);
+                    Check(!take.Flag("_liveWordsSeen"), tier + ": a short word elsewhere proves nothing");
+                }
+                // Started empty, with the label showing: that is not an emptied box either.
+                using (AwayHarness take = EditTake(tier, "", "The editor"))
+                {
+                    Set(take.App, "_liveWordsSeen", false);
+                    Set(take.App, "_liveEmptyTextAfter", "The editor");
+                    Speak(take, "We went to the big ship");
+                    take.Edit("", "The editor");
+                    PressAndWait(take, Enter);
+                    Check(take.Paused, tier + ": a label alone proves no sent message");
+                }
+            }
+        }
+
         private static void WaitForTailReads(AwayHarness take, int reads)
         {
             for (int i = 0; i < 400 && take.TailReads < reads; i++) Thread.Sleep(5);
