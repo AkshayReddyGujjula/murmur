@@ -73,6 +73,7 @@ namespace Murmur.Tests.App
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
                 SentMessages();
+                LateWordsStayInTheirConversation();
                 NewParagraphNeedsNoSpace();
                 HarmlessKeyAtTheEnd();
                 SameWordsTwiceInTheBox();
@@ -1434,11 +1435,12 @@ namespace Murmur.Tests.App
                             {
                                 if (how.StartsWith("Shift", StringComparison.Ordinal)) take.Key(Enter, 0x10); else take.Key(Enter);
                             }
+                            take.Quiet(1300); // the recognizer has heard everything said before
                             if (how == "Backspace, click") take.Key(Back);
                             if (how == "Enter, Backspace, click") { take.Key(Back); take.Key(Delete); }
                             if (how == "Enter, click later") { take.Poll(30); take.Poll(800); Check(!take.Paused, name + "goes on before the click"); }
                             if (how.IndexOf("click", StringComparison.Ordinal) > 0) take.Click(FakeTarget, true);
-                            if (how == "Enter, click, Enter") take.Key(Enter);
+                            if (how == "Enter, click, Enter") { take.Key(Enter); take.Quiet(1300); }
                             if (how == "Enter, Ctrl+K") take.Key(0x4B, AwayHarness.Ctrl);
                             if (how == "Enter, away") { take.Leave(); take.Foreground = FakeTarget; }
                             if (how == "Enter, other box") { take.Click(FakeTarget, true); take.EditorId = "42.9"; }
@@ -1464,6 +1466,75 @@ namespace Murmur.Tests.App
                             Speak(take, more + " and see you");
                             Check(take.Text == "Thanks for the quick and see you", name + "also after an edit (" + take.Text + ")");
                         }
+                    }
+                }
+            }
+        }
+
+        // The last words are recognized only after Enter, and by then the user may have opened another conversation in
+        // the same box. They are never typed or pasted there, only offered.
+        private static void LateWordsStayInTheirConversation()
+        {
+            const string said = "Hi Ann the salary talk is on Monday", all = said + " but keep it secret";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string before in new[] { "", "silent before the last words, ", "result on its way, " })
+                foreach (string how in new[] { "click", "Alt+Down", "Ctrl+K, name, Enter", "click after 900 ms", "Alt+Tab, back with a click", "away, back with a click", "Alt+Tab and back" })
+                foreach (string end in new[] { "speaking on", "stopped", "stopped in another window" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", " + before + how + ", " + end + ": ";
+                        Speak(take, said);
+                        if (before.Length > 0) take.Quiet(1300);
+                        take.Now += 400; // the last words
+                        take.Edit("");
+                        take.Key(Enter);
+                        if (before.StartsWith("result", StringComparison.Ordinal)) Call(take.App, "NoteLiveWords", take.Now - 100); // looked only at what came before Enter
+                        if (how == "click after 900 ms") { take.Poll(30); take.Poll(870); }
+                        if (how == "Alt+Down") take.Key(0x28, AwayHarness.Alt);
+                        if (how == "Ctrl+K, name, Enter") { take.Key(0x4B, AwayHarness.Ctrl); take.Key(0x42); take.Key(Enter); }
+                        if (how.StartsWith("Alt+Tab", StringComparison.Ordinal)) take.Key(0x09, AwayHarness.Alt);
+                        if (how.IndexOf("back", StringComparison.Ordinal) > 0) { take.Leave(); take.Foreground = FakeTarget; }
+                        if (how.IndexOf("click", StringComparison.Ordinal) >= 0) take.Click(FakeTarget, true);
+                        if (end == "speaking on")
+                        {
+                            take.Say(all, "");
+                            take.Poll(30);
+                            for (int i = 0; i < 8; i++) { take.Poll(400); if (!take.Paused) { take.Drain(); take.TypeQueued(); } }
+                            take.Quiet(1300);
+                            Speak(take, all + " Hello Bob");
+                            for (int i = 0; i < 4; i++) { take.Poll(400); if (!take.Paused) take.Drain(); }
+                            Check(take.Text == "", name + "nothing is typed (" + take.Text + ")");
+                        }
+                        if (end == "stopped in another window") take.Foreground = AwayHarness.Other;
+                        string result = Final(take, all + ".");
+                        Check(result.StartsWith(">>", StringComparison.Ordinal) && result.EndsWith("but keep it secret.", StringComparison.Ordinal), name + "only offered [" + result + "]");
+                    }
+                }
+                // Nothing was left to say: the next message goes on, also from another window; and so does an edited text.
+                foreach (bool sent in new[] { true, false })
+                foreach (bool stop in new[] { false, true })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + (sent ? ", sent" : ", edited") + ", away and back: ", box = sent ? "" : "Hi Ann the salary talk is on ";
+                        Speak(take, said);
+                        if (sent) take.Quiet(1300); // an edit has no such need
+                        take.Edit(box);
+                        take.Key(sent ? Enter : Back);
+                        if (sent) take.Quiet(200);
+                        take.Poll(30);
+                        for (int i = 0; i < 4; i++) take.Poll(800);
+                        Check(!take.Paused, name + "goes on");
+                        if (!sent) take.Say(all, "");
+                        take.Leave();
+                        take.Say(all, "");
+                        string result;
+                        if (stop) result = Final(take, all);
+                        else { take.Return(); take.Drain(); result = take.Text; }
+                        if (result == "FocusLostDeliverRemainder" && !sent) continue; // a word was typed before: the delivery checks the caret
+                        Check(result.EndsWith("ut keep it secret", StringComparison.Ordinal) && result.StartsWith(box, StringComparison.Ordinal) && result.IndexOf(">>", StringComparison.Ordinal) < 0, name + (stop ? "pasted" : "typed") + " [" + result + "]");
                     }
                 }
             }
@@ -2516,6 +2587,18 @@ namespace Murmur.Tests.App
                         for (int i = 0; i < 4; i++) take.Poll(100);
                         Check(middle ? take.CaretMoves == 1 : !take.Paused, name + "then at once");
                     }
+                }
+                using (AwayHarness take = EditTake(tier, "", " Regards"))
+                {
+                    Speak(take, "we went to the big ship");
+                    take.Quiet(1300);
+                    for (int i = 0; i < 2; i++) { take.Key(LeftKey); take.PlaceCaret(15 - 5 * i); if (i == 0) StaySilent(take, 2000); }
+                    take.Poll(100);
+                    take.Say("we went to the big ship and then", "");
+                    for (int at = 200; at < 3000; at += 100) take.Poll(100);
+                    Check(take.CaretMoves == 0, tier + ", slow arrow keys: not yet");
+                    for (int i = 0; i < 5; i++) take.Poll(100);
+                    Check(take.CaretMoves == 1, tier + ", slow arrow keys: then the caret goes back");
                 }
                 // Who starts to speak before a slow edit is finished finds no words between their letters.
                 foreach (int between in new[] { 800, 1200, 2000, 2400 })

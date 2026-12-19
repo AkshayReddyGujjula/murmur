@@ -1865,7 +1865,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`ShortcutHook.StaysInDocument`), since a chord or click may have opened another text in the same box; or when
   the last key that can empty it was Enter, pressed in the dictation (`_liveSentByEnter`; Backspace, Delete and
   another Enter change nothing in an empty box), or it was empty when
-  live typing last stood in it: then a click, chord or another window in between does not matter. A message
+  live typing last stood in it: then a click, chord or another window in between does not matter, as long as everything
+  said before is on screen (`AllSaidBeforeIsTyped`): the recognizer has listened beyond that Enter or edit (`LiveAudioMs`) and
+  found silence, and all words until then are typed. Otherwise the box may belong to the next conversation, and the late end of
+  the message just sent must not get there: nothing is typed, and at take end, also from another window, it is only copied. A message
   sent with the mouse after a click stays paused. What an empty box shows behind the caret is its label and is
   not remembered.
   A click in the target allows the same proof as a key, as cutting, deleting and dragging need no key; a click

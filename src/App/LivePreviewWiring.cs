@@ -112,6 +112,8 @@ namespace Murmur.App
         private long _liveLastWordHeardMs;        // how far the recognizer was when the last new one came
         private bool _livePauseSeen;              // the user paused, and has not touched the text since speaking on
         private int _liveWordsAtPause;            // how many words there were in that pause
+        private long _livePauseHeardMs;           // how far the recognizer was when it last found silence there
+        private long _liveEditAudioMs;            // how much audio there was at the last key that edits, or Enter
         private long _liveEditKeyAtMs;            // when the last key that edits came; 0: none, or Enter since
         private long _liveEditGapMs = -1;         // the longest time between two keys or clicks of this edit; -1: there is none
         private long _liveWentOnAtMs;             // when live typing went on after an edit or put the caret back; 0: never
@@ -2095,6 +2097,7 @@ namespace Murmur.App
                 NoteInputInTarget(!key || edits || ShortcutHook.IsCaretKey(info));
                 if (edits) _liveEditKeyAtMs = PauseClockMs();
                 else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
+                if (edits || info.Vk == 0x0D) _liveEditAudioMs = LiveAudioMs();
                 _liveEnterLast = info.Vk == 0x0D;
                 if (info.Vk == 0x0D) _liveSentByEnter |= !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
                 else if (edits && info.Vk != 0x08 && info.Vk != 0x2E) _liveSentByEnter = false; // those two leave an empty box empty
@@ -2601,7 +2604,7 @@ namespace Murmur.App
         private void NoteLiveWords(long heardMs)
         {
             int words = LiveWordCount();
-            if (heardMs <= 0) heardMs = PauseClockMs();
+            if (heardMs <= 0) heardMs = LiveAudioMs();
             if (!PauseGate.IsPaused || !LiveTargetAtRest()) _liveWordsAtRest = words;
             if (words > _liveWordsHeard)
             {
@@ -2612,8 +2615,15 @@ namespace Murmur.App
             else if (heardMs - _liveLastWordHeardMs >= SpeechPauseMs && !(PauseGate.IsPaused && _livePauseSeen && words > _liveWordsAtPause))
             {
                 _livePauseSeen = true;
+                _livePauseHeardMs = heardMs;
                 _liveWordsAtPause = _liveWordsHeard; // not words: a last word may drop out in the silence and come back
             }
+        }
+
+        private long LiveAudioMs()
+        {
+            int samples = _takeAudio == null ? 0 : _takeAudio.SampleCount;
+            return samples > 0 ? samples * 1000L / TranscribeRequest.SampleRate : PauseClockMs();
         }
 
         // After a pause, two new words or a settled one that were spoken after the last key or click.
@@ -2835,7 +2845,7 @@ namespace Murmur.App
             if (LiveCaretMayHaveMoved && !FollowsSameText(tail)) return otherwise;
             if (typedText.Length > 0 && ShownTypedChars(tail) > 0) return LiveCaretPlace.AfterLostWords;
             if (typedText.Length == 0)
-                return !_liveTargetEdited && CaretStillAtTakeStart(tail.TailText) ? LiveCaretPlace.AfterTypedText : otherwise;
+                return !_liveTargetEdited && !MayBeOtherConversation() && CaretStillAtTakeStart(tail.TailText) ? LiveCaretPlace.AfterTypedText : otherwise;
             bool tailVerified;
             bool tailDiverged;
             VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out verifiedChars);
@@ -2898,10 +2908,26 @@ namespace Murmur.App
             // An emptied box (a message was sent) looks like any other empty box, so it counts only when
             // the user did nothing but type in it, or Enter had emptied it before they went elsewhere and came back.
             string known = KnownLiveText();
-            bool sameBox = !_liveTargetLeft || _liveSentByEnter || (LiveTakeSealed && known.Length == 0);
+            bool sameBox = !_liveTargetLeft || ((_liveSentByEnter || (LiveTakeSealed && known.Length == 0)) && AllSaidBeforeIsTyped());
             if (IsEmptyBox(tail)) return sameBox;
             if (!FollowsSameText(tail)) return false;
             return before.Length == 0 || known.Length == 0 ? sameBox : LiveSeal.SharesText(before, known);
+        }
+
+        // The user left the empty box and came back, perhaps to another conversation, and the end of the message that
+        // was sent before may still be missing.
+        private bool MayBeOtherConversation()
+        {
+            return LiveTakeSealed && _liveTargetLeft && KnownLiveText().Length == 0 && !AllSaidBeforeIsTyped();
+        }
+
+        // The recognizer has listened beyond the last edit or Enter and found silence there, and every word until then
+        // is on screen: what it brings now was said later.
+        private bool AllSaidBeforeIsTyped()
+        {
+            string typed = _liveTypedBuilder.ToString().Trim();
+            string raw = typed.Length > 0 ? ExtendSealed(_liveTypedRaw ?? "", typed) : _liveSealedRaw ?? "";
+            return _livePauseSeen && _livePauseHeardMs >= _liveEditAudioMs && raw != null && LiveSeal.Words(raw).Length >= _liveWordsAtPause;
         }
 
         private string KnownLiveText()
@@ -2990,7 +3016,9 @@ namespace Murmur.App
                 if (place == LiveCaretPlace.AfterTypedText && !LiveTakeSealed) return false;
                 bool atEnd = place == LiveCaretPlace.AfterEditedText;
                 if (!_liveTargetEdited && !atEnd && !LiveTakeSealed) return false; // only clicked
-                if (atEnd || (_liveTargetEdited && place != LiveCaretPlace.AfterTypedText))
+                // With nothing typed since the edit there is no text to find the place by later.
+                bool noPlace = _liveTargetEdited || (_liveTypedBuilder.Length == 0 && (check == LiveSendResult.Sent ? place == LiveCaretPlace.Elsewhere : MayBeOtherConversation()));
+                if (atEnd || (noPlace && place != LiveCaretPlace.AfterTypedText))
                 {
                     bool found = SealLiveTake(atEnd ? tail.TailText : null, atEnd && IsOnUnreportedLine(tail));
                     _liveTypingDiverged = !atEnd; // the new words are only offered
@@ -3772,6 +3800,7 @@ namespace Murmur.App
             _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
+            _livePauseHeardMs = _liveEditAudioMs = 0;
             ShowLiveTypingPaused(false);
             _livePausedAwayLogged = _liveStopShown = false;
             _liveTakeStartForeignGeneration = 0;
