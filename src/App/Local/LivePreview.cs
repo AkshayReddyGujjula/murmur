@@ -64,6 +64,7 @@ namespace Murmur.App.Local
         public const int MinWindowMs = 3500;
         public const int MaxStrideMs = 5000;
         public const int ConsecutiveErrorLimit = 3;
+        private const int CatchUpDecodes = 4;
 
         private LivePreviewProfile profile;
         private int currentWindowMs;
@@ -82,6 +83,7 @@ namespace Murmur.App.Local
         private bool disabledForTake;
         private string disabledReason = "";
         private int backoffSteps;
+        private bool lateStart;   // the engine was not ready when the take outgrew the window: catch up from the start
 
         // powerProvider/allowOnBattery stay in the signature for existing callers but are no
         // longer polled: CheckPower always passes, so runtime power reads (GetSystemPowerStatus)
@@ -96,7 +98,9 @@ namespace Murmur.App.Local
         public int CurrentStrideMs { get { return currentStrideMs; } }
         public int PollIntervalMs { get { return profile.PollIntervalMs; } }
         public int TailStabilityMarginMs { get { return profile.TailStabilityMarginMs; } }
-        public int MaxWindowMs { get { return profile == null ? 10000 : profile.MaxWindowMs - (profile.WindowMs - currentWindowMs); } }
+        // A catch-up window is not settled by force: two decodes agree on it like on any other, full stops included.
+        public int MaxWindowMs { get { return profile == null ? 10000 : lateStart && calibrationCount < CatchUpDecodes ? PreviewRequest.MaxSamples / (TranscribeRequest.SampleRate / 1000)
+            : profile.MaxWindowMs - (profile.WindowMs - currentWindowMs); } }
         public double CalibratedRtf { get { return calibratedRtf; } }
         public int BackoffSteps { get { return backoffSteps; } }
         public long SilenceCooldownUntilAudioMs { get { return silenceCooldownUntilAudioMs; } }
@@ -262,6 +266,12 @@ namespace Murmur.App.Local
                 return plan;
             }
 
+            // Decodes were tried, none has come back, and the take is already longer than the window (the model
+            // was still loading). Until what is not committed fits the normal window again, no window slides past it;
+            // for a few decodes only, or silence after the first words would make every window longer.
+            if (calibrationCount == 0 && lastTriggeredAudioMs > 0 && totalAudioMs > currentWindowMs) lateStart = true;
+            else if (totalAudioMs - committedEndMs <= currentWindowMs || calibrationCount >= CatchUpDecodes) lateStart = false;
+
             long startMs = committedEndMs > profile.OverlapMs ? committedEndMs - profile.OverlapMs : 0;
             // After a late decode (a CPU spike) look further back once: a normal window would slide past
             // speech that was never committed and leave a hole in the typed text.
@@ -270,7 +280,7 @@ namespace Murmur.App.Local
             long uncommittedMs = totalAudioMs - committedEndMs;
             if (uncommittedMs > currentWindowMs)
                 windowMs = Math.Max(windowMs, (int)Math.Min(MaxWindowMs, totalAudioMs - startMs));
-            if (totalAudioMs - startMs > windowMs)
+            if (totalAudioMs - startMs > windowMs && !lateStart)
                 startMs = Math.Max(0, totalAudioMs - windowMs);
             // The first scheduled decode at the force-commit threshold can overshoot it by a
             // stride. Keep the frontier in that decode even if it costs some extra lookback.
@@ -290,7 +300,8 @@ namespace Murmur.App.Local
             if (count > PreviewRequest.MaxSamples)
             {
                 count = PreviewRequest.MaxSamples;
-                startSample = endSample - count;
+                if (lateStart) endSample = startSample + count;   // the next window takes the rest
+                else startSample = endSample - count;
                 startMs = startSample * 1000L / TranscribeRequest.SampleRate;
             }
 
@@ -298,7 +309,7 @@ namespace Murmur.App.Local
             lastTriggeredAudioMs = totalAudioMs;
             plan.ShouldRun = true;
             plan.WindowStartMs = startMs;
-            plan.WindowEndMs = totalAudioMs;
+            plan.WindowEndMs = lateStart ? endSample * 1000L / TranscribeRequest.SampleRate : totalAudioMs;
             plan.StartSample = startSample;
             plan.SampleCount = count;
             return plan;
@@ -319,6 +330,12 @@ namespace Murmur.App.Local
             }
             consecutiveErrors = 0;
             if (audioMs <= 0 || runMs <= 0) return;
+            if (lateStart && audioMs > currentWindowMs)
+            {
+                // A long catch-up decode says nothing about the pace: count what a normal window would have cost.
+                runMs *= currentWindowMs / audioMs;
+                audioMs = currentWindowMs;
+            }
 
             // Floor the denominator at 5 s to account for fixed overhead on short windows.
             double rtf = runMs / Math.Max(audioMs, 5000.0);
@@ -432,6 +449,7 @@ namespace Murmur.App.Local
             disabledForTake = false;
             disabledReason = "";
             backoffSteps = 0;
+            lateStart = false;
         }
 
         private void Disable(string reason)

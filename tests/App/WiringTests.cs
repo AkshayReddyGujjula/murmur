@@ -6958,6 +6958,40 @@ namespace Murmur.Tests.App
 
         private static void PreviewSurvivesWorkerHiccups()
         {
+            // The model gets ready 12 s into the take: the box starts with the first word all the same.
+            using (AwayHarness take = VerifiedTake())
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                audio.Begin(5);
+                audio.Append(new short[16000 * 13], 0, 16000 * 13);
+                Set(take.App, "_takeAudio", audio);
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeLocal", true);
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveCommitter", new LocalAgreementCommitter(scheduler.TailStabilityMarginMs));
+                ulong revision = 0;
+                for (int at = 600; at <= 12400; at += 400)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, 0, false, false);
+                    if (!plan.ShouldRun) continue;
+                    AsrPreviewResult result = AsrPreviewResult.Failure(1, ++revision, plan.WindowStartMs, at < 4000 ? AsrError.NotLoaded : AsrError.Cancelled, "Engine busy.");
+                    result.Aborted = at >= 4000;
+                    if (at >= 11800)
+                    {
+                        List<AsrWord> words = new List<AsrWord>();
+                        for (int i = 0; i < 11; i++)
+                            if (i * 1000 >= plan.WindowStartMs) words.Add(new AsrWord { Text = (i == 4 ? "Word" : "word") + (char)('a' + i) + (i == 3 ? "." : ""), StartMs = i * 1000, EndMs = i * 1000 + 700 });
+                        result = new AsrPreviewResult { Id = 1, Revision = revision, WindowStartMs = plan.WindowStartMs, AudioMs = plan.WindowEndMs - plan.WindowStartMs, RunMs = 400, Text = "", Words = words.ToArray() };
+                    }
+                    Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, result);
+                }
+                take.TypeQueued();
+                Check(take.Text == "worda wordb wordc wordd. Worde wordf wordg wordh wordi wordj wordk", "a late model types the take from its start, full stops included (" + take.Text + ")");
+            }
             FieldInfo loadedKey = typeof(LocalTranscriber).GetField("loadedKey", Private);
             using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
             {
