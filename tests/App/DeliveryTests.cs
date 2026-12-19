@@ -784,6 +784,10 @@ namespace Murmur.Tests.App
             Check(front.TryBringBack(false, out why) && api.Front == Editor && api.FocusOf(Editor) == EditorBox, "the window comes back with its own focus");
 
             api.Front = taskbar;
+            api.Windows[Editor].Focus = IntPtr.Zero;
+            Check(!front.TryBringBack(false, out why) && why == "nothing in the window has the focus.", "a window where nothing gets the focus gets no paste");
+            api.Windows[Editor].Focus = EditorBox;
+            api.Front = taskbar;
             hidden = Editor;
             Check(!front.TryBringBack(false, out why) && api.Front == taskbar, "a window that went into the background for good gets no paste");
             hidden = Browser;

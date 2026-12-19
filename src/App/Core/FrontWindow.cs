@@ -108,9 +108,9 @@ namespace Murmur.App.Core
             if (target != null && _classOf(target.Window) == null) { error = "the window is closed or hidden."; return false; }
             if (!TargetRestore.TryActivate(_api, target, allowMinimized, out error)) return false;
             for (int i = 0; i < FocusAttempts && _api.FocusOf(target.Window) == IntPtr.Zero; i++) _api.Wait(TargetRestore.RetryMilliseconds);
-            if (_api.Foreground() == target.Window) return true;
-            error = "another window came to the front.";
-            return false;
+            if (_api.Foreground() != target.Window) error = "another window came to the front.";
+            else if (_api.FocusOf(target.Window) == IntPtr.Zero) error = "nothing in the window has the focus."; // a paste would go nowhere
+            return error == null;
         }
 
         public void Dispose()
