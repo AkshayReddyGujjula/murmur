@@ -17,6 +17,9 @@ namespace Murmur.App.Ui
         internal readonly Pen ResultPen;
         internal readonly StringFormat CaptionFormat;
         internal readonly StringFormat LiveFormat;
+        private readonly float[] barLimits = new float[OverlayMotion.Bars];
+        private RectangleF limitsShape;
+        private PointF limitsWave;
         private Font captionFont;
         private float captionFontScale = -1f;
         private Font liveFont;
@@ -60,6 +63,18 @@ namespace Murmur.App.Ui
             liveFontScale = scale;
             liveFont = new Font("Segoe UI", 14f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             return liveFont;
+        }
+
+        // Only worked out again when the pill or the waveform in it changes its size.
+        internal float[] BarLimits(RectangleF shape, float left, float span, float bar, float scale)
+        {
+            PointF wave = new PointF(left, span);
+            if (shape == limitsShape && wave == limitsWave) return barLimits;
+            limitsShape = shape;
+            limitsWave = wave;
+            for (int i = 0; i < barLimits.Length; i++)
+                barLimits[i] = OverlayMotion.BarLimit(shape.Width, shape.Height, scale, OverlayMotion.BarX(left, span, bar, i) + bar / 2f - shape.X, bar);
+            return barLimits;
         }
 
         private Graphics EnsureMeasureGraphics()
@@ -240,7 +255,7 @@ namespace Murmur.App.Ui
                     float left = 26f * scale, span = waveWidth - left - 10f * scale;
                     if (span <= 0) return;
                     float bar = Math.Max(1f, OverlayMotion.BarWidth(span));
-                    float step = (span - bar) / (OverlayMotion.Bars - 1);
+                    float[] limits = c.BarLimits(new RectangleF(shape.X - bounds.X, shape.Y - bounds.Y, shape.Width, shape.Height), left, span, bar, scale);
                     c.Brush.Color = Colour(Theme.Text, opacity);
                     GraphicsPath path = c.BarPath;
                     for (int i = 0; i < OverlayMotion.Bars; i++)
@@ -249,10 +264,8 @@ namespace Murmur.App.Ui
                         // Fine contour keeps adjacent RMS samples individually legible;
                         // its movement is weighted by real microphone energy.
                         float contour = 0.60f + 0.40f * (float)(0.5 + 0.5 * Math.Sin(i * 2.399 + (animate ? seconds * 1.4 : 0)));
-                        float barHeight = OverlayMotion.BarHeight(height, energy, contour);
-                        // Snap thin strokes to physical pixels at 100%/125% DPI.
-                        // Fractional stroke width preserves the requested 28% increase.
-                        float x = (float)Math.Round(left + i * step);
+                        float barHeight = Math.Min(limits[i], OverlayMotion.BarHeight(height, energy, contour));
+                        float x = OverlayMotion.BarX(left, span, bar, i);
                         path.Reset();
                         path.AddArc(x, cy - barHeight / 2f, bar, bar, 180f, 180f);
                         path.AddArc(x, cy + barHeight / 2f - bar, bar, bar, 0f, 180f);

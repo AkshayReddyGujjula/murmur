@@ -59,6 +59,11 @@ namespace Murmur.App.Ui
         // 48-bar / 47-gap layout. Fewer bars leave clear space between strokes.
         internal static float BarWidth(float span) { return span / 95f * 1.28f; }
 
+        // Snaps thin strokes to physical pixels at 100%/125% DPI.
+        // Fractional stroke width preserves the requested 28% increase.
+        internal static float BarX(float left, float span, float bar, int index)
+        { return (float)Math.Round(left + index * ((span - bar) / (Bars - 1))); }
+
         internal static float VisualEnergy(float level)
         {
             if (Single.IsNaN(level) || level <= 0.08f) return 0f;
@@ -72,6 +77,15 @@ namespace Murmur.App.Ui
             float minimum = 2f * scale;
             float maximum = height - 4f * scale; // 2 logical pixels above and below
             return minimum + (maximum - minimum) * Math.Max(0f, Math.Min(1f, energy * contour));
+        }
+
+        // How high a bar may get before its round ends come nearer than 2 logical pixels to the pill's
+        // outline: less towards the pill's round ends. x: the bar's middle, from the pill's left end.
+        internal static float BarLimit(float pillWidth, float pillHeight, float scale, float x, float bar)
+        {
+            float end = pillHeight / 2f, inner = end - 2f * scale - bar / 2f;
+            float into = Math.Max(0f, Math.Max(end - x, x - (pillWidth - end))); // how far into a round end
+            return bar + 2f * (float)Math.Sqrt(Math.Max(0f, inner * inner - into * into));
         }
 
         internal static float EntranceOpacity(bool wasHidden, double seconds, bool animate)
