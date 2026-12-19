@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using Murmur.App.Audio;
 
@@ -2962,6 +2963,45 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A data folder copied to another drive: the user owns the backup folder but may only modify it.
+        private static void TestBackupFolderWithInheritedRights()
+        {
+            string root = NewAudioTempDir("backup-rights");
+            try
+            {
+                SecurityIdentifier user = WindowsIdentity.GetCurrent().User;
+                DirectorySecurity owner = new DirectorySecurity();
+                owner.SetOwner(user);
+                if (!user.Equals(Directory.GetAccessControl(root).GetOwner(typeof(SecurityIdentifier)))) Directory.SetAccessControl(root, owner);
+                DirectorySecurity modify = new DirectorySecurity();
+                modify.SetAccessRuleProtection(true, false);
+                modify.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                modify.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.Read, AccessControlType.Allow));
+                Directory.SetAccessControl(root, modify);
+
+                TakeBackupRecorder recorder = new TakeBackupRecorder();
+                recorder.BeginTake(12, root);
+                recorder.EnqueueSamples(12, new short[160], 0, 160);
+                TakeBackupRecord sealedRec = recorder.EndTakeAndSeal(12, 5000);
+                Check(sealedRec != null && sealedRec.State == TakeBackupState.Sealed && sealedRec.Complete, "a folder the user may only modify still gets the backup");
+
+                DirectorySecurity after = Directory.GetAccessControl(root);
+                List<string> allowed = new List<string>();
+                foreach (FileSystemAccessRule rule in after.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    Check(!rule.IsInherited && rule.AccessControlType == AccessControlType.Allow && rule.FileSystemRights == FileSystemRights.FullControl, "only plain full-control rules");
+                    allowed.Add(rule.IdentityReference.Value);
+                }
+                allowed.Sort(StringComparer.Ordinal);
+                List<string> expected = new List<string> { user.Value, "S-1-5-18", "S-1-5-32-544" };
+                expected.Sort(StringComparer.Ordinal);
+                Check(after.AreAccessRulesProtected && user.Equals(after.GetOwner(typeof(SecurityIdentifier)))
+                    && String.Join(",", allowed.ToArray()) == String.Join(",", expected.ToArray()), "and is then private to the user, SYSTEM and administrators");
+            }
+            finally { DeleteAudioTempDir(root); }
+        }
+
         private static void TestTakeBackupRecorderLifecycle()
         {
             string root = NewAudioTempDir("backup-life");
@@ -4103,6 +4143,7 @@ namespace Murmur.Tests.App
                 TestSmartDownmixFixtureWithDspOnOff();
                 TestCrashSafeWavWriterSafety();
                 TestTakeBackupRecorderLifecycle();
+                TestBackupFolderWithInheritedRights();
                 TestTakeBackupOverflowRecoveryAndPrune();
                 TestTakeBackupCancelRaceAndCancelledCleanup();
                 TestTakeAudioBufferCapEvents();
