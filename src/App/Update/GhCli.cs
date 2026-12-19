@@ -55,10 +55,9 @@ namespace Murmur.App.Update
                     string folder = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
                     if (folder.Length < 3 || !Path.IsPathRooted(folder)) continue;
                     string candidate = Path.Combine(folder, "gh.exe");
-                    if (File.Exists(candidate) && new FileInfo(candidate).Length > 0) return candidate;
+                    if (File.Exists(candidate)) return candidate; // may be a link, whose own length is 0
                 }
                 catch (ArgumentException) { } // not a usable path
-                catch (IOException) { } // a candidate that cannot be inspected is not usable
             }
             return null;
         }

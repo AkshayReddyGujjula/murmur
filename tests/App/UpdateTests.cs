@@ -264,10 +264,10 @@ namespace Murmur.Tests.App
             Check(GhCli.Find(null, new[] { one }) == null && GhCli.Find("bad|<path;.", new[] { one }) == null, "no gh.exe anywhere");
             File.WriteAllText(Path.Combine(one, "gh.exe"), "x");
             Check(GhCli.Find(one, new[] { two }) == Path.Combine(one, "gh.exe"), "PATH comes first");
-            string shadow = Folder("shadow"), real = Folder("realgh");
-            File.WriteAllText(Path.Combine(shadow, "gh.exe"), "");
+            string links = Folder("links"), real = Folder("realgh");
+            File.WriteAllText(Path.Combine(links, "gh.exe"), ""); // links (WinGet) and app aliases have length 0 themselves
             File.WriteAllText(Path.Combine(real, "gh.exe"), "x");
-            Check(GhCli.Find(shadow + ";" + real, new string[0]) == Path.Combine(real, "gh.exe"), "an empty gh.exe does not shadow a real one");
+            Check(GhCli.Find(links + ";" + real, new string[0]) == Path.Combine(links, "gh.exe"), "a gh.exe that is a link is used");
             Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", real);
             Check(GhCli.Find("%MURMUR_TEST_GH_DIR%", new string[0]) == Path.Combine(real, "gh.exe"), "a PATH entry holding a %variable% is expanded");
             Environment.SetEnvironmentVariable("MURMUR_TEST_GH_DIR", null);
