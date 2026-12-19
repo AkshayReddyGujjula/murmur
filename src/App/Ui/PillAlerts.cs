@@ -7,7 +7,7 @@ namespace Murmur.App.Ui
     {
         // Amber: something needs the user.
         LiveTypingStopped, LiveTypingWaiting, OneMinuteLeft,
-        Copied, CopiedAdminApp, CopiedPasswordBox, FullTextCopied, FullTextReplace, RecoveredInRecent,
+        Copied, CopiedAdminApp, CopiedPasswordBox, FullTextCopied, FullTextReplace, MissingPartCopied, RecoveredInRecent,
         MicSilent, MicMuted, MeetingOtherSideSilent,
         // Red: it failed.
         NoSpeech, NoText, NothingToPaste, PasswordBox, CouldntCopy, ClipboardChanged, TypedTextLeft,
@@ -65,6 +65,7 @@ namespace Murmur.App.Ui
                 case PillAlert.CopiedPasswordBox: return "Copied, but not pasted into a password box";
                 case PillAlert.FullTextCopied: return "Full text copied, press Ctrl+V";
                 case PillAlert.FullTextReplace: return "Full text copied, paste it over the typed text";
+                case PillAlert.MissingPartCopied: return "Missing part copied, paste it at the end";
                 case PillAlert.RecoveredInRecent: return "Last take recovered, copy it from Recent";
                 case PillAlert.MicSilent: return "No sound from your microphone, is it muted?";
                 case PillAlert.MicMuted: return "Microphone is muted, turn it on in Windows";
@@ -113,6 +114,8 @@ namespace Murmur.App.Ui
             "Copied - press ", PillAlert.Copied,
             "Focus changed - final text copied", PillAlert.FullTextCopied,
             "Final text copied", PillAlert.FullTextReplace,
+            "Couldn't tell what is missing - copied the whole text", PillAlert.FullTextReplace,
+            "Copied the missing part", PillAlert.MissingPartCopied,
             "Last take recovered", PillAlert.RecoveredInRecent };
 
         private static readonly object[] Failures = {

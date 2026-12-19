@@ -3886,7 +3886,8 @@ namespace Murmur.Tests.App
                 MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
                 "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
-            foreach (string copied in new[] { LiveTypingReconciler.DivergedClipboardOnlyMessage, "Focus changed - final text copied", "Copied - press Ctrl+V to paste",
+            foreach (string copied in new[] { "Final text copied \u2014 replace typed text manually", "Copied the missing part. Click at the end, then Ctrl+V",
+                "Couldn't tell what is missing - copied the whole text", "Focus changed - final text copied", "Copied - press Ctrl+V to paste",
                 "Copied - this app runs as administrator; press Ctrl+V", "Copied - not pasted into a password field" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
             foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
