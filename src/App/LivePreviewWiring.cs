@@ -85,6 +85,7 @@ namespace Murmur.App
         private string _liveLastRawTentative = "";
         private string _liveTypedRaw = "";        // the newest raw text that typing could have come from
         private string _liveSealedRaw = "";       // raw text that is finished with; see LiveSeal
+        private string _liveBoxUpToTyped;         // the box up to the last words typed before the last seal
         private string _liveTextAfterCaret;       // what followed the caret at the end of the dictation; null: never read
         private string _liveEmptyTextAfter;       // the same at take start, when nothing stood before the caret; else null
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
@@ -2785,11 +2786,22 @@ namespace Murmur.App
             if (_liveTextAfterCaret == null) return true;
             if (tail.TextAfter == null) return false;
             string after = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(tail.TextAfter)), expected = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(_liveTextAfterCaret));
+            if (String.Equals(after, expected, StringComparison.Ordinal)) return true;
             // Some editors report their placeholder as text, and it is gone after the first word: then
-            // nothing of it may be left in the whole document.
-            return String.Equals(after, expected, StringComparison.Ordinal)
-                || (after.Length == 0 && tail.TailText.Length < UiaPasswordCheck.MaxTailChars
-                    && LiveSeal.PlainChars(tail.TailText).IndexOf(expected.Trim(), StringComparison.Ordinal) < 0);
+            // nothing of it may be left in the whole document. Once a read has shown the typed words, what it
+            // showed after them is real text, and the caret at the end of the box may be behind a rest of it.
+            string shown = LiveSeal.PlainChars(tail.TailText);
+            if (!_liveWordsSeen && after.Length == 0 && shown.Length < UiaPasswordCheck.MaxTailChars
+                && shown.IndexOf(expected.Trim(), StringComparison.Ordinal) < 0) return true;
+            return StandsRightAfterTypedText(shown);
+        }
+
+        // Everything up to the caret is as live typing left it, so the user has changed what follows and gone
+        // back. The whole beginning of the box must be the same, as the same words can stand there twice.
+        private bool StandsRightAfterTypedText(string shown)
+        {
+            string typed = _liveTypedBuilder.Length > 0 ? LiveSeal.PlainChars((_takeTextBeforeCaret ?? "") + _liveTypedBuilder) : _liveBoxUpToTyped;
+            return !String.IsNullOrEmpty(typed) && (shown.Length < UiaPasswordCheck.MaxTailChars ? shown == typed : typed.EndsWith(shown, StringComparison.Ordinal));
         }
 
         // The end of the dictation is recognized by the text after it, which an edit inside the
@@ -2862,6 +2874,7 @@ namespace Murmur.App
                 string end = ExtendSealed(_liveTypedRaw ?? "", _liveTypedBuilder.ToString().Trim());
                 if (end == null) return false;
                 _liveSealedRaw = end;
+                _liveBoxUpToTyped = LiveSeal.PlainChars((_takeTextBeforeCaret ?? "") + _liveTypedBuilder);
             }
             ClearLiveTypingQueues();
             _liveTypedBuilder.Length = 0;
@@ -3645,7 +3658,7 @@ namespace Murmur.App
             _liveLastStableCommitted = "";
             _liveHasLatestUpdate = false;
             _liveLastRawCommitted = _liveLastRawTentative = _liveTypedRaw = _liveSealedRaw = "";
-            _liveTextAfterCaret = _liveEmptyTextAfter = null;
+            _liveTextAfterCaret = _liveEmptyTextAfter = _liveBoxUpToTyped = null;
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterReadAtMs = 0;
             ForgetInputInTarget();

@@ -1864,7 +1864,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   A click in the target allows the same proof as a key, as cutting, deleting and dragging need no key; a click
   that changed nothing is no edit. The same sentence can stand in a box twice, so after any key or click in the
   target (`LiveCaretMayHaveMoved`) the typed text alone proves nothing: the text after the caret must be the
-  same too (`FollowsSameText`), here and in the read at take end, unless the box never told it.
+  same too (`FollowsSameText`), here and in the read at take end, unless the box never told it. A placeholder that
+  an editor reports as text may be gone, but only until a read has shown the typed words: what followed them
+  then is real text, and the end of a box whose last words were deleted is not the end of the dictation. When
+  the user has changed what follows, the caret counts only right behind the last typed words, with everything
+  before it as live typing left it (`StandsRightAfterTypedText`): then the words go on there.
   Anything else stays paused, and the caret may be put back (below). Confirmed, the take is **sealed**: the raw transcript up to the last word on
   screen is finished with, and what follows is typed like a new take at the caret, so no backspace can reach
   the edit. The sealed part is found again in every later hypothesis and in the final transcript by its words

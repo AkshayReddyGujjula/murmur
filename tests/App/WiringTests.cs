@@ -80,6 +80,7 @@ namespace Murmur.Tests.App
                 WordsLostWhileLeaving();
                 CaretGoesBack();
                 CaretReturnKnowsBlanks();
+                TextBehindTheDictationChanges();
                 CaretStaysWhenInDoubt();
                 CaretWaitsForTheUser();
                 EditsWinOverSpeech();
@@ -1374,6 +1375,7 @@ namespace Murmur.Tests.App
             // A placeholder that an editor reports as text is gone after the first word.
             using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified, "", "Ask anything"))
             {
+                Set(take.App, "_liveWordsSeen", false); // it is only remembered until the first read after the words
                 Speak(take, "We went to the big ship");
                 take.Edit("We went to the big ", "");
                 PressAndWait(take, Back);
@@ -1950,6 +1952,66 @@ namespace Murmur.Tests.App
                             take.Poll(400);
                             if (!take.Paused) { take.Drain(); take.TypeQueued(); }
                             Check(take.Text == "we walked to the old and then home", name + "and typing goes on there (" + take.Text + "|" + take.After + ")");
+                        }
+                    }
+                }
+            }
+        }
+
+        // The user changes the text behind the dictation. Its end is then known only when the caret is right
+        // behind the typed words, and the end of the box is not it.
+        private static void TextBehindTheDictationChanges()
+        {
+            const string said = "we walked to the old harbour this morning", more = said + " and then home";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { " Regards", " " + said + " again" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", after))
+                    {
+                        string name = tier + ", " + after.Length + " characters trimmed at the end: ";
+                        Speak(take, said);
+                        take.Key(0x23); // End
+                        string box = (said + after).Substring(0, (said + after).Length - 3);
+                        take.Edit(box, "");
+                        take.Key(Back);
+                        take.Poll(30);
+                        for (int i = 0; i < 3; i++) take.Poll(800);
+                        SpeakAgain(take, more);
+                        for (int i = 0; i < 4; i++) take.Poll(400);
+                        Check(take.Paused && take.Text == box, name + "nothing is typed there (" + take.Text + ")");
+                        string end = Final(take, more + ".");
+                        Check(end.StartsWith(box + ">>", StringComparison.Ordinal) && end.EndsWith(" home.", StringComparison.Ordinal), name + "and the rest is only offered [" + end + "]");
+                    }
+                }
+                foreach (string before in new[] { "", "Dear Ann, ", new string('x', 600) + " " })
+                {
+                    foreach (string how in new[] { "written", "deleted", "only seen at the end", "same words elsewhere" })
+                    {
+                        using (AwayHarness take = EditTake(tier, before, how == "deleted" ? " Regards" : ""))
+                        {
+                            Set(take.App, "_takeTextBeforeCaret", before.Substring(Math.Max(0, before.Length - UiaPasswordCheck.MaxTailChars)));
+                            string name = tier + ", " + before.Length + " before, " + how + ": ";
+                            string after = how == "deleted" ? "" : how == "same words elsewhere" ? "\n\nNo. " + said + ", Ann" : "\n\nRegards, Ann";
+                            Speak(take, said);
+                            take.Edit(before + said + after, "");
+                            take.Key(how == "deleted" ? Delete : Enter);
+                            if (how == "written") { take.Poll(30); take.Poll(800); if (!take.Paused) take.Drain(); }
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret((before + said).Length);
+                            if (how == "same words elsewhere") take.PlaceCaret((before + said + "\n\nNo. " + said).Length);
+                            if (how != "only seen at the end")
+                            {
+                                take.Poll(30);
+                                for (int i = 0; i < 2 && take.Paused; i++) take.Poll(800);
+                                if (how == "same words elsewhere") { Check(take.Paused, name + "not the place"); continue; }
+                                Check(!take.Paused && take.CaretMoves == 0, name + "goes on right there");
+                                take.Drain();
+                                Speak(take, more);
+                                Check(take.Text + take.After == before + more + after, name + "in front of the other text (" + take.Text + "|" + take.After + ")");
+                            }
+                            string end = Final(take, more + " again.");
+                            Check(end + take.After == before + more + " again." + after, name + "and the end is right [" + end + "|" + take.After + "]");
                         }
                     }
                 }
