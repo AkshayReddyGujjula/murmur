@@ -230,7 +230,7 @@ public sealed class TranscriptHistory {
     public IList<HistoryEntry> Items { get; }     // newest first, read-only copy
     public int Limit { get; set; }                // trims
     public void Add(string text);                 // ignores empty; persists
-    public void Clear();                          // deletes file
+    public void Clear();                          // deletes file and its ".tmp" sibling; delete retried 5 x 40 ms, then truncated empty if still held
     public bool Remove(long ticks);               // entries at exactly this UTC time; persists
     // File is DPAPI (ProtectedData, CurrentUser, fixed entropy) encrypted. Corrupt -> empty, no throw.
 }
@@ -248,6 +248,9 @@ public static class ClipboardWriter {                  // STA caller, retries (1
     public static DataObject BuildDataObject(string text, bool privateClipboard);       // pure: Unicode text (+ DWORD 0 privacy formats)
     public static DataObject BuildDataObject(string text, bool privateClipboard, Guid marker); // + marker unless Guid.Empty
     public static bool HasMarker(Guid marker);    // clipboard still holds that write; unopenable clipboard = false
+}
+public static class DesktopGuard {                 // src/App/Core/DesktopGuard.cs
+    public static bool IsDefaultInputDesktop();   // input desktop is the "Default" desktop; false when unconfirmable (lock screen/UAC secure desktop, disconnected session)
 }
 public sealed class GlobalHotkeys : IDisposable {  // message-only NativeWindow; fallback when the hook fails
     public event Action Pressed; public event Action CancelPressed; public event Action PasteLastPressed;
@@ -298,6 +301,12 @@ public static class AutoPaste {                    // SendInput, only when user 
     public static void SendCtrlV();
 }
 ```
+
+Atomic temp-plus-replace writes in Core (`AppSettings.Save`, `TextRules.Save`, `TranscriptHistory`
+persistence, `UsageStats`, self-install) swap the file with `AtomicFile.ReplaceWithRetry`: ten attempts
+over about 800 ms on `IOException`/`UnauthorizedAccessException` (antivirus briefly locks just-written
+files), rechecking whether the destination exists on every attempt. Audio backup sidecars, Meetings
+(`JsonUtil.WriteAtomicUtf8`), the model store/bench store and Files outputs duplicate the same delays.
 
 ### Transcript delivery
 
@@ -386,9 +395,12 @@ replace that session's clipboard. Neither test mode sends input.
   formats (including text, RTF, HTML, file drops, DIB/DIBV5 and registered binary formats) and bitmap
   data. It skips unavailable delayed formats, hung clipboard owners, heavy OLE container formats
   (`Embed Source`, `Embedded Object`, `Object Descriptor`, `Link Source`, etc.), owner-specific handles
-  and other GDI objects, and aborts cleanly if snapshotting exceeds 250 ms or 64 MiB (logged).
-- **Restore timing.** After Windows accepts the paste chord, a tray timer allows 650 ms for the target
-  to read the clipboard, with up to another 500 ms if a reader still holds the clipboard open. Windows
+  and other GDI objects, and aborts cleanly if snapshotting exceeds 250 ms or 64 MiB (logged). Formats
+  present but none capturable (OLE-only or undeliverable delayed data) also abort cleanly as uncapturable
+  (logged, restore skipped); an empty clipboard snapshots as empty and restores as empty.
+- **Restore timing.** After Windows accepts the paste chord, a tray timer allows 1800 ms for the target
+  to read the clipboard, with up to another 500 ms (25 ms polls) if a reader still holds the clipboard
+  open. Windows
   can request delayed rendering on behalf of any clipboard reader, so its render message cannot confirm
   the paste target consumed the transcript. The timed approach can still be early for an unusually slow
   target. Murmur checks the original write's sequence and marker with the clipboard open before
@@ -524,6 +536,7 @@ public sealed class ShortcutMachine {            // pure, single-threaded (the h
     public void Configure(ShortcutConfig config); public void SetTakeActive(bool active);
     public InputResult Feed(InputEvent e);
     public void Reconcile(Func<int, bool> isDown, int exceptVk); // drop held keys whose key-up was missed
+    public InputResult ForceReleaseAll(Func<int, bool> isDown, long nowMs); // lock/unlock/resume only: finish releases lost on the secure desktop
 }
 public enum ForeignInputKind { Keyboard = 0, MouseButton = 1 }
 public enum ForeignInputDisposition { IgnoreAway = 0, PauseAway = 1, VerifyOnTargetClick = 2, DivergeTargetEdit = 3 }
@@ -533,6 +546,8 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
     public bool Start(ShortcutConfig config, int timeoutMs); // false: SetWindowsHookEx failed
     public void Configure(ShortcutConfig config); public void SetTakeActive(bool active);
     public void SetDeliveryWatch(bool active);       // keep foreign-input + mouse monitoring after take end
+    public void SetSessionLocked(bool locked);       // any thread; unlock also reinstalls the hooks at once
+    public void ResetHeldKeys();                     // any thread; posted to the hook thread (see ForceReleaseAll)
     public event Action<string> Diagnostic;     // from the hook thread's loop, never from the callback
     public event Action ForeignInput;           // posted to the hook thread queue, never from the callback
     public event Action<ForeignInputInfo> ForeignInputDetail; // bounded 64-item queue with hook-time foreground HWND
@@ -547,9 +562,16 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
 
 - **Modes.** Toggle: press starts, press again stops. Hold: press starts, release stops. Hybrid (new
   installs): press starts; a release within `HoldThresholdMs` locks the take on and the next press stops
-  it; a longer hold stops on release. A press during any take stops it. Program reports the real take
-  state with `SetTakeActive` (tray start, delivery, failure, a refused start), and ignores Start/Stop that
-  no longer fit.
+  it; a longer hold stops on release. A press during an active take stops it. While that take is finishing
+  (`_stopping`) or its delivery is still pending (paste or live tail-patch timer, then any
+  return-to-previous timer), a Toggle press queues the next take (`QueueNextTake`); it starts as soon as
+  the take and delivery have settled (no take, not stopping, no pending paste/patch or return timer, and
+  the session is not locked). A Start press with no active take but delivery still pending queues in any
+  mode (`OnHotkey`); Hold and Hybrid ignore a press while the take itself is still finishing (the hook
+  never reports that press's release, so a queued take would run on after the key is let go).
+  Esc/`Cancel`/`Discard` clears a queued take (Esc still cancels a take that is finishing). Program
+  reports the real take state with `SetTakeActive` (tray start, delivery, failure, a refused start), and
+  ignores Start/Stop that no longer fit.
 - **Matching.** Key bindings fire on the main key's press when the modifier families match exactly
   (Ctrl+Space does not fire with Shift held). The main key's press, repeats and release are swallowed.
   Modifier-only bindings (Right Ctrl, Right Alt) fire when one of their modifiers goes down with exactly
@@ -584,9 +606,25 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   silently drops a low-level hook whose callback exceeds `LowLevelHooksTimeout`; once a second the thread
   checks whether a modifier is physically down (`GetAsyncKeyState`) while no keyboard callback arrived for
   1.5 s (a held key auto-repeats, so silence means the hook is gone) and reinstalls. It also reinstalls
-  every 5 minutes while no trigger is held. Each reinstall sets the new hook before removing the old one.
+  every 5 minutes, unless a trigger is held and keys still arrive. Each reinstall sets the new hook before removing the old one.
   Before each key-down the machine forgets held keys that `GetAsyncKeyState` reports up (missed key-ups
-  after Win+L or a dead hook); swallowed keys are skipped because Windows never recorded them.
+  after Win+L or a dead hook); swallowed keys are skipped because Windows never recorded them. While the
+  session is locked the watchdog rests (no keys can arrive); unlocking reinstalls the hooks at once.
+  `ResetHeldKeys` (after a lock, unlock or resume) forgets every held/swallowed key no longer physically
+  down and finishes a lost trigger release through `ForceReleaseAll` (Hold and a long Hybrid press stop
+  the take); it must not run during ordinary input, where swallowed keys always read as up.
+- **Lock, sleep and resume.** `SystemEvents.SessionSwitch` (`SessionLock`/`SessionUnlock`) and
+  `WM_POWERBROADCAST` on the tray message window (`RegisterSuspendResumeNotification`;
+  `PBT_APMSUSPEND`, then the automatic and user resumes, debounced 5 s as one wake-up) post to Program.
+  On lock/suspend the hook is told `SetSessionLocked(true)` + `ResetHeldKeys`, any queued take is cleared,
+  and an active take that is not already finishing ends with the audio heard so far (`StopTake`; backup
+  marked uncertain, result note "· stopped on lock"/"· stopped on sleep", live typing suspended and
+  paused away). On return Program requires `DesktopGuard.IsDefaultInputDesktop()`, polling every 500 ms
+  for up to 10 tries (an unlock event ends the lock on give-up; a bare resume keeps waiting for the unlock
+  event); ending the lock clears the stopped-by-lock flag before sending one tray notice ("Dictation
+  stopped … Check Recent for your text"), then `SetSessionLocked(false)` + `ResetHeldKeys`. A resume
+  recycles a warm local worker once (deferred until the current take ends if one is running; never
+  creates one) — see the local engine Threading bullet.
 - **Foreign input.** While a take is active (or the delivery watch is on for a pending live tail patch), a
   non-injected keyboard down or mouse button down that is neither swallowed nor a shortcut action sets
   `HasForeignInput`, increments `ForeignInputGeneration`, captures `GetForegroundWindow()` and signed
@@ -652,7 +690,7 @@ public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB seg
     public const int WarningDurationSeconds = 14 * 60;
     public event Action<string> Diagnostic;
     public event Action ApproachingCap;   // raised once at 14 min
-    public event Action ReachedCap;       // raised once at 15 min (auto-finalize cap)
+    public event Action ReachedCap;       // raised once at 15 min (finish, or continue in a fresh take)
     public bool IsApproachingCap { get; }
     public bool IsAtCap { get; }
     public void Begin(int takeId); public void Append(short[] samples, int offset, int count);
@@ -706,12 +744,13 @@ public sealed class TakeBackupRecorder {  // async bounded queue (DefaultMaxQueu
     public List<TakeBackupRecord> ListBackups(string backupRoot);
 }
 public sealed class MicLevelMeter : IDisposable {
+    public const int FirstPacketDeadlineMs = 3000, PacketFlowWatchdogMs = 3000;
     public MicLevelMeter(); public MicLevelMeter(TakeAudioBuffer takeBuffer);
     public event Action<float> Level;     // 0..1 meter value ~25-30/s, raised on a background thread
     public event Action<string> Error;    // device open failure / invalidation; never throws from Start
     public event Action<string> Diagnostic;
     public event Action ClippingDetected;
-    public event Action CaptureStarted;
+    public event Action CaptureStarted;   // first published packet/buffer, not device open
     public bool IsRunning { get; }
     public bool EnableDsp { get; set; }   // default true: smart downmix + MicAudioProcessor before resampling
     public Action<short[], int> BackupSink { get; set; } // synchronous packet copy sink (incl. flush tail); never does disk I/O
@@ -721,13 +760,13 @@ public sealed class MicLevelMeter : IDisposable {
     public void Dispose();                // idempotent; non-blocking Start/Stop; suppresses callbacks & appends after Stop
 }
 ```
-The capture stream feeds the on-screen waveform meter, the in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, warning at 14 min, hard-capped at 15 min / 28.8 MB), and an optional `BackupSink`. Capture runs only during active takes. The in-memory `TakeAudioBuffer` itself still never writes to disk and overwrites segments with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel, retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`), and marks the buffer unavailable if WASAPI falls back to `waveIn`.
+The capture stream feeds the on-screen waveform meter, the in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, warning at 14 min, hard-capped at 15 min / 28.8 MB), and an optional `BackupSink`. Capture runs only during active takes. The in-memory `TakeAudioBuffer` itself still never writes to disk and overwrites segments with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel and retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`). The first packet must arrive within `FirstPacketDeadlineMs` (3000 ms) and packets must keep flowing (`PacketFlowWatchdogMs`, 3000 ms stall watchdog, checked after each drain); either fault flushes the resampler tail, raises `Error` and fails the capture session without wiping audio already buffered. `CaptureStarted` fires on the first published packet/buffer, not at device open. If WASAPI init fails, the `waveIn` fallback records the same 16 kHz mono s16 take audio into the buffer and backup sink (with `MicAudioProcessor` DSP when enabled), so the buffer stays usable; it is marked unavailable only when no backend can start or a start fails before any audio. A mic `Error` for the current take notifies the tray, then finishes the take when audio exists (backup marked uncertain, "· microphone stopped" note) or, for a local take with no audio, aborts it with the error shown; a Claude take with no Murmur-mic audio is left running (Claude uses its own microphone).
 
 **Dictation audio backups (`TakeBackupRecorder`, controlled by `TakeBackupPolicy`).** Local dictation backups are governed by `TakeBackupPolicy`: `ArchiveAll` (default, 3-day rolling archive), `FailuresOnly`, or `Off` (in-memory only). When enabled, `TakeBackupRecorder` streams 16 kHz mono s16 WAVs asynchronously (via a bounded queue with no disk I/O on the capture thread, `FileMode.CreateNew`, 5 s header rewrite / 15 s durable flush) into a private-DACL folder (`<AppData>\backups`, restricted to the current user, SYSTEM, and Administrators; reparse points are refused). Sidecar `.meta` files store metadata only (zero transcript text). Pressing Esc/Cancel and retention expiry permanently delete backups via `File.Delete` (bypassing the Recycle Bin). Crash recovery (`RecoverInterrupted`) repairs headers from validated file lengths, and recovery works only via manual review and copy in `BackupRecoveryDialog` (never auto-paste or voice commands).
 
-**Adaptive mic DSP (`AdaptiveMicDsp`, default on).** Each WASAPI packet (unless driver-marked silent) runs `MultiChannelDownmixer` then `MicAudioProcessor` before `PcmResampler` converts to 16 kHz s16; non-float/stereo/quad formats fall back to `PcmConverter.DecodeAndDownmixToMono`. `MultiChannelDownmixer` (float32 stereo/quad only) tracks a per-channel noise floor (50 ms fall / 5 s rise, with a cold-start floor cap and faster 40 ms cold rise so opening speech is not muted), rejects DC-stuck or clipped channels (forwards rejected clipped sample counts to `NotifyPreGainClipping`), weights channels by RMS excess above their floor (excess > 1e-4 and RMS > 1.25× floor; 80 ms weight smoothing; fallback to energy weights ignoring < 1% channels), keeps a sticky reference channel (1.5× hysteresis) and polarity-aligns channels (0.35 smoothing, ±0.30 flip, confidence-gated at 0.45 with 120 ms fallback). `MicAudioProcessor` runs a 75 Hz 2nd-order Butterworth high-pass in 10 ms blocks, then a speech-gated AGC that lifts only whisper-quiet speech (gate: RMS ≥ -44 dBFS, > 2.5× tracked floor, and ≥ 2 zero crossings per block; target -30 dBFS RMS clamped to 1.0–2.5× / +8 dB; 150 ms attack, 600 ms release; normal speech stays at unity gain), and finally a soft-knee limiter above 0.88 toward the 0.975 ceiling. Raw pre-AGC clipping (|sample| ≥ 0.99) latches and raises `ClippingWarning` once per take. A silent WASAPI packet clears filter/AGC signal state (keeping the clipping latch); disabling `AdaptiveMicDsp` bypasses the downmixer/DSP for generic decode.
+**Adaptive mic DSP (`AdaptiveMicDsp`, default on).** Each WASAPI packet (unless driver-marked silent) runs `MultiChannelDownmixer` then `MicAudioProcessor` before `PcmResampler` converts to 16 kHz s16; non-float/stereo/quad formats fall back to `PcmConverter.DecodeAndDownmixToMono`. `MultiChannelDownmixer` (float32 stereo/quad only) tracks a per-channel noise floor (50 ms fall / 5 s rise, with a cold-start floor cap and faster 40 ms cold rise so opening speech is not muted), rejects DC-stuck or clipped channels (forwards rejected clipped sample counts to `NotifyPreGainClipping`), weights channels by RMS excess above their floor (excess > 1e-4 and RMS > 1.25× floor; 80 ms weight smoothing; fallback to energy weights ignoring < 1% channels), keeps a sticky reference channel (1.5× hysteresis) and polarity-aligns channels (0.35 smoothing, ±0.30 flip, confidence-gated at 0.45 with 120 ms fallback). `MicAudioProcessor` runs a 75 Hz 2nd-order Butterworth high-pass in 10 ms blocks, then a speech-gated AGC that lifts only whisper-quiet speech (gate: RMS ≥ -44 dBFS, > 2.5× tracked floor, and ≥ 2 zero crossings per block; target -30 dBFS RMS clamped to 1.0–2.5× / +8 dB; 150 ms attack, 600 ms release; normal speech stays at unity gain), and finally a soft-knee limiter above 0.88 toward the 0.975 ceiling. Raw pre-AGC clipping (|sample| ≥ 0.99) latches and raises `ClippingWarning` once per take. A silent WASAPI packet clears filter/AGC signal state (keeping the clipping latch); disabling `AdaptiveMicDsp` bypasses the downmixer/DSP for generic decode. The `waveIn` fallback runs the same `MicAudioProcessor` (no downmixer; already mono 16 kHz) before appending.
 
-**Graceful stop.** `MicLevelMeter.Stop()` signals the worker, waits at most 50 ms (`CaptureDrainTimeoutMs = 50`) for it to stop the capture client for the drain, drain already-queued packets (at most 8), and flush the resampler tail into the take buffer, then seals the session so late driver packets cannot reach a newer take, and suppresses callbacks/appends before returning. Device stop/close continues asynchronously on the worker.
+**Graceful stop.** `MicLevelMeter.Stop()` signals the worker, waits at most 50 ms (`CaptureDrainTimeoutMs = 50`) for it to stop the capture client for the drain, drain already-queued packets (at most 8), and flush the resampler tail into the take buffer, then seals the session so late driver packets cannot reach a newer take, and suppresses callbacks/appends before returning. Device stop/close continues asynchronously on the worker. The `waveIn` loop likewise drains filled buffers oldest-first on graceful stop and resets the device once to hand back the partly filled buffer, then drains again.
 
 `TakeAudioBuffer` records incremental 20 ms frame RMS/activity while appending (incremental counts only; no PCM copies), exposed as an O(1) `TakeActivitySnapshot` (`GetActivitySnapshot`, `HasSoundInRange`, `HasSpeechAtMargins`) for live preview, speculative finalization, and clipping/speech checks. `ForEachInt16Segment` exposes borrowed read-only segment slices (validated against the expected take id; zeroing is deferred while a reader is active) for zero-copy Int16 streaming.
 
@@ -766,6 +805,9 @@ public sealed class OverlayWindow : Form {
                                                   // Error: red text, width fits text (max 420), hides after 3.5 s.
     public void ShowResult(bool copied, string description, string finalCaption = null); // Done/Error; a Done with
                                                   // finalCaption keeps the caption card showing the final text
+    public void SetRecordingWarning(string warning); // Recording only, UI thread: short warning right of the
+                                                  // waveform (e.g. "1 min left"); ""/null removes it; pill widens;
+                                                  // the next ShowMode/ShowResult clears it
     public void SetLiveCaption(string committed, string tentative, int previewStrideMs); // Recording only: offline
                                                   // live caption card under the stock pill ("" + "" drops it)
     public void FreezeLiveCaptionForFinal(string committed); // key-up: Working dots; committed text stays in the
@@ -915,7 +957,9 @@ current user, SYSTEM, and Administrators. The bounded ustar/PAX reader rejects
 links, special files, and unsafe paths. The installer verifies the archive and
 checks all DLLs and the contract against `RuntimeSecurity` pins, then renames
 the staged version directory into place on the same volume. Cancelled runtime
-downloads can resume from their cached partial archive.
+downloads can resume from their cached partial archive. A runtime folder that fails verification on
+install (damaged, e.g. a library removed) is moved aside to a `<destination>.broken-<guid>` sibling and
+reinstalled; if it cannot be moved (files in use), the verification error is reported instead.
 
 Imports work offline. GGUF import reads little-endian v2 or v3 metadata and
 copies the file by default. An opted-in hardlink shares changes with the
@@ -924,7 +968,8 @@ from a known layout. Deletion takes a model ID and refuses reparse points. It fi
 model folder to a `.deleting-<guid>` sibling. NTFS refuses that while a file inside is open, for example
 while a worker reads the GGUF during a load or another program has it open. The model then stays
 installed and the error says it is in use. After the rename, the tree is deleted. Leftover
-`.deleting-*` folders are never listed and the next delete removes them. A loaded model does not keep
+`.deleting-*` and `.import-*` folders are never listed and the next delete or import removes them (under
+the store lock). A loaded model does not keep
 its GGUF open: transcribe.cpp 0.6.0 reads it into memory.
 
 A runtime that is otherwise verified is still not reused when other users can write to it (see the
@@ -976,6 +1021,15 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.OpenTeachWord` | PostMessage | opens the tray-hosted Teach a word dialog, reusing the single warm local worker |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
 | `Murmur.OpenBackupRecovery` | PostMessage | opens the tray-hosted `BackupRecoveryDialog` for manual backup recovery/copy |
+
+**Teach a word prefill (`WM_COPYDATA`).** History's Teach-from-transcript sends the selected preview text
+(one line, at most `TextRules.MaxPhraseLength` characters) to the tray message window as `WM_COPYDATA`
+(`dwData` magic `MRW1` = `0x4D525731`, UTF-16 payload, 3 s timeout via `SettingsIpc.SendTeachPrefill`).
+The tray copies and re-sanitizes it (controls to spaces, trimmed, capped, never ending in half a surrogate
+pair), posts `ShowTeachWordDialog(term)` to the UI thread (the sender blocks on the reply, so no dialog
+opens inside `WndProc`), and replies 1 for a well-formed term; any other outcome falls back to
+the plain `Murmur.OpenTeachWord` dialog, then the settings-process dialog. The term is never logged or
+written to disk by the IPC code.
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
@@ -1044,7 +1098,8 @@ auto-pastes or runs voice commands).
 **Teach a word** (`TeachWord.cs`). The user types the word or phrase and records it up to five times
 (`MaxAttempts = 5`; phrase mode uses `TestMaxMs = 5000` / `TestQuietMs = 900` and `RunRaw`). Text > **Teach a word…**
 prefers `Murmur.OpenTeachWord` so the tray hosts the dialog and reuses the already-warm local worker; a local
-fallback runs only when no tray answers. Capture uses
+fallback runs only when no tray answers. History's Teach-from-transcript reaches the same dialog through the
+`WM_COPYDATA` prefill above, with the selected text as the starting word. Capture uses
 `MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker); `RecordingStopPolicy` stops at
 3 s (5 s in test/phrase mode), or after 0.7 s (0.9 s in test/phrase mode) below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` (Card
 track, centred in its button row; all dialog buttons share one 30 px height) shows the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
@@ -1401,9 +1456,11 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   client-detected Protocol error for a non-streaming request, the client restarts the worker
   once, reloads the last model and retries; `Restarted` is set. A request the worker rejected
   with an `ErrorReply` is returned as is: the worker is still serving, so it is not restarted.
-  `MemoryLimit` and `Cancelled` are not retried. A slow Preview does not kill the worker: at its
-  timeout (default 8 s at callers) it cancels the preview, waits 2 s for the aborted reply,
-  returns `Timeout`, and kills only on a hang. Stream rounds are not auto-retried; a delta-base
+  A Transcribe that answers `NotLoaded` (the worker dropped its model, e.g. under RAM pressure) reloads
+  the last load and retries once in place. `MemoryLimit` and `Cancelled` are not retried by the client
+  (`LocalTranscriber` may retry a `MemoryLimit` once on CPU; see Vulkan validation). A slow Preview does
+  not kill the worker: at its timeout (default 8 s at callers) it cancels the preview, waits 2 s for the
+  aborted reply, returns `Timeout`, and kills only on a hang. Stream rounds are not auto-retried; a delta-base
   mismatch or a segment writer that breaks framing invalidates/kills the stream
   (`streamInvalidated` rejects further feeds with `Protocol` until `StreamBegin`/`StreamReset`).
 - Delta reconstruction: the client keeps `lastClientStreamCommitted` and applies
@@ -1487,6 +1544,17 @@ controller; Program wires them.
   the overlay shows Working. Failures keep the audio for rescue (10 min) and show "Local transcription
   failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
   diarizing pass).
+- **15-minute cap.** At 14 min the recording pill shows `SetRecordingWarning("1 min left")` (re-applied
+  after any `ShowMode(Recording)`) and the tray notes to pause at 15 min until recording shows again. At
+  15 min, if speech is still present (take activity: a speech frame with under 10 s of trailing silence,
+  or the latest running-preview Silero verdict hears speech with under 10 s of trailing silence) and the
+  session is unlocked on the default-input desktop, the take finishes with a "· continued at 15 min" note
+  and a fresh take is queued reusing the capped take's target window/focus; the mic stops with the old
+  take, so speech between the two takes (final transcription, delivery and return) is not recorded.
+  Otherwise it auto-finishes with a "· auto-finished at 15 min" note and does not continue (a forgotten microphone
+  stays off; no silence auto-stop). A shortcut/tray stop press while a cap continuation is queued clears
+  it instead of starting another take; in Hold/Hybrid the still-held trigger's release ends the
+  continuation (or clears it if it has not started yet).
 - **Auto fallback.** At the press, if Claude is not usable and local is ready, the whole take runs locally.
   A Claude take that fails while the user is still speaking continues on the local engine (mic keeps
   running). After the stop, a failed, discarded ("no speech") or empty Claude take is rescued: 
@@ -1507,17 +1575,25 @@ controller; Program wires them.
   `Cancel()` increments the cancel epoch and cancels every call that started before it, whether running or
   waiting (except a `Diarize` pass); a call that starts later never clears that cancel. `CancelPreview()`
   aborts an in-flight preview. `Stop()` disposes the client and drops load state. Local only unloads Claude and
-  never warms it.
+  never warms it. `RecycleAfterResume()` (single-flight, on the thread pool) replaces a running worker
+  after sleep/resume, clears load/warmed state, sets the one-take Vulkan strike exemption below, disposes
+  the stale worker outside the gate and prewarms a fresh one; a stopped or idle-unloaded engine is left
+  alone. `NoteWorkerModelUnloaded()` drops cached load/warmed state without blocking (no-op while a load
+  or run holds the gate) and prewarms in the background when a client exists, so the next request reloads.
 - **Vulkan validation (simplified).** No separate validation clip and no user audio is persisted. Vulkan is
   trusted until it misbehaves on a real take; `vulkanVerifiedWorking` remembers per-hardware-key+model whether
   Vulkan produced text this session. Hard failures (`RunFailed`, `BackendUnavailable`, `LoadFailed`,
   `WorkerCrashed`, `Timeout`) and a Vulkan load that fell back to CPU are strikes (in memory, per hardware key
-  and model) and retry on CPU immediately (when the output was not already CPU). `InsufficientMemory` is
-  system RAM pressure: it retries on CPU below but never strikes Vulkan and writes no bench `bad` mark. Empty
+  and model) and retry on CPU immediately (when output is not already CPU). `InsufficientMemory`
+  (system RAM pressure) and `MemoryLimit` (the worker's own cap) are not GPU instability: each retries
+  once on CPU below but never strikes Vulkan and writes no bench `bad` mark. The first Vulkan verdict
+  after a resume recycle is strike-exempt, whatever its outcome (a cancelled attempt does not consume it;
+  a CPU-fallback verdict there also drops the cached load, so the next take tries Vulkan afresh). Empty
   Vulkan text is cross-checked only on speech-level audio (≥ 200 ms above -36 dBFS; ≥ 1500 ms once the model
   is verified working this session): CPU runs the same audio; if CPU finds text Vulkan missed, that is a
   strike and the CPU result becomes the outcome; if CPU finds no text (empty or failed) it returns that
-  outcome without a strike. The second strike writes `vulkan: {Status: "bad"}` to `<models root>\bench.json` (7-day TTL in
+  outcome without a strike. A very short empty take (under 200 ms of speech-level sound; a whispered word
+  can be under that) is trusted as non-speech with no CPU cross-check and ends as "No speech heard". The second strike writes `vulkan: {Status: "bad"}` to `<models root>\bench.json` (7-day TTL in
   `BenchStore`), and the resolver then plans CPU for that model; the first good Vulkan take clears strikes
   and writes an `ok` record unless one exists (stale `bad` is overwritten with `ok`).
   `BackendValidator` stays available for an explicit check.
@@ -1574,7 +1650,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   for 3 updates raises minimum stride ×1.5 (window shrinks ×0.75 down to 3500 ms when already at the 5000 ms
   stride cap before disabling), 6 consecutive healthy fast updates decay `minimumStrideMs` back down
   (`÷ 1.35`, floored at `profile.StrideMs`), and drift > 2.5× (runMs > 300 ms) for 2 consecutive updates or duty-budget
-  exhaustion disables preview for the rest of the take. A worker error disables preview for the take.
+  exhaustion disables preview for the rest of the take. Three consecutive worker errors disable preview
+  for the rest of the take (a successful decode resets the count). Lost-model errors
+  (`NotLoaded`/`MemoryLimit`/`WorkerCrashed`) on a preview or stream result kick a rate-limited reload
+  (`NoteWorkerModelUnloaded()`, at most one per 5 s); on the preview path they count as worker errors,
+  except a `NotLoaded` before the first preview of a take (the model may still be loading).
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with seam
   deduplication. The live-edge stability margin comes from the profile: 320 ms (Cohere 2B fast Vulkan),
   150 ms (Nano/Parakeet fast Vulkan and CPU), 180 ms (low-VRAM iGPU). Words ending within the margin of the
@@ -1606,7 +1686,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   sealed as contiguous core ranges with guarded text (no PCM) only when neither suspect nor truncated. At
   key-up entries must tile contiguously from 0 for the same take/style; only the tail after the last sealed
   core (− 0.25 s pad) is decoded, joined with the worker's `TextJoin` seam join; any gap, failure, or
-  suspect/truncated tail falls back to a full decode. Key-up cancels an in-flight chunk decode.
+  suspect/truncated tail falls back to a full decode. A failed chunk decode does not disable the cache
+  for the take: it retries after 10 s, at most five failures per take. Key-up cancels an in-flight chunk decode.
 - **Authoritative final.** If native streaming is active: takes ≤ 15 s reset the stream and run a full offline
   `TranscribeInt16` (bidirectional context/vocabulary); longer takes keep the fast `StreamFinalize` result
   unless `ShouldRecoverLongStreamFinal` triggers (null/failed/empty, truncated/suspect, or voiced duration
@@ -1646,8 +1727,16 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   reconciliation, cached 250 ms during live bursts, 150 ms timeout so a hung UIA provider stops live typing
   and delivers via normal paste with existing guards): refuses terminals, password fields, elevated targets
   and unknown-integrity targets; search/omnibox boxes are allowed. Types only into the start `TakeTarget`
-  window and focused control. Type pacing (`LiveTypingPace`): the first run sends synchronously when the
-  queue was idle; later runs use a 10 ms timer and per-word spacing `clamp(10..15 ms, min(360 ms, stride/2) /
+  window and focused control. At take start, `LiveTypingGuard.EvaluateEditable` on the classifier's UIA tail
+  read must not be known-not-editable: verified classes (Edit/RichEdit*/Notepad) pass as editable even when
+  read-only or disabled (password checks still apply separately); otherwise an identity-verified tail that
+  is a password, known-disabled, read-only (`ValuePattern`), or a known control type with no text/value
+  pattern (button/list/pane/link, including the bare `Chrome_WidgetWin_*` pane) is `NotEditable` and live
+  typing is skipped for the take (caption and final delivery unaffected), while a timeout, unverified
+  element or unknown type is `Unknown` and does not block. Chromium gets exactly one retry in the pane case
+  (a second 60 ms tail read, which can also supply the editor id). Type pacing (`LiveTypingPace`): the first
+  run sends synchronously when the queue is idle; later runs use a 10 ms timer and per-word spacing
+  `clamp(10..15 ms, min(360 ms, stride/2) /
   (wordCount - 1))` for the batch. Long words go in runs of up to 32 UTF-16 code units (never splitting a
   surrogate pair; complete surrogate pairs atomic; unpaired surrogates/control characters stripped). Held
   modifiers retry at most 1 s then pause typing; `SendInput` failure or partial insert (`partialInsert = sentInputs > 0`,
@@ -1683,6 +1772,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   capture and preview keep running. Keys/clicks in other apps are ignored (`IgnoreAway`), whereas
   non-switch keystrokes in the target window (`DivergeTargetEdit`) still stop live typing permanently
   (disabling live typing without diverging when nothing was typed yet). On returning to the target window,
+  a resume attempt first requires `DesktopGuard.IsDefaultInputDesktop()` (the lock screen/UAC secure
+  desktop holds the keyboard even when the target still looks focused) and otherwise stays paused.
   `LivePauseResumeGate` waits until modifiers and mouse buttons are released plus a 100 ms focus-settle
   delay, then runs a non-cached password check, IME check, lightweight window liveness check, and UIA
   editor/caret verification (`EditorRuntimeId` — captured for heuristic-denied Electron/Chromium apps too
@@ -1711,12 +1802,15 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   untouched; single-line divergence with a safe tail patch uses `TailPatch` (`VK_BACK` +
   `KEYEVENTF_UNICODE`), default limits 24 backspaces / 64 appended chars, widened to 80 / 160 only when
   strict UIA tail verification succeeded and never more backspaces than `verifiedTailChars`; no surrogates,
-  combining marks or ZWJ in the deleted suffix. Patches retry on a bounded 25 ms timer via
+  combining marks or ZWJ in the deleted suffix. The final tail read also re-evaluates editability; a
+  `NotEditable` control at that read counts as diverged. Patches retry on a bounded 25 ms timer via
   `TailPatchDelivery` (1 s deadline, 100 ms max step) while stop-shortcut modifiers are held; every attempt
   re-checks foreign input and destructive patches re-verify the UIA tail; pure appends fall back to `Deliver`
   on failure; destructive patch failures with `RestoreClipboardAfterPaste` on leave the clipboard untouched
   with a notice ("copy final text from Recent" / "use Paste last to replace", plus "Focus changed" when
-  applicable), and with restore off copy via `_clipboardRestore.TryWrite`. Pure append > 64 chars or
+  applicable), and with restore off copy via `_clipboardRestore.TryWrite`. A pending tail patch superseded
+  before it settles (the next take or a cancel takes over) settles through this same failure path, so the
+  final text is kept (Recent/copy per the restore setting), not lost. Pure append > 64 chars or
   containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`, including
   word-aligned zero-backspace remainders when earlier wording/punctuation matches), hands the remainder to
   `Deliver(..., origin, ..., hasLineBreakCommand)`, which re-verifies the UIA caret tail before
@@ -1724,7 +1818,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   word ignoring case and outer punctuation (`AlignWords` / `AlignWordTokens`, with conservative compound
   equivalence for `alright`/`anymore`/`everyday`/`sometime` and hyphenated non-negated letter compounds):
   when typed words agree with final ones, typed punctuation stays, `PreservedEarlierWording` is set if the
-  prefixes differ, and only the tail is finished. Otherwise remainder > 64 chars with backspaces, unsafe
+  prefixes differ, and only the tail is finished. If prefix alignment fails, `TryAlignSuffixAnchor` can
+  still anchor on the last typed words (at least 3 consecutively matching words ending at the typed end or
+  up to 2 words before it, bounded drift, tail within limits; the longest match wins) and finish from
+  there, keeping the earlier wording. Otherwise remainder > 64 chars with backspaces, unsafe
   surrogate/combining-mark deletion, `SendInput` divergence, or diverged focus loss falls back to
   `DivergedClipboardOnly` (`DivergedClipboardOnlyMessage`: `"Final text copied — replace typed text manually"`,
   through `_clipboardRestore.TryWrite`). When text rules reduce a live-typed take
@@ -1738,16 +1835,20 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail
   only when it is verified, non-password and the delivery target is still the start window/focus; code,
   acronyms, weekdays/months, "I" and vocabulary terms are never re-cased; live typing formats only its first
-  text through the same helper so prefix and final stay aligned. `ContextVocabularyExtractor.Extract` (setting
+  text through the same helper so prefix and final stay aligned. A queued take's context probe sleeps
+  300 ms before its password/tail/title reads (abandoned if the take changed), so the previous take's paste
+  has landed; an ordinary take reads at once. `ContextVocabularyExtractor.Extract` (setting
   `ContextVocabulary`, default on) pulls up to 48 high-signal technical terms (versions, filenames, camel/
   snake/kebab/tag tokens, acronyms; rejects URLs/emails/secrets/hashes) from the window title and the
   non-password UIA tail (read once at take start with a 60 ms timeout; discarded on password fields; never
   logged/persisted) and merges them ahead of global vocabulary (1024 cap). `CorrectionLearner` v2 (setting
   `AutoLearnCorrections`, default on) maintains a bounded delivery-keyed `PendingCorrectionCheck` queue (max 8
-  checks, 512-char suffix, `EditorRuntimeId`; polled at +7 s and +25 s plus next-take start; repeated polls of
+  checks, 512-char suffix, `EditorRuntimeId`; polled at +7 s, +25 s and +90 s plus next-take start; repeated polls of
   one delivery never count as independent observations), aligns the identity-verified UIA tail via
-  `ObserveDelivery`, and groups ready suggestions by target term (`GroupedSuggestions`,
-  `CorrectionAliasCandidate` with `IsCommonWord` and `SelectedByDefault`). After ≥ 2 matching isolated 1–2 word
+  `ObserveDelivery` (diverged clipboard-only deliveries are tracked too, with the final text, when an editor
+  id is present, so a manual paste of one is learned from as well), and groups ready suggestions by target
+  term (`GroupedSuggestions`, `CorrectionAliasCandidate` with `IsCommonWord` and `SelectedByDefault`).
+  After ≥ 2 matching isolated 1–2 word
   substitutions (bounded 64 candidates, ≤ 40-char replacements, sensitive/secret/domain/hex rejected,
   accepted/dismissed silent for the session), suggestions wait in `CorrectionReviewDialog` (common words never
   pre-checked) and reach `text-rules.json` only when the user explicitly selects **Save selected**;
@@ -1770,7 +1871,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   a gap marker in `manifest.json`, and never stops the sibling track.
 - **Storage.** Folder `<MeetingsDirectory>\yyyy-MM-dd HHmm\` (with ` (2)`.. suffix on collision).
   `mic.wav` and `system.wav` (16 kHz mono s16) rewrite their 44-byte RIFF/data headers every 30 s and on
-  close (`CrashSafeWavWriter`). `manifest.json` (atomic write) stores version, id, title, start/end UTC,
+  close (`CrashSafeWavWriter`); a failed header rewrite at stop (disk full, drive removed) is logged per
+  file and does not stop the meeting finishing. `manifest.json` (atomic write) stores version, id, title, start/end UTC,
   duration_ms, status (`recording`|`finished`|`interrupted`), devices, gaps, model, retention_days,
   audio_deleted. `transcript.jsonl` appends one JSON segment per line (`track`, `start_ms`, `end_ms`,
   `text`). On finish, `MeetingExporter` writes `meeting.md` (`**You** · HH:MM:SS — text`),
@@ -1798,10 +1900,15 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   Any other invalid row fails the action.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
   in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
-  last 5 s with 0.25 s read padding. `DiskBackedChunkQueue` keeps at most 128 lightweight offset
-  descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
+  last 5 s with 0.25 s read padding; a chunker resumed at a sample offset keeps its frame boundaries
+  aligned to the original track by the sub-frame remainder. `DiskBackedChunkQueue` keeps at most 128
+  lightweight offset descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
   worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`
-  (never Claude, regardless of `Transcriber`). Text post-processing applies a faithful `TextPipeline`
+  (never Claude, regardless of `Transcriber`). A chunk transcription repeats once in place on a transient
+  failure (`MeetingRetry.Once` in the adapter): always after `Cancelled` (a dictation cancel is
+  transcriber-wide), and after `MemoryLimit`/`NotLoaded`/`InsufficientMemory`/`WorkerCrashed`/`Timeout`
+  only when `LocalTranscriber` has not already retried that chunk on CPU (`RetriedOnCpu`), so one chunk
+  cannot earn two Vulkan strikes. Text post-processing applies a faithful `TextPipeline`
   copy (replacements + vocabulary enabled; snippets, filler removal, and self-corrections disabled).
 - **Echo/bleed dedup.** Before rendering outputs, `EchoDeduplicator` (when `MeetingEchoDedup` is on)
   drops any `You` segment with ≥ 3 normalized words whose ordered LCS containment in overlapping `Them`
@@ -1815,7 +1922,9 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   worker and overlay pill never conflict.
 - **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
   the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
-  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged.
+  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged. A failed WAV
+  write during capture (disk full) is caught per block, warned once per meeting ("Meeting audio could not
+  be saved. Check free disk space."), and that block is dropped from chunking; capture continues.
 - **Record only one app** (test group `AppLoopback`, `tests/App/AppLoopbackTests.cs`). Settings
   `MeetingCaptureAppOnly` (default false = all system audio) and `MeetingCaptureApp` (bare exe file name,
   remembered even while off). When on, `TrayApp.ConfigureMeetingCapture` (`src/App/MeetingCaptureWiring.cs`)
@@ -2019,8 +2128,8 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   cue timestamps, written next to the source file or into a chosen folder. The default outputs are
   `.txt` and `.md`; `.srt` and `.vtt` remain options (`--format all` writes all four). Existing
   transcripts are never overwritten: the stem gains ` (2)`, ` (3)`, ... shared across formats.
-  Writing is atomic (temp sibling + replace). Time formatting/escaping reuse `MeetingExporter`; file
-  transcripts carry no You/Them speaker labels.
+  Writing is atomic (temp sibling + replace, swap retried as in Core). Time formatting/escaping reuse
+  `MeetingExporter`; file transcripts carry no You/Them speaker labels.
 - **CLI.** `Murmur.exe --transcribe <file> [--out <folder>] [--format txt|md|srt|vtt|all]`
   (also `--format=txt,srt`, comma lists). Omitting `--format` writes `.txt` and `.md`. Prints
   progress to stdout; Ctrl+C cancels. Exit codes:
