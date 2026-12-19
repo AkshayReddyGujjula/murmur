@@ -1794,8 +1794,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   is a password, known-disabled, read-only (`ValuePattern`), or a known control type with no text/value
   pattern (button/list/pane/link, including the bare `Chrome_WidgetWin_*` pane) is `NotEditable` and live
   typing is skipped for the take (caption and final delivery unaffected), while a timeout, unverified
-  element or unknown type is `Unknown` and does not block. Chromium gets exactly one retry in the pane case
-  (a second 60 ms tail read, which can also supply the editor id). Type pacing (`LiveTypingPace`): the first
+  element or unknown type is `Unknown` and does not block. Chromium gets one retry at once in the pane case
+  (a second 60 ms tail read, which can also supply the editor id). A heavy app needs up to half a second to build
+  its text after the first look: while it answers with the bare pane (or not in time), the background read of
+  the take's context asks again every 100 ms for up to 1 s, and when the text is there live typing is set up once
+  more (`WakeLiveTarget`), unless a key, a click, another window or the end of the take came first. Type pacing (`LiveTypingPace`): the first
   run sends synchronously when the queue is idle; later runs use a 10 ms timer and per-word spacing
   `clamp(10..15 ms, min(360 ms, stride/2) /
   (wordCount - 1))` for the batch. Long words go in runs of up to 32 UTF-16 code units (never splitting a

@@ -256,6 +256,7 @@ namespace Murmur.App
                 && state.TakeId == _livePreviewTakeId;
         }
         private bool _liveTypingEligible;
+        private bool _liveTargetAsleep;           // not eligible only because a Chromium app has not built its text yet
         private bool _liveTypingFocusLost;
         private bool _liveTypingPausedForCommand;
         private bool _liveTypingDiverged;
@@ -358,26 +359,7 @@ namespace Murmur.App
                 {
                     _log.Info("Live typing disabled for take " + takeId + ": " + targetReason);
                 }
-                _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
-                if (_liveTarget != null)
-                {
-                    // The logical editor's id (in memory only) ties every later tail read to the
-                    // editor the take started in, even inside one shared browser window.
-                    string editorRuntimeId;
-                    UiaTextTailResult initialTail;
-                    _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId, out initialTail);
-                    _liveTextAfterCaret = initialTail.TextAfter;
-                    _liveTextAfterReadsLeft = MaxTextAfterReads;
-                    _liveCaretProblem = null;
-                    if (_liveTypingEligible) CheckLiveTargetEditable(takeId, initialTail, ref editorRuntimeId);
-                    _liveTarget = new LiveTypingTarget(_liveTarget.WindowHandle, _liveTarget.FocusHandle, _liveTarget.Decision,
-                        _liveTarget.ProcessName, _liveTarget.ClassName, editorRuntimeId);
-                    _liveEmptyTextAfter = LiveSeal.TrimBox(initialTail.TailText).Length == 0 ? _liveTextAfterCaret : null;
-                }
-                bool speculativeSetting = _settings != null && _settings.LiveSpeculativeTyping;
-                // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
-                // committed-only typing, zero mid-speech backspaces.
-                _liveUseSpeculative = speculativeSetting && _liveTargetTier != LiveTargetTier.TierC_CommittedOnly && _input != null;
+                ReadLiveTarget(takeId);
             }
 
             if (_livePreviewTimer == null)
@@ -389,7 +371,55 @@ namespace Murmur.App
             _livePreviewTimer.Start();
         }
 
+        // What the box says before the first word, and how live typing works there.
+        private void ReadLiveTarget(int takeId)
+        {
+            _liveTargetTier = LiveTargetTier.TierC_CommittedOnly;
+            if (_liveTarget != null)
+            {
+                // The logical editor's id (in memory only) ties every later tail read to the
+                // editor the take started in, even inside one shared browser window.
+                string editorRuntimeId;
+                UiaTextTailResult initialTail;
+                _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId, out initialTail);
+                _liveTextAfterCaret = initialTail.TextAfter;
+                _liveTextAfterReadsLeft = MaxTextAfterReads;
+                _liveCaretProblem = null;
+                if (_liveTypingEligible) CheckLiveTargetEditable(takeId, initialTail, ref editorRuntimeId);
+                _liveTarget = new LiveTypingTarget(_liveTarget.WindowHandle, _liveTarget.FocusHandle, _liveTarget.Decision,
+                    _liveTarget.ProcessName, _liveTarget.ClassName, editorRuntimeId);
+                _liveEmptyTextAfter = LiveSeal.TrimBox(initialTail.TailText).Length == 0 ? _liveTextAfterCaret : null;
+            }
+            bool speculativeSetting = _settings != null && _settings.LiveSpeculativeTyping;
+            // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
+            // committed-only typing, zero mid-speech backspaces.
+            _liveUseSpeculative = speculativeSetting && _liveTargetTier != LiveTargetTier.TierC_CommittedOnly && _input != null;
+        }
+
+        // The app has built its text only after live typing looked: look once more, unless the user has left or
+        // touched anything meanwhile.
+        private void WakeLiveTarget(int takeId)
+        {
+            _liveTargetAsleep = false;
+            if (_stopping || _liveTarget == null || _livePreviewTakeId != takeId || CurrentForeignGeneration() != _liveTakeStartForeignGeneration
+                || QueryLiveForeground() != _liveTarget.WindowHandle) return;
+            _liveTypingEligible = true;
+            ReadLiveTarget(takeId);
+            if (_liveTypingEligible) _log.Info("Live typing starts after all in take " + takeId + ": the app has built its text.");
+        }
+
         private const int UiaControlTypePane = 50033;
+
+        // Chromium builds its accessibility tree on the first request and answers that one with the bare window pane.
+        private static bool IsBarePane(UiaTextTailResult tail)
+        {
+            return !tail.Supported && tail.IdentityVerified && tail.ControlTypeId == UiaControlTypePane;
+        }
+
+        private static bool IsChromium(string className)
+        {
+            return !String.IsNullOrEmpty(className) && className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase);
+        }
 
         // Live typing needs an element that takes text: keys sent to a focused button or list would
         // trigger it. The caption and the final delivery are not affected.
@@ -397,11 +427,8 @@ namespace Murmur.App
         {
             string process = _liveTarget.ProcessName, className = _liveTarget.ClassName;
             LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(initialTail, process, className);
-            if (editable == LiveTargetEditableState.NotEditable && initialTail.ControlTypeId == UiaControlTypePane
-                && !String.IsNullOrEmpty(className) && className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
+            if (editable == LiveTargetEditableState.NotEditable && IsBarePane(initialTail) && IsChromium(className))
             {
-                // Chromium builds its accessibility tree on the first request and answers that one
-                // with the bare window pane.
                 UiaTextTailResult retryTail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, _liveTarget.FocusHandle, 1, 60, false, true);
                 editable = LiveTypingGuard.EvaluateEditable(retryTail, process, className);
                 if (editable != LiveTargetEditableState.NotEditable && retryTail.IdentityVerified
@@ -410,6 +437,7 @@ namespace Murmur.App
                     editorRuntimeId = retryTail.ElementRuntimeId;
                     _liveTextAfterCaret = retryTail.TextAfter;
                 }
+                _liveTargetAsleep = editable == LiveTargetEditableState.NotEditable && IsBarePane(retryTail);
             }
             if (editable != LiveTargetEditableState.NotEditable) return;
             _liveTypingEligible = false;
@@ -3707,7 +3735,7 @@ namespace Murmur.App
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = false;
+            _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             ShowLiveTypingPaused(false);

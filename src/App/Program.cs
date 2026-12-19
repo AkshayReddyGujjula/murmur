@@ -2926,6 +2926,18 @@ namespace Murmur.App
                     }
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
                         window, focus, UiaPasswordCheck.MaxTailChars, 180, false, true);
+                    // A heavy Chromium app takes up to half a second to build its text after the first look.
+                    if ((tail.TimedOut || IsBarePane(tail)) && IsChromium(AutoPaste.Inspect(window).ClassName))
+                    {
+                        Stopwatch waking = Stopwatch.StartNew();
+                        do
+                        {
+                            Thread.Sleep(100);
+                            if (Volatile.Read(ref _takeId) != takeId) return;
+                            tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, UiaPasswordCheck.MaxTailChars, 180, false, true);
+                        }
+                        while ((tail.TimedOut || IsBarePane(tail)) && waking.ElapsedMilliseconds < 900);
+                    }
                     if (Volatile.Read(ref _takeId) != takeId) return;
                     if (tail.IsPassword)
                     {
@@ -2973,6 +2985,7 @@ namespace Murmur.App
                             _takeContextTerms = contextTerms;
                             _takeVocabulary = mergedVocabulary;
                         }
+                        if (takeId == _takeId && tailUsable && _liveTargetAsleep) WakeLiveTarget(takeId);
                     });
                 }
                 catch (Exception) { }

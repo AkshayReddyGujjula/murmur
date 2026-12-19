@@ -118,6 +118,7 @@ namespace Murmur.Tests.App
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
                 TakeStartChecksTheFocusedElement();
+                SleepingChromiumAppIsAskedAgain();
                 PowerAndTeachMessagesReachTheTray();
                 PreviewSurvivesWorkerHiccups();
                 ChunkCacheRetriesAfterAWhile();
@@ -6496,6 +6497,86 @@ namespace Murmur.Tests.App
             {
                 UiaPasswordCheck.TailProbeOverride = null;
                 try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WindowClass
+        {
+            public uint Style;
+            public IntPtr Procedure;
+            public int ClassExtra, WindowExtra;
+            public IntPtr Instance, Icon, Cursor, Background;
+            public string Menu, Name;
+        }
+        [DllImport("user32.dll", EntryPoint = "RegisterClassW", CharSet = CharSet.Unicode)] private static extern ushort RegisterClass(ref WindowClass value);
+        [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowEx(uint extended, string name, string title, uint style,
+            int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr value);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] private static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        // A heavy Electron app that nobody has read before shows its bare window first and its text a moment later.
+        private static void SleepingChromiumAppIsAskedAgain()
+        {
+            foreach (string what in new[] { "wakes", "never wakes", "works at once", "other app" })
+            {
+                WindowClass form = new WindowClass();
+                form.Name = what == "other app" ? "Murmur_Test_Window" : "Chrome_WidgetWin_7";
+                form.Procedure = GetProcAddress(GetModuleHandle("user32.dll"), "DefWindowProcW");
+                RegisterClass(ref form); // fails harmlessly the second time
+                IntPtr window = CreateWindowEx(0, form.Name, "", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                Check(window != IntPtr.Zero, "a hidden window of that class");
+                UiaPasswordCheck.WindowTitleOverride = delegate { return "Editor"; };
+                try
+                {
+                    int reads = 0;
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr hwnd, IntPtr focus, int maxChars)
+                    {
+                        reads++;
+                        if (what == "works at once" || (what == "wakes" && reads > 4)) return new UiaTextTailResult(true, false, "Dear team", false, false, true, "7.1");
+                        return reads == 3 ? new UiaTextTailResult(false, false, "", true) : Element(50033, false, "1.1");
+                    };
+                    TrayApp app = NewContextProbeApp(typeof(TrayApp), Private);
+                    Get<TakeTarget>(app, "_takeTarget").Window = window;
+                    Call(app, "BeginTakeContextSnapshot", 9);
+                    for (int i = 0; i < 130 && Get<string>(app, "_takeTextBeforeCaret") == null; i++) { Application.DoEvents(); Thread.Sleep(10); }
+                    bool read = what == "wakes" || what == "works at once";
+                    Check((Get<string>(app, "_takeTextBeforeCaret") == "Dear team") == read, what + ": the text before the caret");
+                    Check(what == "never wakes" ? reads > 4 && reads <= 11 : reads == (what == "wakes" ? 5 : 1), what + ": reads (" + reads + ")");
+                }
+                finally
+                {
+                    DestroyWindow(window);
+                    UiaPasswordCheck.WindowTitleOverride = null;
+                    ResetLiveSeams();
+                }
+            }
+            foreach (string what in new[] { "wakes", "key meanwhile", "away meanwhile", "stopped meanwhile", "a button" })
+            {
+                using (AwayHarness take = EditTake(LiveTargetTier.TierC_CommittedOnly, "We met on Monday and", " Regards"))
+                {
+                    Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Chrome_WidgetWin_1", null));
+                    Set(take.App, "_livePreviewTakeId", 5);
+                    Func<IntPtr, IntPtr, int, UiaTextTailResult> awake = UiaPasswordCheck.TailProbeOverride;
+                    UiaPasswordCheck.TailProbeOverride = delegate { return Element(what == "a button" ? 50000 : 50033, false, "1.1"); };
+                    Call(take.App, "ReadLiveTarget", 5);
+                    Check(!take.Flag("_liveTypingEligible") && take.Flag("_liveTargetAsleep") == (what != "a button"), what + ": no live typing yet");
+                    Speak(take, "Then we shared");
+                    Check(take.Sent.Count == 0, what + ": and nothing typed");
+                    UiaPasswordCheck.TailProbeOverride = awake;
+                    if (what == "key meanwhile") take.Key(LeftKey);
+                    if (what == "away meanwhile") take.Foreground = AwayHarness.Other;
+                    if (what == "stopped meanwhile") Set(take.App, "_stopping", true);
+                    if (what == "a button") continue;
+                    Call(take.App, "WakeLiveTarget", 5);
+                    Check(take.Flag("_liveTypingEligible") == (what == "wakes"), what + ": live typing starts after all, if nothing happened");
+                    if (what != "wakes") continue;
+                    Check(Get<LiveTypingTarget>(take.App, "_liveTarget").EditorRuntimeId == take.EditorId && Get<string>(take.App, "_liveTextAfterCaret") == " Regards", "the box is known like any other");
+                    take.Say("Then we shared the report", "");
+                    take.TypeQueued();
+                    Check(take.Text == "We met on Monday and then we shared the report", "and all words are there, with space and case (" + take.Text + ")");
+                }
             }
         }
 
