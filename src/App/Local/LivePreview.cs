@@ -448,6 +448,7 @@ namespace Murmur.App.Local
         public string LatestHypothesisText = "";
         public string NewlyCommittedText = "";
         public long CommittedEndMs;
+        public long HeardMs;              // how much of the take's audio the recognizer has looked at; 0: unknown
         public bool CommittedChanged;
         public bool TentativeChanged;
         public bool ForcedCommit;

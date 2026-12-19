@@ -345,7 +345,7 @@ namespace Murmur.App.Core
 
         // Use a monotonic clock. Only the caller can confirm that it is safe to resume.
         public LiveResumeAction EvaluateTick(long nowMs, bool targetForegroundAndFocused,
-            bool modifierHeld, bool mouseButtonHeld, bool isTierA)
+            bool modifierHeld, bool mouseButtonHeld, bool isTierA, bool editGoesOn = false)
         {
             if (!IsPaused)
             {
@@ -364,7 +364,7 @@ namespace Murmur.App.Core
                 return LiveResumeAction.Wait;
             }
             if (focusReturnedAtMs < 0) focusReturnedAtMs = nowMs;
-            if (nowMs - focusReturnedAtMs < settleMs) return LiveResumeAction.Wait;
+            if (nowMs - focusReturnedAtMs < settleMs || editGoesOn) return LiveResumeAction.Wait;
             if (!RequiresPostReturnVerification) return LiveResumeAction.ResumeDirectly;
             if (waitForFocusChange || nowMs - lastVerifyAttemptMs < verifyRetryDelayMs)
                 return LiveResumeAction.Wait;

@@ -508,6 +508,18 @@ namespace Murmur.App.Core
                 || (key.Vk > 0 && "ACXVZYBIU".IndexOf((char)key.Vk) >= 0));
         }
 
+        // Changes the text at the caret: a typed character, Backspace, Delete, cut, paste, undo. Enter is none of
+        // them, as it ends a line or sends the message.
+        internal static bool IsEditKey(ForeignInputInfo key)
+        {
+            int vk = key.Vk;
+            if (vk == 0x08 || vk == 0x2E) return true;
+            if (key.Ctrl != key.Alt) return key.Ctrl && (vk == 0x58 || vk == 0x56 || vk == 0x59 || vk == 0x5A);
+            return vk == 0x20 || (vk >= 0x30 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x6F) || (vk >= 0xBA && vk <= 0xE7);
+        }
+
+        internal static bool IsCaretKey(ForeignInputInfo key) { return key.Vk >= 0x21 && key.Vk <= 0x28; }
+
         public static ForeignInputDisposition ClassifyForeignInput(ForeignInputInfo info, IntPtr targetWindow,
             IntPtr foregroundWindow, IntPtr clickRootWindow, bool clickInTargetClientRect, bool isTierA)
         {

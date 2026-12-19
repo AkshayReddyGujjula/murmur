@@ -1850,7 +1850,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   the box was really read at take start (`TextAfter`: up to 64 characters after the caret, taken with the
   classifier's read) and has an `EditorRuntimeId`; in any other box the first key still ends live typing, and
   a key before the first live word leaves the take to the normal delivery. After 700 ms without input
-  (`EditSettleMs`) the box is read once per check, 512 characters before the caret and the text after it:
+  (`EditSettleMs`; 1.5 s after the last key that edits when speech went on through the edit, so that nothing is
+  typed between the user's letters, but not after Enter: `LiveEditGoesOn`) the box is read once per check, 512 characters before the caret and the text after it:
   still ending with the typed text (at least 16 characters, or the end of the dictation) resumes as after a
   click; otherwise the caret must be at the end of the dictation, which is where the text after it is what it
   was at take start, and the text before it must share a run with the dictation. An emptied box (a sent
@@ -1893,9 +1894,14 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late,
   and the match must be at least 16 characters or the whole box, and possible in one place only. Keys, further
   clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
-  **The caret goes back by itself (`ReturnLiveCaret`).** When a check finds it elsewhere in the same followed box
-  (after an edit in the middle or a plain click) with nothing selected, and a word arrives that was not
-  recognized yet 700 ms after the last key or click there, `UiaPasswordCheck.TryMoveCaret` looks for the end of
+  **The caret goes back by itself (`ReturnLiveCaret`), but edits always win.** Words alone never prove that an
+  edit is over. The user must have paused and speak again (`LiveUserSpeaksAgain`): the recognizer looked at 1.2 s
+  of audio after the last new word without another one (`NoteLiveWords`, measured in `LiveAgreementUpdate.HeardMs`
+  and not in time, so a slow or busy PC is no pause), and then two new words or a committed one came, counted
+  from 700 ms after the last key or click. The pause may begin before or during the edit; a key or click after
+  the first new word needs a new one. The last key or click must be 1.2 s old. A click, caret key or editing
+  key within 3 s after a return (not Enter or Ctrl+C) ends returns for the take. When a check then finds the
+  caret elsewhere in the same followed box with nothing selected, `UiaPasswordCheck.TryMoveCaret` looks for the end of
   the dictation on the reader's worker, off the UI thread, for at most 150 ms: counted back from the end of the
   box when the text after the dictation ran to it, otherwise where its 64 characters stand exactly once within
   4096 characters ahead and 2048 behind. The text after that place must be the known one and the text before it
@@ -1903,7 +1909,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   held keys and buttons are checked again. `Select` on an empty range moves the caret; at the very end of the
   box, where text typed after a `Select` got lost in Lexical and ProseMirror, the UI thread sends Ctrl+End after
   the same checks. Neither proves anything: typing goes on only when a later ordinary check confirms the place.
-  At most two tries until the next key or click in the box, then it stays paused. No text is ever changed, and boxes without
+  At most two tries until the next key or click in the box, then it stays paused. When the take is stopped with words
+  still missing, the same move is tried once before the cut (`ReturnLiveCaretAtEnd`), if the last key or click is
+  1.5 s old and returns were not ended; it waits up to 1 s for the stop shortcut to be released. Any input or
+  doubt: the words are offered as before. No text is ever changed, and boxes without
   a UIA text pattern (Win32 Edit, WinForms TextBox) never get here.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** With
   `UseVoiceCommands` off (the default) no command or cue is looked for, so none can hold or stop live typing;

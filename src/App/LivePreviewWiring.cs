@@ -102,6 +102,13 @@ namespace Murmur.App
         private int _liveWordsAtRest;             // how many words were recognized until then
         private int _liveCaretMoves;              // tries to put the caret back since then
         private bool _liveCaretMoving;            // one is on its way
+        private int _liveWordsHeard;              // the most words a hypothesis of this take had
+        private long _liveLastWordHeardMs;        // how far the recognizer was when the last new one came
+        private bool _livePauseSeen;              // the user paused, and has not touched the text since speaking on
+        private int _liveWordsAtPause;            // how many words there were in that pause
+        private long _liveEditKeyAtMs;            // when the last key that edits came; 0: none, or Enter since
+        private long _liveCaretReturnedAtMs;      // when the caret was put back last; 0: never
+        private bool _liveCaretReturnOff;         // the user went on editing after that: never again in this take
         private bool _livePauseShown;             // the pill shows the paused bars
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
@@ -531,6 +538,7 @@ namespace Murmur.App
             if (!_takeAudio.HasSoundInRange(plan.StartSample, plan.SampleCount))
             {
                 _liveScheduler.CancelLastTrigger(totalAudioMs);
+                NoteLiveWords(totalAudioMs);
                 return;
             }
 
@@ -728,7 +736,7 @@ namespace Murmur.App
             update.CommittedText = _liveStreamCommittedText;
             update.TentativeText = _liveStreamTentativeText;
             update.LatestHypothesisText = result.FullText ?? LiveSpeculativePatcher.JoinParts(update.CommittedText, update.TentativeText);
-            update.CommittedEndMs = totalSamplesAtTick * 1000L / TranscribeRequest.SampleRate;
+            update.CommittedEndMs = update.HeardMs = totalSamplesAtTick * 1000L / TranscribeRequest.SampleRate;
             string previousCommitted = _liveStreamLastCommittedText ?? "";
             if (_liveStreamCommittedText.StartsWith(previousCommitted, StringComparison.Ordinal))
                 update.NewlyCommittedText = _liveStreamCommittedText.Substring(previousCommitted.Length).TrimStart();
@@ -1106,6 +1114,7 @@ namespace Murmur.App
 
             LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs,
                 _livePauseDetected, result.Words != null && result.Words.Length > 0);
+            update.HeardMs = windowEndMs;
             if (update.CommittedChanged)
             {
                 _liveCommitCount++;
@@ -1279,7 +1288,7 @@ namespace Murmur.App
             _liveLastRawCommitted = update.CommittedText ?? "";
             _liveLastRawTentative = update.TentativeText ?? "";
             if (!PauseGate.IsPaused) NoteLiveTypedRaw();
-            if (!PauseGate.IsPaused || !LiveTargetAtRest()) _liveWordsAtRest = LiveWordCount();
+            NoteLiveWords(update.HeardMs);
             bool commandSpoken;
             bool whole = UpdateLiveSnapshot(typingMode, out commandSpoken);
 
@@ -2013,7 +2022,7 @@ namespace Murmur.App
                     HandleForeignInputDuringTakeOnUi("InputMissed", true);
                     return;
                 }
-                NoteInputInTarget();
+                NoteInputInTarget(false);
                 if (usable) EnterLiveTypingPendingClickVerify("InputMissed");
             }
             IntPtr targetWindow = _liveTarget.WindowHandle;
@@ -2037,7 +2046,10 @@ namespace Murmur.App
                     HandleForeignInputDuringTakeOnUi(key ? "Key" : "Click", key);
                     return;
                 }
-                NoteInputInTarget();
+                bool edits = key && ShortcutHook.IsEditKey(info);
+                NoteInputInTarget(!key || edits || ShortcutHook.IsCaretKey(info));
+                if (edits) _liveEditKeyAtMs = PauseClockMs();
+                else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
                 else _liveTargetLeft = true;
                 if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
@@ -2045,7 +2057,7 @@ namespace Murmur.App
             }
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect)
             {
-                NoteInputInTarget();
+                NoteInputInTarget(true);
                 _liveTargetClicks++;
             }
             if (!usable) return; // the read at the end of the take decides
@@ -2255,7 +2267,7 @@ namespace Murmur.App
             if (_liveTextAfterReadsLeft > 0 && inFront && !gate.IsPaused) ReadTextAfterFirstWords();
             bool wasPaused = gate.IsPaused;
             LiveResumeAction action = gate.EvaluateTick(PauseClockMs(), inFront, UnicodeTextInjector.IsModifierHeld(),
-                UnicodeTextInjector.IsMouseButtonHeld(), true);
+                UnicodeTextInjector.IsMouseButtonHeld(), true, LiveEditGoesOn());
             if (!wasPaused)
             {
                 if (gate.IsPaused) EnterLiveTypingPauseAway();
@@ -2483,15 +2495,61 @@ namespace Murmur.App
             _liveTargetEdited = _liveTargetLeft = _liveTargetAway = false;
             _liveTargetClicks = _liveCaretMoves = 0;
             _liveShownChars = -1;
+            _liveEditKeyAtMs = 0;
         }
 
-        private void NoteInputInTarget()
+        // goesBack: a click or key that leads back into the text or changes it, unlike Enter or Ctrl+C.
+        private void NoteInputInTarget(bool goesBack)
         {
             _liveCaretUnverified = true;
             _liveTargetInputAtMs = PauseClockMs();
             _liveWordsAtRest = LiveWordCount();
             _liveCaretMoves = 0;
+            // Who was speaking on already when this came, is editing while speaking: that takes a new pause.
+            if (LiveWordCount() > _liveWordsAtPause) _livePauseSeen = false;
+            if (!goesBack || _liveCaretReturnOff || _liveCaretReturnedAtMs == 0 || _liveTargetInputAtMs - _liveCaretReturnedAtMs >= LiveReturnRegretMs) return;
+            _liveCaretReturnOff = true;
+            _log.Info("Live typing leaves the caret alone for the rest of this take (reason=InputAfterReturn).");
         }
+
+        private const int SpeechPauseMs = 1200, LiveReturnRegretMs = 3000;
+
+        // Notices that the user has stopped speaking: the recognizer looked at 1.2 s of audio after the last
+        // new word and found no other one. Measured in audio and not in time, as a slow or busy PC brings no
+        // words for a while either. heardMs: how much audio it has looked at.
+        private void NoteLiveWords(long heardMs)
+        {
+            int words = LiveWordCount();
+            if (heardMs <= 0) heardMs = PauseClockMs();
+            if (!PauseGate.IsPaused || !LiveTargetAtRest()) _liveWordsAtRest = words;
+            if (words > _liveWordsHeard)
+            {
+                _liveWordsHeard = words;
+                _liveLastWordHeardMs = heardMs;
+            }
+            // While paused, words said since an earlier pause still count.
+            else if (heardMs - _liveLastWordHeardMs >= SpeechPauseMs && !(PauseGate.IsPaused && _livePauseSeen && words > _liveWordsAtPause))
+            {
+                _livePauseSeen = true;
+                _liveWordsAtPause = words;
+            }
+        }
+
+        // After a pause, two new words or a settled one that were spoken after the last key or click.
+        private bool LiveUserSpeaksAgain()
+        {
+            int before = _liveWordsAtPause;
+            return _livePauseSeen && (LiveWordCount() >= before + 2 || LiveSeal.Words(_liveLastRawCommitted ?? "").Length > before);
+        }
+
+        // Speech that never stopped says nothing about the edit, and the next letter may come in a second: longer
+        // quiet is needed then before anything is typed behind it.
+        private bool LiveEditGoesOn()
+        {
+            return !_livePauseSeen && _liveEditKeyAtMs > 0 && PauseClockMs() - _liveEditKeyAtMs < LiveEditWhileSpeakingMs;
+        }
+
+        private const int LiveEditWhileSpeakingMs = 1500;
 
         private bool LiveTargetAtRest()
         {
@@ -2504,16 +2562,16 @@ namespace Murmur.App
         }
 
         private const int MaxCaretMoves = 2;
+        // Longer than the pause between the letters of a slow typist. It costs little, as the two words it needs
+        // take about as long to be spoken and recognized.
+        private const int LiveCaretReturnRestMs = 1200, LiveCaretReturnAtEndRestMs = 1500;
 
         // The caret stands elsewhere in the same box and the user speaks again: back to the end of the
-        // dictation with it, also after a click without an edit. Only words that arrive once the user has
-        // let go of keyboard and mouse count, so nobody is pulled away from an edit. Nothing is typed here:
-        // the next checks resume when they find the caret in its place.
+        // dictation with it, also after a click without an edit. Edits always win, so never while speech just
+        // goes on. Nothing is typed here: the next checks resume when they find the caret in its place.
         private void ReturnLiveCaret(IntPtr focus, UiaTextTailResult tail, long generation)
         {
-            if (_liveCaretMoves > MaxCaretMoves || !CanResumeAfterEdit || !_liveHasLatestUpdate || LiveWordCount() <= _liveWordsAtRest
-                || tail.HasSelection || tail.TextAfter == null || FollowsSameText(tail)
-                || !UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)) return;
+            if (_stopping || _liveCaretMoves > MaxCaretMoves || _liveCaretReturnOff || !_liveHasLatestUpdate || !LiveUserSpeaksAgain() || !MayReturnLiveCaret(tail, LiveCaretReturnRestMs)) return;
             if (++_liveCaretMoves > MaxCaretMoves)
             {
                 _log.Info("Live typing stays paused: the caret did not go back (tries=" + MaxCaretMoves + ").");
@@ -2521,47 +2579,106 @@ namespace Murmur.App
             }
             _liveCaretMoving = true;
             int takeId = _takeId;
+            Func<CaretMove> move = PrepareCaretMove(focus, generation);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CaretMove result = move();
+                Post(delegate
+                {
+                    if (takeId != _takeId) return;
+                    _liveCaretMoving = false;
+                    if (_liveTarget != null && !_stopping && PauseGate.IsPaused && IsLiveTypingUsable()) FinishCaretMove(result, generation);
+                });
+            });
+        }
+
+        // Stopping the take says that the user is finished, so the caret goes back once for the words still
+        // missing, unless the user had gone on editing after an earlier return. Any doubt leaves it, and the
+        // words are offered for pasting.
+        private LiveCaretPlace ReturnLiveCaretAtEnd(string raw, ref UiaTextTailResult tail)
+        {
+            long generation = CurrentForeignGeneration();
+            if (_liveTypingDiverged || _liveCaretReturnOff || generation > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration)
+                || !MayReturnLiveCaret(tail, LiveCaretReturnAtEndRestMs) || !HasUntypedWords(raw)) return LiveCaretPlace.Elsewhere;
+            // The stop shortcut may still be held.
+            for (int i = 0; i < 40 && UnicodeTextInjector.IsModifierHeld(); i++) Thread.Sleep(25);
+            _liveCaretMoves = 1;
+            if (!FinishCaretMove(PrepareCaretMove(_liveTarget.FocusHandle, generation)(), generation)) return LiveCaretPlace.Elsewhere;
+            LiveCaretPlace place = LiveCaretPlace.Elsewhere;
+            for (int i = 0; i < 4 && place == LiveCaretPlace.Elsewhere; i++)
+            {
+                int ignored;
+                if (i > 0) Thread.Sleep(30); // the editor shows the move a moment later
+                place = LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
+            }
+            if (CurrentForeignGeneration() == generation) return place;
+            _liveTargetEdited = true; // a key or click came meanwhile, and it may have been an edit
+            return LiveCaretPlace.Elsewhere;
+        }
+
+        private bool HasUntypedWords(string raw)
+        {
+            string typed = _liveTypedBuilder.ToString().Trim(), sealedRaw = _liveSealedRaw ?? "";
+            if (String.IsNullOrWhiteSpace(raw)) return false;
+            if (typed.Length > 0) sealedRaw = ExtendSealed(raw, typed);
+            int end = sealedRaw == null ? -1 : typed.Length > 0 ? sealedRaw.Length : LiveSeal.FindEnd(sealedRaw, raw);
+            for (int i = end; i >= 0 && i < raw.Length; i++)
+                if (Char.IsLetterOrDigit(raw[i])) return true;
+            return false;
+        }
+
+        // The same box with nothing selected, a caret that is not in its place, and no key or click for a while.
+        private bool MayReturnLiveCaret(UiaTextTailResult tail, int restMs)
+        {
+            return CanResumeAfterEdit && PauseClockMs() - _liveTargetInputAtMs >= restMs && tail.Supported && !tail.HasSelection && tail.TextAfter != null && !FollowsSameText(tail)
+                && UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId);
+        }
+
+        // The move itself, to be run on any thread.
+        private Func<CaretMove> PrepareCaretMove(IntPtr focus, long generation)
+        {
+            int takeId = _takeId;
+            bool stopping = _stopping;
             IntPtr window = _liveTarget.WindowHandle;
             string editor = _liveTarget.EditorRuntimeId, after = _liveTextAfterCaret, expected = LiveSeal.TrimBoxEnd(after);
             string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
             int least = _liveWordsSeen ? 1 : 12;
-            ThreadPool.QueueUserWorkItem(delegate
+            return delegate
             {
-                CaretMove result;
                 try
                 {
-                    result = UiaPasswordCheck.TryMoveCaret(window, focus, editor, after,
+                    return UiaPasswordCheck.TryMoveCaret(window, focus, editor, after,
                         delegate(string textBefore, string textAfter)
                         {
                             string before = LiveSeal.PlainChars(LiveSeal.TrimBox(textBefore));
                             return before.Length >= least && LiveSeal.SharesText(before, known)
                                 && textAfter != null && String.Equals(LiveSeal.TrimBoxEnd(textAfter), expected, StringComparison.Ordinal);
                         },
-                        delegate { return takeId == _takeId && MayMoveLiveCaret(window, generation); });
+                        delegate { return takeId == _takeId && stopping == _stopping && MayMoveLiveCaret(window, generation); });
                 }
-                catch (Exception) { result = CaretMove.Unreadable; }
-                Post(delegate { if (takeId == _takeId) OnLiveCaretMoved(result, window, generation); });
-            });
+                catch (Exception) { return CaretMove.Unreadable; }
+            };
         }
 
         // Asked right before the caret moves, also on the reader's thread.
         private bool MayMoveLiveCaret(IntPtr window, long generation)
         {
-            return !_stopping && !_disposed && CurrentForeignGeneration() == generation && QueryLiveForeground() == window
+            return !_disposed && CurrentForeignGeneration() == generation && QueryLiveForeground() == window
                 && !UnicodeTextInjector.IsModifierHeld() && !UnicodeTextInjector.IsMouseButtonHeld();
         }
 
-        private void OnLiveCaretMoved(CaretMove result, IntPtr window, long generation)
+        private bool FinishCaretMove(CaretMove result, long generation)
         {
-            _liveCaretMoving = false;
-            if (_liveTarget == null || !PauseGate.IsPaused || !IsLiveTypingUsable()) return;
             if (result == CaretMove.AtBoxEnd)
             {
                 string reason;
-                bool mayMove = CheckLiveTarget(_liveTarget, true, false, out reason) == LiveSendResult.Sent && MayMoveLiveCaret(window, generation);
+                bool mayMove = CheckLiveTarget(_liveTarget, true, false, out reason) == LiveSendResult.Sent && MayMoveLiveCaret(_liveTarget.WindowHandle, generation);
                 result = !mayMove ? CaretMove.Interrupted : AutoPaste.SendCtrlEnd(out reason) ? CaretMove.CtrlEnd : CaretMove.Unreadable;
             }
-            _log.Info("Live typing caret return (result=" + result + ", try=" + _liveCaretMoves + ").");
+            _log.Info("Live typing caret return (result=" + result + ", try=" + _liveCaretMoves + (_stopping ? ", at the end" : "") + ").");
+            if (result != CaretMove.Selected && result != CaretMove.CtrlEnd) return false;
+            _liveCaretReturnedAtMs = PauseClockMs();
+            return true;
         }
 
         // Words sent in the moment before Alt+Tab may never reach the box. Then exactly the last part of the
@@ -2702,6 +2819,12 @@ namespace Murmur.App
             return true;
         }
 
+        private string ExtendSealed(string raw, string typed)
+        {
+            return LiveSeal.Extend(_liveSealedRaw ?? "", raw, typed,
+                delegate(string text) { return ApplyLiveSafeText(_textPipeline != null ? _textPipeline.ApplyCorrections(text) : text); });
+        }
+
         // What was said and typed so far belongs to the user now. What comes next is typed like a new
         // take at the caret, so no later patch can reach into the user's edit. False, with nothing
         // changed, when the typed words cannot be found in the transcript.
@@ -2709,8 +2832,7 @@ namespace Murmur.App
         {
             if (_liveTypedBuilder.Length > 0)
             {
-                string end = LiveSeal.Extend(_liveSealedRaw ?? "", _liveTypedRaw ?? "", _liveTypedBuilder.ToString().Trim(),
-                    delegate(string raw) { return ApplyLiveSafeText(_textPipeline != null ? _textPipeline.ApplyCorrections(raw) : raw); });
+                string end = ExtendSealed(_liveTypedRaw ?? "", _liveTypedBuilder.ToString().Trim());
                 if (end == null) return false;
                 _liveSealedRaw = end;
             }
@@ -2739,12 +2861,13 @@ namespace Murmur.App
                 LiveSendResult check = CheckLiveTarget(_liveTarget, false, false, out reason);
                 LiveCaretPlace place = check != LiveSendResult.Sent ? LiveCaretPlace.Elsewhere
                     : LocateLiveCaret(_liveTarget.FocusHandle, true, out tail, out ignored);
+                if (place == LiveCaretPlace.Elsewhere && check == LiveSendResult.Sent) place = ReturnLiveCaretAtEnd(raw, ref tail);
                 _liveCaretProblem = check != LiveSendResult.Sent ? check.ToString()
                     : place == LiveCaretPlace.Unknown || place == LiveCaretPlace.Elsewhere ? CaretProblem(tail, _liveTarget.EditorRuntimeId) : null;
                 if (place == LiveCaretPlace.AfterTypedText && !LiveTakeSealed) return false;
                 bool atEnd = place == LiveCaretPlace.AfterEditedText;
                 if (!_liveTargetEdited && !atEnd && !LiveTakeSealed) return false; // only clicked
-                if (_liveTargetEdited || atEnd)
+                if (atEnd || (_liveTargetEdited && place != LiveCaretPlace.AfterTypedText))
                 {
                     bool found = SealLiveTake(atEnd ? tail.TailText : null);
                     _liveTypingDiverged = !atEnd; // the new words are only offered
@@ -3501,7 +3624,9 @@ namespace Murmur.App
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = false;
+            _liveCaretMoving = _liveCaretReturnOff = _livePauseSeen = false;
+            _liveCaretReturnedAtMs = _liveLastWordHeardMs = 0;
+            _liveWordsHeard = _liveWordsAtPause = 0;
             ShowLiveTypingPaused(false);
             _livePausedAwayLogged = _liveStopShown = false;
             _liveTakeStartForeignGeneration = 0;

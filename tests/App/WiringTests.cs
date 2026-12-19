@@ -80,6 +80,8 @@ namespace Murmur.Tests.App
                 CaretGoesBack();
                 CaretStaysWhenInDoubt();
                 CaretWaitsForTheUser();
+                EditsWinOverSpeech();
+                CaretGoesBackAtTheEnd();
                 PillFollowsLiveTyping();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
@@ -533,8 +535,19 @@ namespace Murmur.Tests.App
 
             public bool Flag(string name) { return Get<bool>(App, name); }
 
+            private string lastCommitted = "", lastTentative = "";
+
+            // The recognizer goes on listening and hears nothing new.
+            public void Quiet(int ms)
+            {
+                Now += ms;
+                Say(lastCommitted, lastTentative);
+            }
+
             public void Say(string committed, string tentative)
             {
+                lastCommitted = committed;
+                lastTentative = tentative;
                 Call(App, "ApplyLivePreviewUpdate", LiveUpdate(committed, tentative, committed, committed.Length > 0));
             }
 
@@ -981,13 +994,14 @@ namespace Murmur.Tests.App
             if (!take.Paused) take.TypeQueued();
         }
 
-        // Keys, then quiet, then the poll that reads the box.
+        // Keys, then quiet, then the polls that read the box: after 0.7 s, or 1.5 s when speech never stopped.
         private static void PressAndWait(AwayHarness take, params int[] keys)
         {
             foreach (int key in keys) take.Key(key);
             Check(take.Paused && !take.Flag("_liveTypingDiverged"), "a key in a box that can be read only pauses");
             take.Poll(30);
             take.Poll(800);
+            if (take.Paused) take.Poll(800);
             if (!take.Paused) take.Drain();
         }
 
@@ -1327,7 +1341,7 @@ namespace Murmur.Tests.App
                     take.Key(Back);
                     take.PasswordTail = true;
                     take.Poll(30);
-                    take.Poll(800);
+                    take.Poll(1600);
                     Check(take.Flag("_liveTypingPasswordDetected"), tier + ": a password box ends live typing");
                 }
             }
@@ -1410,6 +1424,12 @@ namespace Murmur.Tests.App
                             Check(take.Paused && take.Text == twice, name + "live typing waits (" + take.Text + ")");
                         }
                         string end = Final(take, "We walked along the rivers and back.");
+                        if (how == "click" || how == "key")
+                        {
+                            // Long at rest by then: the caret goes back behind the right one.
+                            Check(end == twice + ". " + twice + "s and back." && take.After == " The end.", name + "at the end the right sentence goes on [" + end + "]");
+                            continue;
+                        }
                         Check(end.StartsWith(twice + ">>", StringComparison.Ordinal) && end.EndsWith(" and back.", StringComparison.Ordinal)
                             || end == twice + ">>and back.", name + "the other sentence stays as it is [" + end + "]");
                         if (how.StartsWith("click", StringComparison.Ordinal))
@@ -1709,11 +1729,12 @@ namespace Murmur.Tests.App
         }
 
         // VS Code reads as the first letter of "The editor is not accessible" whatever stands in it.
-        // The user stops somewhere in the box, 700 ms pass, and then more words arrive.
+        // The user stops speaking and typing for a while, and then more words arrive.
         private static void SpeakAgain(AwayHarness take, string words)
         {
             take.Poll(30);
             take.Poll(800);
+            take.Quiet(500);
             take.Say(words, "");
             take.Poll(400);
         }
@@ -1750,6 +1771,7 @@ namespace Murmur.Tests.App
                             if (how == "edit, then away")
                             {
                                 take.Poll(800);
+                                take.Quiet(500);
                                 take.Say(more, "");
                                 take.Foreground = FakeTarget;
                                 take.Poll(30);
@@ -1763,6 +1785,7 @@ namespace Murmur.Tests.App
                             take.Drain();
                             if (how == "edit twice")
                             {
+                                take.Now += 3000;
                                 take.Key(Back);
                                 take.PlaceCaret(20);
                                 take.Document.Length -= 5;
@@ -1834,6 +1857,7 @@ namespace Murmur.Tests.App
                             take.Poll(30);
                             take.Poll(800);
                             if (doubt == "password") take.PasswordTail = true;
+                            take.Quiet(500);
                             take.Say(more, "");
                             for (int i = 0; i < 12; i++) take.Poll(400);
                             Check(take.Text + take.After == box && take.Sent.Count == sent && take.CtrlEnds == (after == "" && doubt.StartsWith("select ", StringComparison.Ordinal) ? 2 : 0), name + "nothing is typed (" + take.Text + "|" + take.After + ")");
@@ -2001,49 +2025,216 @@ namespace Murmur.Tests.App
             }
         }
 
-        // Nobody is pulled away while editing, or only because the last words are still being recognized.
+        // One key of a slow typist, and what it does to the box.
+        private static void Press(AwayHarness take, char letter)
+        {
+            take.Key(letter == '\b' ? Back : Char.ToUpperInvariant(letter));
+            if (letter == '\b') take.Document.Length--;
+            else take.Document.Append(letter);
+        }
+
+        private static string FirstWords(string text, int count)
+        {
+            return String.Join(" ", text.Split(' '), 0, Math.Min(count, text.Split(' ').Length));
+        }
+
+        // Time passes while the user goes on speaking, a word every 400 ms.
+        private static void SpeakOn(AwayHarness take, string all, ref int words, int ms)
+        {
+            for (int at = 0; at < ms; at += 100)
+            {
+                take.Poll(100);
+                if (at % 400 == 300) take.Say(FirstWords(all, ++words), "");
+                if (!take.Paused) take.Drain();
+            }
+        }
+
+        // Edits always win. Whoever corrects a word slowly while speaking goes on, is never pulled away and
+        // never finds words between their own letters; the words follow when they speak again or stop the take.
+        private static void EditsWinOverSpeech()
+        {
+            const string all = "please share the big report to Mark before lunch today and call Anna about the invoice because our customer waits for it and then go home to have some dinner with the whole family in the new place near the old bridge where we met last year";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (int between in new[] { 400, 1000, 1400, 2000 })
+                {
+                    foreach (string how in new[] { "stop later", "stop at once", "speak again" })
+                    {
+                        using (AwayHarness take = EditTake(tier, "", " Regards"))
+                        {
+                            string name = tier + ", a key every " + between + " ms, " + how + ": ";
+                            int words = 7;
+                            Speak(take, FirstWords(all, words));
+                            SpeakOn(take, all, ref words, 800);
+                            string typed = take.Text;
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret("please share the big".Length);
+                            foreach (char letter in "\b\b\bnew")
+                            {
+                                SpeakOn(take, all, ref words, between);
+                                Press(take, letter);
+                            }
+                            Check(take.CaretMoves == 0 && take.CtrlEnds == 0 && take.Text == "please share the new" && take.Text + take.After == typed.Replace("big", "new") + " Regards", name + "only the edit changed the box (" + take.Text + "|" + take.After + ")");
+                            string final = FirstWords(all, words) + ".", rest = final.Substring(typed.Length);
+                            if (how == "speak again")
+                            {
+                                take.Poll(300);
+                                take.Quiet(1300);
+                                take.Poll(400);
+                                Check(take.CaretMoves == 0 && take.Paused, name + "a pause alone moves nothing");
+                                words += 2;
+                                take.Say(FirstWords(all, words), "");
+                                for (int i = 0; i < 3; i++) take.Poll(400);
+                                take.Drain();
+                                Check(take.CaretMoves == 1 && take.Text == FirstWords(all, words).Replace("big", "new") && take.After == " Regards", name + "speaking again brings the words (" + take.Text + "|" + take.After + ")");
+                                continue;
+                            }
+                            if (how == "stop later") take.Poll(1600);
+                            string end = Final(take, final);
+                            Check(how == "stop later" ? end == final.Replace("big", "new") && take.After == " Regards" : end == "please share the new>>" + rest.TrimStart() && take.CaretMoves == 0, name + "the end [" + end + "|" + take.After + "]");
+                        }
+                    }
+                }
+                // Corrected by hand at the end of the text: nothing is typed between the letters.
+                foreach (int between in new[] { 600, 800, 1100, 1400 })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", at the end, a key every " + between + " ms: ";
+                        int words = 7;
+                        Speak(take, FirstWords(all, words));
+                        Check(take.Text.EndsWith("Mark", StringComparison.Ordinal), name + take.Text);
+                        foreach (char letter in "\b\b\b\bAnna")
+                        {
+                            Press(take, letter);
+                            SpeakOn(take, all, ref words, between);
+                        }
+                        Check(take.Text == "please share the big report to Anna", name + "only the user's letters (" + take.Text + ")");
+                        take.Poll(1000);
+                        take.Drain();
+                        Check(take.Text == "please share the big report to Anna" + FirstWords(all, words).Substring("please share the big report to Mark".Length), name + "then the words follow (" + take.Text + ")");
+                    }
+                }
+                // After a pause, or after Enter, it goes on as soon as before.
+                foreach (string how in new[] { "pause", "Enter", "neither" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, "we went to the big ship");
+                        if (how == "pause") take.Quiet(1300);
+                        take.Key(Back);
+                        take.Edit("we went to the big ");
+                        if (how == "Enter") { take.Key(Enter); take.Document.Append("\n"); }
+                        take.Poll(30);
+                        take.Poll(720);
+                        Check(take.Paused == (how == "neither"), tier + ", " + how + ": 0.7 s are enough unless speech went on");
+                    }
+                }
+            }
+        }
+
+        // What counts as speaking again.
         private static void CaretWaitsForTheUser()
         {
             const string said = "we walked to the old harbour this morning";
             foreach (LiveTargetTier tier in Tiers)
             {
-                foreach (bool click in new[] { true, false })
+                foreach (string how in new[] { "last words late, then thinking", "one uncertain word", "one settled word", "two uncertain words", "word right after the key", "key after speaking again", "slow PC", "busy PC", "silence known", "Ctrl+C" })
                 {
                     using (AwayHarness take = EditTake(tier, "", " Regards"))
                     {
-                        string name = tier + (click ? ", click: " : ", key: ");
+                        string name = tier + ", " + how + ": ";
                         Speak(take, said);
-                        if (click) take.Click(FakeTarget, true);
-                        else take.Key(LeftKey);
+                        take.Key(LeftKey);
                         take.PlaceCaret(20);
                         take.Poll(30);
-                        take.Poll(300);
-                        take.Say(said + " and", "then");
-                        take.Poll(350);
-                        take.Poll(350);
-                        take.Poll(350);
-                        Check(take.CaretMoves == 0, name + "words from before the edit do not call the caret");
-                        take.Key(Back);
-                        take.Say(said + " and then", "home");
-                        take.Poll(350);
-                        take.Poll(340);
-                        Check(take.CaretMoves == 0, name + "nor do words while the user is typing");
-                        take.Poll(400);
-                        take.Say(said + " and then", "home");
-                        take.Poll(400);
-                        Check(take.CaretMoves == 0 && take.Paused, name + "nor the same words again");
-                        take.Say(said + " and then", "home before");
-                        take.Key(Back);
-                        take.Poll(30);
-                        take.Poll(800);
-                        take.Poll(400);
-                        Check(take.CaretMoves == 0, name + "nor words from before the next key");
-                        take.Say(said + " and then", "home before dark");
-                        take.Poll(400);
-                        Check(take.CaretMoves == 1, name + "a new word does");
+                        bool moves = false;
+                        if (how == "last words late, then thinking")
+                        {
+                            take.Poll(270);
+                            take.Say(said + " and then", "");
+                            take.Poll(600);
+                            take.Say(said + " and then we", "");
+                            for (int i = 0; i < 6; i++) { take.Quiet(200); take.Poll(150); }
+                            Check(take.CaretMoves == 0, name + "nothing calls the caret");
+                            take.Say(said + " and then we went", "");
+                            moves = true;
+                        }
+                        else if (how == "slow PC" || how == "busy PC")
+                        {
+                            // Two seconds without a result, and all of the audio in it had words.
+                            take.Poll(1200);
+                            take.Poll(1200);
+                            take.Say(said + " and then we went", "");
+                        }
+                        else if (how == "silence known")
+                        {
+                            take.Poll(1200);
+                            Call(take.App, "NoteLiveWords", take.Now + 100);
+                            take.Poll(400);
+                            take.Say(said + " and then", "");
+                            moves = true;
+                        }
+                        else if (how == "word right after the key")
+                        {
+                            take.Quiet(1300);
+                            take.Key(Back);
+                            take.Document.Length--;
+                            take.Poll(300);
+                            take.Say(said, "and");
+                            take.Poll(400);
+                            take.Say(said, "and then");
+                            take.Poll(350);
+                            take.Say(said, "and then we");
+                            Check(take.CaretMoves == 0, name + "not yet");
+                            moves = true;
+                        }
+                        else if (how == "key after speaking again")
+                        {
+                            take.Quiet(1300);
+                            take.Say(said + " and", "");
+                            take.Key(Back);
+                            take.Document.Length--;
+                            for (int i = 0; i < 4; i++) { take.Poll(500); take.Say(said + " and then we went home early".Substring(0, 9 + 5 * i), ""); }
+                        }
+                        else
+                        {
+                            take.Quiet(1300);
+                            if (how == "one uncertain word") take.Say(said, "and");
+                            if (how == "one settled word") take.Say(said + " and", "");
+                            if (how == "two uncertain words") take.Say(said, "and then");
+                            if (how == "Ctrl+C") take.Key(0x43, AwayHarness.Ctrl);
+                            moves = how == "one settled word" || how == "two uncertain words";
+                        }
+                        for (int i = 0; i < 2; i++) take.Poll(400);
+                        Check(take.CaretMoves == (moves ? 1 : 0), name + (moves ? "the caret goes back" : "the caret stays") + " (" + take.CaretMoves + ")");
+                    }
+                }
+                // Going back into the text right after a return: never again in this take.
+                foreach (string back in new[] { "click", "arrow", "Home", "Backspace", "letter", "Enter", "Ctrl+C", "letter later" })
+                {
+                    using (AwayHarness take = EditTake(tier, "", " Regards"))
+                    {
+                        string name = tier + ", " + back + " after the return: ";
+                        Speak(take, said);
+                        take.Click(FakeTarget, true);
+                        take.PlaceCaret(20);
+                        SpeakAgain(take, said + " and then");
                         take.Poll(400);
                         take.Drain();
-                        Check(take.Text.StartsWith(said + " and then", StringComparison.Ordinal) && take.After == " Regards", name + "and everything follows (" + take.Text + ")");
+                        Check(take.CaretMoves == 1 && !take.Paused, name + "returned");
+                        take.Now += back == "letter later" ? 3100 : 1000;
+                        if (back == "click") take.Click(FakeTarget, true);
+                        else if (back == "Ctrl+C") take.Key(0x43, AwayHarness.Ctrl);
+                        else take.Key(back == "arrow" ? LeftKey : back == "Home" ? HomeKey : back == "Backspace" ? Back : back == "Enter" ? Enter : 0x41);
+                        take.PlaceCaret(10);
+                        SpeakAgain(take, said + " and then we went");
+                        take.Poll(400);
+                        bool again = back == "Enter" || back == "Ctrl+C" || back == "letter later";
+                        Check(take.CaretMoves == (again ? 2 : 1), name + (again ? "that is no going back" : "the caret is left alone") + " (" + take.CaretMoves + ")");
+                        take.Poll(1600);
+                        string end = Final(take, said + " and then we went home.");
+                        Check(again == (end.IndexOf(">>", StringComparison.Ordinal) < 0), name + "also at the end [" + end + "]");
                     }
                 }
                 // The caret stands in its place: nothing to move.
@@ -2051,9 +2242,75 @@ namespace Murmur.Tests.App
                 {
                     Speak(take, said);
                     take.Click(FakeTarget, true);
-                    SpeakAgain(take, said + " and");
+                    SpeakAgain(take, said + " and then");
                     take.Drain();
-                    Check(!take.Paused && take.CaretMoves == 0 && take.Text == said + " and", tier + ": a caret in its place is left alone");
+                    take.TypeQueued();
+                    Check(!take.Paused && take.CaretMoves == 0 && take.Text == said + " and then", tier + ": a caret in its place is left alone");
+                }
+            }
+        }
+
+        // Stopped with the caret elsewhere: one try for the missing words, and any doubt leaves the box alone.
+        private static void CaretGoesBackAtTheEnd()
+        {
+            const string said = "we walked to the old harbour this morning";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { "", " Regards" })
+                {
+                    foreach (string how in new[] { "click", "edit", "edit before an older edit", "shortcut still held", "only a full stop", "nothing missing", "selection", "other box", "other window", "key just before", "key meanwhile", "key after it", "modifier stays", "select does nothing", "stopped live typing" })
+                    {
+                        using (AwayHarness take = EditTake(tier, "", after))
+                        {
+                            string name = tier + ", " + how + ", '" + after + "': ", text = said;
+                            Speak(take, said);
+                            string spoken = said;
+                            if (how == "edit before an older edit")
+                            {
+                                PressAndWait(take, Back);
+                                take.Edit("we walked to the old harbour this ");
+                                PressAndWait(take, Back);
+                                spoken = said + " and then we went to the market";
+                                Speak(take, spoken);
+                                text = take.Text;
+                                Check(!take.Paused && text == "we walked to the old harbour this and then we went to the market", name + "sealed (" + text + ")");
+                            }
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret(20);
+                            if (how.StartsWith("edit", StringComparison.Ordinal))
+                            {
+                                take.Key(Back);
+                                take.Document.Length -= 4;
+                                text = text.Remove(16, 4);
+                            }
+                            take.Poll(how == "key just before" ? 1300 : 1600);
+                            if (how == "selection") take.Selection = true;
+                            if (how == "other box") take.EditorId = "42.9";
+                            if (how == "other window") take.Foreground = AwayHarness.Other;
+                            if (how == "key meanwhile") take.BeforeMove = delegate { InvokeHookKeyboardForWiring(take.Hook, Back); };
+                            if (how == "key after it") take.Select = delegate { InvokeHookKeyboardForWiring(take.Hook, Back); return true; };
+                            if (how == "select does nothing") take.Select = delegate { return false; };
+                            if (how == "stopped live typing") Set(take.App, "_liveTypingDiverged", true);
+                            int looks = 0;
+                            if (how == "shortcut still held") UnicodeTextInjector.ModifierHeldOverride = delegate { return ++looks < 5; };
+                            if (how == "modifier stays") take.Modifier = true;
+                            string box = take.Text + take.After;
+                            int caret = take.Text.Length, sent = take.Sent.Count;
+                            string final = how == "nothing missing" ? spoken : how == "only a full stop" ? spoken + "." : spoken + " and then home.";
+                            string end = Final(take, final);
+                            if (how == "click" || how.StartsWith("edit", StringComparison.Ordinal) || how == "shortcut still held")
+                            {
+                                Check(take.CaretMoves == 1 && end == text + " and then home." && take.After == after, name + "the words are typed at the end [" + end + "|" + take.After + "]");
+                                Check(take.Log.IndexOf(", at the end)", StringComparison.Ordinal) > 0, name + "and logged");
+                                continue;
+                            }
+                            Check(take.Text + take.After == box && take.Sent.Count == sent, name + "nothing is typed [" + end + "]");
+                            if (how != "key after it") Check(take.Text.Length == caret, name + "and the caret stays");
+                            Check((end.IndexOf(">>", StringComparison.Ordinal) > 0) == (final.Length > said.Length + 1), name + "the missing words are offered [" + end + "]");
+                            bool tried = how == "key meanwhile" || how == "key after it" || how == "modifier stays" || how == "select does nothing";
+                            Check(take.CaretMoves == (tried ? 1 : 0), name + "tries (" + take.CaretMoves + ")");
+                        }
+                    }
                 }
             }
         }
