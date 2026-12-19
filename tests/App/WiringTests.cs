@@ -78,6 +78,7 @@ namespace Murmur.Tests.App
                 BoxThatHidesItsText();
                 WordsLostWhileLeaving();
                 CaretGoesBack();
+                CaretReturnKnowsBlanks();
                 CaretStaysWhenInDoubt();
                 CaretWaitsForTheUser();
                 EditsWinOverSpeech();
@@ -1807,6 +1808,56 @@ namespace Murmur.Tests.App
                                 && log.IndexOf("harb", StringComparison.Ordinal) < 0 && log.IndexOf("Regards", StringComparison.Ordinal) < 0 && log.IndexOf("421.7", StringComparison.Ordinal) < 0, name + "logged without any text");
                             string end = Final(take, spoken + " again.");
                             Check(end + take.After == "Dear Ann, " + text + rest + " again." + after, name + "and the end is right [" + end + "]");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Blank characters are text too: the new line the user has begun, and the space that Chrome makes
+        // non-breaking when it stands next to the caret.
+        private static void CaretReturnKnowsBlanks()
+        {
+            const string said = "we walked to the old harbour", more = said + " and then home";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string line in new[] { "\r\n", "\n\n", "\r\n- " })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, said);
+                        take.Edit(said + line);
+                        PressAndWait(take, Enter);
+                        take.Click(FakeTarget, true);
+                        take.PlaceCaret(6);
+                        SpeakAgain(take, more);
+                        take.Poll(400);
+                        if (!take.Paused) { take.Drain(); take.TypeQueued(); }
+                        Check(take.Text == said + line + "and then home" && take.After == "", tier + ": the words go to the new line (" + take.Text + "|" + take.After + ")");
+                    }
+                }
+                foreach (string after in new[] { " Regards", " " + LongRest.Substring(0, 63) })
+                {
+                    // The space behind the caret, and the same one when the caret has gone elsewhere.
+                    foreach (bool elsewhere in new[] { false, true })
+                    {
+                        using (AwayHarness take = EditTake(tier, "", after))
+                        {
+                            string name = tier + ", " + after.Length + " characters after" + (elsewhere ? ", clicked elsewhere: " : ": ");
+                            Speak(take, said);
+                            take.Edit("we walked to the old ", "\u00A0" + after.Substring(1));
+                            PressAndWait(take, Back);
+                            Check(!take.Paused, name + "the place is recognized");
+                            if (elsewhere)
+                            {
+                                Set(take.App, "_liveTextAfterCaret", after);
+                                take.Click(FakeTarget, true);
+                                take.PlaceCaret(6);
+                            }
+                            SpeakAgain(take, more);
+                            take.Poll(400);
+                            if (!take.Paused) { take.Drain(); take.TypeQueued(); }
+                            Check(take.Text == "we walked to the old and then home", name + "and typing goes on there (" + take.Text + "|" + take.After + ")");
                         }
                     }
                 }

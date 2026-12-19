@@ -1885,7 +1885,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   read for the rest of the take (`WordsNotReadable`); before any such read the check after an edit must show at
   least 12 typed characters itself. The read also supplies the editor id when a freshly started browser gave none at take
   start. A read that times out means "try again": the next check while speaking, up to 600 ms at take end.
-  Non-breaking spaces and curly quotes count as the plain ones when the typed text is compared. A modifier
+  Non-breaking spaces and curly quotes count as the plain ones wherever text of the box is compared
+  (`LiveSeal.PlainChars`), as Chrome changes a space next to the caret. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
   Words sent just before the user switches away may never reach the box (`AfterLostWords`). When nothing was
   pressed in the target, at most one click brought the window back and the text after the caret is unchanged, a
@@ -1903,7 +1904,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   key within 3 s after a return (not Enter or Ctrl+C) ends returns for the take. When a check then finds the
   caret elsewhere in the same followed box with nothing selected, `UiaPasswordCheck.TryMoveCaret` looks for the end of
   the dictation on the reader's worker, off the UI thread, for at most 150 ms: counted back from the end of the
-  box when the text after the dictation ran to it, otherwise where its 64 characters stand exactly once within
+  box when the text after the dictation ran to it (`LiveSeal.CharsFromEnd`: a line the user has begun at the
+  end counts, so the words go there; other blanks behind the known text do not), otherwise where its 64 characters stand exactly once within
   4096 characters ahead and 2048 behind. The text after that place must be the known one and the text before it
   must share a run with the dictation. Right before the move the take, the foreground window, the input counter and
   held keys and buttons are checked again. `Select` on an empty range moves the caret; at the very end of the

@@ -544,17 +544,22 @@ namespace Murmur.App.Core
         }
 
         // How far before the end of a box the text after the dictation begins, or -1 when it is not there. end is
-        // the last text of the box; blank characters behind after do not count.
+        // the last text of the box. Other blank characters behind after do not count, unless the box ends exactly
+        // with it: then the user has begun a new line there.
         internal static int CharsFromEnd(string end, string after)
         {
+            end = PlainChars(end);
+            after = PlainChars(after);
             string text = TrimBoxEnd(end), expected = TrimBoxEnd(after);
+            if (text.Length > 0 && end.EndsWith(after, StringComparison.Ordinal)) return after.Length;
             return text.Length > 0 && text.EndsWith(expected, StringComparison.Ordinal) ? end.Length - text.Length + expected.Length : -1;
         }
 
         // How far behind the caret after begins (negative: before it). False unless it stands there exactly once.
         internal static bool FindOnce(string behind, string ahead, string after, out int offset)
         {
-            string text = behind + ahead;
+            string text = PlainChars(behind + ahead);
+            after = PlainChars(after);
             int at = text.IndexOf(after, StringComparison.Ordinal);
             offset = at - behind.Length;
             return at >= 0 && text.IndexOf(after, at + 1, StringComparison.Ordinal) < 0;
@@ -582,7 +587,7 @@ namespace Murmur.App.Core
             return (text ?? "").TrimEnd(EmptyBoxChars);
         }
 
-        // What editors change on their own: spaces at a line end and, in Word, the quotes. Same length.
+        // What editors change on their own: spaces at a line end or next to the caret and, in Word, the quotes. Same length.
         internal static string PlainChars(string text)
         {
             return (text ?? "").Replace('\u00A0', ' ').Replace('\u2018', '\'').Replace('\u2019', '\'').Replace('\u201C', '"').Replace('\u201D', '"');

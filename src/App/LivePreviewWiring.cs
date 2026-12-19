@@ -2640,7 +2640,7 @@ namespace Murmur.App
             int takeId = _takeId;
             bool stopping = _stopping;
             IntPtr window = _liveTarget.WindowHandle;
-            string editor = _liveTarget.EditorRuntimeId, after = _liveTextAfterCaret, expected = LiveSeal.TrimBoxEnd(after);
+            string editor = _liveTarget.EditorRuntimeId, after = _liveTextAfterCaret, expected = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(after));
             string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
             int least = _liveWordsSeen ? 1 : 12;
             return delegate
@@ -2652,7 +2652,7 @@ namespace Murmur.App
                         {
                             string before = LiveSeal.PlainChars(LiveSeal.TrimBox(textBefore));
                             return before.Length >= least && LiveSeal.SharesText(before, known)
-                                && textAfter != null && String.Equals(LiveSeal.TrimBoxEnd(textAfter), expected, StringComparison.Ordinal);
+                                && textAfter != null && String.Equals(LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(textAfter)), expected, StringComparison.Ordinal);
                         },
                         delegate { return takeId == _takeId && stopping == _stopping && MayMoveLiveCaret(window, generation); });
                 }
@@ -2763,12 +2763,12 @@ namespace Murmur.App
         {
             if (_liveTextAfterCaret == null) return true;
             if (tail.TextAfter == null) return false;
-            string after = LiveSeal.TrimBoxEnd(tail.TextAfter), expected = LiveSeal.TrimBoxEnd(_liveTextAfterCaret);
+            string after = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(tail.TextAfter)), expected = LiveSeal.PlainChars(LiveSeal.TrimBoxEnd(_liveTextAfterCaret));
             // Some editors report their placeholder as text, and it is gone after the first word: then
             // nothing of it may be left in the whole document.
             return String.Equals(after, expected, StringComparison.Ordinal)
                 || (after.Length == 0 && tail.TailText.Length < UiaPasswordCheck.MaxTailChars
-                    && tail.TailText.IndexOf(expected.Trim(), StringComparison.Ordinal) < 0);
+                    && LiveSeal.PlainChars(tail.TailText).IndexOf(expected.Trim(), StringComparison.Ordinal) < 0);
         }
 
         // The end of the dictation is recognized by the text after it, which an edit inside the
