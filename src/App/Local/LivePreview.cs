@@ -224,14 +224,14 @@ namespace Murmur.App.Local
             CancelLastTrigger(lastTriggeredAudioMs);
         }
 
-        public void CancelLastTrigger(long totalAudioMs)
+        public void CancelLastTrigger(long totalAudioMs, bool heardWords = false)
         {
             // Brief silence backoff: re-checking every ~150 ms of audio instead of re-snapshotting
             // a whole window on every 30 ms poll while the take is silent.
             silenceCooldownUntilAudioMs = totalAudioMs + 150;
             lastTriggeredAudioMs = previousTriggeredAudioMs;
             previousTriggeredAudioMs = 0;
-            if (lateStart) silentUpToMs = lastWindowEndMs;
+            if (lateStart && !heardWords) silentUpToMs = lastWindowEndMs;
         }
 
         // Plans the next rolling audio window, or returns ShouldRun=false with a skip reason.

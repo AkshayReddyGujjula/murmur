@@ -1157,8 +1157,8 @@ namespace Murmur.App
                 if (!result.VadHasSpeech)
                 {
                     // Silence window: back the scheduler trigger off, but never invalidate
-                    // an existing valid speculative final decode.
-                    _liveScheduler.CancelLastTrigger(windowEndMs);
+                    // an existing valid speculative final decode. Quiet speech may have been decoded all the same.
+                    _liveScheduler.CancelLastTrigger(windowEndMs, (result.Words != null && result.Words.Length > 0) || !String.IsNullOrWhiteSpace(result.Text));
                 }
                 else if (wasSpeculativePause && result.VadTrailingSilenceMs < 250)
                 {

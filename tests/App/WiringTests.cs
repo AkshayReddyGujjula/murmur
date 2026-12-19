@@ -127,6 +127,7 @@ namespace Murmur.Tests.App
                 PowerAndTeachMessagesReachTheTray();
                 PreviewSurvivesWorkerHiccups();
                 SlowPauseDecodesDoNotCostLiveWords();
+                QuietWordsAreNotSilence();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7085,6 +7086,41 @@ namespace Murmur.Tests.App
                 loadedKey.SetValue(take.Local, "model");
                 Call(take.App, "OnStreamPreviewResult", 5, state, 16000, StreamUpdateResult.Failure(1, AsrError.WorkerCrashed, "test"));
                 Check(LoadedKey(take.Local) == null && take.Flag("_liveStreamingFailed") && !take.Flag("_liveStreamingWanted"), "a crashed stream reloads the model and falls back");
+            }
+        }
+
+        // The model is late, and the voice detector hears no speech in a window that has words all the same.
+        private static void QuietWordsAreNotSilence()
+        {
+            using (AwayHarness take = VerifiedTake())
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                audio.Begin(5);
+                audio.Append(new short[16000 * 15], 0, 16000 * 15);
+                Set(take.App, "_takeAudio", audio);
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeLocal", true);
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveCommitter", new LocalAgreementCommitter(scheduler.TailStabilityMarginMs));
+                scheduler.PlanNext(600, 0, false, false); // no model yet
+                ulong revision = 0;
+                int decodes = 0;
+                for (int at = 12000; at <= 14000; at += 200)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, Get<LocalAgreementCommitter>(take.App, "_liveCommitter").CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    List<AsrWord> words = new List<AsrWord>();
+                    for (int i = 0; i * 1000 + 700 <= plan.WindowEndMs; i++)
+                        if (i * 1000 >= plan.WindowStartMs) words.Add(new AsrWord { Text = "word" + (char)('a' + i), StartMs = i * 1000, EndMs = i * 1000 + 700 });
+                    Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, new AsrPreviewResult { Id = 1, Revision = ++revision, WindowStartMs = plan.WindowStartMs,
+                        AudioMs = plan.WindowEndMs - plan.WindowStartMs, RunMs = 100, Text = "", Words = words.ToArray(), VadUsed = true, VadHasSpeech = decodes++ > 0 });
+                    take.TypeQueued();
+                }
+                Check(decodes > 1 && take.Text.StartsWith("worda wordb wordc wordd worde wordf wordg wordh wordi wordj", StringComparison.Ordinal), "quiet words at the start of a late take are typed (" + take.Text + ")");
             }
         }
 
