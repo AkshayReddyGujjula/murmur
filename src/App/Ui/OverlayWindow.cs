@@ -464,7 +464,7 @@ namespace Murmur.App.Ui
             }
 
             bool enabled;
-            animate = !SystemParametersInfo(0x1042, 0, out enabled, 0) || enabled; // SPI_GETCLIENTAREAANIMATION
+            animate = AnimationsForTests ?? (!SystemParametersInfo(0x1042, 0, out enabled, 0) || enabled); // SPI_GETCLIENTAREAANIMATION
             float previousScale = displayScale;
             bool selectMonitor = !wasShowing || overlayMode == OverlayMode.Starting
                 || (overlayMode == OverlayMode.Recording && previousMode != OverlayMode.Starting && previousMode != OverlayMode.Recording)
@@ -702,6 +702,9 @@ namespace Murmur.App.Ui
             testScale = scale;
             testClock = clock;
         }
+
+        // In place of the Windows setting, which is off on Windows Server.
+        internal bool? AnimationsForTests { get; set; }
 
         internal void TickForTests() { OnTick(this, EventArgs.Empty); }
 
