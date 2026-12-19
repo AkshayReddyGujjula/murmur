@@ -76,6 +76,7 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
 | **Red X** | The take or delivery failed. The tray menu keeps the explanation. |
 | **Recent** in the tray menu | Copy a previous transcript again. |
+| **Paste last dictation** in the tray menu | Paste the last transcript into the window you were in. |
 | **Quit Murmur** | Close Murmur (and its owned Claude child, if you turned Claude on). |
 
 Murmur is silent. It plays no sounds; the pill shows you what's happening.

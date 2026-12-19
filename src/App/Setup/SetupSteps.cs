@@ -927,10 +927,11 @@ namespace Murmur.App.Setup
 
     internal sealed class TryItStep : SetupStep
     {
-        private Label _steps, _status, _pasteNote, _nothing, _intoCaption;
+        private Label _steps, _status, _pasteNote, _nothing, _intoCaption, _liveNote;
+        private Control _liveSection, _liveRow;
         private TextBox _box;
         private CheckBox _auto;
-        private ComboBox _into;
+        private ComboBox _into, _live;
         private Button _startTray;
         private int _length;
 
@@ -952,6 +953,11 @@ namespace Murmur.App.Setup
                 if (_box.TextLength - _length >= 2 && !Host.TextArrived) { Host.TextArrived = true; Host.RefreshCurrent(); }
                 _length = _box.TextLength;
             };
+            // Words typed live arrive one character at a time too, but as a key no keyboard has.
+            _box.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Packet && !Host.TextArrived) { Host.TextArrived = true; Host.RefreshCurrent(); }
+            };
             // A FixedSingle TextBox keeps a system-grey native border Theme does not repaint while
             // enabled (D-04), so the box is borderless inside a 1px frame painted with the theme token.
             Panel boxFrame = new Panel
@@ -971,6 +977,15 @@ namespace Murmur.App.Setup
             Add(_nothing);
             _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RefreshCurrent(); });
             Buttons(_startTray);
+
+            _liveSection = Section("While you speak");
+            _live = Combo("Show my words", LiveWordChoices.For(Host.Choices.LivePreview), delegate(int index)
+            {
+                Host.Choices.LivePreview = LiveWordChoices.At(index);
+                Host.SaveChoices(false);
+            });
+            _liveRow = Row("Show my words", _live);
+            _liveNote = Note("");
 
             Section("When a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.Choices.AutoPaste = on; Host.SaveChoices(false); Host.RefreshCurrent(); });
@@ -1003,7 +1018,13 @@ namespace Murmur.App.Setup
                 _auto.Checked = c.AutoPaste;
                 int into = PasteDestinations.IndexOf(c.PasteInto);
                 if (_into.SelectedIndex != into) _into.SelectedIndex = into;
+                int live = LiveWordChoices.IndexOf(c.LivePreview);
+                if (_live.SelectedIndex != live) _live.SelectedIndex = live;
             });
+            // Claude sends no words before the end, so the question is only for the offline engine.
+            _liveSection.Visible = _liveRow.Visible = _liveNote.Visible = c.Transcriber != TranscriberMode.Claude;
+            _liveNote.Text = c.Transcriber == TranscriberMode.Auto ? "Only when this PC transcribes. With Claude, the words come when you finish."
+                : "If this PC is too slow for it, the words come when you finish.";
             _into.Enabled = c.AutoPaste;
             // The caption belongs to the combo, so it dims with it (D-03).
             if (_intoCaption != null) _intoCaption.ForeColor = c.AutoPaste ? SettingsForm.Ink : Theme.DisabledText;

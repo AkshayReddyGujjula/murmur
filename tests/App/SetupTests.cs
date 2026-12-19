@@ -37,6 +37,7 @@ namespace Murmur.Tests.App
                 CheckDriveAdvice();
                 CheckSettingsRoundTrip();
                 CheckChoices();
+                CheckLiveWords();
                 CheckMessages();
                 CheckSetupRoutes();
                 CheckIpcPeers();
@@ -270,6 +271,29 @@ namespace Murmur.Tests.App
             again.MeetingConsentAcknowledged = true;
             keep.ApplyTo(again);
             Check(again.MeetingConsentAcknowledged, "skipping meetings never withdraws an earlier consent");
+        }
+
+        private static void CheckLiveWords()
+        {
+            AppSettings fresh = new AppSettings();
+            Check(SetupChoices.From(fresh).LivePreview == LivePreviewMode.CaptionPill && LiveWordChoices.IndexOf(LivePreviewMode.CaptionPill) == 0, "today's default is the first answer");
+            Check(LiveWordChoices.For(LivePreviewMode.TypeLive).Length == 3 && LiveWordChoices.For(LivePreviewMode.Both).Length == 4, "three answers, and Both only for someone who has it");
+            foreach (LivePreviewMode mode in Enum.GetValues(typeof(LivePreviewMode)))
+            {
+                int index = LiveWordChoices.IndexOf(mode);
+                Check(index >= 0 && index < LiveWordChoices.For(mode).Length && LiveWordChoices.At(index) == mode, "running setup again shows " + mode);
+                AppSettings had = new AppSettings();
+                had.LivePreview = mode;
+                AppSettings target = new AppSettings();
+                target.LivePreview = mode;
+                SetupChoices.From(had).ApplyTo(target);
+                Check(target.LivePreview == mode, "an untouched answer keeps " + mode);
+            }
+            SetupChoices choices = SetupChoices.From(fresh);
+            choices.LivePreview = LivePreviewMode.TypeLive;
+            AppSettings saved = new AppSettings();
+            choices.ApplyTo(saved);
+            Check(saved.LivePreview == LivePreviewMode.TypeLive, "a new answer is saved");
         }
 
         private static void CheckMessages()

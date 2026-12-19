@@ -83,7 +83,11 @@ namespace Murmur.Tests.App
             {
                 case "echo":
                     Console.Out.Write(String.Join("|", args) + "\n" + Environment.GetEnvironmentVariable("GH_PROMPT_DISABLED") + Environment.GetEnvironmentVariable("GH_NO_UPDATE_NOTIFIER")
-                        + Environment.GetEnvironmentVariable("GH_TELEMETRY") + Environment.GetEnvironmentVariable("GH_DEBUG") + (Console.In.ReadToEnd().Length == 0 ? " no input" : ""));
+                        + Environment.GetEnvironmentVariable("GH_TELEMETRY") + Environment.GetEnvironmentVariable("GH_DEBUG") + (OnlyMark(Console.OpenStandardInput()) ? " no input" : ""));
+                    return 0;
+                case "utf8": // gh writes UTF-8, whatever the console uses
+                    byte[] text = new UTF8Encoding(false).GetBytes("caf\u00e9 \u2192 \u65e5");
+                    using (Stream raw = Console.OpenStandardOutput()) raw.Write(text, 0, text.Length);
                     return 0;
                 case "flood":
                     Console.Error.Write(new string('e', 400000));
@@ -94,6 +98,14 @@ namespace Murmur.Tests.App
                     return 0;
                 default: return 9;
             }
+        }
+
+        // Nothing, or only the byte order mark .NET sends when the console uses UTF-8.
+        private static bool OnlyMark(Stream input)
+        {
+            MemoryStream all = new MemoryStream();
+            input.CopyTo(all);
+            return all.Length == 0 || BitConverter.ToString(all.ToArray()) == "EF-BB-BF";
         }
 
         private static int PlayMurmur(string[] args)
@@ -240,6 +252,24 @@ namespace Murmur.Tests.App
             Environment.SetEnvironmentVariable("GH_DEBUG", "api");
             using (GhCli cli = new GhCli(delegate { return gh; }))
             {
+                Encoding console = Console.InputEncoding;
+                foreach (int codePage in new[] { 437, 65001 })
+                {
+                    try { Console.InputEncoding = Encoding.GetEncoding(codePage); }
+                    catch (IOException) { } // no console
+                    try
+                    {
+                        Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "echo");
+                        Check(cli.Run("api \"a b\" c", 20000).Output.EndsWith(" no input"), "no input for gh in code page " + codePage);
+                        Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "utf8");
+                        Check(cli.Run("x", 20000).Output == "caf\u00e9 \u2192 \u65e5", "gh's output is read as UTF-8 in code page " + codePage);
+                    }
+                    finally
+                    {
+                        try { Console.InputEncoding = console; }
+                        catch (IOException) { }
+                    }
+                }
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "echo");
                 GhResult result = cli.Run("api \"a b\" c", 20000);
                 Check(result.Ok && result.Output.Replace("\r", "") == "api|a b|c\n11false no input", "gh gets its arguments, quiet settings and no input: " + result.Output);

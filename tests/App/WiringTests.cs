@@ -98,6 +98,7 @@ namespace Murmur.Tests.App
                 PreviewSurvivesWorkerHiccups();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
+                PasteLastInTheTrayMenu();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
                 Console.WriteLine("PASS: live typing pauses while the target is away, resumes after a verified return, catches up exactly once and still refuses edits, passwords and moved carets.");
                 Console.WriteLine("PASS: locking, sleeping and the 15-minute cap keep what was said; the next take waits for the last one to settle; worker hiccups are retried; only editable elements get live typing.");
@@ -4364,6 +4365,46 @@ namespace Murmur.Tests.App
                     done.Set();
                     holder.Join();
                 }
+            }
+        }
+
+        private static void PasteLastInTheTrayMenu()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_takeId", 0);
+                take.Settings.KeepHistory = false;
+                Func<Murmur.App.Ui.TrayItem> item = delegate
+                {
+                    List<Murmur.App.Ui.TrayItem> menu = (List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu");
+                    int recent = menu.FindIndex(delegate(Murmur.App.Ui.TrayItem i) { return i.Text == "Recent"; });
+                    return menu[recent + 1];
+                };
+                Check(item().Text == "Paste last dictation   " + take.Settings.PasteLastShortcut.Label, "Paste last is right under Recent, with its shortcut");
+                Check(!item().Enabled, "greyed out while there is nothing to paste");
+                Set(take.App, "_lastTranscript", "the last words");
+                Check(item().Enabled, "available once there is a transcript");
+                Set(take.App, "_takeId", 5);
+                Check(!item().Enabled, "greyed out during a take");
+                Set(take.App, "_takeId", 0);
+                take.Settings.PasteLastShortcut = ShortcutBinding.None;
+                Check(item().Text == "Paste last dictation", "no shortcut, no shortcut text");
+
+                Func<bool> micLine = delegate
+                {
+                    return ((List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu")).Exists(
+                        delegate(Murmur.App.Ui.TrayItem i) { return i.IsHeader && i.Text == "Microphone: Headset (WH-1000XM5)"; });
+                };
+                Check(!micLine() && TrayApp.MicHeader(null) == null && TrayApp.MicHeader(" ") == null, "no microphone line without a name");
+                Set(take.App, "_micName", "Headset (WH-1000XM5)");
+                Check(micLine(), "the menu names the microphone");
+                string shortened = TrayApp.MicHeader("Microphone Array (Intel\u00ae Smart Sound Technology for Digital Microphones)");
+                Check(shortened == "Microphone: Microphone Array (Intel\u00ae Smar\u2026", "a long name is shortened (got \"" + shortened + "\")");
+
+                // No window was in front: the text is copied, never pasted somewhere else.
+                WithBusyClipboard(delegate { Call(take.App, "PasteLastFromMenu"); });
+                Check(Get<string>(take.App, "_lastResultNotice") == "Couldn't copy - open Recent to try again", "a failed copy says so");
+                Check(Get<Timer>(take.App, "_pasteTimer") == null && take.Log.IndexOf("the last words", StringComparison.Ordinal) < 0, "nothing is pasted or logged");
             }
         }
 
