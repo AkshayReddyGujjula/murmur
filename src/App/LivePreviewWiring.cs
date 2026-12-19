@@ -346,6 +346,11 @@ namespace Murmur.App
                     ? UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out targetReason)
                     : UnicodeTextInjector.CaptureAndCheck(out targetReason);
                 _liveTypingEligible = _liveTarget != null;
+                if (_takeTarget != null && _takeTarget.EditUnfinished)
+                {
+                    _liveTypingEligible = false;
+                    targetReason = "the caret was still in an edit when the last take reached 15 minutes; the text follows at the end.";
+                }
                 if (!_liveTypingEligible)
                 {
                     _log.Info("Live typing disabled for take " + takeId + ": " + targetReason);
@@ -2615,13 +2620,13 @@ namespace Murmur.App
             });
         }
 
-        // Stopping the take says that the user is finished, so the caret goes back once for the words still
+        // Stopping the take says that the user is finished (the 15 minute limit does not), so the caret goes back once for the words still
         // missing, unless the user had gone on editing after an earlier return. Any doubt leaves it, and the
         // words are offered for pasting.
         private LiveCaretPlace ReturnLiveCaretAtEnd(string raw, ref UiaTextTailResult tail)
         {
             long generation = CurrentForeignGeneration();
-            if (_liveTypingDiverged || _liveCaretReturnOff || generation > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration)
+            if (_liveTypingDiverged || _liveCaretReturnOff || _queuedByCap || generation > Math.Max(_liveLastClassifiedForeignGeneration, _liveTakeStartForeignGeneration)
                 || !MayReturnLiveCaret(tail, LiveCaretReturnAtEndRestMs) || !HasUntypedWords(raw)) return LiveCaretPlace.Elsewhere;
             // The stop shortcut may still be held.
             for (int i = 0; i < 40 && UnicodeTextInjector.IsModifierHeld(); i++) Thread.Sleep(25);

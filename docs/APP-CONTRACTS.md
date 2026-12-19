@@ -1607,7 +1607,9 @@ controller; Program wires them.
   or the latest running-preview Silero verdict hears speech with under 10 s of trailing silence) and the
   session is unlocked on the default-input desktop, the take finishes with a "· continued at 15 min" note
   and a fresh take is queued reusing the capped take's target window/focus; the mic stops with the old
-  take, so speech between the two takes (final transcription, delivery and return) is not recorded.
+  take, so speech between the two takes (final transcription, delivery and return) is not recorded. When the
+  user was in the middle of an edit at that moment (`TakeTarget.EditUnfinished`), the caret is not put back
+  and the fresh take types nothing live, as its caret stands in the edit; its text comes at its end.
   Otherwise it auto-finishes with a "· auto-finished at 15 min" note and does not continue (a forgotten microphone
   stays off; no silence auto-stop). A shortcut/tray stop press while a cap continuation is queued clears
   it instead of starting another take; in Hold/Hybrid the still-held trigger's release ends the

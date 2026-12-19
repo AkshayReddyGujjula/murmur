@@ -13,6 +13,7 @@ namespace Murmur.App.Core
         public uint ProcessId;
         public long ProcessStart;
         public IntPtr Focus;
+        public bool EditUnfinished;   // for a continued take: the user was editing the text when the last one ended
     }
 
     // Paste: into Window (the current foreground, or the unchanged start window).

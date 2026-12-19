@@ -1865,6 +1865,7 @@ namespace Murmur.App
                 _queuedStart = true;
                 _queuedByCap = true;
                 _continueTarget = _takeTarget; // the continued take keeps this window even if another one is in front when it starts
+                if (_takeTarget != null) _takeTarget.EditUnfinished = _liveTypingDiverged || LiveCaretMayHaveMoved;
             }
             else
             {

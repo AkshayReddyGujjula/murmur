@@ -2513,7 +2513,7 @@ namespace Murmur.Tests.App
             {
                 foreach (string after in new[] { "", " Regards" })
                 {
-                    foreach (string how in new[] { "click", "edit", "edit before an older edit", "shortcut still held", "only a full stop", "nothing missing", "selection", "other box", "other window", "key just before", "key meanwhile", "key after it", "modifier stays", "select does nothing", "stopped live typing" })
+                    foreach (string how in new[] { "click", "edit", "edit before an older edit", "shortcut still held", "only a full stop", "nothing missing", "selection", "other box", "other window", "key just before", "key meanwhile", "key after it", "modifier stays", "select does nothing", "stopped live typing", "15 minutes" })
                     {
                         using (AwayHarness take = EditTake(tier, "", after))
                         {
@@ -2546,6 +2546,7 @@ namespace Murmur.Tests.App
                             if (how == "key after it") take.Select = delegate { InvokeHookKeyboardForWiring(take.Hook, Back); return true; };
                             if (how == "select does nothing") take.Select = delegate { return false; };
                             if (how == "stopped live typing") Set(take.App, "_liveTypingDiverged", true);
+                            if (how == "15 minutes") Set(take.App, "_queuedByCap", true);
                             int looks = 0;
                             if (how == "shortcut still held") UnicodeTextInjector.ModifierHeldOverride = delegate { return ++looks < 5; };
                             if (how == "modifier stays") take.Modifier = true;
@@ -6156,6 +6157,20 @@ namespace Murmur.Tests.App
                 take.WaitForTakeEnd();
                 Check(take.StartTried && !take.Flag("_queuedByCap") && !take.Flag("_takeApproachingCapWarning"), "the new take follows by itself, without the warning");
             }
+            // In the middle of an edit the next take must not type at that caret.
+            foreach (string state in new[] { "", "_liveTargetEdited", "_liveCaretUnverified", "_liveTypingDiverged" })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    take.Speak(1);
+                    TakeTarget target = new TakeTarget();
+                    Set(take.App, "_takeTarget", target);
+                    if (state != "") Set(take.App, state, true);
+                    Call(take.App, "OnTakeReachedCap", 5);
+                    Check(Get<TakeTarget>(take.App, "_continueTarget") == target && target.EditUnfinished == (state != ""), "the next take knows of an open edit (" + state + ")");
+                    take.WaitForTakeEnd();
+                }
+            }
             using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
             {
                 take.Speak(1);
@@ -6312,8 +6327,9 @@ namespace Murmur.Tests.App
             string root = Path.Combine(Path.GetTempPath(), "murmur-wiring-start-" + Guid.NewGuid().ToString("N"));
             try
             {
-                foreach (bool editable in new[] { true, false })
+                foreach (string element in new[] { "edit", "button", "open edit" })
                 {
+                    bool editable = element != "button", types = element == "edit";
                     using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
                     using (LocalTranscriber local = NewChunkTestLocal(WriteChunkTestModels(root, "cohere-transcribe-2.0-Q4_K_M.gguf")))
                     using (Control window = new Control())
@@ -6321,6 +6337,7 @@ namespace Murmur.Tests.App
                         window.CreateControl();
                         TakeTarget target = new TakeTarget();
                         target.Window = target.Focus = window.Handle;
+                        target.EditUnfinished = element == "open edit";
                         Set(take.App, "_local", local);
                         Set(take.App, "_localConfigured", true);
                         Set(take.App, "_takeLocal", true);
@@ -6333,8 +6350,8 @@ namespace Murmur.Tests.App
                         Call(take.App, "StartLocalLivePreview", 5);
                         Check(Get<LivePreviewScheduler>(take.App, "_liveScheduler") != null && Get<Timer>(take.App, "_livePreviewTimer").Enabled,
                             "the preview runs either way (" + take.Log + ")");
-                        Check(Get<LiveTypingTarget>(take.App, "_liveTarget") != null && take.Flag("_liveTypingEligible") == editable,
-                            "live typing starts only in an element that takes text (" + take.Log + ")");
+                        Check(Get<LiveTypingTarget>(take.App, "_liveTarget") != null && take.Flag("_liveTypingEligible") == types,
+                            "live typing starts only in an element that takes text, and not in an open edit (" + take.Log + ")");
                         Call(take.App, "StopLocalLivePreviewTimers");
                     }
                 }
