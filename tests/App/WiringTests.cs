@@ -2330,8 +2330,7 @@ namespace Murmur.Tests.App
                             take.Key(Back);
                             take.Document.Length -= 8;
                             take.Poll(30);
-                            take.Say(more, "");
-                            for (int i = 0; i < 39; i++) { take.Poll(100); Check(Signs(take) == "bars ", name + "nobody is asked while Murmur waits on purpose (" + i + ")"); }
+                            for (int i = 0; i < 39; i++) { take.Poll(100); if (i == 6) take.Say(more, ""); Check(Signs(take) == "bars ", name + "nobody is asked while Murmur waits on purpose (" + i + ")"); }
                             take.Poll(400);
                             Check(!take.Paused && Signs(take) == "", name + "and on");
                         }
@@ -2501,9 +2500,9 @@ namespace Murmur.Tests.App
                             if (++letters < 3 || letters == 10) SpeakOn(take, all, ref words, between); else StaySilent(take, between);
                         }
                         Check(take.CaretMoves == 0 && take.Text == "please share the smaller", name + "only the user's letters (" + take.Text + ")");
-                        // Then silence again and new words: only 2.5 s after the last letter.
-                        Press(take, 'x');
-                        take.Quiet(1300);
+                        // Then an arrow key, silence again and new words: only 2.5 s after that key.
+                        take.Key(LeftKey);
+                        StaySilent(take, 1400);
                         words += 2;
                         take.Say(FirstWords(all, words), "");
                         for (int i = 0; i < 2; i++) take.Poll(400);
