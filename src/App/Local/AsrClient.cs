@@ -264,6 +264,8 @@ namespace Murmur.App.Local
                 else
                 {
                     result = TranscribeOnceRequest(makeRequest, sampleCount);
+                    // The worker dropped its model while idle (low system RAM): the next request reloads it.
+                    if (result.Error == AsrError.NotLoaded) result = TranscribeOnceRequest(makeRequest, sampleCount);
                     // A payload the worker rejected with an ErrorReply would be rejected again: no restart.
                     if (result.Error == AsrError.Timeout || result.Error == AsrError.WorkerCrashed
                         || (result.Error == AsrError.Protocol && !workerRejected))

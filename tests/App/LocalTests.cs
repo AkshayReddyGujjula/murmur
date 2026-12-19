@@ -52,6 +52,7 @@ namespace Murmur.Tests.App
                 TestLocalTranscriberConcurrency();
                 TestTakeCancelSparesDiarization();
                 TestClientHappyPath();
+                TestClientReloadsDroppedModel();
                 TestClientPayloadRejects();
                 TestClientFallbackAndLocked();
                 TestClientHangRestart();
@@ -70,6 +71,9 @@ namespace Murmur.Tests.App
                 TestStreamResetGuard();
                 TestIntegratedGpuWiring();
                 TestVulkanVerifiedWorkingGate();
+                TestPreviewErrorStreak();
+                TestRecycleAfterResume();
+                TestNoteWorkerModelUnloaded();
                 TestPreviewDropRepliesCancelled();
                 TestStreamBeginMintsFreshId();
                 TestPrewarmSkipsWarmupOnFakeWorker();
@@ -1318,6 +1322,20 @@ namespace Murmur.Tests.App
                 client.Stop();
                 WaitExit(pid, 5000, "stop");
                 Check(!client.IsRunning, "stopped");
+            }
+        }
+
+        // The worker can unload its model while idle (critical system RAM) without the client noticing.
+        private static void TestClientReloadsDroppedModel()
+        {
+            using (AsrClient client = Fake("drop-model"))
+            {
+                Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "drop-model load");
+                int pid = client.WorkerProcessId;
+                Check(client.Transcribe(new float[16000], null).Ok, "take before the model is dropped");
+                AsrTranscription after = client.Transcribe(new float[16000], null);
+                Check(after.Ok && !after.Restarted && client.WorkerProcessId == pid,
+                    "a dropped model is reloaded in the same worker: " + after.Error + " " + after.Message);
             }
         }
 
@@ -2709,6 +2727,279 @@ namespace Murmur.Tests.App
             }
         }
 
+        // ---- Resume recycle and transient worker hiccups ------------------------------------------
+
+        private static void TestPreviewErrorStreak()
+        {
+            LivePreviewScheduler sched = new LivePreviewScheduler(new FakePowerProvider(), false);
+            string reason;
+            Check(LivePreviewScheduler.ConsecutiveErrorLimit == 3, "three failures in a row end live preview");
+            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "error-streak take begins");
+            int stride = sched.CurrentStrideMs;
+            double rtf = sched.CalibratedRtf;
+            sched.RecordObservation(9000, 1100, false, false);
+            Check(!sched.DisabledForTake, "one worker error does not pause live preview");
+            sched.RecordObservation(9000, 1100, false, false);
+            Check(!sched.DisabledForTake && sched.CurrentStrideMs == stride && sched.CalibratedRtf == rtf,
+                "two errors neither pause live preview nor feed the speed statistics");
+            sched.RecordObservation(80, 1100, true, false);
+            sched.RecordObservation(80, 1100, false, false);
+            sched.RecordObservation(80, 1100, false, false);
+            Check(!sched.DisabledForTake, "a success between errors restarts the streak");
+            sched.RecordObservation(80, 1100, false, true);
+            Check(!sched.DisabledForTake, "an aborted preview does not count as an error");
+            sched.RecordObservation(80, 1100, false, false);
+            Check(sched.DisabledForTake && sched.DisabledReason == "Live preview paused after repeated worker errors.",
+                "three errors in a row pause live preview: " + sched.DisabledReason);
+
+            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "next take begins");
+            sched.RecordObservation(80, 1100, false, false);
+            sched.RecordObservation(80, 1100, false, false);
+            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "another take begins");
+            sched.RecordObservation(80, 1100, false, false);
+            sched.RecordObservation(80, 1100, false, false);
+            Check(!sched.DisabledForTake, "the error streak does not carry over to the next take");
+        }
+
+        // A LocalTranscriber on one scripted fake worker, so behaviour changes between takes
+        // without Configure (which would replace the worker).
+        private sealed class ScriptedLocal : IDisposable
+        {
+            private readonly string root;
+            private readonly string script;
+            private readonly List<string> log = new List<string>();
+            internal readonly string Models;
+            internal readonly LocalTranscriber Local;
+
+            internal ScriptedLocal(string modelName)
+            {
+                root = LocalScratch();
+                Models = Path.Combine(root, "models");
+                Touch(Path.Combine(Models, "m", modelName + ".gguf"), 1024);
+                Touch(Path.Combine(Models, "runtime", LocalRuntime.FolderName, "transcribe.dll"), 1);
+                script = Path.Combine(root, "script.txt");
+                Script("ok");
+                LocalEngineConfig config = FakeLocalConfig("scripted", Models);
+                config.WorkerArguments = new[] { "--fake-worker", "scripted", script };
+                Local = new LocalTranscriber(delegate { return Gpu(true, 2000); });
+                Local.Diagnostic += delegate(string line) { lock (log) log.Add(line); };
+                Local.Configure(config);
+            }
+
+            // With no model installed the follow-up Prewarm cannot load, so cleared fields stay visible.
+            internal void RemoveModelAndMarkWarmed()
+            {
+                Directory.Delete(Path.Combine(Models, "m"), true);
+                typeof(LocalTranscriber).GetField("warmedKey", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(Local, "warmed");
+            }
+
+            internal bool LoadCacheCleared
+            {
+                get
+                {
+                    return Field("loadedKey") == null && Field("loadedModelId") == null && (long)Field("loadedModelBytes") == 0
+                        && Field("warmedKey") == null;
+                }
+            }
+
+            internal void Script(string behaviour) { File.WriteAllText(script, behaviour); }
+
+            internal int Logged(string part) { lock (log) return log.Count(delegate(string line) { return line.Contains(part); }); }
+            internal int Strikes { get { return Logged("/" + LocalTranscriber.VulkanStrikes + "): "); } }
+
+            internal object Field(string name)
+            {
+                return typeof(LocalTranscriber).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(Local);
+            }
+
+            internal bool Exempt { get { return (bool)Field("skipNextVulkanStrike"); } }
+            internal AsrClient Client { get { return (AsrClient)Field("client"); } }
+
+            internal void WaitUntil(Func<bool> done, string what)
+            {
+                Stopwatch clock = Stopwatch.StartNew();
+                while (!done())
+                {
+                    Check(clock.ElapsedMilliseconds < 15000, "timed out: " + what);
+                    Thread.Sleep(10);
+                }
+            }
+
+            internal void Recycle()
+            {
+                Local.RecycleAfterResume();
+                WaitUntil(delegate { return (int)Field("recycleInFlight") == 0; }, "recycle finishes");
+            }
+
+            internal void Warm()
+            {
+                Local.Prewarm();
+                WaitUntil(delegate { return Local.IsWorkerRunning && Field("loadedKey") != null; }, "prewarm finishes");
+            }
+
+            // Runs the action while another thread holds the transcriber's gate (Monitor is reentrant).
+            internal void WhileGateHeld(Action action)
+            {
+                object gate = Field("gate");
+                using (ManualResetEventSlim held = new ManualResetEventSlim(false))
+                using (ManualResetEventSlim release = new ManualResetEventSlim(false))
+                {
+                    Thread holder = new Thread(delegate () { lock (gate) { held.Set(); release.Wait(30000); } });
+                    holder.IsBackground = true;
+                    holder.Start();
+                    Check(held.Wait(5000), "gate holder started");
+                    try { action(); }
+                    finally { release.Set(); holder.Join(5000); }
+                }
+            }
+
+            public void Dispose()
+            {
+                Local.Dispose();
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        private static void CheckCpuText(LocalOutcome outcome, string what)
+        {
+            Check(outcome.Ok && outcome.RetriedOnCpu && outcome.Backend == "cpu" && outcome.Text.StartsWith("chunk", StringComparison.Ordinal),
+                what + ": error=" + outcome.Error + " backend=" + outcome.Backend + " retried=" + outcome.RetriedOnCpu);
+        }
+
+        private static void TestRecycleAfterResume()
+        {
+            float[] loud = LoudSpeech(16000);
+            using (ScriptedLocal t = new ScriptedLocal("fake-model"))
+            {
+                // Nothing warm: never started, stopped by the user, or idle-unloaded.
+                t.Recycle();
+                Check(!t.Exempt && t.Client == null, "recycle without a worker does nothing");
+                Check(t.Local.Transcribe(loud, null).Backend == "vulkan", "take before stop runs on Vulkan");
+                t.Local.Stop();
+                t.Recycle();
+                Check(!t.Exempt && t.Client == null, "recycle after Stop does nothing");
+                Check(t.Local.Transcribe(loud, null).Ok, "take before idle unload");
+                t.Client.Stop();   // what the idle timer does
+                int loads = t.Logged("load on");
+                t.Recycle();
+                Thread.Sleep(300);
+                Check(!t.Exempt && !t.Local.IsWorkerRunning && t.Logged("load on") == loads && t.Logged("recycled") == 0,
+                    "recycle never resurrects a stopped or idle-unloaded engine");
+
+                // Warm worker: the call returns at once even while gate is held, and is single-flight.
+                t.Warm();
+                AsrClient old = t.Client;
+                object oldLoad = t.Field("lastLoad");
+                int oldPid = old.WorkerProcessId;
+                loads = t.Logged("load on");
+                t.WhileGateHeld(delegate
+                {
+                    Stopwatch clock = Stopwatch.StartNew();
+                    t.Local.RecycleAfterResume();
+                    t.Local.RecycleAfterResume();
+                    Check(clock.ElapsedMilliseconds < 1000, "recycle does not block its caller: " + clock.ElapsedMilliseconds + " ms");
+                    Check(t.Client == old, "recycle waits for the running work");
+                });
+                t.WaitUntil(delegate { return t.Logged("load on") > loads; }, "the model is reloaded after a recycle");
+                t.WaitUntil(delegate { return (int)t.Field("recycleInFlight") == 0; }, "recycle finishes");
+                Check(t.Logged("recycled") == 1, "overlapping resume events recycle once");
+                WaitExit(oldPid, 5000, "the stale worker exits");
+                Check(t.Client != null && t.Client != old && t.Client.WorkerProcessId != oldPid
+                    && t.Field("lastLoad") != oldLoad, "a fresh worker with a fresh load replaces the stale one");
+                Check(t.Exempt, "the next Vulkan verdict is exempt");
+
+                // A cancelled take does not use up the exemption.
+                t.Script("slow");
+                LocalOutcome cancelled = null;
+                Thread running = new Thread(delegate () { cancelled = t.Local.Transcribe(loud, null); });
+                running.Start();
+                Thread.Sleep(500);
+                t.Client.Cancel();   // worker-level cancel: the reply alone says Cancelled, the epoch does not move
+                Check(running.Join(10000) && cancelled.Error == AsrError.Cancelled, "post-resume take cancelled");
+                Check(t.Exempt, "a cancelled take keeps the exemption");
+
+                // Hard failure: CPU text, no strike; the second one strikes.
+                t.Script("fail");
+                CheckCpuText(t.Local.Transcribe(loud, null), "post-resume Vulkan failure still returns the CPU text");
+                Check(t.Strikes == 0 && !t.Exempt, "the first failure after resume is not struck and uses up the exemption");
+                CheckCpuText(t.Local.Transcribe(loud, null), "second Vulkan failure returns the CPU text");
+                Check(t.Strikes == 1 && t.Logged("(1/2)") == 1, "the second failure is struck");
+
+                // A good take after a recycle clears the earlier strike and uses up the exemption.
+                t.Recycle();
+                t.Script("ok");
+                Check(t.Local.Transcribe(loud, null).Backend == "vulkan" && !t.Exempt, "a good post-resume take uses up the exemption");
+                t.Script("fail");
+                CheckCpuText(t.Local.Transcribe(loud, null), "later failure returns the CPU text");
+                Check(t.Strikes == 2 && t.Logged("(1/2)") == 2, "the good take cleared the earlier strike, so counting restarts");
+
+                // Empty on sound (at least 1.5 s of it, as Vulkan has worked before): same exemption, then the second confirmed strike marks Vulkan bad.
+                t.Recycle();
+                t.Script("empty");
+                CheckCpuText(t.Local.Transcribe(LoudSpeech(32000), null), "post-resume empty Vulkan take returns the CPU text");
+                BenchRecord record = new BenchStore(t.Models).Get("test", "fake-model", AsrBackend.Vulkan);
+                Check(t.Strikes == 2 && !t.Exempt && record.Status == "ok", "an empty take right after resume is not struck");
+                CheckCpuText(t.Local.Transcribe(LoudSpeech(32000), null), "next empty Vulkan take returns the CPU text");
+                record = new BenchStore(t.Models).Get("test", "fake-model", AsrBackend.Vulkan);
+                Check(t.Strikes == 3 && record.Status == "bad", "the next one is struck as usual");
+            }
+
+            using (ScriptedLocal t = new ScriptedLocal("fake-model"))
+            {
+                t.Warm();
+                t.RemoveModelAndMarkWarmed();
+                t.Recycle();
+                Check(t.LoadCacheCleared && t.Field("lastLoad") == null && t.Client == null, "recycle forgets the whole cached load");
+            }
+
+            // Vulkan refuses to load right after resume: the CPU-fallback load is not cached, so
+            // the next take tries Vulkan again instead of being struck for the old failure.
+            using (ScriptedLocal t = new ScriptedLocal("fake-vulkan-broken-model"))
+            {
+                t.Warm();
+                t.Recycle();
+                t.WaitUntil(delegate { return t.Logged("load on vulkan") == 2; }, "reload after the recycle");
+                Check(t.Local.Transcribe(loud, null).Backend == "cpu" && t.Strikes == 0, "a failed post-resume Vulkan load is not struck");
+                Check(t.Local.Transcribe(loud, null).Ok && t.Logged("load on vulkan") == 3, "the next take tries Vulkan again");
+                Check(t.Strikes == 1, "and is struck when Vulkan is still broken");
+            }
+        }
+
+        private static void TestNoteWorkerModelUnloaded()
+        {
+            using (ScriptedLocal t = new ScriptedLocal("fake-model"))
+            {
+                t.Local.NoteWorkerModelUnloaded();
+                Thread.Sleep(300);
+                Check(t.Client == null && t.Logged("load on") == 0, "an engine that was never started stays stopped");
+
+                t.Warm();
+                object key = t.Field("loadedKey");
+                t.WhileGateHeld(delegate
+                {
+                    Stopwatch clock = Stopwatch.StartNew();
+                    t.Local.NoteWorkerModelUnloaded();
+                    Check(clock.ElapsedMilliseconds < 1000, "the note never waits for gate: " + clock.ElapsedMilliseconds + " ms");
+                    Check(t.Field("loadedKey") == key, "a busy engine is left alone");
+                });
+
+                AsrClient client = t.Client;
+                int pid = client.WorkerProcessId;
+                Check(client.Unload() == AsrError.Ok, "fake memory-pressure unload");
+                int loads = t.Logged("load on");
+                // Cleared keys are only observable through the reload they cause (a cached load logs nothing).
+                t.Local.NoteWorkerModelUnloaded();
+                t.WaitUntil(delegate { return t.Logged("load on") > loads; }, "the model reloads in the background");
+                Check(t.Client == client && client.WorkerProcessId == pid, "the running worker is kept");
+                Check(client.Preview(new float[16000], 0, 1, null, 5000).Ok, "previews work again after the reload");
+                Check(t.Logged("load on") == loads + 1, "exactly one reload");
+
+                t.RemoveModelAndMarkWarmed();
+                t.Local.NoteWorkerModelUnloaded();
+                Check(t.LoadCacheCleared && t.Client == client, "the note clears the load cache and keeps the client");
+            }
+        }
+
         private static PreviewRequest PreviewForTest(ulong id, ulong revision, long windowStartMs)
         {
             PreviewRequest request = new PreviewRequest();
@@ -3034,23 +3325,24 @@ namespace Murmur.Tests.App
             StreamUpdateResult snap = (StreamUpdateResult)snapshot.Invoke(engine, new object[] { (ulong)7, 0.0, false });
             Check(snap != null && !snap.Ok && snap.Error == AsrError.NotLoaded, "StreamSnapshot without a session returns !Ok, not empty success");
 
-            // --- InsufficientMemory retries CPU without a Vulkan strike ----------------------------
+            // --- InsufficientMemory and MemoryLimit retry CPU without a Vulkan strike --------------
             string oomRoot = LocalScratch();
             try
             {
                 string models = Path.Combine(oomRoot, "models");
                 SetupFakeModels(oomRoot, models);
+                foreach (string oomMode in new[] { "vulkan-oom", "vulkan-memlimit" })
                 using (LocalTranscriber local = new LocalTranscriber(delegate { return Gpu(true, 2000); }))
                 {
-                    local.Configure(FakeLocalConfig("vulkan-oom", models));
+                    local.Configure(FakeLocalConfig(oomMode, models));
                     for (int i = 0; i < 2; i++)
                     {
                         LocalOutcome outcome = local.Transcribe(LoudSpeech(16000), null);
                         Check(outcome.Ok && outcome.RetriedOnCpu && outcome.Backend == "cpu",
-                            "OOM on Vulkan retries on CPU: " + outcome.Error + " " + outcome.Message);
+                            oomMode + " on Vulkan retries on CPU: " + outcome.Error + " " + outcome.Message);
                     }
                     Check(new BenchStore(models).Get("test", "fake-model", AsrBackend.Vulkan) == null,
-                        "InsufficientMemory records no Vulkan bench strike after two OOM takes");
+                        oomMode + " records no Vulkan bench strike after two takes");
                 }
             }
             finally { try { Directory.Delete(oomRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -3606,8 +3898,28 @@ namespace Murmur.Tests.App
                     Thread.Sleep(50);
                 }
             }
+            if (mode == "scripted")
+            {
+                // The marker file says how this run behaves, so one worker can change between takes.
+                string script = File.ReadAllText(marker);
+                bool vulkan = Backend == "vulkan";
+                if (script == "fail" && vulkan)
+                    throw new AsrException(AsrError.RunFailed, "fake: scripted failure");
+                for (int i = 0; script == "slow" && vulkan && i < 200; i++)
+                {
+                    if (abort()) { output.Aborted = true; output.Text = ""; return output; }
+                    Thread.Sleep(50);
+                }
+                if (script == "empty" && vulkan)
+                {
+                    output.Text = "";
+                    return output;
+                }
+            }
             if (mode == "vulkan-timeout" && Backend == "vulkan") throw new AsrException(AsrError.Timeout, "fake vulkan timeout");
             if (mode == "vulkan-oom" && Backend == "vulkan") throw new AsrException(AsrError.InsufficientMemory, "fake vulkan oom");
+            if (mode == "vulkan-memlimit" && Backend == "vulkan") throw new AsrException(AsrError.MemoryLimit, "fake vulkan memory limit");
+            if (mode == "drop-model") Loaded = false; // this take finishes, the next finds no model
             if (mode == "empty-all" || (mode == "vulkan-empty" && Backend == "vulkan"))
             {
                 output.Text = "";

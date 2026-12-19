@@ -25,8 +25,12 @@ namespace Murmur.App.Models
             ModelPaths.CheckPath(destination);
             if (Directory.Exists(destination))
             {
-                VerifyExisting(destination, platform, verify);
-                return platform;
+                try
+                {
+                    VerifyExisting(destination, platform, verify);
+                    return platform;
+                }
+                catch (Exception) { } // damaged (a library removed by antivirus, say): install again below
             }
 
             var cache = new ModelStore(root);
@@ -39,8 +43,25 @@ namespace Murmur.App.Models
             {
                 if (Directory.Exists(destination))
                 {
-                    VerifyExisting(destination, platform, verify);
-                    return platform;
+                    try
+                    {
+                        VerifyExisting(destination, platform, verify);
+                        return platform;
+                    }
+                    catch (Exception)
+                    {
+                        // Keep the damaged folder under another name. When it can't be moved (files in
+                        // use), the verification error is the one worth showing.
+                        bool moved = false;
+                        try
+                        {
+                            Directory.Move(destination, destination + ".broken-" + Guid.NewGuid().ToString("N"));
+                            moved = true;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                        if (!moved) throw;
+                    }
                 }
                 ModelPaths.RequireFreeSpace(root, RuntimeArchive.MaxExtractedBytes);
                 string stage = Path.Combine(root, ".stage-" + Guid.NewGuid().ToString("N"));

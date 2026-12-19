@@ -40,6 +40,8 @@ namespace Murmur.Tests.App
                 CheckValidation();
                 CheckVocabularyCsv();
                 CheckMessageNames();
+                CheckTeachPrefillMessage();
+                CheckPowerMessages();
                 CheckReloadDiff();
                 CheckHistoryRemove();
                 CheckLocalSettings();
@@ -463,6 +465,64 @@ namespace Murmur.Tests.App
             }
             Check(ids.Count == 5, "message ids are distinct");
             Check(SettingsIpc.SuspendTimeoutMs > 0 && SettingsIpc.SuspendTimeoutMs <= 120000, "suspend has a bounded timeout");
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        // Real WM_COPYDATA sends to a real tray message window.
+        private static void CheckTeachPrefillMessage()
+        {
+            UIntPtr magic = new UIntPtr(0x4D525731u);
+            using (TrayMessageWindow tray = new TrayMessageWindow())
+            {
+                Check(!SettingsIpc.SendTeachPrefillTo(tray.Handle, "Murmur"), "a tray without a handler reports nothing opened");
+
+                int calls = 0;
+                string got = null;
+                tray.OpenTeachWordPrefill = delegate(string term) { calls++; got = term; };
+                string unicode = "Zo\u00EB O\u2019Brien-\u6771\u4EAC, \U0001F600!";
+                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, unicode) && calls == 1 && got == unicode, "Unicode term arrives intact");
+                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, " \tAda\r\nLovelace\0x\n") && got == "Ada  Lovelace x", "control characters become spaces and the ends are trimmed");
+
+                string longest = new string('a', TextRules.MaxPhraseLength);
+                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest) && got == longest, "longest allowed term arrives whole");
+                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest + "bcd") && got == longest, "a longer term is capped");
+                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest.Substring(1) + "\U0001F600") && got == longest.Substring(1), "the cap never splits a surrogate pair");
+
+                calls = 0;
+                Check(!SettingsIpc.SendTeachPrefillTo(tray.Handle, null) && !SettingsIpc.SendTeachPrefillTo(tray.Handle, "")
+                    && !SettingsIpc.SendTeachPrefillTo(tray.Handle, " \r\n\t "), "empty terms are not sent");
+                Check(!SettingsIpc.SendTeachPrefillTo(IntPtr.Zero, "Murmur"), "no tray window");
+                byte[] good = Encoding.Unicode.GetBytes("Murmur");
+                Check(!SettingsIpc.SendCopyData(tray.Handle, new UIntPtr(0x12345678u), good), "wrong magic rejected");
+                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, new byte[0]), "empty payload rejected");
+                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, new byte[] { 65, 0, 66 }), "odd payload rejected");
+                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, Encoding.Unicode.GetBytes(longest + "b")), "oversized payload rejected");
+                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, Encoding.Unicode.GetBytes(" \r\n ")), "blank payload rejected");
+                Check(SendMessage(tray.Handle, 0x004A, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero, "missing payload rejected");
+                Check(calls == 0, "rejected payloads never reach the handler");
+                Check(SettingsIpc.SendCopyData(tray.Handle, magic, good) && calls == 1 && got == "Murmur", "a valid payload still works afterwards");
+            }
+        }
+
+        private static void CheckPowerMessages()
+        {
+            const uint powerBroadcast = 0x0218;
+            using (TrayMessageWindow tray = new TrayMessageWindow())
+            {
+                // Message-only windows get no broadcasts: without this registration nothing would arrive.
+                Check(tray.ReceivesPowerEvents, "the tray window is registered for suspend and resume");
+                Check(SendMessage(tray.Handle, powerBroadcast, new IntPtr(0x04), IntPtr.Zero) == new IntPtr(1), "suspend without a handler is accepted");
+                int suspended = 0, resumed = 0;
+                tray.PowerSuspended = delegate { suspended++; };
+                tray.PowerResumed = delegate { resumed++; };
+                Check(SendMessage(tray.Handle, powerBroadcast, new IntPtr(0x04), IntPtr.Zero) == new IntPtr(1) && suspended == 1 && resumed == 0, "PBT_APMSUSPEND");
+                Check(SendMessage(tray.Handle, powerBroadcast, new IntPtr(0x12), IntPtr.Zero) == new IntPtr(1) && suspended == 1 && resumed == 1, "PBT_APMRESUMEAUTOMATIC");
+                Check(SendMessage(tray.Handle, powerBroadcast, new IntPtr(0x07), IntPtr.Zero) == new IntPtr(1) && suspended == 1 && resumed == 2, "PBT_APMRESUMESUSPEND");
+                SendMessage(tray.Handle, powerBroadcast, new IntPtr(0x0A), IntPtr.Zero);
+                Check(suspended == 1 && resumed == 2, "PBT_APMPOWERSTATUSCHANGE is ignored");
+            }
         }
 
         private static void CheckReloadDiff()

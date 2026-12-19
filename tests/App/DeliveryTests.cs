@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -38,6 +39,7 @@ namespace Murmur.Tests.App
                 TestReleaseDelivery();
                 Console.WriteLine("PASS: modifier release planning, tagged strokes, bounded release delivery.");
                 TestClipboardFormats();
+                TestClipboardRestoreRules();
                 TestSettings(baseDir);
                 TestInspectionIsSafe();
                 Console.WriteLine("PASS: private clipboard formats, delivery settings, safe inspection.");
@@ -66,6 +68,9 @@ namespace Murmur.Tests.App
                 TestLiveCaretSpacing();
                 TestSpeculativeOverhangAndRebase();
                 TestReconciliationWordAlignment();
+                TestReconciliationSuffixAnchor();
+                TestEvaluateEditable();
+                TestUiaElementTraits();
                 TestUiaEditorContinuity();
                 Console.WriteLine("PASS: live typing guards, focus-change stop, reconciliation, command guard, narrowing, tiers, patcher, tail-patch retry, UIA password/tail and IME checks.");
                 TestChunkedCatchUp();
@@ -387,6 +392,14 @@ namespace Murmur.Tests.App
             Check(!skippedOle.Contains(ClipboardSnapshot.UnicodeText) && ClipboardSnapshot.CanClone(ClipboardSnapshot.UnicodeText), "UnicodeText still cloned");
         }
 
+        private static void TestClipboardRestoreRules()
+        {
+            Check(ClipboardRestore.SettleMilliseconds == 1800, "slow targets get 1800 ms to read the clipboard");
+            Check(ClipboardSnapshot.IsUncapturable(true, 0), "contents that could not be copied are reported");
+            Check(!ClipboardSnapshot.IsUncapturable(false, 0), "an empty clipboard is not a failure");
+            Check(!ClipboardSnapshot.IsUncapturable(true, 1), "a partly copied clipboard can still be restored");
+        }
+
         private static void TestSettings(string baseDir)
         {
             AppSettings defaults = new AppSettings();
@@ -551,6 +564,16 @@ namespace Murmur.Tests.App
                 PumpClipboardTimer();
                 Check(Clipboard.GetText() == "Over the size cap", "over-cap clipboard is not partially restored");
                 Check(File.ReadAllText(logPath).Contains("exceeded 64 MB"), "the size cap was logged");
+
+                string olePath = Path.Combine(baseDir, "clipboard-ole.log");
+                SetFixture(window, new Dictionary<uint, byte[]> {
+                    { ClipboardSnapshot.RegisterClipboardFormat("Object Descriptor"), new byte[] { 1, 2, 3, 4 } },
+                }, null);
+                WriteForTest(restore, window, true, PasteRoute.Inject, "After an OLE clipboard", new AppLog(olePath));
+                restore.FinishPaste(PasteProgress.Sent, null);
+                PumpClipboardTimer();
+                Check(Clipboard.GetText() == "After an OLE clipboard", "an uncapturable clipboard is not restored as empty");
+                Check(File.ReadAllText(olePath).Contains("can't be kept"), "losing an uncapturable clipboard is logged");
             }
         }
 
@@ -1136,7 +1159,8 @@ namespace Murmur.Tests.App
             ReconcilePlan commaLong = LiveTypingReconciler.Plan(early, earlyFinal + new string('x', 80), false, true, false);
             Check(commaLong.Action == ReconcileAction.PasteRemainder && commaLong.PasteText.StartsWith(" our minds."), "a long rest is pasted");
             ReconcilePlan wrongWord = LiveTypingReconciler.Plan(early.Replace("most", "least"), earlyFinal, false, true, false);
-            Check(wrongWord.Action == ReconcileAction.DivergedClipboardOnly, "a different early word still never deletes or duplicates text");
+            Check(wrongWord.Action == ReconcileAction.TailPatch && wrongWord.Backspaces == 0 && wrongWord.TypeText == " our minds."
+                && wrongWord.PreservedEarlierWording, "a different early word is left as typed and only the rest is added");
             ReconcilePlan lineBreak = LiveTypingReconciler.Plan(early, earlyFinal.Replace("us, because", "us,\nbecause"), false, true, false);
             Check(lineBreak.Action == ReconcileAction.DivergedClipboardOnly, "a line break inside the typed part is not ignored");
 
@@ -1822,6 +1846,246 @@ namespace Murmur.Tests.App
             ReconcilePlan clipboard = LiveTypingReconciler.Plan("old", "new", false, true, false, true);
             Check(!clipboard.PreservedEarlierWording && clipboard.OverlayMessage == "Final text copied \u2014 replace typed text manually",
                 "clipboard fallback asks the user to replace typed text manually");
+        }
+
+        private static void CheckAnchorPlan(ReconcilePlan plan, ReconcileAction action, int backspaces, string rest, string name)
+        {
+            Check(plan.Action == action && plan.Backspaces == backspaces && plan.PreservedEarlierWording
+                && (action == ReconcileAction.PasteRemainder ? plan.PasteText : plan.TypeText) == rest
+                && plan.ClipboardText == "", name + " (" + plan.Action + ", " + plan.Backspaces + ", '" + plan.TypeText + plan.PasteText + "')");
+        }
+
+        // Every typed text here differs from the final one far more than a plain tail fix may delete.
+        private static void TestReconciliationSuffixAnchor()
+        {
+            const string typed = "It makes the least sense for us because it keeps the running cost down for every team and we can change";
+            const string same = "It makes the most sense for us because it keeps the running cost down for every team and we can change";
+            const string final = same + " our minds.";
+            const ReconcileAction Clipboard = ReconcileAction.DivergedClipboardOnly;
+
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, same, false, true, false), ReconcileAction.ExactMatch, 0, "",
+                "nothing is added when only an early word differs");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, same + ".", false, true, false), ReconcileAction.TailPatch, 0, ".",
+                "a missing final full stop is still added");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, final.Replace("us because it", "us, because, it"), false, true, false),
+                ReconcileAction.TailPatch, 0, " our minds.", "punctuation differences do not break the match");
+            CheckAnchorPlan(LiveTypingReconciler.Plan("Honestly " + typed, final, false, true, false), ReconcileAction.TailPatch, 0,
+                " our minds.", "a different first word still finds the end");
+
+            string longRest = " our minds " + new string('x', 80);
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, same + longRest, false, true, false), ReconcileAction.PasteRemainder, 0, longRest,
+                "a long rest is pasted");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, same + longRest, false, true, false, false, true), ReconcileAction.TailPatch, 0, longRest,
+                "a verified caret allows the longer rest to be typed");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed, same + "\r\nour minds.", false, true, false), ReconcileAction.PasteRemainder, 0,
+                "\r\nour minds.", "a line break in the rest is pasted, never typed");
+
+            // One or two revised words at the very end, within the backspace cap.
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false), ReconcileAction.TailPatch, 5, " our minds.",
+                "one revised last word is replaced");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour mine", final, false, true, false), ReconcileAction.TailPatch, 10, " our minds.",
+                "two revised last words are replaced");
+            Check(LiveTypingReconciler.Plan(typed + " hour mine too", final, false, true, false).Action == Clipboard, "three revised words are too many");
+            Check(LiveTypingReconciler.Plan(typed + " hour", same + longRest, false, true, false).Action == Clipboard,
+                "nothing is deleted when the rest is too long to type");
+            string longWord = " " + new string('h', 29);
+            Check(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false).Action == Clipboard, "30 unverified backspaces are refused");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed + longWord, final, false, true, false, false, true), ReconcileAction.TailPatch, 30,
+                " our minds.", "30 verified backspaces are allowed");
+            CheckAnchorPlan(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 5), ReconcileAction.TailPatch, 5,
+                " our minds.", "exactly the verified characters may be deleted");
+            Check(LiveTypingReconciler.Plan(typed + " hour", final, false, true, false, false, true, 4).Action == Clipboard,
+                "no more than the verified characters may be deleted");
+            Check(LiveTypingReconciler.Plan(typed + " \uD83D\uDE00", final, false, true, false).Action == Clipboard, "an emoji is never deleted");
+
+            // Repeated phrases.
+            CheckAnchorPlan(LiveTypingReconciler.Plan("I want to go home because wrongly it was getting late so then I want to go",
+                "I want to go home because honestly it was getting dark so yeah I want to go now please", false, true, false),
+                ReconcileAction.TailPatch, 0, " now please", "a phrase inside the aligned start is not used as the end");
+            CheckAnchorPlan(LiveTypingReconciler.Plan("please tell everyone incorrectly I want to go there",
+                "please tell everyone correctly I want to go there and then I want to go there tomorrow", false, true, false),
+                ReconcileAction.TailPatch, 0, " and then I want to go there tomorrow", "a later repeat never swallows the words before it");
+            CheckAnchorPlan(LiveTypingReconciler.Plan("first thing incorrectly we can do it now and after lunch we can do it",
+                "first thing correctly we can do it now or after lunch we can do it again", false, true, false),
+                ReconcileAction.TailPatch, 0, " again", "the last of two repeats matches the last typed words");
+            Check(LiveTypingReconciler.Plan("please tell everyone incorrectly I want to go there",
+                "please tell everyone one two three four five six seven I want to go there now", false, true, false).Action == Clipboard,
+                "many unspoken-for words before the match are never dropped silently");
+
+            string middle = "";
+            for (int i = 1; i <= 30; i++) middle += " w" + i;
+            string repeatTyped = "bad" + middle + " we need to w31 w32 w33 we need to";
+            string repeatFinal = "good" + middle + " we need to w31 w32 w33 we need two more";
+            CheckAnchorPlan(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false), ReconcileAction.TailPatch, 3, " two more",
+                "a long match before a revised last word beats a short repeat at the end");
+            Check(LiveTypingReconciler.Plan(repeatTyped, repeatFinal, false, true, false, false, true, 2).Action == Clipboard,
+                "the short repeat is not used when the long match needs too many backspaces");
+
+            Check(LiveTypingReconciler.Plan("completely different opening sentence over here can change",
+                "nothing like the other text at all we can change it", false, true, false).Action == Clipboard, "two matching words are not enough");
+            CheckAnchorPlan(LiveTypingReconciler.Plan("completely different opening sentence here we can change",
+                "nothing like the other text we can change it", false, true, false), ReconcileAction.TailPatch, 0, " it", "three matching words are enough");
+            Check(LiveTypingReconciler.Plan("completely different opening sentence here can - change",
+                "nothing like the other text can - change it", false, true, false).Action == Clipboard, "a lone dash is not a matching word");
+            Check(LiveTypingReconciler.Plan(typed, final.Replace("us because", "us\nbecause"), false, true, false).Action == Clipboard,
+                "a line break inside the kept part is not ignored");
+
+            Check(LiveTypingReconciler.Plan(typed, final, false, true, false, true).Action == Clipboard, "diverged input still gets the clipboard only");
+            Check(LiveTypingReconciler.Plan(typed, final, true, false, false).Action == Clipboard, "lost focus still gets the clipboard only");
+            Check(LiveTypingReconciler.Plan(typed, final, false, true, true).Action == ReconcileAction.RefusePassword, "a password field is still refused");
+
+            int typedEnd, finalEnd;
+            Check(LiveTypingReconciler.TryAlignSuffixAnchor("a b c d", "x b c d e", 0, 0, 24, out typedEnd, out finalEnd)
+                && typedEnd == 7 && finalEnd == 7, "the anchor ends on the last typed word");
+            Check(!LiveTypingReconciler.TryAlignSuffixAnchor("a b c d", "x b c d e", 3, 3, 24, out typedEnd, out finalEnd)
+                && typedEnd == 0 && finalEnd == 0, "no matched word lies inside the aligned prefix");
+            Check(!LiveTypingReconciler.TryAlignSuffixAnchor("", "a b c", 0, 0, 24, out typedEnd, out finalEnd)
+                && !LiveTypingReconciler.TryAlignSuffixAnchor("a b c", "", 0, 0, 24, out typedEnd, out finalEnd), "empty text has no anchor");
+        }
+
+        private static UiaTextTailResult Element(int controlType)
+        {
+            UiaTextTailResult tail = new UiaTextTailResult(false, false, "", false, false, true);
+            tail.ControlTypeId = controlType;
+            tail.IsEnabledKnown = true;
+            tail.IsEnabled = true;
+            return tail;
+        }
+
+        private static void CheckEditable(UiaTextTailResult tail, LiveTargetEditableState expected, string name)
+        {
+            Check(LiveTypingGuard.EvaluateEditable(tail, "app.exe", "AppWindow") == expected, name);
+            bool known;
+            bool editable = LiveTypingGuard.EvaluateEditable(tail, "app.exe", "AppWindow", out known);
+            Check(editable == (expected == LiveTargetEditableState.Editable) && known == (expected != LiveTargetEditableState.Unknown), name + " (known flag)");
+        }
+
+        private static void TestEvaluateEditable()
+        {
+            const LiveTargetEditableState Yes = LiveTargetEditableState.Editable, No = LiveTargetEditableState.NotEditable,
+                Unknown = LiveTargetEditableState.Unknown;
+            UiaTextTailResult timedOut = new UiaTextTailResult(false, false, "", true);
+            foreach (string[] verified in new string[][] { new string[] { "notepad.exe", "Notepad" }, new string[] { "app.exe", "Edit" },
+                new string[] { "app.exe", "RICHEDIT50W" }, new string[] { "notepad", "" } })
+                Check(LiveTypingGuard.EvaluateEditable(timedOut, verified[0], verified[1]) == Yes, "verified class is editable even when UIA fails: " + verified[1]);
+
+            CheckEditable(timedOut, Unknown, "a timed-out probe is unknown");
+            CheckEditable(new UiaTextTailResult(), Unknown, "no probe is unknown");
+            UiaTextTailResult unverified = Element(50000);
+            unverified.IdentityVerified = false;
+            CheckEditable(unverified, Unknown, "an unverified element is unknown");
+            CheckEditable(Element(0), Unknown, "a verified element of unread type is unknown");
+
+            foreach (int type in new int[] { 50003, 50004, 50030 }) CheckEditable(Element(type), Yes, "text control type " + type);
+            // Button, Hyperlink, Image, ListItem, List, MenuItem, TabItem, TreeItem, Group, Window, Pane.
+            foreach (int type in new int[] { 50000, 50005, 50006, 50007, 50008, 50011, 50019, 50024, 50026, 50032, 50033 })
+                CheckEditable(Element(type), No, "non-text control type " + type);
+
+            UiaTextTailResult element = Element(50033);
+            element.Supported = true;
+            CheckEditable(element, Yes, "a pane with a readable caret takes text");
+            element = Element(50033);
+            element.TextPatternPresent = true;
+            CheckEditable(element, Yes, "a pane whose caret could not be read still has a text pattern");
+            element = Element(50033);
+            element.ValuePatternPresent = true;
+            CheckEditable(element, Yes, "a writable value takes text");
+            element = Element(50004);
+            element.ValuePatternPresent = true;
+            element.ValueIsReadOnly = true;
+            element.Supported = true;
+            CheckEditable(element, No, "a read-only field does not take text");
+            element = Element(50004);
+            element.Supported = true;
+            element.IsEnabled = false;
+            CheckEditable(element, No, "a disabled field does not take text");
+            element.IsEnabledKnown = false;
+            CheckEditable(element, Yes, "an unread enabled state does not block");
+            element = Element(50004);
+            element.IsPassword = true;
+            CheckEditable(element, No, "a password field is refused");
+
+            // The single probe behind Classify is handed on, with the decision filled in.
+            PasteDecision inject = AutoPaste.Decide(new PasteTargetInfo
+            {
+                HasWindow = true, ProcessName = "chrome.exe", ClassName = "Chrome_WidgetWin_1", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000
+            });
+            LiveTypingTarget chrome = new LiveTypingTarget(new IntPtr(0x5301), new IntPtr(0x5302), inject, "chrome.exe", "Chrome_WidgetWin_1");
+            int probes = 0;
+            string runtimeId;
+            UiaTextTailResult initial;
+            try
+            {
+                ImeState.ProbeOverride = delegate { return false; };
+                UiaPasswordCheck.TailProbeOverride = delegate { probes++; return Element(50000); };
+                Check(LiveTargetClassifier.Classify(chrome, out runtimeId, out initial) == LiveTargetTier.TierB_Guarded && probes == 1
+                    && runtimeId == "" && initial.ControlTypeId == 50000 && initial.EditableKnown && !initial.IsEditable, "a focused button is reported by the one probe");
+                UiaPasswordCheck.TailProbeOverride = delegate { probes++; return new UiaTextTailResult(true, false, "x", false, false, true, "42.7"); };
+                Check(LiveTargetClassifier.Classify(chrome, out runtimeId, out initial) == LiveTargetTier.TierA_Verified && probes == 2
+                    && runtimeId == "42.7" && initial.Supported && initial.EditableKnown && initial.IsEditable, "a readable editor is reported as editable");
+                ImeState.ProbeOverride = delegate { return true; };
+                LiveTargetClassifier.Classify(chrome, out runtimeId, out initial);
+                Check(probes == 2 && initial.TailText == "" && initial.ElementRuntimeId == "" && !initial.EditableKnown, "without a probe the answer is unknown");
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+                ImeState.ProbeOverride = null;
+            }
+        }
+
+        // Reads real controls of this process through UI Automation, so a wrong vtable slot shows up.
+        // They are found by handle: nothing is shown and the focus does not move.
+        private static void TestUiaElementTraits()
+        {
+            using (Form form = new Form())
+            {
+                TextBox edit = new TextBox(), readOnly = new TextBox(), disabled = new TextBox();
+                Button button = new Button();
+                readOnly.ReadOnly = true;
+                disabled.Enabled = false;
+                form.Controls.AddRange(new Control[] { edit, readOnly, disabled, button });
+                IntPtr[] handles = { form.Handle, edit.Handle, readOnly.Handle, disabled.Handle, button.Handle };
+                UiaTextTailResult[] read = new UiaTextTailResult[handles.Length];
+                Exception failure = null;
+                Thread reader = new Thread(delegate()
+                {
+                    try { for (int i = 1; i < handles.Length; i++) read[i] = ReadTraits(handles[i]); }
+                    catch (Exception error) { failure = error; }
+                });
+                reader.SetApartmentState(ApartmentState.MTA);
+                reader.IsBackground = true;
+                reader.Start();
+                Stopwatch elapsed = Stopwatch.StartNew();
+                while (!reader.Join(5) && elapsed.ElapsedMilliseconds < 10000) Application.DoEvents();
+                Check(!reader.IsAlive, "reading own controls through UIA finishes");
+                Check(failure == null, "reading own controls through UIA: " + failure);
+                CheckTraits(read[1], 50004, true, true, false, LiveTargetEditableState.Editable, "text box");
+                CheckTraits(read[2], 50004, true, true, true, LiveTargetEditableState.NotEditable, "read-only text box");
+                CheckTraits(read[3], 50004, false, true, false, LiveTargetEditableState.NotEditable, "disabled text box");
+                CheckTraits(read[4], 50000, true, false, false, LiveTargetEditableState.NotEditable, "button");
+            }
+        }
+
+        private static void CheckTraits(UiaTextTailResult read, int type, bool enabled, bool value, bool readOnly,
+            LiveTargetEditableState expected, string name)
+        {
+            Check(read.ControlTypeId == type && read.IsEnabledKnown && read.IsEnabled == enabled && read.ValuePatternPresent == value
+                && read.ValueIsReadOnly == readOnly, name + " traits (" + read.ControlTypeId + ", enabled " + read.IsEnabled + ", value "
+                + read.ValuePatternPresent + ", read-only " + read.ValueIsReadOnly + ")");
+            read.IdentityVerified = true;
+            CheckEditable(read, expected, name);
+        }
+
+        private static UiaTextTailResult ReadTraits(IntPtr handle)
+        {
+            const BindingFlags Private = BindingFlags.Static | BindingFlags.NonPublic;
+            Type check = typeof(UiaPasswordCheck);
+            object uia = Activator.CreateInstance(check.GetNestedType("CUIAutomation", BindingFlags.NonPublic), true);
+            object[] lookup = { handle, null };
+            check.GetNestedType("IUIAutomation", BindingFlags.NonPublic).GetMethod("ElementFromHandle").Invoke(uia, lookup);
+            Check(lookup[1] != null, "own control has a UIA element");
+            return (UiaTextTailResult)check.GetMethod("ReadElementTraits", Private).Invoke(null, new object[] { lookup[1] });
         }
 
         private static void TestLiveTypingTailVerifiedUia()

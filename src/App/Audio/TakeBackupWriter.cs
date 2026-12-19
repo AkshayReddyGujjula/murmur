@@ -1366,13 +1366,32 @@ namespace Murmur.App.Audio
                     writer.Flush();
                     fs.Flush(true);
                 }
-                if (File.Exists(metaPath)) File.Replace(temp, metaPath, null);
-                else File.Move(temp, metaPath);
+                ReplaceWithRetry(temp, metaPath);
             }
             finally
             {
                 try { if (File.Exists(temp)) File.Delete(temp); }
                 catch (Exception) { }
+            }
+        }
+
+        // Antivirus scans briefly lock files that were just written (ERROR_UNABLE_TO_REMOVE_REPLACED,
+        // sharing violations, access denied), so the swap gets ten attempts over about 800 ms.
+        private static void ReplaceWithRetry(string temp, string dest)
+        {
+            int[] delaysMs = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    // Checked every time: the destination can appear or vanish between attempts.
+                    if (File.Exists(dest)) File.Replace(temp, dest, null);
+                    else File.Move(temp, dest);
+                    return;
+                }
+                catch (IOException) { if (attempt >= delaysMs.Length) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= delaysMs.Length) throw; }
+                System.Threading.Thread.Sleep(delaysMs[attempt]);
             }
         }
 

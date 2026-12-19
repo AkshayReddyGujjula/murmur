@@ -531,6 +531,7 @@ namespace Murmur.App.Settings
                     }
                     finally { Host.Loading = loading; }
                     Save();
+                    if (_error.Visible) return; // not saved; the error is already on screen
                     Theme.ShowAlert(FindForm(), "Added " + added + " and updated " + merged + " vocabulary terms.");
                 }
                 catch (Exception error) { Host.ShowError("Couldn't import the file: " + error.Message); }

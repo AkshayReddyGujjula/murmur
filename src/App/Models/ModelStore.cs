@@ -100,7 +100,7 @@ namespace Murmur.App.Models
         // Renames the model folder to a .deleting-<guid> sibling first: NTFS refuses to rename a
         // folder while a file inside is open (a worker reading the GGUF during a load, or another
         // program), so an in-use model fails cleanly and stays installed. Only then is the renamed tree deleted;
-        // anything left behind is ignored by listings and removed by the next delete.
+        // anything left behind is ignored by listings and removed by the next delete or import.
         public bool DeleteModel(string id)
         {
             string directory = ModelDirectory(id);
@@ -121,6 +121,7 @@ namespace Murmur.App.Models
         }
 
         private const string DeletingPrefix = ".deleting-";
+        private const string ImportPrefix = ".import-";
 
         private static IOException ModelInUse(string id)
         {
@@ -128,10 +129,12 @@ namespace Murmur.App.Models
                 + " not deleted. Try again in a moment; if it keeps failing, quit Murmur and close programs using it.");
         }
 
+        // Also clears imports cut short by a crash. Call only under the store lock.
         private void RemoveDeletionLeftovers()
         {
-            foreach (string leftover in Directory.GetDirectories(Root, DeletingPrefix + "*"))
-                TryDeleteTree(leftover);
+            foreach (string prefix in new[] { DeletingPrefix, ImportPrefix })
+                foreach (string leftover in Directory.GetDirectories(Root, prefix + "*"))
+                    TryDeleteTree(leftover);
         }
 
         private static void TryDeleteTree(string path)
@@ -248,7 +251,8 @@ namespace Murmur.App.Models
             cancellation.ThrowIfCancellationRequested();
             using (LockForWrite())
             {
-                string stage = Path.Combine(Root, ".import-" + Guid.NewGuid().ToString("N"));
+                RemoveDeletionLeftovers();
+                string stage = Path.Combine(Root, ImportPrefix + Guid.NewGuid().ToString("N"));
                 ModelPaths.CheckPath(stage);
                 Directory.CreateDirectory(stage);
                 try
@@ -474,8 +478,27 @@ namespace Murmur.App.Models
         {
             ModelPaths.CheckPath(stage);
             ModelPaths.CheckPath(destination);
-            if (File.Exists(destination)) File.Replace(stage, destination, null);
-            else File.Move(stage, destination);
+            ReplaceWithRetry(stage, destination);
+        }
+
+        // Antivirus scans briefly lock files that were just written (ERROR_UNABLE_TO_REMOVE_REPLACED,
+        // sharing violations, access denied), so the swap gets ten attempts over about 800 ms.
+        private static void ReplaceWithRetry(string temp, string dest)
+        {
+            int[] delaysMs = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    // Checked every time: the destination can appear or vanish between attempts.
+                    if (File.Exists(dest)) File.Replace(temp, dest, null);
+                    else File.Move(temp, dest);
+                    return;
+                }
+                catch (IOException) { if (attempt >= delaysMs.Length) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= delaysMs.Length) throw; }
+                System.Threading.Thread.Sleep(delaysMs[attempt]);
+            }
         }
 
         private static bool IsReparsePoint(string path)

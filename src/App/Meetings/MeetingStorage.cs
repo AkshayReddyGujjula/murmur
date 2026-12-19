@@ -959,6 +959,26 @@ namespace Murmur.App.Meetings
             return false;
         }
 
+        // Antivirus scans briefly lock files that were just written (ERROR_UNABLE_TO_REMOVE_REPLACED,
+        // sharing violations, access denied), so the swap gets ten attempts over about 800 ms.
+        internal static void ReplaceWithRetry(string temp, string dest)
+        {
+            int[] delaysMs = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    // Checked every time: the destination can appear or vanish between attempts.
+                    if (File.Exists(dest)) File.Replace(temp, dest, null);
+                    else File.Move(temp, dest);
+                    return;
+                }
+                catch (IOException) { if (attempt >= delaysMs.Length) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= delaysMs.Length) throw; }
+                System.Threading.Thread.Sleep(delaysMs[attempt]);
+            }
+        }
+
         public static void WriteAtomicUtf8(string path, string content)
         {
             string dir = Path.GetDirectoryName(path);
@@ -973,8 +993,7 @@ namespace Murmur.App.Meetings
                     writer.Flush();
                     fs.Flush(true);
                 }
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                ReplaceWithRetry(temp, path);
             }
             finally
             {

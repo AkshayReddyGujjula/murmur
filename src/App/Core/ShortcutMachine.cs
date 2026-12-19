@@ -98,6 +98,32 @@ namespace Murmur.App.Core
             }
         }
 
+        // For a session lock, unlock or resume, when key-ups were lost: forgets every key that is
+        // not physically down, swallowed ones included, and finishes a trigger that is no longer
+        // held the way its release would have (Hold and a long Hybrid press stop the take).
+        // A swallowed key always reads as up, so never call this during ordinary input.
+        // nowMs uses the hook's clock: the unsigned system tick count.
+        public InputResult ForceReleaseAll(Func<int, bool> isDown, long nowMs)
+        {
+            InputResult result = new InputResult();
+            for (int vk = 1; vk < 256; vk++)
+            {
+                if ((!_held[vk] && !_swallowUp[vk]) || isDown(vk)) continue;
+                SetHeld(vk, false);
+                _swallowUp[vk] = false;
+            }
+            // Mouse buttons are not tracked in _held, so a held side button is asked for directly.
+            bool released = _holding == Keyboard ? !DictationStillHeld()
+                : _holding == Mouse && !isDown(MouseTriggerKey());
+            if (released) result.Action = Release(nowMs);
+            return result;
+        }
+
+        private int MouseTriggerKey()
+        {
+            return _config.Mouse == MouseTrigger.XButton1 ? 0x05 : _config.Mouse == MouseTrigger.XButton2 ? 0x06 : 0;
+        }
+
         private void SetHeld(int vk, bool down)
         {
             if (_held[vk] == down) return;
@@ -184,8 +210,7 @@ namespace Murmur.App.Core
         private InputResult FeedMouse(int vk, InputEvent e)
         {
             InputResult result = new InputResult();
-            int trigger = _config.Mouse == MouseTrigger.XButton1 ? 0x05 : _config.Mouse == MouseTrigger.XButton2 ? 0x06 : 0;
-            if (vk != trigger) return result;
+            if (vk != MouseTriggerKey()) return result;
             result.Swallow = true; // the side button belongs to Murmur (no browser Back)
             if (e.Down)
             {

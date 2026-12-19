@@ -361,6 +361,7 @@ namespace Murmur.App.Meetings
     public sealed class MeetingSession : IDisposable
     {
         public const string BluetoothHandsFreeWarning = "Bluetooth headset in call mode: audio quality limited";
+        public const string AudioNotSavedWarning = "Meeting audio could not be saved. Check free disk space.";
 
         private readonly object stateLock = new object();
         private readonly object manifestLock = new object();
@@ -386,6 +387,7 @@ namespace Murmur.App.Meetings
         private float lastYouLevel;
         private float lastThemLevel;
         private bool bluetoothWarned;
+        private bool audioSaveWarned;
         private bool loopbackOpened;
         private bool silentLoopbackHintLogged;
         private int loopbackHintCounter;
@@ -514,8 +516,13 @@ namespace Murmur.App.Meetings
             if (micStream != null) micStream.Stop(4000);
             if (systemStream != null) systemStream.Stop(4000);
 
-            if (micWav != null) micWav.RewriteHeaderNow(true);
-            if (systemWav != null) systemWav.RewriteHeaderNow(true);
+            foreach (CrashSafeWavWriter wav in new[] { micWav, systemWav })
+            {
+                if (wav == null) continue;
+                // A full disk or a removed drive must not keep the meeting from finishing.
+                try { wav.RewriteHeaderNow(true); }
+                catch (Exception error) { Log("Warning: a meeting recording could not be completed on disk (" + error.GetType().Name + ")."); }
+            }
 
             EnqueueSpec(micChunker != null ? micChunker.Flush() : null, micWav != null ? micWav.FilePath : "");
             EnqueueSpec(systemChunker != null ? systemChunker.Flush() : null, systemWav != null ? systemWav.FilePath : "");
@@ -582,8 +589,7 @@ namespace Murmur.App.Meetings
         private void OnMicSamples(short[] samples, int offset, int count)
         {
             CrashSafeWavWriter wav = micWav;
-            if (wav == null) return;
-            wav.Write(samples, offset, count);
+            if (wav == null || !SaveSamples(wav, samples, offset, count)) return;
             List<MeetingChunkSpec> chunks = micChunker.Feed(samples, offset, count);
             if (chunks != null && chunks.Count > 0)
             {
@@ -600,13 +606,33 @@ namespace Murmur.App.Meetings
         private void OnSystemSamples(short[] samples, int offset, int count)
         {
             CrashSafeWavWriter wav = systemWav;
-            if (wav == null) return;
-            wav.Write(samples, offset, count);
+            if (wav == null || !SaveSamples(wav, samples, offset, count)) return;
             List<MeetingChunkSpec> chunks = systemChunker.Feed(samples, offset, count);
             if (chunks != null && chunks.Count > 0)
             {
                 wav.FlushData();
                 for (int i = 0; i < chunks.Count; i++) EnqueueSpec(chunks[i], wav.FilePath);
+            }
+        }
+
+        // The capture stream swallows exceptions from its sample handler, so a failed write (disk
+        // full) is reported here, once per meeting.
+        private bool SaveSamples(CrashSafeWavWriter wav, short[] samples, int offset, int count)
+        {
+            try
+            {
+                wav.Write(samples, offset, count);
+                return true;
+            }
+            catch (Exception error)
+            {
+                if (!audioSaveWarned)
+                {
+                    audioSaveWarned = true;
+                    Log("Warning: " + AudioNotSavedWarning + " (" + error.GetType().Name + ").");
+                    RaiseWarning(AudioNotSavedWarning);
+                }
+                return false;
             }
         }
 

@@ -175,6 +175,26 @@ namespace Murmur.App.Ui
             Render(animation.Elapsed.TotalSeconds);
         }
 
+        // Shows a short warning (e.g. "1 min left") on the recording pill, or removes it when empty.
+        // UI thread only. The take's waveform, animation clock and live caption card carry on
+        // untouched; the next ShowMode / ShowResult clears the warning.
+        public void SetRecordingWarning(string warning)
+        {
+            if (disposed || state.Mode != OverlayMode.Recording) return;
+            string next = warning ?? String.Empty;
+            if (next == caption) return;
+            caption = next;
+            AccessibleName = caption.Length == 0 ? "Murmur recording" : "Murmur: " + caption;
+            Size measured = Measure(OverlayMode.Recording, caption, displayScale, EnsureDrawCache());
+            if (measured.Width != targetSize.Width)
+            {
+                fromSize = targetSize;
+                targetSize = measured;
+                ApplyBounds(true); // keeps a pill glide that is still running
+            }
+            Render(animation.Elapsed.TotalSeconds);
+        }
+
         public void ShowMode(OverlayMode overlayMode, string text)
         {
             ShowModeCore(overlayMode, text, false);
@@ -628,7 +648,9 @@ namespace Murmur.App.Ui
             switch (overlayMode)
             {
                 case OverlayMode.Recording:
-                    return new Size((int)Math.Round(OverlayMotion.RecordingWidth * scale), height);
+                    // The visual scales its text by the rounded pill height, so measure at that scale.
+                    return new Size((int)Math.Round(OverlayMotion.RecordingWidth * scale)
+                        + OverlayVisual.RecordingWarningWidth(text, height / OverlayMotion.Height, cache), height);
                 case OverlayMode.Meeting:
                 {
                     float width = cache.MeasureTextWidth(string.IsNullOrEmpty(text) ? "00:00" : text, scale) + 64f * scale;

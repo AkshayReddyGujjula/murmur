@@ -532,8 +532,7 @@ namespace Murmur.App.Core
             File.WriteAllText(temp, text.ToString(), new UTF8Encoding(false));
             try
             {
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                AtomicFile.ReplaceWithRetry(temp, path);
             }
             catch (Exception)
             {

@@ -743,6 +743,19 @@ namespace Murmur.App
         // copied, failed, cancelled or discarded. _takeRecording: Claude confirmed listening.
         private int _takeId;
         private bool _takeRecording, _stopping, _unloadWhenReady, _disposed;
+        // A press while a take finishes or its text is still being delivered: the next take starts
+        // as soon as that has settled.
+        private bool _queuedStart;
+        private bool _queuedByCap;         // queued at the 15-minute cap, not by a press
+        private TakeTarget _continueTarget; // the window the capped take started in, for the take that continues it
+        private bool _startingQueuedTake;  // the take that begins now was queued, so the last text has only just been pasted
+        private bool _triggerPressOpen;    // Hold/Hybrid: the press that started a take was not reported released yet
+        private bool _takeApproachingCapWarning;
+        private bool _sessionLocked;       // locked or asleep
+        private bool _takeStoppedByLock;   // a lock or sleep ended a take and the user has not been told yet
+        private System.Windows.Forms.Timer _sessionUnlockTimer;
+        private bool _recycleLocalAfterTake;
+        private long _lastPowerResumeTick; // PowerClock time; 0 = no resume since the last sleep
         private string _lastTakeFailure;
         private string _lastResultNotice;
         private Stopwatch _takeWatch;      // press -> stop, for usage stats speaking time
@@ -870,11 +883,7 @@ namespace Murmur.App
             _mic.Error += delegate(string message)
             {
                 int take = Volatile.Read(ref _takeId);
-                Post(delegate {
-                    _log.Info("Mic level meter unavailable: " + message);
-                    if (take != 0 && take == _takeId && _tray != null)
-                        _tray.Notify("Voice indicator unavailable", message);
-                });
+                Post(delegate { OnMicError(take, message); });
             };
             _hotkeys = new GlobalHotkeys();
             // Beside the hook these only fire where the hook is blind (elevated windows): toggle only.
@@ -957,6 +966,7 @@ namespace Murmur.App
             _trayRetry.Start();
             StartShortcuts(background);
             StartSettingsMessages();
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
             bool setup = OfferSetupOnStart(); // the wizard then guides the Claude install and sign-in
             if (_settings.LocalSwitchNotice)
             {
@@ -1096,16 +1106,24 @@ namespace Murmur.App
             switch (action)
             {
                 case ShortcutAction.Start:
+                    _triggerPressOpen = _settings.ShortcutMode != ShortcutMode.Toggle;
                     if (_takeId == 0) OnHotkey();
-                    if (_takeId == 0 && _input != null) _input.SetTakeActive(false); // start was refused
+                    if (_takeId == 0 && !_queuedStart) // start was refused
+                    {
+                        _triggerPressOpen = false;
+                        if (_input != null) _input.SetTakeActive(false);
+                    }
                     break;
                 case ShortcutAction.Stop:
-                    if (_takeId != 0) OnHotkey();
+                    OnStopShortcut();
                     break;
                 case ShortcutAction.Lock:
+                    _triggerPressOpen = false; // a tap: hands-free, also when the take is still queued
                     if (_takeId != 0) _log.Info("Take " + _takeId + " locked on (hands-free).");
                     break;
                 case ShortcutAction.Discard:
+                    _triggerPressOpen = false;
+                    ClearQueuedStart();
                     if (_takeId != 0)
                     {
                         _log.Info("Take " + _takeId + " discarded: the shortcut key was part of a key combination.");
@@ -1122,6 +1140,184 @@ namespace Murmur.App
                     ToggleMeeting();
                     break;
             }
+        }
+
+        // The hook reports Stop for a press during a take, and in Hold and Hybrid also when the press
+        // that started the take is released. Once the take is finishing, only a Toggle press asks for another one.
+        private void OnStopShortcut()
+        {
+            bool released = _triggerPressOpen;
+            _triggerPressOpen = false;
+            if (_takeId != 0 && !_stopping) OnHotkey();
+            else if (released || _queuedByCap) ClearQueuedStart(); // at the cap a press means "stop"
+            else if (_settings.ShortcutMode != ShortcutMode.Toggle)
+            {
+                // The hook does not report the release of a press made during a take, so in Hold and
+                // Hybrid a take started for it would go on recording after the key was let go.
+                _log.Info("Shortcut ignored: the previous dictation is still finishing.");
+            }
+            else if (_takeId != 0) OnHotkey();
+            else if (DeliveryPending) QueueNextTake();
+        }
+
+        // ---- The next take, waiting for this one to settle ----
+
+        private bool DeliveryPending { get { return _pasteTimer != null || _livePatchTimer != null; } }
+
+        private void QueueNextTake()
+        {
+            // At the cap the next take is queued already, so a press there means "stop".
+            if (_queuedByCap) { ClearQueuedStart(); return; }
+            _queuedStart = true;
+        }
+
+        private void ClearQueuedStart()
+        {
+            _queuedByCap = false;
+            _continueTarget = null;
+            if (!_queuedStart) return;
+            _queuedStart = false;
+            if (_takeId == 0 && _input != null) _input.SetTakeActive(false); // the hook expected a take
+        }
+
+        private bool CanStartQueuedTake()
+        {
+            return _queuedStart && !_disposed && _takeId == 0 && !_stopping && !DeliveryPending && _returnTimer == null && !_sessionLocked;
+        }
+
+        // Called whenever a take or its delivery may have settled. The request stays queued until the
+        // take really begins: EndTakeUi runs before the paste starts, and Esc must still cancel it.
+        private void TryStartQueuedTake()
+        {
+            if (!CanStartQueuedTake()) return;
+            Post(delegate
+            {
+                if (!CanStartQueuedTake()) return;
+                _queuedStart = false;
+                _queuedByCap = false;
+                _startingQueuedTake = true;
+                try { OnHotkey(); }
+                finally
+                {
+                    _startingQueuedTake = false;
+                    _continueTarget = null;
+                }
+                if (_takeId != 0) return;
+                _triggerPressOpen = false;
+                if (_input != null) _input.SetTakeActive(false); // start was refused
+            });
+        }
+
+        // ---- Sleep and session lock: no keys arrive and nothing can be typed, so a take ends with what was said ----
+
+        private const int PowerResumeDebounceMs = 5000;
+        private const int UnlockRetryMs = 500, MaxUnlockRetries = 10;
+        private static readonly Stopwatch PowerClock = Stopwatch.StartNew();
+
+        private void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            Microsoft.Win32.SessionSwitchReason reason = e.Reason;
+            Post(delegate
+            {
+                if (reason == Microsoft.Win32.SessionSwitchReason.SessionLock) OnSessionInterrupted(true);
+                else if (reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) OnSessionReturned(true);
+            });
+        }
+
+        // Inside the suspend broadcast: the PC sleeps soon after this returns.
+        private void OnPowerSuspended()
+        {
+            _lastPowerResumeTick = 0;
+            OnSessionInterrupted(false);
+        }
+
+        private void OnSessionInterrupted(bool isLock)
+        {
+            if (_disposed) return;
+            _sessionLocked = true;
+            StopSessionUnlockTimer();
+            if (_input != null)
+            {
+                _input.SetSessionLocked(true);
+                _input.ResetHeldKeys();
+            }
+            ClearQueuedStart();
+            if (_takeId == 0 || _stopping) return;
+            _takeStoppedByLock = true;
+            _log.Info("Take " + _takeId + " stopped: " + (isLock ? "the session was locked." : "the PC is going to sleep."));
+            if (_backups != null) _backups.MarkUncertain(_takeId);
+            _resultNote = (_resultNote ?? "") + (isLock ? " · stopped on lock" : " · stopped on sleep");
+            SuspendLiveTypingInput();
+            PauseGate.EnterPausedAway(true);
+            StopTake();
+        }
+
+        // unlocked: Windows reported the unlock. A resume says nothing about the lock screen.
+        private void OnSessionReturned(bool unlocked)
+        {
+            if (_disposed || !_sessionLocked) return;
+            if (DesktopGuard.IsDefaultInputDesktop()) { EndSessionLock(); return; }
+            // The desktop can come back a moment after the event.
+            StopSessionUnlockTimer();
+            int retries = 0;
+            _sessionUnlockTimer = new System.Windows.Forms.Timer();
+            _sessionUnlockTimer.Interval = UnlockRetryMs;
+            _sessionUnlockTimer.Tick += delegate
+            {
+                bool giveUp = ++retries >= MaxUnlockRetries;
+                if (DesktopGuard.IsDefaultInputDesktop() || (giveUp && unlocked)) EndSessionLock();
+                else if (giveUp) StopSessionUnlockTimer(); // the lock screen is up; its unlock event follows
+            };
+            _sessionUnlockTimer.Start();
+        }
+
+        private void EndSessionLock()
+        {
+            StopSessionUnlockTimer();
+            _sessionLocked = false;
+            if (_takeStoppedByLock)
+            {
+                // The pill's own notice was probably shown behind the lock screen.
+                _takeStoppedByLock = false;
+                if (_tray != null) _tray.Notify("Dictation stopped", "The PC locked or went to sleep while you were dictating. Check Recent for your text.");
+            }
+            if (_input == null) return;
+            _input.SetSessionLocked(false); // reinstalls the hooks
+            _input.ResetHeldKeys();
+        }
+
+        private void StopSessionUnlockTimer()
+        {
+            if (_sessionUnlockTimer == null) return;
+            _sessionUnlockTimer.Stop();
+            _sessionUnlockTimer.Dispose();
+            _sessionUnlockTimer = null;
+        }
+
+        private void OnPowerResumed()
+        {
+            HandlePowerResumed(PowerClock.ElapsedMilliseconds + 1);
+        }
+
+        // Windows reports one wake-up twice: the automatic resume, then the user's.
+        private void HandlePowerResumed(long nowMs)
+        {
+            if (_disposed) return;
+            OnSessionReturned(false);
+            if (_lastPowerResumeTick != 0 && nowMs - _lastPowerResumeTick < PowerResumeDebounceMs) return;
+            _lastPowerResumeTick = nowMs;
+            if (_takeId != 0 || _stopping) _recycleLocalAfterTake = true;
+            else RecycleLocalAfterResumeIfWarm();
+        }
+
+        // Never creates an engine: one that was not in use has nothing to recover.
+        private void RecycleLocalAfterResumeIfWarm()
+        {
+            LocalTranscriber local;
+            lock (_localLock) local = _local;
+            if (local == null) return;
+            local.RecycleAfterResume();
+            _log.Info("Recycled local ASR worker after system resume.");
         }
 
         private void ApplyShortcutSettings()
@@ -1165,9 +1361,12 @@ namespace Murmur.App
                     return true;
                 };
                 // Posted: the Settings process is waiting for this message to return.
-                _messages.OpenTeachWord = delegate { Post(ShowTeachWordDialog); };
+                _messages.OpenTeachWord = delegate { Post(delegate { ShowTeachWordDialog(); }); };
+                _messages.OpenTeachWordPrefill = delegate(string term) { Post(delegate { ShowTeachWordDialog(term); }); };
                 _messages.OpenCorrectionReview = delegate { Post(ShowCorrectionReviewDialog); };
                 _messages.OpenBackupRecovery = delegate { Post(ShowBackupRecoveryDialog); };
+                _messages.PowerSuspended = delegate { OnPowerSuspended(); };
+                _messages.PowerResumed = delegate { OnPowerResumed(); };
             }
             catch (Exception error)
             {
@@ -1440,7 +1639,7 @@ namespace Murmur.App
 
         private void OnHotkey()
         {
-            CancelPendingPaste();
+            // A refused press must leave the last take's pending delivery alone, so these come first.
             if (_overlayFailed)
             {
                 if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
@@ -1461,6 +1660,9 @@ namespace Murmur.App
                 _overlay.ShowMode(OverlayMode.Error, MeetingDictationGate.FinishingMessage);
                 return;
             }
+            if (_takeId != 0 ? _stopping : DeliveryPending) { QueueNextTake(); return; } // Esc still cancels
+            if (_sessionLocked) OnSessionReturned(false); // a press proves the desktop is back
+            CancelPendingPaste();
             _lastActivityUtc = DateTime.UtcNow;
             if (_takeId == 0)
             {
@@ -1474,6 +1676,11 @@ namespace Murmur.App
                     if (AccountBusy()) { _overlay.ShowMode(OverlayMode.Error, "Finish the Claude sign-in window first"); return; }
                     if (!File.Exists(_claudePath)) { _overlay.ShowMode(OverlayMode.Error, "Claude Code not found"); return; }
                 }
+                // A start by hand also takes the place of one that was still queued.
+                TakeTarget continued = _startingQueuedTake ? _continueTarget : null;
+                _queuedStart = false;
+                _queuedByCap = false;
+                _continueTarget = null;
                 _takeRecording = false;
                 _lastResultNotice = null;
                 _resultNote = null;
@@ -1481,7 +1688,7 @@ namespace Murmur.App
                 _takeLocal = route == TakeRoute.Local;
                 _takeRescued = _takeLocal && ClaudeAllowed;
                 _rescueReason = claudeWhy;
-                _takeTarget = TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
+                _takeTarget = continued ?? TargetRestore.Capture(TargetRestore.Native, AutoPaste.CaptureTarget().WindowHandle);
                 // Recording is shown only when the microphone (or Claude) really listens.
                 _overlay.ShowMode(OverlayMode.Starting, "");
                 if (_overlayFailed) return;
@@ -1529,7 +1736,6 @@ namespace Murmur.App
                 ScheduleIdleCheck();
                 return;
             }
-            if (_stopping) return; // already finishing; Esc still cancels
             StopTake();
         }
 
@@ -1562,23 +1768,86 @@ namespace Murmur.App
             if (_disposed || capturedTakeId == 0 || capturedTakeId != _takeId) return;
             _takeCaptureStarted = true;
             if (MicReadiness.PromoteToRecording(capturedTakeId, _takeId, _takeLocal, _stopping) && !_overlayFailed)
-                _overlay.ShowMode(OverlayMode.Recording, "");
+                ShowRecordingPill();
         }
+
+        // Entering a mode clears the pill's warning, so it is put back.
+        private void ShowRecordingPill()
+        {
+            _overlay.ShowMode(OverlayMode.Recording, "");
+            if (_takeApproachingCapWarning) _overlay.SetRecordingWarning(CapWarning);
+        }
+
+        // The microphone failed, disconnected or never delivered audio. What was said until then is
+        // transcribed; without any audio the take ends with the reason instead of an empty result.
+        private void OnMicError(int take, string message)
+        {
+            if (_disposed) return;
+            _log.Info("Mic level meter unavailable: " + message);
+            if (take == 0 || take != _takeId) return;
+            if (_tray != null) _tray.Notify("Voice indicator unavailable", message);
+            if (_stopping) return;
+            if (_takeAudio.SampleCount > 0)
+            {
+                if (_backups != null) _backups.MarkUncertain(take);
+                _resultNote = (_resultNote ?? "") + " · microphone stopped";
+                StopTake();
+                return;
+            }
+            if (!_takeLocal) return; // Claude listens through its own microphone and may hear the user
+            if (_backups != null) _backups.MarkUncertain(take);
+            CancelTakeEngines(take);
+            EndTakeUi(false);
+            CompleteTakeBackupDelivery(take, false);
+            _takeAudio.Discard();
+            _rescueExpiresUtc = null;
+            _lastResultNotice = message;
+            _overlay.ShowMode(OverlayMode.Error, message);
+            UnloadIfOnDemand();
+            ScheduleIdleCheck();
+        }
+
+        private const string CapWarning = "1 min left";
+        private const int CapContinueSilenceMs = 10000;
 
         private void OnTakeApproachingCap(int takeId)
         {
             if (_disposed || takeId == 0 || takeId != _takeId || _stopping) return;
             _log.Info("Take " + takeId + " passed 14 minutes.");
-            if (_tray != null) _tray.Notify("Murmur", "14 min reached — auto-finishing at 15 min");
+            _takeApproachingCapWarning = true;
+            if (!_overlayFailed) _overlay.SetRecordingWarning(CapWarning);
+            if (_tray != null) _tray.Notify("Murmur", "14 min reached. At 15 min Murmur saves this take and starts a new one if you're still speaking. Pause until it shows recording again.");
+        }
+
+        private bool IsSpeakingAtCap()
+        {
+            TakeActivitySnapshot activity = _takeAudio.GetActivitySnapshot();
+            if (activity != null && activity.LastSpeechFrame >= 0 && activity.TrailingSilenceMs < CapContinueSilenceMs) return true;
+            // Silero also hears quiet speech, but only a verdict from previews that still run counts:
+            // an old one would keep a forgotten microphone recording.
+            return _liveVadUsed && _liveVadHasSpeech && _liveVadTrailingSilenceMs < CapContinueSilenceMs
+                && _liveScheduler != null && !_liveScheduler.DisabledForTake;
         }
 
         // The take buffer is full: finish with everything that was said instead of dropping
-        // words silently from here on.
+        // words silently from here on. Someone still speaking goes on in a fresh take; a forgotten
+        // microphone does not.
         private void OnTakeReachedCap(int takeId)
         {
             if (_disposed || takeId == 0 || takeId != _takeId || _stopping) return;
-            _log.Info("Take reached 15-minute cap; auto-finalizing cleanly.");
-            _resultNote = (_resultNote ?? "") + " · auto-finished at 15 min";
+            if (IsSpeakingAtCap() && !_sessionLocked && DesktopGuard.IsDefaultInputDesktop())
+            {
+                _log.Info("Take reached 15-minute cap while speaking; continuing in a fresh take.");
+                _resultNote = (_resultNote ?? "") + " · continued at 15 min";
+                _queuedStart = true;
+                _queuedByCap = true;
+                _continueTarget = _takeTarget; // whatever window is in front when it starts
+            }
+            else
+            {
+                _log.Info("Take reached 15-minute cap; auto-finalizing cleanly.");
+                _resultNote = (_resultNote ?? "") + " · auto-finished at 15 min";
+            }
             StopTake();
         }
 
@@ -1593,6 +1862,8 @@ namespace Murmur.App
         // The user threw the take away, so its recording is deleted for good.
         private void OnCancel()
         {
+            _triggerPressOpen = false;
+            ClearQueuedStart();
             CancelTake(false);
         }
 
@@ -1632,18 +1903,27 @@ namespace Murmur.App
             _stopping = false;
             _takeWatch = null;
             _takeSpokenMs = 0;
+            _takeApproachingCapWarning = false;
             bool wasLocal = _takeLocal;
             _takeLocal = false;
             _takeRescued = false;
             _mic.Stop();
             SealTakeBackup(endedTakeId);
-            SetCancelKey(false);
+            // At the cap with the trigger still held, the hook goes on watching that press: its release
+            // must end the next take, or cancel it when it has not started yet.
+            if (!_queuedStart || !_triggerPressOpen || _input == null) SetCancelKey(false);
             if (hideOverlay) _overlay.ShowMode(OverlayMode.Hidden, "");
             if (wasLocal && _tray != null)
             {
                 EngineState st = CurrentEngineState();
                 _tray.SetState(st == EngineState.Recording, "Murmur - " + StatusText(st));
             }
+            if (_recycleLocalAfterTake)
+            {
+                _recycleLocalAfterTake = false;
+                RecycleLocalAfterResumeIfWarm();
+            }
+            TryStartQueuedTake();
         }
 
         // Cancels whichever engine owns the take: the local run in flight and/or the Claude take.
@@ -1692,7 +1972,7 @@ namespace Murmur.App
         {
             if (id != _takeId || _stopping || _takeLocal) return;
             _takeRecording = true;
-            _overlay.ShowMode(OverlayMode.Recording, ""); // the mic already runs since the press
+            ShowRecordingPill(); // the mic already runs since the press
         }
 
         private void OnOverlayFault(string message)
@@ -1700,6 +1980,7 @@ namespace Murmur.App
             _overlayFailed = true;
             bool cancelled = _takeId != 0;
             _log.Info("Voice indicator unavailable: " + message);
+            ClearQueuedStart();
             if (cancelled) CancelTake(true);
             if (_tray != null) _tray.Notify("Voice indicator unavailable", "Restart Murmur before dictating again.");
             StartupFailure.ShowMessage("Murmur could not display the voice indicator.\r\n\r\n" +
@@ -1935,6 +2216,7 @@ namespace Murmur.App
             if (timer != null) { timer.Stop(); timer.Dispose(); }
             CancelPendingReturn();
             CancelPendingLivePatchCore(keepDeliveryWatch); // also settles a delivery that was still waiting
+            TryStartQueuedTake();
         }
 
         private void CancelPendingReturn()
@@ -2132,9 +2414,10 @@ namespace Murmur.App
                 back.Stop();
                 back.Dispose();
                 // A new take or a pending paste owns the foreground now, or the user turned off return.
-                if (_disposed || _takeId != 0 || _pasteTimer != null || !_settings.ReturnToPreviousWindow) return;
                 string error;
-                if (!TargetRestore.TryReturn(TargetRestore.Native, previous, restored, out error)) _log.Info("Stayed in the original window: " + error);
+                if (!_disposed && _takeId == 0 && _pasteTimer == null && _settings.ReturnToPreviousWindow
+                    && !TargetRestore.TryReturn(TargetRestore.Native, previous, restored, out error)) _log.Info("Stayed in the original window: " + error);
+                TryStartQueuedTake(); // a take queued by a press belongs to the window the user is back in
             };
             back.Start();
         }
@@ -2496,10 +2779,14 @@ namespace Murmur.App
 
         // Per-take snapshot + bounded non-blocking context/caret probe (pool thread, 60 ms for
         // the password check, 180 ms for the tail). The UI thread never waits: whatever has landed by the first preview
-        // (at least ~400 ms after key-down) is used, and the probe is long done by then.
+        // (at least ~400 ms after key-down) is used, and the probe is long done by then. Only a
+        // queued take waits before it reads: the app may not have handled the last paste yet.
         // Privacy: tail/title stay in memory for this take only and are never logged.
+        private const int QueuedTakeContextDelayMs = 300;
+
         private void BeginTakeContextSnapshot(int takeId)
         {
+            bool afterPaste = _startingQueuedTake;
             try { ReloadTextRules(false); }
             catch (Exception) { }
             _takeGlobalVocabulary = VocabularyTerms();
@@ -2523,6 +2810,11 @@ namespace Murmur.App
                 try
                 {
                     if (window == IntPtr.Zero) return;
+                    if (afterPaste)
+                    {
+                        Thread.Sleep(QueuedTakeContextDelayMs);
+                        if (Volatile.Read(ref _takeId) != takeId) return;
+                    }
                     // Definitive non-password only (Astra Q4): Unknown (no foreground
                     // window, UIA timeout, exception) discards ALL context, exactly
                     // like a password field. Checked BEFORE the window title or any
@@ -3007,7 +3299,8 @@ namespace Murmur.App
                 _takeLocal = true;
                 _takeRescued = true;
                 _takeRecording = true;
-                _overlay.ShowMode(_takeCaptureStarted ? OverlayMode.Recording : OverlayMode.Starting, "");
+                if (_takeCaptureStarted) ShowRecordingPill();
+                else _overlay.ShowMode(OverlayMode.Starting, "");
                 LocalTranscriber local = EnsureLocal();
                 ConfigureLocal();
                 local.Prewarm();
@@ -3167,6 +3460,7 @@ namespace Murmur.App
 
         private void StartMeeting()
         {
+            if (IsMeetingActive) return; // a prompt click and the shortcut can both ask for one
             if (_takeId != 0)
             {
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
@@ -3177,6 +3471,7 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Teach a word is open", "Close it before starting a meeting recording.");
                 return;
             }
+            ClearQueuedStart();
             LocalTranscriber local = EnsureLocal();
             ConfigureLocal();
             string whyNotReady;
@@ -3255,6 +3550,11 @@ namespace Murmur.App
                 });
             };
 
+            if (IsMeetingActive) // another one started while the consent dialog was open
+            {
+                session.Dispose();
+                return;
+            }
             try
             {
                 _meeting = session;
@@ -3562,7 +3862,21 @@ namespace Murmur.App
 
         // ---- Tray-hosted dialogs: one at a time, reusing the tray's warm engine ----
 
-        private void ShowTeachWordDialog()
+        // One line, at most as long as a rule allows, never ending in half a surrogate pair.
+        internal static string SanitizeTeachTerm(string term)
+        {
+            if (String.IsNullOrEmpty(term)) return "";
+            StringBuilder text = new StringBuilder(term.Length);
+            foreach (char c in term) text.Append(Char.IsControl(c) ? ' ' : c);
+            string clean = text.ToString().Trim();
+            if (clean.Length <= TextRules.MaxPhraseLength) return clean;
+            int length = TextRules.MaxPhraseLength;
+            if (Char.IsHighSurrogate(clean[length - 1])) length--;
+            return clean.Substring(0, length).TrimEnd();
+        }
+
+        // initialTerm is the user's text: never logged.
+        private void ShowTeachWordDialog(string initialTerm = null)
         {
             if (_disposed || ActivateTrayDialog()) return;
             if (DictationOrMeetingActive())
@@ -3583,7 +3897,7 @@ namespace Murmur.App
                     ThreadPool.QueueUserWorkItem(delegate { try { local.Prewarm(); } catch (Exception) { } });
                 }
                 return new Murmur.App.Settings.TeachWordDialog(_settings, _textRulesPath, transcribe, PreviewDictatedText,
-                    delegate(string notice) { OnWordRulesSavedByDialog(); }, null);
+                    delegate(string notice) { OnWordRulesSavedByDialog(); }, SanitizeTeachTerm(initialTerm));
             });
         }
 
@@ -3742,7 +4056,7 @@ namespace Murmur.App
         }
 
         // ---- Post-dictation correction learning (AutoLearnCorrections) ----
-        // Every delivered take is checked about 7 s and 25 s later, and when the next take starts
+        // Every delivered take is checked about 7 s, 25 s and 90 s later, and when the next take starts
         // in the same window. Delivered text, editor ids and observed tails live only in memory;
         // neither they nor unaccepted candidates are ever logged or persisted. The learner is
         // touched on the UI thread only; UI Automation is read on pool threads.
@@ -3836,7 +4150,7 @@ namespace Murmur.App
             if (pending) ObserveCorrection(check, CorrectionPolls.IsUsable(tail, check.EditorRuntimeId) ? tail.TailText : null);
         }
 
-        // tailText null: nothing trustworthy was read, which only uses up one of the two polls.
+        // tailText null: nothing trustworthy was read, which only uses up one of the three polls (7 s / 25 s / 90 s).
         private void ObserveCorrection(PendingCorrectionCheck check, string tailText)
         {
             CorrectionAlignment.Region region = CorrectionAlignment.Align(check.DeliveredSuffix, tailText);
@@ -3935,11 +4249,12 @@ namespace Murmur.App
                 menu.Add(Item("Dismiss suggestion", delegate { DismissLearnedCorrection(suggestion); }));
                 menu.Add(Separator());
             }
-            menu.Add(Item(_takeId == 0 ? "Start dictation" : "Stop dictation", OnHotkey));
+            // While a take finishes, the item queues the next one, unless that is queued at the cap already.
+            menu.Add(Item((_takeId == 0 || _stopping) && !_queuedByCap ? "Start dictation" : "Stop dictation", OnHotkey));
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
             menu.Add(Item("Transcribe a file…", OpenTranscribeFiles));
-            menu.Add(Item("Teach a word…", ShowTeachWordDialog));
+            menu.Add(Item("Teach a word…", delegate { ShowTeachWordDialog(); }));
             int readyCorrections = _correctionLearner == null ? 0 : _correctionLearner.ReadySuggestionCount;
             if (readyCorrections > 0) menu.Add(Item("Review suggested words (" + readyCorrections + ")…", ShowCorrectionReviewDialog));
             if (_lastFailedBackup != null) menu.Add(Item("Retry last take", RetryLastTake));
@@ -4021,6 +4336,7 @@ namespace Murmur.App
         private void RestartEngine()
         {
             if (AccountBusy() || !ClaudeAllowed) return;
+            ClearQueuedStart();
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
@@ -4133,6 +4449,7 @@ namespace Murmur.App
         {
             if (AccountBusy() || !ClaudeAllowed) return; // Claude is opt-in: no account window without it
             if (!File.Exists(_claudePath)) { _tray.Notify("Claude Code not found", _claudePath); return; }
+            ClearQueuedStart();
             int cancelled = _takeId;
             if (cancelled != 0) CancelTakeEngines(cancelled);
             EndTakeUi(true);
@@ -4250,6 +4567,9 @@ namespace Murmur.App
         {
             if (_disposed) return;
             _disposed = true;
+            Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
+            _queuedStart = false;
+            StopSessionUnlockTimer();
             if (_trayRetry != null) { _trayRetry.Stop(); _trayRetry.Dispose(); _trayRetry = null; }
             if (_correctionTimer != null) { _correctionTimer.Dispose(); _correctionTimer = null; }
             if (_backupPruneTimer != null) { _backupPruneTimer.Dispose(); _backupPruneTimer = null; }

@@ -49,8 +49,9 @@ namespace Murmur.App.Core
     // LowLevelHooksTimeout. Once a second the thread checks whether a modifier is
     // physically down (GetAsyncKeyState) while no keyboard callback arrived for
     // 1.5 s; a held key auto-repeats, so silence means the hook is gone and it is
-    // reinstalled. The hooks are also reinstalled every 5 minutes while no trigger
-    // is held, which bounds any undetected outage.
+    // reinstalled. The hooks are also reinstalled every 5 minutes, unless a trigger
+    // is held and keys still arrive, which bounds any undetected outage. While the session is locked no
+    // keys can arrive, so the watchdog rests and unlocking reinstalls the hooks.
     //
     // Menu mask: Murmur never swallows modifier keys, so they can't get stuck.
     // When an action fires while a modifier is down, the thread injects the unused
@@ -65,6 +66,7 @@ namespace Murmur.App.Core
         private const int WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C;
         private const uint WM_TIMER = 0x113, WM_QUIT = 0x12, WM_APP = 0x8000;
         private const uint MsgConfig = WM_APP + 1, MsgTake = WM_APP + 2, MsgMask = WM_APP + 3, MsgForeign = WM_APP + 4, MsgDeliveryWatch = WM_APP + 5;
+        private const uint MsgSessionLock = WM_APP + 6, MsgResetHeld = WM_APP + 7;
         private const uint LLKHF_INJECTED = 0x10, LLMHF_INJECTED = 0x01;
         private const int SilenceMs = 1500, ReinstallMs = 5 * 60 * 1000;
         private const int MaxForeignInputDetails = 64;
@@ -115,6 +117,7 @@ namespace Murmur.App.Core
         private volatile bool _installed, _disposed;
         private volatile bool _takeActiveRequested;
         private volatile bool _deliveryWatchActive;
+        private volatile bool _sessionLocked;
         private int _lastKeyboardTick;
         private bool _switchEscapeHeld;
         private volatile int _foreignInputFlag;
@@ -200,6 +203,21 @@ namespace Murmur.App.Core
 
         public bool DeliveryWatchActive { get { return _deliveryWatchActive; } }
 
+        // Any thread. true on session lock; false on unlock or resume, which also reinstalls the
+        // hooks at once in case Windows dropped them meanwhile.
+        public void SetSessionLocked(bool locked)
+        {
+            _sessionLocked = locked;
+            Post(MsgSessionLock, new IntPtr(locked ? 1 : 0));
+        }
+
+        // Any thread. Call after a lock, unlock or resume: keys released on the secure desktop were
+        // never reported. May raise the action of the lost trigger release (see ForceReleaseAll).
+        public void ResetHeldKeys()
+        {
+            Post(MsgResetHeld, IntPtr.Zero);
+        }
+
         private void Post(uint message, IntPtr wParam)
         {
             if (_threadId != 0 && !_disposed) PostThreadMessage(_threadId, message, wParam, IntPtr.Zero);
@@ -238,6 +256,15 @@ namespace Murmur.App.Core
                         else UninstallMouseIfUnwanted();
                     }
                 }
+                else if (msg.message == MsgSessionLock)
+                {
+                    if (msg.wParam == IntPtr.Zero)
+                    {
+                        Reinstall();
+                        sinceReinstall = 0;
+                    }
+                }
+                else if (msg.message == MsgResetHeld) ResetHeldOnHookThread();
                 else if (msg.message == MsgForeign)
                 {
                     DrainForeignInputDetails();
@@ -258,14 +285,11 @@ namespace Murmur.App.Core
                 {
                     sinceReinstall += 1000;
                     bool silent = unchecked(Environment.TickCount - Volatile.Read(ref _lastKeyboardTick)) > SilenceMs;
-                    if (silent && ModifierPhysicallyDown())
+                    bool dead = silent && ModifierPhysicallyDown();
+                    // A held trigger defers the refresh only while keys still arrive (a held F9 repeats).
+                    if (ShouldReinstall(_sessionLocked, dead, sinceReinstall, _machine.TriggerHeld && !silent))
                     {
-                        Log("Keyboard hook stopped receiving keys; reinstalling.");
-                        Reinstall();
-                        sinceReinstall = 0;
-                    }
-                    else if (sinceReinstall >= ReinstallMs && !_machine.TriggerHeld)
-                    {
+                        if (dead) Log("Keyboard hook stopped receiving keys; reinstalling.");
                         Reinstall();
                         sinceReinstall = 0;
                     }
@@ -273,6 +297,18 @@ namespace Murmur.App.Core
             }
             if (timerId != UIntPtr.Zero) KillTimer(IntPtr.Zero, timerId);
             Uninstall();
+        }
+
+        internal static bool ShouldReinstall(bool sessionLocked, bool hookDead, int sinceReinstallMs, bool triggerHeld)
+        {
+            return !sessionLocked && (hookDead || (sinceReinstallMs >= ReinstallMs && !triggerHeld));
+        }
+
+        private void ResetHeldOnHookThread()
+        {
+            if (!_isDown(VkEscape)) _switchEscapeHeld = false;
+            // Hook event times are unsigned ticks; a signed count would go negative after 25 days.
+            Handle(_machine.ForceReleaseAll(_isDown, unchecked((uint)Environment.TickCount)));
         }
 
         private void ApplyConfig()

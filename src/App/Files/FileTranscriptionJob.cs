@@ -269,6 +269,8 @@ namespace Murmur.App.Files
                             try { engine.Cancel(); } catch (Exception) { }
                             return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
                         }
+                        // Keeps another job's SweepStaleScratch from taking this file for a leftover.
+                        try { File.SetLastWriteTimeUtc(scratchWav, DateTime.UtcNow); } catch (Exception) { }
                         MeetingChunkSpec spec = specs[i];
                         float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
                         if (pcm.Length == 0) continue;
@@ -574,6 +576,26 @@ namespace Murmur.App.Files
                 .Replace("<", "\\<").Replace(">", "\\>");
         }
 
+        // Antivirus scans briefly lock files that were just written (ERROR_UNABLE_TO_REMOVE_REPLACED,
+        // sharing violations, access denied), so the swap gets ten attempts over about 800 ms.
+        private static void ReplaceWithRetry(string temp, string dest)
+        {
+            int[] delaysMs = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    // Checked every time: the destination can appear or vanish between attempts.
+                    if (File.Exists(dest)) File.Replace(temp, dest, null);
+                    else File.Move(temp, dest);
+                    return;
+                }
+                catch (IOException) { if (attempt >= delaysMs.Length) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= delaysMs.Length) throw; }
+                System.Threading.Thread.Sleep(delaysMs[attempt]);
+            }
+        }
+
         private static void WriteAtomic(string path, string content)
         {
             string directory = Path.GetDirectoryName(path);
@@ -588,8 +610,7 @@ namespace Murmur.App.Files
                     writer.Flush();
                     fs.Flush(true);
                 }
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                ReplaceWithRetry(temp, path);
             }
             finally
             {
@@ -718,7 +739,7 @@ namespace Murmur.App.Files
         }
 
         // Deletes murmur-file-*.wav older than an hour (a crashed or killed run's leftovers; a live run
-        // rewrites its file continuously). Never follows a linked folder. Best effort; never throws.
+        // holds its file open while decoding, then refreshes its time before each chunk). Never follows a linked folder. Best effort; never throws.
         public static int SweepStaleScratch(string directory)
         {
             int deleted = 0;

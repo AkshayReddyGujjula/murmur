@@ -37,11 +37,9 @@ namespace Murmur.App
         public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
         {
             if (ensureConfigured != null) ensureConfigured();
-            LocalOutcome result = local.Transcribe(pcm16k, vocabulary, timestamps);
-            // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
-            // that was running or queued. Cancel only affects calls started before it, so retry once.
-            if (result != null && !result.Ok && result.Error == AsrError.Cancelled)
-                result = local.Transcribe(pcm16k, vocabulary, timestamps);
+            LocalOutcome result = MeetingRetry.Once<LocalOutcome>(
+                delegate { return local.Transcribe(pcm16k, vocabulary, timestamps); },
+                IsTransientFailure);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;
             outcome.Text = result == null ? "" : (result.Text ?? "");
@@ -57,6 +55,29 @@ namespace Murmur.App
                 }
             }
             return outcome;
+        }
+
+        // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
+        // that was running or queued, but only calls started before it. The other errors leave the
+        // worker unloaded or gone, and the next call reloads or restarts it. They are not retried once
+        // LocalTranscriber has retried on CPU: a second run could strike Vulkan twice for one chunk,
+        // and two strikes bench it.
+        internal static bool IsTransientFailure(LocalOutcome result)
+        {
+            if (result == null || result.Ok) return false;
+            switch (result.Error)
+            {
+                case AsrError.Cancelled:
+                    return true;
+                case AsrError.MemoryLimit:
+                case AsrError.NotLoaded:
+                case AsrError.InsufficientMemory:
+                case AsrError.WorkerCrashed:
+                case AsrError.Timeout:
+                    return !result.RetriedOnCpu;
+                default:
+                    return false;
+            }
         }
     }
 

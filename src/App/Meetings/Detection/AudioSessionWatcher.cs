@@ -120,28 +120,27 @@ namespace Murmur.App.Meetings
         {
             HashSet<string> present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             IMMDeviceCollection devices;
-            if (_enumerator.EnumAudioEndpoints(ECapture, DeviceStateActive, out devices) == 0 && devices != null)
+            // A failed enumeration says nothing about which microphones exist, so keep what is registered.
+            if (_enumerator.EnumAudioEndpoints(ECapture, DeviceStateActive, out devices) != 0 || devices == null) return;
+            try
             {
-                try
+                uint count;
+                if (devices.GetCount(out count) != 0) return;
+                for (uint i = 0; i < count; i++)
                 {
-                    uint count;
-                    if (devices.GetCount(out count) != 0) count = 0;
-                    for (uint i = 0; i < count; i++)
+                    IMMDevice device;
+                    if (devices.Item(i, out device) != 0 || device == null) continue;
+                    try
                     {
-                        IMMDevice device;
-                        if (devices.Item(i, out device) != 0 || device == null) continue;
-                        try
-                        {
-                            string id;
-                            if (device.GetId(out id) != 0 || String.IsNullOrEmpty(id)) continue;
-                            present.Add(id);
-                            if (!_endpoints.ContainsKey(id)) AddEndpoint(id, device);
-                        }
-                        finally { Release(device); }
+                        string id;
+                        if (device.GetId(out id) != 0 || String.IsNullOrEmpty(id)) continue;
+                        present.Add(id);
+                        if (!_endpoints.ContainsKey(id)) AddEndpoint(id, device);
                     }
+                    finally { Release(device); }
                 }
-                finally { Release(devices); }
             }
+            finally { Release(devices); }
             List<string> gone = new List<string>();
             foreach (string id in _endpoints.Keys) if (!present.Contains(id)) gone.Add(id);
             for (int i = 0; i < gone.Count; i++) RemoveEndpoint(gone[i]);

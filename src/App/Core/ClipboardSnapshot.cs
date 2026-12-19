@@ -47,6 +47,8 @@ namespace Murmur.App.Core
 
         private readonly List<Entry> entries = new List<Entry>();
 
+        // timedOut also reports contents that could not be copied at all, such as OLE-only or
+        // undeliverable delayed data, so that their loss is never silent.
         internal static ClipboardSnapshot CaptureOpen(uint exclusionFormat, byte[] zeroDword, out bool capped, out bool timedOut)
         {
             capped = false;
@@ -94,14 +96,24 @@ namespace Murmur.App.Core
                     total += size;
                     excluded |= format == exclusionFormat;
                 }
-                if (hadFormats && snapshot.entries.Count == 0) return null;
                 // Restoring an item should not create another Win+V or cloud entry for it.
-                if (snapshot.entries.Count != 0 && !excluded && !snapshot.TryAddBytes(exclusionFormat, zeroDword)) return null;
+                if (IsUncapturable(hadFormats, snapshot.entries.Count)
+                    || (snapshot.entries.Count != 0 && !excluded && !snapshot.TryAddBytes(exclusionFormat, zeroDword)))
+                {
+                    timedOut = true;
+                    return null;
+                }
                 ClipboardSnapshot result = snapshot;
                 snapshot = null;
                 return result;
             }
             finally { if (snapshot != null) snapshot.Dispose(); }
+        }
+
+        // An empty clipboard is not a failure: it is restored as empty.
+        internal static bool IsUncapturable(bool hadFormats, int capturedCount)
+        {
+            return hadFormats && capturedCount == 0;
         }
 
         internal static HashSet<uint> BuildSkippedFormatSet()

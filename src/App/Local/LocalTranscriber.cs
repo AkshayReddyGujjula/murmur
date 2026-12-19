@@ -78,6 +78,8 @@ namespace Murmur.App.Local
         private long cancelEpoch;          // Cancel() bumps it; a call is cancelled when it changes after the call began
         private volatile bool diarizing;   // a meeting speaker-labelling pass owns the worker; take Cancel() leaves it alone
         private bool disposed;
+        private int recycleInFlight;         // Interlocked single-flight guard for RecycleAfterResume
+        private bool skipNextVulkanStrike;   // under gate: the first Vulkan take after a resume recycle is not struck
 
         public LocalTranscriber(Func<LocalHardwareFacts> factsProvider)
         {
@@ -259,6 +261,60 @@ namespace Murmur.App.Local
             });
         }
 
+        // After sleep or a display-driver reset the worker's Vulkan device may be dead. Replaces a
+        // running worker with a fresh one and forgives the first Vulkan failure that follows, since
+        // the GPU may still be settling. Does nothing to a stopped or idle-unloaded engine. Returns
+        // at once: gate can be held for a whole run, so all waiting happens on the thread pool.
+        public void RecycleAfterResume()
+        {
+            if (Interlocked.CompareExchange(ref recycleInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    AsrClient stale;
+                    lock (gate)
+                    {
+                        stale = client;
+                        if (disposed || stale == null || !stale.IsRunning) return;
+                        skipNextVulkanStrike = true;
+                        client = null;
+                        loadedKey = null;
+                        loadedModelId = null;
+                        loadedModelBytes = 0;
+                        warmedKey = null;
+                        lastLoad = null;
+                    }
+                    // Can wait several seconds for a hung worker, so never under gate.
+                    try { stale.Dispose(); }
+                    catch (Exception) { }
+                    Log("Local worker recycled after resume.");
+                    if (!disposed) Prewarm();
+                }
+                catch (Exception error) { Log("Local recycle failed: " + error.GetType().Name); }
+                finally { Interlocked.Exchange(ref recycleInFlight, 0); }
+            });
+        }
+
+        // The worker reported that its model is gone (memory pressure unload, worker restart):
+        // forget the cached load and reload once in the background. Never blocks; when gate is
+        // busy a load or run is already in progress and reloads by itself.
+        public void NoteWorkerModelUnloaded()
+        {
+            if (!Monitor.TryEnter(gate)) return;
+            bool reload;
+            try
+            {
+                reload = !disposed && client != null;   // a stopped engine stays stopped
+                loadedKey = null;
+                loadedModelId = null;
+                loadedModelBytes = 0;
+                warmedKey = null;
+            }
+            finally { Monitor.Exit(gate); }
+            if (reload) Prewarm();
+        }
+
         // One tiny silent preview on a freshly loaded Vulkan model compiles the compute pipelines
         // now, in the background, instead of on the user's first word. Runs at most once per
         // model+backend key, never on a fake worker, and never fails prewarm (a Cancel() aborts
@@ -357,15 +413,19 @@ namespace Murmur.App.Local
         private LocalOutcome FinishWithVulkanPolicy(LocalEngineConfig c, LocalPlan plan, AsrBackend backend, LocalOutcome outcome, long epoch,
             Func<bool> hasSoundProvider, Func<long> speechLevelMsProvider, Action<AsrBackend, LocalOutcome> runOnce)
         {
-            if (backend != AsrBackend.Vulkan || Cancelled(epoch)) return outcome;
+            if (backend != AsrBackend.Vulkan || Cancelled(epoch) || outcome.Error == AsrError.Cancelled) return outcome;
+            // Single-shot: the first Vulkan verdict after a resume recycle uses up the exemption,
+            // whatever it is. Callers hold gate.
+            bool exemptStrike = skipNextVulkanStrike;
+            skipNextVulkanStrike = false;
             bool fellBackToCpu = String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase);
             string verifyKey = Facts().Key + "|" + plan.Model.Id;
             if (outcome.Ok && !fellBackToCpu && !String.IsNullOrWhiteSpace(outcome.Text))
                 vulkanVerifiedWorking.Add(verifyKey);
             bool verifiedWorking = vulkanVerifiedWorking.Contains(verifyKey);
-            // InsufficientMemory is system RAM pressure, not GPU instability: retry on
-            // CPU below but never strike Vulkan (no bench "bad" mark) for it.
-            bool memoryFailed = !outcome.Ok && outcome.Error == AsrError.InsufficientMemory;
+            // InsufficientMemory (system RAM pressure) and MemoryLimit (the worker's own cap) are not
+            // GPU instability: retry on CPU below but never strike Vulkan (no bench "bad" mark) for them.
+            bool memoryFailed = !outcome.Ok && (outcome.Error == AsrError.InsufficientMemory || outcome.Error == AsrError.MemoryLimit);
             bool hardFailed = (!outcome.Ok && (outcome.Error == AsrError.RunFailed || outcome.Error == AsrError.BackendUnavailable
                                                   || outcome.Error == AsrError.LoadFailed || outcome.Error == AsrError.WorkerCrashed
                                                   || outcome.Error == AsrError.Timeout))
@@ -382,7 +442,14 @@ namespace Murmur.App.Local
             }
             if (hardFailed || memoryFailed)
             {
-                if (hardFailed) Strike(c, plan.Model.Id, outcome.Ok ? "Vulkan produced no text or fell back to CPU" : outcome.Error + ": " + outcome.Message);
+                if (hardFailed && !exemptStrike) Strike(c, plan.Model.Id, outcome.Ok ? "Vulkan produced no text or fell back to CPU" : outcome.Error + ": " + outcome.Message);
+                else if (hardFailed)
+                {
+                    Log("Vulkan problem with " + plan.Model.Id + " right after resume; not counted.");
+                    // The cached CPU-fallback load would otherwise be struck on every later take
+                    // without Vulkan ever being tried again, so make the next take load afresh.
+                    if (outcome.Ok) loadedKey = null;
+                }
                 if (!String.Equals(outcome.Backend, "cpu", StringComparison.OrdinalIgnoreCase) || !outcome.Ok)
                 {
                     LocalOutcome retry = new LocalOutcome();
@@ -405,7 +472,10 @@ namespace Murmur.App.Local
                 runOnce(AsrBackend.Cpu, retry);
                 retry.RetriedOnCpu = true;
                 if (retry.Ok && !String.IsNullOrWhiteSpace(retry.Text))
-                    Strike(c, plan.Model.Id, "Vulkan produced no text where CPU found text");
+                {
+                    if (!exemptStrike) Strike(c, plan.Model.Id, "Vulkan produced no text where CPU found text");
+                    else Log("Vulkan problem with " + plan.Model.Id + " right after resume; not counted.");
+                }
                 outcome = retry;
             }
             else if (outcome.Ok) Succeeded(c, plan.Model.Id);

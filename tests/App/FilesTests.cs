@@ -43,6 +43,7 @@ namespace Murmur.Tests.App
                 TestJobWithFakeTranscriber();
                 TestCancel();
                 TestScratchLocationAndSweep();
+                TestMeetingRetryPolicy();
                 TestCliConsole();
                 TestFaithfulRules();
                 TestMemoryGateOffline();
@@ -591,6 +592,9 @@ namespace Murmur.Tests.App
             using (SafeConsoleBuffer console = SafeConsoleBuffer.Open())
             {
                 if (console == null) { Console.WriteLine("SKIP: CLI console attach (this test process has no console)."); return; }
+                // Windows does not let a low-integrity process write to its parent's console.
+                int integrity = AutoPaste.CurrentIntegrity();
+                if (integrity >= 0 && integrity < 0x2000) { Console.WriteLine("SKIP: CLI console attach (this test process runs at low integrity)."); return; }
                 string real = Environment.GetEnvironmentVariable("MURMUR_CLI_EXE");
                 string exe = String.IsNullOrEmpty(real) ? self : real;
                 string arguments = String.IsNullOrEmpty(real) ? "--cli-console-probe" : "--transcribe --help";
@@ -690,6 +694,16 @@ namespace Murmur.Tests.App
             [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
             internal static extern bool ReadConsoleOutputCharacter(Microsoft.Win32.SafeHandles.SafeFileHandle handle, StringBuilder text,
                 int length, int coord, out int read);
+        }
+
+        private static void TestMeetingRetryPolicy()
+        {
+            Check(LocalMeetingTranscriber.IsTransientFailure(new LocalOutcome { Error = AsrError.WorkerCrashed }),
+                "a crash without a CPU retry is retried");
+            Check(!LocalMeetingTranscriber.IsTransientFailure(new LocalOutcome { Error = AsrError.WorkerCrashed, RetriedOnCpu = true }),
+                "a crash already retried on CPU is not run again");
+            Check(LocalMeetingTranscriber.IsTransientFailure(new LocalOutcome { Error = AsrError.Cancelled, RetriedOnCpu = true }),
+                "a cancelled chunk is always retried");
         }
 
         private static void TestFaithfulRules()

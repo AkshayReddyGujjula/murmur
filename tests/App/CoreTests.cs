@@ -30,6 +30,8 @@ namespace Murmur.Tests.App
             {
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-core-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
+                TestAtomicFile(baseDir);
+                Console.WriteLine("PASS: atomic file replacement retries transient locks.");
                 TestSettings(baseDir);
                 TestWave2Settings(baseDir);
                 TestWave1Settings(baseDir);
@@ -74,6 +76,87 @@ namespace Murmur.Tests.App
                 Console.Error.WriteLine("FAIL: " + error.Message);
                 return 1;
             }
+        }
+
+        private static void TestAtomicFile(string baseDir)
+        {
+            int[] allDelays = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+            int calls = 0;
+            List<int> sleeps = new List<int>();
+            AtomicFile.ReplaceWithRetry("t", "d", delegate(string temp, string dest)
+            {
+                calls++;
+                Check(temp == "t" && dest == "d", "atomic replace passes its paths through");
+            }, sleeps.Add);
+            Check(calls == 1 && sleeps.Count == 0, "atomic replace succeeds first try without sleeping");
+
+            Exception[] transient =
+            {
+                new IOException("unable to remove replaced", unchecked((int)0x80070497)),
+                new IOException("sharing violation", unchecked((int)0x80070020)),
+                new UnauthorizedAccessException("access denied")
+            };
+            foreach (Exception fault in transient)
+            {
+                Exception current = fault;
+                calls = 0;
+                sleeps.Clear();
+                AtomicFile.ReplaceWithRetry("t", "d", delegate { if (++calls < 3) throw current; }, sleeps.Add);
+                Check(calls == 3 && sleeps.SequenceEqual(new int[] { 20, 30 }), "atomic replace recovers on attempt 3: " + current.Message);
+
+                calls = 0;
+                sleeps.Clear();
+                Exception surfaced = null;
+                try { AtomicFile.ReplaceWithRetry("t", "d", delegate { calls++; throw current; }, sleeps.Add); }
+                catch (Exception error) { surfaced = error; }
+                Check(Object.ReferenceEquals(surfaced, current), "atomic replace rethrows the original error: " + current.Message);
+                Check(calls == 10 && sleeps.SequenceEqual(allDelays), "atomic replace stops after 10 attempts: " + current.Message);
+            }
+
+            calls = 0;
+            sleeps.Clear();
+            bool argumentSurfaced = false;
+            try { AtomicFile.ReplaceWithRetry("t", "d", delegate { calls++; throw new ArgumentException("bug"); }, sleeps.Add); }
+            catch (ArgumentException) { argumentSurfaced = true; }
+            Check(argumentSurfaced && calls == 1 && sleeps.Count == 0, "atomic replace never retries unexpected errors");
+
+            string target = Path.Combine(baseDir, "atomic.txt");
+            string staged = target + ".tmp";
+            File.WriteAllText(staged, "one");
+            AtomicFile.ReplaceWithRetry(staged, target);
+            Check(File.ReadAllText(target) == "one" && !File.Exists(staged), "atomic replace moves when the destination is missing");
+            File.WriteAllText(staged, "two");
+            AtomicFile.ReplaceWithRetry(staged, target);
+            Check(File.ReadAllText(target) == "two" && !File.Exists(staged), "atomic replace overwrites an existing destination");
+
+            // A real exclusive handle stands in for the scanner; the second wait releases it.
+            File.WriteAllText(staged, "three");
+            sleeps.Clear();
+            using (FileStream scanner = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                AtomicFile.ReplaceWithRetry(staged, target, AtomicFile.ReplaceOnce, delegate(int delay)
+                {
+                    sleeps.Add(delay);
+                    if (sleeps.Count == 2) scanner.Dispose();
+                });
+            }
+            Check(sleeps.Count == 2 && File.ReadAllText(target) == "three" && !File.Exists(staged),
+                "atomic replace outlasts a real file lock");
+
+            // The destination vanishes between attempts, so the retry has to move instead of replace.
+            File.WriteAllText(staged, "four");
+            calls = 0;
+            AtomicFile.ReplaceWithRetry(staged, target, delegate(string temp, string dest)
+            {
+                if (++calls == 1)
+                {
+                    File.Delete(dest);
+                    throw new IOException("locked", unchecked((int)0x80070497));
+                }
+                AtomicFile.ReplaceOnce(temp, dest);
+            }, sleeps.Add);
+            Check(calls == 2 && File.ReadAllText(target) == "four" && !File.Exists(staged),
+                "atomic replace re-checks the destination on every attempt");
         }
 
         private static void TestParseTextRules()
@@ -681,6 +764,24 @@ namespace Murmur.Tests.App
             Check(suffix.PendingChecks[0].PollCount == 1
                 && suffix.PendingChecks[0].NextPollUtc - suffix.PendingChecks[0].DeliveredUtc == TimeSpan.FromSeconds(25),
                 "second poll is scheduled twenty-five seconds out");
+            Check(!suffix.PendingChecks[0].Expired, "one poll does not finish the check");
+            Check(suffix.ObserveDelivery(1, null, null, false, false).Count == 0 && suffix.PendingChecks[0].PollCount == 2
+                && !suffix.PendingChecks[0].Expired
+                && suffix.PendingChecks[0].NextPollUtc - suffix.PendingChecks[0].DeliveredUtc == TimeSpan.FromSeconds(90),
+                "third poll is scheduled ninety seconds out, even after an unreadable one");
+            for (int i = 0; i < 2; i++)
+            {
+                suffix.ObserveDelivery(1, "I use momo for audio today", "I use Murmur for audio today", false, false);
+                Check(suffix.PendingChecks[0].PollCount == 3 && suffix.PendingChecks[0].Expired, "the third poll is the last");
+            }
+            CorrectionLearner late = new CorrectionLearner();
+            for (long id = 1; id <= 2; id++)
+            {
+                late.ObserveDelivery(id, null, null, false, false);
+                late.ObserveDelivery(id, null, null, false, false);
+                late.ObserveDelivery(id, "I use momo for audio today", "I use Murmur for audio today", false, false);
+            }
+            Check(late.ReadySuggestionCount == 1, "a correction first seen by the last poll is learned");
 
             CorrectionLearner cleared = new CorrectionLearner();
             cleared.ObserveDelivery(1001, "I use momo for audio today", "I use Murmur for audio today", false, false);
@@ -728,6 +829,11 @@ namespace Murmur.Tests.App
             Check(fewer.Apply("Yes. That works.") == "Yes. That works.", "fewer breaks keeps crisp yes");
             Check(fewer.Apply("Install Node.js. then restart.") == "Install Node.js. then restart.", "fewer breaks keeps protected token");
             Check(fewer.Apply("It was made of. I think so.") == "It was made of. I think so.", "fewer breaks respects pronoun I");
+            foreach (string time in new string[] { "3 pm", "3 p.m" })
+            {
+                string afterTime = "It ended at " + time + ". We left. And then we stayed home late.";
+                Check(fewer.Apply(afterTime) == afterTime, "fewer breaks starts a new sentence after " + time);
+            }
             StringBuilder longSentence = new StringBuilder();
             for (int w = 0; w < 30; w++)
             {
@@ -830,8 +936,9 @@ namespace Murmur.Tests.App
                 && !created.AtCap && created.Error == null, "merge creates term with deduped aliases");
             Check(rules.Vocabulary.Count == 1 && rules.Vocabulary[0].SoundsLike.Length == 2, "merge saves aliases on the rule");
             VocabularyMergeResult again = VocabularyTeaching.MergeVocabularyAliases(rules, "murmur", new string[] { "MOMO", "murmur" });
-            Check(!again.CreatedTerm && again.AddedAliases.Count == 0 && again.SkippedAlreadyKnown.Count == 1,
-                "merge skips known aliases and strips term-identical alias");
+            Check(!again.CreatedTerm && again.AddedAliases.Count == 0 && again.SkippedAlreadyKnown.Count == 2
+                && again.SkippedAlreadyKnown.Contains("murmur") && rules.Vocabulary[0].SoundsLike.Length == 2,
+                "merge reports known and term-identical aliases without saving them");
             VocabularyMergeResult spellingOnly = VocabularyTeaching.MergeVocabularyAliases(rules, "Zebra", new string[0]);
             Check(spellingOnly.CreatedTerm && spellingOnly.AddedAliases.Count == 0 && rules.Vocabulary.Count == 2
                 && rules.Vocabulary[1].SoundsLike.Length == 0, "merge supports spelling-only term with no aliases");
@@ -2110,6 +2217,12 @@ namespace Murmur.Tests.App
             Check(!File.Exists(persistPath), "history clear deletes file");
             TranscriptHistory c = new TranscriptHistory(persistPath, 10);
             Check(c.Items.Count == 0, "history clear persists");
+
+            a.Add("held while cleared");
+            File.WriteAllText(persistPath + ".tmp", "leftover");
+            using (new FileStream(persistPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) a.Clear();
+            Check(new TranscriptHistory(persistPath, 10).Items.Count == 0 && !File.Exists(persistPath + ".tmp"),
+                "history clear empties a file another program holds and removes the temp file");
 
             File.WriteAllBytes(persistPath, new byte[] { 1, 2, 3, 4, 5 });
             TranscriptHistory d = new TranscriptHistory(persistPath, 10);

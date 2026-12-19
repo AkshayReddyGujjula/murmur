@@ -43,6 +43,7 @@ namespace Murmur.Tests.App
                 CheckLiveCaptionTailParity();
                 CheckLiveCaptionSharesStockPill();
                 CheckCaptionLayoutMatchesClaudeMode();
+                CheckRecordingWarning();
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckTrayIconConstruction();
@@ -1132,6 +1133,114 @@ namespace Murmur.Tests.App
                     Check(type.GetField("liveBlock", fields).GetValue(window) == null,
                         "an empty revised hypothesis clears the caption");
                     Check(!window.Visible, "caption rendering stays off-screen during tests");
+                }
+            }
+        }
+
+        private static int WarningPixels(Bitmap bitmap, int left, int right)
+        {
+            int count = 0;
+            for (int y = 0; y < bitmap.Height; y++)
+                for (int x = Math.Max(0, left); x < Math.Min(bitmap.Width, right); x++)
+                {
+                    Color p = bitmap.GetPixel(x, y);
+                    if (p.A > 200 && p.R > 150 && p.G > 90 && p.B < 90 && p.G < p.R) count++;
+                }
+            return count;
+        }
+
+        // The 14-minute warning: the pill widens around the text while the take's waveform, clock
+        // and live caption card carry on, and the next mode change clears it.
+        private static void CheckRecordingWarning()
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type type = typeof(OverlayWindow);
+            MethodInfo measure = type.GetMethod("Measure", BindingFlags.Static | BindingFlags.NonPublic);
+            const string longWarning = "14 min \u2014 continuing at 15 min";
+
+            FakeOverlayOps ops = new FakeOverlayOps();
+            using (OverlayWindow window = new OverlayWindow(new OverlayFramePresenter(ops)))
+            {
+                window.SetRecordingWarning("1 min left");
+                Check((string)type.GetField("caption", fields).GetValue(window) == "" && ops.UpdateCalls == 0,
+                    "a warning while hidden does nothing");
+                OverlayState state = (OverlayState)type.GetField("state", fields).GetValue(window);
+                state.Enter(OverlayMode.Working, DateTime.UtcNow);
+                window.SetRecordingWarning("1 min left");
+                Check((string)type.GetField("caption", fields).GetValue(window) == "" && ops.UpdateCalls == 0,
+                    "a warning outside recording does nothing");
+
+                state.Enter(OverlayMode.Recording, DateTime.UtcNow);
+                type.GetField("targetSize", fields).SetValue(window, new SizeF(132, 42));
+                type.GetField("fromSize", fields).SetValue(window, new SizeF(132, 42));
+                type.GetField("workArea", fields).SetValue(window, new Rectangle(0, 0, 1200, 900));
+                type.GetField("animate", fields).SetValue(window, false);
+                window.SetLiveCaption("hello there", "friend", 0);
+                object block = type.GetField("liveBlock", fields).GetValue(window);
+                Rectangle stacked = window.Bounds;
+                SizeF card = (SizeF)type.GetField("cardTarget", fields).GetValue(window);
+                WaveMotion wave = (WaveMotion)type.GetField("animatedWave", fields).GetValue(window);
+                for (int i = 0; i < wave.Values.Length; i++) wave.Values[i] = (i % 7 + 1) / 8f;
+                float[] before = (float[])wave.Values.Clone();
+                type.GetField("nextWaveSample", fields).SetValue(window, 12.5);
+                System.Diagnostics.Stopwatch clock = (System.Diagnostics.Stopwatch)type.GetField("animation", fields).GetValue(window);
+                System.Threading.Thread.Sleep(5);
+                TimeSpan elapsed = clock.Elapsed;
+
+                foreach (string warning in new[] { "1 min left", longWarning })
+                {
+                    int updates = ops.UpdateCalls;
+                    window.SetRecordingWarning(warning);
+                    Check(ops.UpdateCalls == updates + 1, "setting a warning renders once");
+                    Check(window.Mode == OverlayMode.Recording && window.AccessibleName == "Murmur: " + warning, "the warning keeps the recording mode and is announced");
+                    Check(((SizeF)type.GetField("targetSize", fields).GetValue(window)).Width > 132f, "the pill widens for the warning");
+                    window.SetRecordingWarning(warning);
+                    Check(ops.UpdateCalls == updates + 1, "repeating the same warning does not render again");
+                }
+                bool sameWave = true;
+                for (int i = 0; i < before.Length; i++) if (before[i] != wave.Values[i]) sameWave = false;
+                Check(sameWave && (double)type.GetField("nextWaveSample", fields).GetValue(window) == 12.5 && clock.Elapsed >= elapsed,
+                    "the waveform and the animation clock are not reset");
+                Check(ReferenceEquals(block, type.GetField("liveBlock", fields).GetValue(window))
+                    && card == (SizeF)type.GetField("cardTarget", fields).GetValue(window) && window.Bounds == stacked,
+                    "the live caption card and its surface stay as they were");
+
+                window.SetRecordingWarning(null);
+                Check(window.AccessibleName == "Murmur recording" && ((SizeF)type.GetField("targetSize", fields).GetValue(window)).Width == 132f,
+                    "an empty warning restores the stock pill");
+
+                window.SetRecordingWarning("1 min left");
+                window.ShowMode(OverlayMode.Hidden, null);
+                Check((string)type.GetField("caption", fields).GetValue(window) == "", "the next mode change clears the warning");
+            }
+
+            // Whole text inside the pill, next to an intact waveform, at each display scale.
+            using (OverlayDrawCache cache = new OverlayDrawCache())
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f, 3f })
+            {
+                Size stock = (Size)measure.Invoke(null, new object[] { OverlayMode.Recording, "", scale, cache });
+                foreach (string warning in new[] { "1 min left", longWarning })
+                {
+                    string label = " (" + warning.Length + " chars at " + scale + ")";
+                    Size pill = (Size)measure.Invoke(null, new object[] { OverlayMode.Recording, warning, scale, cache });
+                    float drawScale = pill.Height / OverlayMotion.Height;
+                    float room = pill.Width - 14f * drawScale - OverlayMotion.RecordingWidth * drawScale;
+                    Check(pill.Height == stock.Height && (pill.Width - stock.Width) % 2 == 0 && pill.Width <= LiveCaptionLayout.MaxCardWidth * scale + 2f,
+                        "warning pill keeps the height and pixel alignment" + label);
+                    Check(room >= cache.MeasureTextWidth(warning, drawScale), "warning fits without trimming" + label);
+                    using (Bitmap frame = new Bitmap(pill.Width, pill.Height, PixelFormat.Format32bppArgb))
+                    using (Graphics g = Graphics.FromImage(frame))
+                    {
+                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        RectangleF bounds = new RectangleF(0, 0, pill.Width, pill.Height);
+                        OverlayVisual.Pill(g, bounds, 1f, false, cache);
+                        OverlayVisual.Content(g, bounds, OverlayMode.Recording, false, warning,
+                            new float[OverlayMotion.Bars], 0f, 0f, 1.0, 1f, false, cache);
+                        Check(WarningPixels(frame, stock.Width, pill.Width) > 20, "warning text is drawn in the warning colour" + label);
+                        Check(WarningPixels(frame, (int)(26f * drawScale), stock.Width - 4) == 0, "warning text stays off the waveform" + label);
+                        Check(WarningPixels(frame, pill.Width - (int)(10f * scale), pill.Width) == 0, "warning text stays off the pill's end" + label);
+                    }
                 }
             }
         }

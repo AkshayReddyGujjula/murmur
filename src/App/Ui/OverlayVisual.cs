@@ -105,6 +105,9 @@ namespace Murmur.App.Ui
     // Shared by the real layered window and the offline frame capture.
     internal static class OverlayVisual
     {
+        private const float WarningRightPadding = 14f;
+        private const float WarningMaxExtra = 228f; // keeps the widest warning pill inside the caption surface
+
         [ThreadStatic]
         private static OverlayDrawCache threadCache;
 
@@ -113,6 +116,17 @@ namespace Murmur.App.Ui
             if (cache != null) return cache;
             if (threadCache == null) threadCache = new OverlayDrawCache();
             return threadCache;
+        }
+
+        // Extra pill width a recording warning needs to the right of the stock dot and waveform.
+        // Even, so the widened pill keeps the stock pill's pixel alignment when it is centred.
+        internal static int RecordingWarningWidth(string warning, float scale, OverlayDrawCache cache)
+        {
+            if (String.IsNullOrEmpty(warning)) return 0;
+            float extra = Math.Min(WarningMaxExtra * scale,
+                GetCache(cache).MeasureTextWidth(warning, scale) + (WarningRightPadding + 4f) * scale);
+            int width = (int)Math.Ceiling(extra);
+            return width + width % 2;
         }
 
         internal static void Pill(Graphics g, RectangleF bounds, float opacity)
@@ -183,7 +197,20 @@ namespace Murmur.App.Ui
                     float radius = 2.7f * scale * pulse;
                     c.Brush.Color = Colour(Theme.Recording, opacity);
                     g.FillEllipse(c.Brush, 16f * scale - radius, cy - radius, radius * 2f, radius * 2f);
-                    float left = 26f * scale, span = width - left - 10f * scale;
+                    // A warning sits right of the dot and waveform, which keep their stock size.
+                    float waveWidth = width;
+                    if (!String.IsNullOrEmpty(caption))
+                    {
+                        waveWidth = Math.Min(width, OverlayMotion.RecordingWidth * scale);
+                        float warningWidth = width - WarningRightPadding * scale - waveWidth;
+                        if (warningWidth > 0f)
+                        {
+                            c.Brush.Color = Colour(Theme.Warning, opacity);
+                            g.DrawString(caption, c.GetCaptionFont(scale), c.Brush,
+                                new RectangleF(waveWidth, 0f, warningWidth, height), c.CaptionFormat);
+                        }
+                    }
+                    float left = 26f * scale, span = waveWidth - left - 10f * scale;
                     if (span <= 0) return;
                     float bar = Math.Max(1f, OverlayMotion.BarWidth(span));
                     float step = (span - bar) / (OverlayMotion.Bars - 1);

@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace Murmur.App.Core
 {
@@ -126,34 +127,43 @@ namespace Murmur.App.Core
             lock (sync)
             {
                 entries.Clear();
-                try
-                {
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        if (File.Exists(filePath))
-                        {
-                            File.Delete(filePath);
-                        }
-                    }
-                }
-                catch
-                {
-                }
+                DeleteFile(filePath);
             }
         }
 
         public static void DeleteFile(string path)
         {
+            if (string.IsNullOrEmpty(path))
+            {
+                return;
+            }
             try
             {
-                if (string.IsNullOrEmpty(path))
+                File.Delete(path + ".tmp"); // a crash while saving can leave one
+            }
+            catch
+            {
+            }
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try
                 {
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
                     return;
                 }
-                if (File.Exists(path))
+                catch
                 {
-                    File.Delete(path);
                 }
+                Thread.Sleep(40);
+            }
+            // Another program holds the file. Emptying it in place needs less sharing than a delete
+            // or a replace, and an empty file loads as no history.
+            try
+            {
+                File.WriteAllBytes(path, new byte[0]);
             }
             catch
             {
@@ -290,14 +300,7 @@ namespace Murmur.App.Core
                 File.WriteAllBytes(temp, encrypted);
                 try
                 {
-                    if (File.Exists(filePath))
-                    {
-                        File.Replace(temp, filePath, null);
-                    }
-                    else
-                    {
-                        File.Move(temp, filePath);
-                    }
+                    AtomicFile.ReplaceWithRetry(temp, filePath);
                 }
                 catch
                 {

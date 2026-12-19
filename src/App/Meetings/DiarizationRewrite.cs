@@ -201,8 +201,7 @@ namespace Murmur.App.Meetings
 
         private static void ReplaceOrMove(string source, string destination)
         {
-            if (File.Exists(destination)) File.Replace(source, destination, null);
-            else File.Move(source, destination);
+            JsonUtil.ReplaceWithRetry(source, destination);
         }
     }
 }

@@ -5,6 +5,42 @@ using System.Text;
 
 namespace Murmur.App.Core
 {
+    // Puts a finished temp file in place of the real one. Antivirus scans briefly lock files that
+    // were just written (ERROR_UNABLE_TO_REMOVE_REPLACED, sharing violations, access denied), so
+    // the swap gets ten attempts over about 800 ms before the failure reaches the caller.
+    internal static class AtomicFile
+    {
+        private static readonly int[] RetryDelaysMs = { 20, 30, 50, 75, 100, 100, 125, 150, 150 };
+
+        internal static void ReplaceWithRetry(string temp, string dest)
+        {
+            ReplaceWithRetry(temp, dest, ReplaceOnce, System.Threading.Thread.Sleep);
+        }
+
+        // The swap and the wait are parameters so tests can simulate locks without real delays.
+        internal static void ReplaceWithRetry(string temp, string dest, Action<string, string> replace, Action<int> sleep)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    replace(temp, dest);
+                    return;
+                }
+                catch (IOException) { if (attempt >= RetryDelaysMs.Length) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= RetryDelaysMs.Length) throw; }
+                sleep(RetryDelaysMs[attempt]);
+            }
+        }
+
+        // Checks on every attempt: the destination can appear or vanish between attempts.
+        internal static void ReplaceOnce(string temp, string dest)
+        {
+            if (File.Exists(dest)) File.Replace(temp, dest, null);
+            else File.Move(temp, dest);
+        }
+    }
+
     public enum HotkeyChoice
     {
         CtrlSpace,
@@ -626,14 +662,7 @@ namespace Murmur.App.Core
             File.WriteAllLines(temp, lines.ToArray(), new UTF8Encoding(false));
             try
             {
-                if (File.Exists(path))
-                {
-                    File.Replace(temp, path, null);
-                }
-                else
-                {
-                    File.Move(temp, path);
-                }
+                AtomicFile.ReplaceWithRetry(temp, path);
             }
             catch
             {

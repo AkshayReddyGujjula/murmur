@@ -78,8 +78,23 @@ namespace Murmur.Tests.App
                 RejectedResumeChangesNothing();
                 SlowUiaRecoversWithoutLeaving();
                 FinalPatchIgnoresSettledForeignInput();
+                SessionLockAndSleepFinishTheTake();
+                ResumeRecyclesTheWorkerOnce();
+                NextTakeWaitsForThisOne();
+                QueuedStartIsUsedOnce();
+                QueuedTakeReadsTheCaretLater();
+                SecondMeetingIsRefused();
+                InterruptedTailPatchKeepsTheText();
+                CapWarnsAndContinuesOnlyForASpeaker();
+                OnlyEditableElementsGetLiveTyping();
+                TakeStartChecksTheFocusedElement();
+                PowerAndTeachMessagesReachTheTray();
+                PreviewSurvivesWorkerHiccups();
+                ChunkCacheRetriesAfterAWhile();
+                DivergedTakeIsStillLearnedFrom();
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
                 Console.WriteLine("PASS: live typing pauses while the target is away, resumes after a verified return, catches up exactly once and still refuses edits, passwords and moved carets.");
+                Console.WriteLine("PASS: locking, sleeping and the 15-minute cap keep what was said; the next take waits for the last one to settle; worker hiccups are retried; only editable elements get live typing.");
                 return 0;
             }
             catch (Exception error)
@@ -316,6 +331,7 @@ namespace Murmur.Tests.App
             UnicodeTextInjector.SendInputOverride = null;
             UiaPasswordCheck.TailProbeOverride = null;
             ImeState.ProbeOverride = null;
+            DesktopGuard.IsDefaultDesktopOverride = delegate { return true; }; // also when the tests run on a locked PC
         }
 
         // A take typing into a fake document, with real hook events and a hand-driven clock.
@@ -1611,7 +1627,7 @@ namespace Murmur.Tests.App
                 Call(app, "ShowTrayDialog", "Test", true, (Func<Form>)delegate { return form; });
                 Check(Get<Form>(app, "_trayDialog") == form && form.Visible && !form.Modal, "the dialog is open and not modal");
                 Check(Get<bool>(app, "_dialogPausesShortcuts"), "teaching pauses the shortcuts");
-                Call(app, "ShowTeachWordDialog");
+                Call(app, "ShowTeachWordDialog", (object)null);
                 Call(app, "ShowBackupRecoveryDialog");
                 Check(Get<Form>(app, "_trayDialog") == form, "a second request brings the open dialog to the front");
                 form.Close();
@@ -3204,6 +3220,859 @@ namespace Murmur.Tests.App
             if (!Object.ReferenceEquals(type.GetField("_liveStreamState", fields).GetValue(finalApp), currentState)
                 || (bool)stateType.GetField("Abandoned", pub).GetValue(capturedState))
                 throw new Exception("a superseded take must not touch stream state");
+        }
+
+        // ---- Session lock, sleep, the next take in the queue, the 15-minute cap, worker errors ----
+
+        // A local take in a TrayApp that has a pill, a microphone that is never started, and no
+        // speech model: a new take gets as far as "no model" and never opens the microphone.
+        private sealed class TakeHarness : IDisposable
+        {
+            public readonly TrayApp App;
+            public readonly Murmur.App.Ui.OverlayWindow Overlay = new Murmur.App.Ui.OverlayWindow();
+            public readonly Murmur.App.Audio.TakeAudioBuffer Audio = new Murmur.App.Audio.TakeAudioBuffer();
+            public readonly ShortcutHook Hook = new ShortcutHook(delegate(ShortcutAction action) { });
+            public readonly AppSettings Settings = new AppSettings();
+            public readonly LocalTranscriber Local = new LocalTranscriber(delegate { return LocalHardwareFacts.Unknown(); });
+            private readonly Murmur.App.Audio.MicLevelMeter mic;
+            private readonly Control ui = new Control();
+            private Murmur.App.Ui.OverlayWindow indicator;
+            private readonly string root = Path.Combine(Path.GetTempPath(), "murmur-take-" + Guid.NewGuid().ToString("N"));
+
+            public TakeHarness(ShortcutMode mode)
+            {
+                Directory.CreateDirectory(root);
+                Settings.ShortcutMode = mode;
+                Settings.KeepHistory = false;
+                Settings.RestoreClipboardAfterPaste = true; // fallbacks show a notice and leave the clipboard alone
+                Settings.ModelsDirectory = root;
+                mic = new Murmur.App.Audio.MicLevelMeter(Audio);
+                ui.CreateControl();
+                App = NewSpeculativeApp(new List<string>());
+                Set(App, "_log", new AppLog(Path.Combine(root, "log.txt")));
+                Set(App, "_settings", Settings);
+                Set(App, "_textRules", new TextRules());
+                Set(App, "_textRulesPath", Path.Combine(root, "missing-rules.json"));
+                Set(App, "_overlay", Overlay);
+                Set(App, "_takeAudio", Audio);
+                Set(App, "_mic", mic);
+                Set(App, "_ui", ui);
+                Set(App, "_input", Hook);
+                Set(App, "_dedup", new ShortcutDeduper());
+                Set(App, "_claudeHealth", new ClaudeHealth());
+                Set(App, "_clipboardRestore", new ClipboardRestore());
+                Set(App, "_localLock", new object());
+                Set(App, "_cachedChunkLock", new object());
+                Set(App, "_local", Local);
+                Audio.Begin(5);
+                Hook.SetTakeActive(true);
+            }
+
+            public bool Flag(string name) { return Get<bool>(App, name); }
+            public string Note { get { return Get<string>(App, "_resultNote") ?? ""; } }
+            public string Log
+            {
+                get
+                {
+                    string path = Path.Combine(root, "log.txt");
+                    return File.Exists(path) ? File.ReadAllText(path) : "";
+                }
+            }
+            public bool HookSeesTake { get { return (bool)typeof(ShortcutHook).GetField("_takeActiveRequested", Private).GetValue(Hook); } }
+
+            public void Speak(int seconds)
+            {
+                short[] tone = MakeWave3Tone(seconds * 16000);
+                Audio.Append(tone, 0, tone.Length);
+            }
+
+            public void Silence(int seconds) { Audio.Append(new short[seconds * 16000], 0, seconds * 16000); }
+
+            public void Shortcut(ShortcutAction action) { Call(App, "OnShortcut", action); }
+
+            // The take is over and its text is being pasted.
+            public Timer PendingPaste()
+            {
+                Set(App, "_takeId", 0);
+                Set(App, "_stopping", false);
+                Hook.SetTakeActive(false);
+                Timer paste = new Timer();
+                Set(App, "_pasteTimer", paste);
+                return paste;
+            }
+
+            // Whether a new take was tried: it ends at the missing speech model.
+            public bool StartTried
+            {
+                get
+                {
+                    Application.DoEvents();
+                    string why;
+                    Check(!Local.IsReady(out why), "the test has no speech model");
+                    return Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && Overlay.AccessibleName == why;
+                }
+            }
+
+            // From here on a new take gets past every check and then stops, because the voice
+            // indicator fails: the target is chosen, but no engine and no microphone is started.
+            public void LetTakesBegin()
+            {
+                string claude = Path.Combine(root, "claude.exe");
+                File.WriteAllText(claude, "");
+                Settings.Transcriber = TranscriberMode.Claude;
+                Settings.ClaudeOptIn = true;
+                Set(App, "_claudePath", claude);
+                indicator = new Murmur.App.Ui.OverlayWindow();
+                indicator.VisibleChanged += delegate { Set(App, "_overlayFailed", true); };
+                Set(App, "_overlay", indicator);
+            }
+
+            // The window the take that began after LetTakesBegin belongs to.
+            public TakeTarget BegunTarget
+            {
+                get
+                {
+                    Application.DoEvents();
+                    Check(Flag("_overlayFailed"), "a new take began");
+                    return Get<TakeTarget>(App, "_takeTarget");
+                }
+            }
+
+            public void WaitForTakeEnd()
+            {
+                for (int i = 0; i < 500 && Get<int>(App, "_takeId") != 0; i++)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                Check(Get<int>(App, "_takeId") == 0, "the take ends");
+            }
+
+            public void Dispose()
+            {
+                Set(App, "_disposed", true);
+                Call(App, "CancelPendingPaste");
+                Call(App, "StopSessionUnlockTimer");
+                Timer idle = Get<Timer>(App, "_idleTimer");
+                if (idle != null) idle.Dispose();
+                Hook.Dispose();
+                mic.Dispose();
+                Local.Dispose();
+                Overlay.Dispose();
+                if (indicator != null) indicator.Dispose();
+                ui.Dispose();
+                ResetLiveSeams();
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        // Locking or sleeping keeps what was said, ends the queue and waits for the real desktop.
+        private static void SessionLockAndSleepFinishTheTake()
+        {
+            foreach (bool isLock in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    string expected = isLock ? " \u00B7 stopped on lock" : " \u00B7 stopped on sleep";
+                    take.Speak(2);
+                    if (isLock) Call(take.App, "OnSessionInterrupted", true);
+                    else Call(take.App, "OnPowerSuspended");
+                    Check(take.Flag("_stopping") && take.Flag("_sessionLocked"), "the take is finalized at once");
+                    Check(take.Note == expected, "the result says why (got \"" + take.Note + "\")");
+                    Check(((LivePauseResumeGate)typeof(TrayApp).GetProperty("PauseGate", Private).GetValue(take.App, null)).IsPaused, "live typing pauses");
+                    Call(take.App, "OnSessionInterrupted", true);
+                    Check(take.Note == expected, "sleeping and then locking is one notice");
+                    Check(take.Flag("_takeStoppedByLock"), "the user still has to be told");
+                    Call(take.App, "EndSessionLock");
+                    Check(!take.Flag("_takeStoppedByLock"), "and is told once, when the session is back");
+                    take.WaitForTakeEnd();
+                    Check(take.Overlay.AccessibleName.StartsWith("Local transcription failed", StringComparison.Ordinal),
+                        "the partial audio reached the transcriber (got " + take.Overlay.AccessibleName + ")");
+                }
+            }
+
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_stopping", true);
+                take.Shortcut(ShortcutAction.Stop);
+                Check(take.Flag("_queuedStart"), "a press while the take finishes asks for the next one");
+                Call(take.App, "OnSessionInterrupted", true);
+                Check(!take.Flag("_queuedStart") && take.Note == "", "a lock drops the queued take and leaves a finishing one alone");
+                Check(!take.Flag("_takeStoppedByLock"), "a lock that stopped nothing has nothing to tell");
+
+                // Windows may report the unlock before the desktop is back.
+                bool desktop = false;
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return desktop; };
+                Call(take.App, "OnSessionReturned", true);
+                Check(take.Flag("_sessionLocked") && Get<Timer>(take.App, "_sessionUnlockTimer") != null, "still locked: it is checked again soon");
+                desktop = true;
+                Call(take.App, "OnSessionReturned", true);
+                Check(!take.Flag("_sessionLocked") && Get<Timer>(take.App, "_sessionUnlockTimer") == null, "the user's own desktop ends the lock");
+            }
+
+            // A UAC prompt has the keyboard while the target still looks focused.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "");
+                take.Leave();
+                take.Say("hello world again", "");
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return false; };
+                take.Return();
+                take.Poll(400);
+                Check(take.Paused && take.Text == "hello world", "nothing is typed while another desktop has the keyboard");
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return true; };
+                take.Poll(400);
+                take.Poll(400);
+                take.Drain();
+                Check(!take.Paused && take.Text == "hello world again", "the user's own desktop resumes and catches up");
+            }
+        }
+
+        private static int Count(string text, string part)
+        {
+            int count = 0;
+            for (int at = text.IndexOf(part, StringComparison.Ordinal); at >= 0; at = text.IndexOf(part, at + 1, StringComparison.Ordinal)) count++;
+            return count;
+        }
+
+        private static void ResumeRecyclesTheWorkerOnce()
+        {
+            const string recycled = "Recycled local ASR worker after system resume.";
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_takeId", 0);
+                Call(take.App, "OnPowerSuspended");
+                Call(take.App, "HandlePowerResumed", 1000L);
+                Call(take.App, "HandlePowerResumed", 2500L);
+                Check(Count(take.Log, recycled) == 1 && !take.Flag("_sessionLocked"), "the two reports of one wake-up recycle once");
+                Call(take.App, "HandlePowerResumed", 6100L);
+                Check(Count(take.Log, recycled) == 2, "a later wake-up counts again");
+                Call(take.App, "OnPowerSuspended");
+                Call(take.App, "HandlePowerResumed", 7000L);
+                Check(Count(take.Log, recycled) == 3, "sleeping again in between always counts");
+                Call(take.App, "OnSessionInterrupted", true);
+                Call(take.App, "OnSessionReturned", true);
+                Check(Count(take.Log, recycled) == 3, "locking and unlocking recycles nothing");
+
+                Set(take.App, "_takeId", 5);
+                Set(take.App, "_stopping", true);
+                Call(take.App, "HandlePowerResumed", 20000L);
+                Check(Count(take.Log, recycled) == 3 && take.Flag("_recycleLocalAfterTake"), "a take that is still transcribing is not cut off");
+                Call(take.App, "EndTakeUi", true, false);
+                Check(Count(take.Log, recycled) == 4 && !take.Flag("_recycleLocalAfterTake"), "the worker is recycled when the take has ended");
+
+                Set(take.App, "_local", null);
+                Call(take.App, "HandlePowerResumed", 40000L);
+                Check(Count(take.Log, recycled) == 4 && Get<LocalTranscriber>(take.App, "_local") == null, "an engine that was never used is not created");
+            }
+        }
+
+        // A press while the last take finishes starts the next one after it, never instead of it.
+        private static void NextTakeWaitsForThisOne()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_stopping", true);
+                take.Shortcut(ShortcutAction.Stop);
+                take.Shortcut(ShortcutAction.Stop);
+                Check(take.Flag("_queuedStart") && !take.StartTried, "the press is queued while the take finishes");
+                // As in DeliverTake: the take's UI ends first, and the paste begins after that.
+                Call(take.App, "EndTakeUi", false, false);
+                Timer paste = new Timer();
+                Set(take.App, "_pasteTimer", paste);
+                Check(!take.StartTried && take.Flag("_queuedStart"), "a paste that begins afterwards keeps the next take waiting");
+                Set(take.App, "_returnTimer", new Timer());
+                Set(take.App, "_pasteTimer", null);
+                paste.Dispose();
+                Call(take.App, "TryStartQueuedTake");
+                Check(!take.StartTried && take.Flag("_queuedStart"), "so does the switch back to the user's window");
+                Call(take.App, "CancelPendingPaste");
+                Check(take.StartTried && !take.Flag("_queuedStart") && !take.HookSeesTake, "the next take starts by itself once everything has settled");
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Timer paste = take.PendingPaste();
+                take.Shortcut(ShortcutAction.Stop); // pressed while finishing, handled a moment later
+                Check(take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "a press during the paste neither cancels it nor gets lost");
+                take.Shortcut(ShortcutAction.Cancel);
+                Check(!take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "Esc drops only the queued take");
+
+                take.Shortcut(ShortcutAction.Start);
+                Check(take.Flag("_queuedStart"), "a start during the paste is queued");
+                Call(take.App, "OnSessionInterrupted", true);
+                Check(!take.Flag("_queuedStart"), "locking drops it");
+                Call(take.App, "EndSessionLock");
+
+                Set(take.App, "_dialogPausesShortcuts", true);
+                take.Shortcut(ShortcutAction.Start);
+                Check(!take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "a refused press leaves the pending paste alone");
+            }
+            // In Hold and Hybrid a held key must end its take when it is let go, so only a press the hook tracks counts.
+            foreach (ShortcutMode mode in new[] { ShortcutMode.Hold, ShortcutMode.Hybrid })
+            {
+                using (TakeHarness take = new TakeHarness(mode))
+                {
+                    Set(take.App, "_stopping", true);
+                    take.Shortcut(ShortcutAction.Stop);
+                    Check(!take.Flag("_queuedStart"), mode + ": a press whose release is not reported starts nothing");
+                    take.PendingPaste();
+                    take.Hook.SetTakeActive(true);
+                    take.Shortcut(ShortcutAction.Start);
+                    Check(take.Flag("_queuedStart") && take.HookSeesTake, mode + ": a press during the paste is queued and its release is watched");
+                    take.Shortcut(ShortcutAction.Stop);
+                    Check(!take.Flag("_queuedStart") && !take.HookSeesTake, mode + ": letting go before the take began drops it");
+                    take.Shortcut(ShortcutAction.Stop);
+                    Check(!take.Flag("_queuedStart"), mode + ": a late report queues nothing");
+                }
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Hybrid))
+            {
+                take.PendingPaste();
+                take.Shortcut(ShortcutAction.Start);
+                take.Shortcut(ShortcutAction.Lock);
+                Check(take.Flag("_queuedStart"), "Hybrid: a tap during the paste stays queued");
+                Call(take.App, "CancelPendingPaste");
+                Check(take.StartTried, "Hybrid: and starts hands-free");
+            }
+        }
+
+        private static void QueuedStartIsUsedOnce()
+        {
+            // The take that continues at the cap belongs to the first one's window; a press to the window in front.
+            TakeTarget first = new TakeTarget();
+            first.Window = new IntPtr(0x7777);
+            foreach (bool byCap in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    take.Speak(1);
+                    Set(take.App, "_takeTarget", first);
+                    if (byCap) Call(take.App, "OnTakeReachedCap", 5);
+                    else
+                    {
+                        Call(take.App, "StopTake");
+                        take.Shortcut(ShortcutAction.Stop);
+                    }
+                    take.LetTakesBegin();
+                    Call(take.App, "EndTakeUi", false, false);
+                    Check((take.BegunTarget == first) == byCap, byCap ? "a continued take keeps its window" : "a queued press means the window in front");
+                    Check(Get<TakeTarget>(take.App, "_continueTarget") == null && !take.Flag("_startingQueuedTake"), "nothing of it is left for a later take");
+                }
+            }
+            // Dropped or refused, the kept window goes as well.
+            foreach (bool dropped in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    take.Speak(1);
+                    Set(take.App, "_takeTarget", first);
+                    Call(take.App, "OnTakeReachedCap", 5);
+                    Check(Get<TakeTarget>(take.App, "_continueTarget") == first, "the window is kept for the next take");
+                    if (dropped) take.Shortcut(ShortcutAction.Cancel);
+                    else take.WaitForTakeEnd();
+                    Check(take.StartTried == !dropped && Get<TakeTarget>(take.App, "_continueTarget") == null, "a start that never came keeps no window");
+                }
+            }
+            // A start by hand while Murmur switches back to the user's window replaces the queued one.
+            foreach (bool byCap in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Hold))
+                {
+                    take.PendingPaste().Dispose();
+                    Set(take.App, "_pasteTimer", null);
+                    Set(take.App, "_returnTimer", new Timer());
+                    Set(take.App, "_queuedStart", true);
+                    Set(take.App, "_queuedByCap", byCap);
+                    Set(take.App, "_continueTarget", byCap ? first : null);
+                    take.LetTakesBegin();
+                    take.Shortcut(ShortcutAction.Start);
+                    // Before any message is handled: the waiting start would clear these itself.
+                    Check(take.Flag("_overlayFailed") && !take.Flag("_queuedStart") && !take.Flag("_queuedByCap")
+                        && Get<TakeTarget>(take.App, "_continueTarget") == null, "no second take stays queued behind it");
+                    Check(take.BegunTarget != first, "the take started by hand belongs to the window in front");
+                }
+            }
+        }
+
+        // The app may not have handled the last paste yet when a queued take starts.
+        private static void QueuedTakeReadsTheCaretLater()
+        {
+            UiaPasswordCheck.WindowTitleOverride = delegate(IntPtr hwnd) { return "Program.cs - Editor"; };
+            try
+            {
+                foreach (bool queued in new[] { true, false })
+                {
+                    System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
+                    long readAt = -1;
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+                    {
+                        readAt = clock.ElapsedMilliseconds;
+                        return new UiaTextTailResult(true, false, "Dear team", false, false, true, "7.1");
+                    };
+                    TrayApp app = NewContextProbeApp(typeof(TrayApp), Private);
+                    Set(app, "_startingQueuedTake", queued);
+                    clock.Start();
+                    Call(app, "BeginTakeContextSnapshot", 9);
+                    Check(clock.ElapsedMilliseconds < 250 || !queued, "the start itself never waits");
+                    Set(app, "_startingQueuedTake", false);
+                    for (int i = 0; i < 150 && Get<string>(app, "_takeTextBeforeCaret") == null; i++)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(20);
+                    }
+                    Check(Get<string>(app, "_takeTextBeforeCaret") == "Dear team", "the caret is read");
+                    Check(queued ? readAt >= 280 : readAt < 280, (queued ? "a queued take lets the paste land first (" : "any other take does not wait (") + readAt + " ms)");
+                }
+            }
+            finally
+            {
+                UiaPasswordCheck.WindowTitleOverride = null;
+                ResetLiveSeams();
+            }
+        }
+
+        private static void SecondMeetingIsRefused()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_takeId", 0);
+                Murmur.App.Meetings.MeetingSession running =
+                    (Murmur.App.Meetings.MeetingSession)FormatterServices.GetUninitializedObject(typeof(Murmur.App.Meetings.MeetingSession));
+                typeof(Murmur.App.Meetings.MeetingSession).GetField("stateLock", Private).SetValue(running, new object());
+                typeof(Murmur.App.Meetings.MeetingSession).GetField("state", Private).SetValue(running, Murmur.App.Meetings.MeetingSessionState.Recording);
+                Set(take.App, "_meeting", running);
+                Call(take.App, "StartMeeting");
+                Check(Get<Murmur.App.Meetings.MeetingSession>(take.App, "_meeting") == running && !take.Log.Contains("Meeting start"),
+                    "a second start leaves the running meeting alone");
+                Set(take.App, "_meeting", null);
+                Call(take.App, "StartMeeting");
+                Check(take.Log.Contains("Meeting start blocked"), "without a meeting the start goes on");
+            }
+        }
+
+        // Whatever interrupts a tail patch that still waits for keys, its text is not lost.
+        private static void InterruptedTailPatchKeepsTheText()
+        {
+            LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "42.1");
+            foreach (bool interrupted in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    bool held = true;
+                    int inputs = 0;
+                    UnicodeTextInjector.ModifierHeldOverride = delegate { return held; };
+                    UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                    Call(take.App, "EndTakeUi", false, true);
+                    Call(take.App, "BeginLiveTailPatch", 5, target, AppendPlan(" tail"), "typed", "typed tail", null, "", false, false, null,
+                        take.Hook.ForeignInputGeneration);
+                    Check(Get<Timer>(take.App, "_livePatchTimer") != null && Get<object>(take.App, "_pendingLivePatch") != null, "the patch waits for the keys");
+                    take.Shortcut(ShortcutAction.Start);
+                    Check(take.Flag("_queuedStart") && Get<Timer>(take.App, "_livePatchTimer") != null, "a new press waits for the patch");
+                    if (interrupted)
+                    {
+                        Call(take.App, "CancelPendingPasteFromSettings");
+                        string notice = Get<string>(take.App, "_lastResultNotice");
+                        Check(inputs == 0 && notice == "Couldn't finish typing - use Paste last to replace",
+                            "the interrupted patch leaves the whole text to the user (got " + notice + ")");
+                        Check(Count(take.Log, "tail patch failed") == 1, "and settles only once");
+                    }
+                    else
+                    {
+                        held = false;
+                        for (int i = 0; i < 200 && Get<Timer>(take.App, "_livePatchTimer") != null; i++)
+                        {
+                            Application.DoEvents();
+                            Thread.Sleep(5);
+                        }
+                        Check(inputs == " tail".Length * 2 && Count(take.Log, "tail patch failed") == 0, "a patch that is sent needs no fallback");
+                    }
+                    Check(Get<object>(take.App, "_pendingLivePatch") == null && Get<Timer>(take.App, "_livePatchTimer") == null, "nothing is left pending");
+                    Check(take.StartTried && !take.Flag("_queuedStart"), "then the next take starts");
+                }
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return true; };
+                Call(take.App, "EndTakeUi", false, true);
+                Call(take.App, "BeginLiveTailPatch", 5, target, AppendPlan(" tail"), "typed", "typed tail", null, "", false, false, null,
+                    take.Hook.ForeignInputGeneration);
+                Set(take.App, "_disposed", true);
+                Call(take.App, "CancelPendingPaste");
+                Check(Get<string>(take.App, "_lastResultNotice") == null, "quitting shows nothing any more");
+            }
+        }
+
+        private static void CapWarnsAndContinuesOnlyForASpeaker()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                take.Speak(1);
+                take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                Call(take.App, "OnTakeApproachingCap", 4);
+                Check(!take.Flag("_takeApproachingCapWarning"), "another take's warning is ignored");
+                Call(take.App, "OnTakeApproachingCap", 5);
+                Check(take.Overlay.AccessibleName == "Murmur: 1 min left", "the pill warns at 14 minutes (got " + take.Overlay.AccessibleName + ")");
+                Call(take.App, "OnMicCaptureStarted", 5);
+                Check(take.Overlay.AccessibleName == "Murmur: 1 min left", "showing the pill again keeps the warning");
+
+                Call(take.App, "OnTakeReachedCap", 5);
+                Check(take.Flag("_stopping") && take.Flag("_queuedStart") && take.Note == " \u00B7 continued at 15 min", "a speaker goes on in a new take");
+                take.WaitForTakeEnd();
+                Check(take.StartTried && !take.Flag("_queuedByCap") && !take.Flag("_takeApproachingCapWarning"), "the new take follows by itself, without the warning");
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                take.Speak(1);
+                take.Silence(11);
+                Call(take.App, "OnTakeReachedCap", 5);
+                Check(!take.Flag("_queuedStart") && take.Note == " \u00B7 auto-finished at 15 min", "a forgotten microphone does not go on");
+                take.WaitForTakeEnd();
+                Check(!take.StartTried, "and no new take starts");
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                take.Speak(1);
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return false; };
+                Call(take.App, "OnTakeReachedCap", 5);
+                Check(take.Flag("_stopping") && !take.Flag("_queuedStart"), "another desktop in front: no new take");
+                take.WaitForTakeEnd();
+            }
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                // Quiet speech that only the voice detector hears, then a verdict nobody renews any more.
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveVadUsed", true);
+                Set(take.App, "_liveVadHasSpeech", true);
+                Check((bool)Call(take.App, "IsSpeakingAtCap"), "quiet speech counts");
+                Set(take.App, "_liveVadTrailingSilenceMs", 10000L);
+                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "ten seconds of silence do not");
+                Set(take.App, "_liveVadTrailingSilenceMs", 0L);
+                for (int i = 0; i < LivePreviewScheduler.ConsecutiveErrorLimit; i++) scheduler.RecordObservation(0, 0, false, false);
+                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "nor does the last verdict of a preview that has stopped");
+            }
+            foreach (ShortcutMode mode in new[] { ShortcutMode.Toggle, ShortcutMode.Hybrid }) // Hybrid: hands-free
+            {
+                using (TakeHarness take = new TakeHarness(mode))
+                {
+                    take.Speak(1);
+                    Call(take.App, "OnTakeReachedCap", 5);
+                    take.Shortcut(ShortcutAction.Stop);
+                    Check(!take.Flag("_queuedStart"), mode + ": a press right after the cap means stop");
+                    take.WaitForTakeEnd();
+                    Check(!take.StartTried, mode + ": and is respected");
+                }
+            }
+            foreach (ShortcutMode mode in new[] { ShortcutMode.Hold, ShortcutMode.Hybrid })
+            foreach (bool released in new[] { true, false })
+            {
+                using (TakeHarness take = new TakeHarness(mode))
+                {
+                    take.Speak(1);
+                    Set(take.App, "_triggerPressOpen", true);
+                    Call(take.App, "OnTakeReachedCap", 5);
+                    if (released) take.Shortcut(ShortcutAction.Stop);
+                    Check(take.Flag("_queuedStart") == !released, mode + ": the next take depends on the key still being held");
+                    Call(take.App, "EndTakeUi", false, false);
+                    Check(take.HookSeesTake == !released, mode + ": a held key stays watched until the next take");
+                }
+            }
+        }
+
+        private static LivePreviewScheduler StartedScheduler()
+        {
+            LivePreviewScheduler scheduler = new LivePreviewScheduler(null, true);
+            string reason;
+            Check(scheduler.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 12000, false, out reason), "the preview scheduler starts: " + reason);
+            return scheduler;
+        }
+
+        private static UiaTextTailResult Element(int controlType, bool textPattern, string id)
+        {
+            UiaTextTailResult tail = new UiaTextTailResult(false, false, "", false, false, true, id);
+            tail.ControlTypeId = controlType;
+            tail.TextPatternPresent = textPattern;
+            return tail;
+        }
+
+        private static bool LiveTypingAllowed(string className, UiaTextTailResult initial, ref string editorId)
+        {
+            TrayApp app = NewSpeculativeApp(new List<string>());
+            Set(app, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", className));
+            object[] arguments = { 5, initial, editorId };
+            Call(app, "CheckLiveTargetEditable", arguments);
+            editorId = (string)arguments[2];
+            return Get<bool>(app, "_liveTypingEligible");
+        }
+
+        private static void OnlyEditableElementsGetLiveTyping()
+        {
+            const int button = 50000, edit = 50004, listItem = 50007, document = 50030, pane = 50033;
+            const string chromium = "Chrome_WidgetWin_1";
+            string id = "";
+            Check(!LiveTypingAllowed("Panel", Element(button, false, ""), ref id), "a button gets no live typing");
+            Check(!LiveTypingAllowed("Panel", Element(listItem, false, ""), ref id), "a list item gets none");
+            UiaTextTailResult readOnly = Element(edit, true, "");
+            readOnly.ValuePatternPresent = true;
+            readOnly.ValueIsReadOnly = true;
+            Check(!LiveTypingAllowed("Panel", readOnly, ref id), "a read-only field gets none");
+            Check(LiveTypingAllowed("Panel", Element(edit, false, ""), ref id) && LiveTypingAllowed("Panel", Element(document, false, ""), ref id)
+                && LiveTypingAllowed("Panel", Element(pane, true, ""), ref id), "an edit, a document and anything with text do");
+            Check(LiveTypingAllowed("Panel", new UiaTextTailResult(false, false, "", true), ref id)
+                && LiveTypingAllowed("Panel", new UiaTextTailResult(false, false, "", false), ref id), "no answer does not block");
+
+            int reads = 0;
+            UiaTextTailResult answer = Element(document, true, "7.7");
+            UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars) { reads++; return answer; };
+            try
+            {
+                Check(!LiveTypingAllowed("Panel", Element(pane, false, ""), ref id) && reads == 0, "a pane elsewhere is not asked twice");
+                Check(LiveTypingAllowed(chromium, Element(pane, false, ""), ref id) && reads == 1 && id == "7.7", "Chromium is asked once more and tells its editor");
+                id = "1.1";
+                Check(LiveTypingAllowed(chromium, Element(pane, false, ""), ref id) && id == "1.1", "a known editor id stays");
+                answer = Element(pane, false, "");
+                reads = 0;
+                Check(!LiveTypingAllowed(chromium, Element(pane, false, ""), ref id) && reads == 1, "one retry only");
+
+                // The caption goes on without live typing, and nothing typed means a normal delivery.
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    Set(take.App, "_liveActiveMode", LivePreviewMode.Both);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Panel"));
+                    object[] arguments = { 5, Element(button, false, ""), "" };
+                    Call(take.App, "CheckLiveTargetEditable", arguments);
+                    Call(take.App, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "", "hello world", true));
+                    Check(take.Flag("_liveShownCaption") && Get<StringBuilder>(take.App, "_liveTypedBuilder").Length == 0, "the caption still shows the words");
+                    Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world", null, false, false, false), "the final text is delivered normally");
+                    Check(take.Log.IndexOf("Live typing skipped for take 5: focused element is not editable.", StringComparison.Ordinal) > 0
+                        && take.Log.IndexOf("hello", StringComparison.Ordinal) < 0, "the log says why, without any text");
+                }
+            }
+            finally { UiaPasswordCheck.TailProbeOverride = null; }
+
+            // The control turned read-only before the final patch.
+            foreach (bool turnedReadOnly in new[] { true, false })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    take.Say("hello world", "");
+                    UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
+                    {
+                        UiaTextTailResult tail = new UiaTextTailResult(true, false, "hello world", false, false, true, "42.1");
+                        tail.ValuePatternPresent = true;
+                        tail.ValueIsReadOnly = turnedReadOnly;
+                        return tail;
+                    };
+                    Check(take.Finish("hello world again").Action == (turnedReadOnly ? ReconcileAction.DivergedClipboardOnly : ReconcileAction.TailPatch),
+                        "only a control that still takes text gets the final patch");
+                }
+            }
+        }
+
+        // The same check, reached through the real start of a take's preview.
+        private static void TakeStartChecksTheFocusedElement()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-wiring-start-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                foreach (bool editable in new[] { true, false })
+                {
+                    using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                    using (LocalTranscriber local = NewChunkTestLocal(WriteChunkTestModels(root, "cohere-transcribe-2.0-Q4_K_M.gguf")))
+                    using (Control window = new Control())
+                    {
+                        window.CreateControl();
+                        TakeTarget target = new TakeTarget();
+                        target.Window = target.Focus = window.Handle;
+                        Set(take.App, "_local", local);
+                        Set(take.App, "_localConfigured", true);
+                        Set(take.App, "_takeLocal", true);
+                        Set(take.App, "_takeTarget", target);
+                        take.Settings.LivePreview = LivePreviewMode.Both;
+                        UiaPasswordCheck.TailProbeOverride = delegate(IntPtr hwnd, IntPtr focus, int maxChars)
+                        {
+                            return Element(editable ? 50004 : 50000, false, "3.3");
+                        };
+                        Call(take.App, "StartLocalLivePreview", 5);
+                        Check(Get<LivePreviewScheduler>(take.App, "_liveScheduler") != null && Get<Timer>(take.App, "_livePreviewTimer").Enabled,
+                            "the preview runs either way (" + take.Log + ")");
+                        Check(Get<LiveTypingTarget>(take.App, "_liveTarget") != null && take.Flag("_liveTypingEligible") == editable,
+                            "live typing starts only in an element that takes text (" + take.Log + ")");
+                        Call(take.App, "StopLocalLivePreviewTimers");
+                    }
+                }
+            }
+            finally
+            {
+                UiaPasswordCheck.TailProbeOverride = null;
+                try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        private static void PowerAndTeachMessagesReachTheTray()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Set(take.App, "_stopping", true);
+                Call(take.App, "StartSettingsMessages");
+                Murmur.App.Settings.TrayMessageWindow messages = Get<Murmur.App.Settings.TrayMessageWindow>(take.App, "_messages");
+                try
+                {
+                    messages.PowerSuspended();
+                    Check(take.Flag("_sessionLocked"), "sleep reaches the tray before the broadcast returns");
+                    messages.PowerResumed();
+                    Check(!take.Flag("_sessionLocked") && take.Flag("_recycleLocalAfterTake"), "waking up does too");
+                    Check(messages.OpenTeachWordPrefill != null && messages.OpenTeachWord != null, "both ways to teach a word are handled");
+                }
+                finally { messages.Dispose(); }
+            }
+        }
+
+        private static string LoadedKey(LocalTranscriber local)
+        {
+            return (string)typeof(LocalTranscriber).GetField("loadedKey", Private).GetValue(local);
+        }
+
+        private static void PreviewSurvivesWorkerHiccups()
+        {
+            FieldInfo loadedKey = typeof(LocalTranscriber).GetField("loadedKey", Private);
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_localConfigured", true);
+                ulong revision = 0;
+                Action<AsrError> fail = delegate(AsrError error)
+                {
+                    Set(take.App, "_liveInFlight", true);
+                    Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, AsrPreviewResult.Failure(1, ++revision, 0, error, "test"));
+                    Check(!take.Flag("_liveInFlight") && Get<ulong>(take.App, "_liveLastAppliedRevision") == revision, "the failed preview is settled");
+                };
+                // A cold start: the model is loading for longer than three previews.
+                for (int i = 0; i < 6; i++) fail(AsrError.NotLoaded);
+                Check(!scheduler.DisabledForTake, "a model that is still loading does not end the preview");
+
+                Set(take.App, "_liveRunCount", 1);
+                Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - 6000));
+                loadedKey.SetValue(take.Local, "model");
+                fail(AsrError.MemoryLimit);
+                Check(LoadedKey(take.Local) == null, "a lost model is reloaded");
+                loadedKey.SetValue(take.Local, "model");
+                fail(AsrError.WorkerCrashed);
+                Check(LoadedKey(take.Local) == "model" && !scheduler.DisabledForTake, "at most one reload in five seconds, and two failures are tolerated");
+                fail(AsrError.NotLoaded);
+                Check(scheduler.DisabledForTake, "the third failure in a row ends the preview for the take");
+                Call(take.App, "ClearLiveTakeState");
+                Call(take.App, "KickLocalReloadAfterWorkerError", take.Local);
+                Check(LoadedKey(take.Local) == null, "the next take may reload at once");
+            }
+
+            // Native streaming gives up as before, but asks for the reload first.
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                object state = Activator.CreateInstance(typeof(TrayApp).GetNestedType("LiveStreamTakeState", BindingFlags.NonPublic), 5);
+                Set(take.App, "_liveStreamState", state);
+                Set(take.App, "_liveStreamingWanted", true);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - 6000));
+                loadedKey.SetValue(take.Local, "model");
+                Call(take.App, "OnStreamPreviewResult", 5, state, 16000, StreamUpdateResult.Failure(1, AsrError.WorkerCrashed, "test"));
+                Check(LoadedKey(take.Local) == null && take.Flag("_liveStreamingFailed") && !take.Flag("_liveStreamingWanted"), "a crashed stream reloads the model and falls back");
+            }
+        }
+
+        private static void ChunkCacheRetriesAfterAWhile()
+        {
+            TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+            Set(app, "_cachedChunks", NewCachedEntryList(typeof(TrayApp).GetNestedType("CachedChunkEntry", BindingFlags.NonPublic)));
+            Set(app, "_cachedChunkLock", new object());
+            Set(app, "_takeVocabulary", new string[0]);
+            Set(app, "_livePauseDetected", true);
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                Func<bool> decode = delegate { return (bool)Call(app, "MaybeStartBackgroundChunkDecode", 5, 45 * 16000, local); };
+                for (int failures = 1; failures <= 5; failures++)
+                {
+                    int run = (int)Call(app, "BeginCachedChunkRunLocked");
+                    Call(app, "FailCachedChunkRun", run);
+                    Call(app, "EndCachedChunkRun", run);
+                    Check(Get<int>(app, "_cachedChunkFailCount") == failures && !decode(), "a failed chunk is not retried at once");
+                    Set(app, "_cachedChunkFailedAtTick", unchecked(Environment.TickCount - 10001));
+                    if (failures == 5) break;
+                    Check(decode() && !Get<bool>(app, "_cachedChunkFailed"), "ten seconds later it is");
+                    for (int i = 0; i < 200 && Get<bool>(app, "_cachedChunkDecodeInFlight"); i++) Thread.Sleep(5);
+                    Check(!Get<bool>(app, "_cachedChunkDecodeInFlight"), "the retry ends");
+                }
+                Check(!decode(), "after five failures the take gives up on the cache");
+                Call(app, "ResetCachedChunkState");
+                Check(Get<int>(app, "_cachedChunkFailCount") == 0 && decode(), "the next take starts fresh");
+            }
+        }
+
+        // Keeps the clipboard busy, so a test can take the copy path without changing the user's clipboard.
+        private static void WithBusyClipboard(Action run)
+        {
+            using (System.Threading.ManualResetEvent opened = new System.Threading.ManualResetEvent(false))
+            using (System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false))
+            {
+                bool busy = false;
+                Thread holder = new Thread(delegate()
+                {
+                    using (Control window = new Control())
+                    {
+                        window.CreateControl();
+                        for (int i = 0; i < 100 && !busy; i++)
+                        {
+                            busy = ClipboardWriter.OpenClipboard(window.Handle);
+                            if (!busy) Thread.Sleep(20);
+                        }
+                        opened.Set();
+                        done.WaitOne();
+                        if (busy) ClipboardWriter.CloseClipboard();
+                    }
+                });
+                holder.IsBackground = true;
+                holder.SetApartmentState(System.Threading.ApartmentState.STA);
+                holder.Start();
+                try
+                {
+                    opened.WaitOne();
+                    Check(busy, "the clipboard can be reserved for the test");
+                    run();
+                }
+                finally
+                {
+                    done.Set();
+                    holder.Join();
+                }
+            }
+        }
+
+        private static void DivergedTakeIsStillLearnedFrom()
+        {
+            foreach (string editorId in new[] { "42.1", null })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    CorrectionLearner learner = new CorrectionLearner();
+                    Set(take.App, "_correctionLearner", learner);
+                    Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", editorId));
+                    Get<StringBuilder>(take.App, "_liveTypedBuilder").Append("we use wasapi");
+                    Set(take.App, "_liveTypingDiverged", true);
+                    Set(take.App, "_stopping", true);
+                    WithBusyClipboard(delegate
+                    {
+                        Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Today we use WASAPI here", null, false, false, false), "the diverged take is handled");
+                    });
+                    Timer poll = Get<Timer>(take.App, "_correctionTimer");
+                    if (poll != null) poll.Dispose();
+                    if (editorId == null) Check(learner.PendingChecks.Count == 0, "an unknown editor is not watched");
+                    else Check(learner.PendingChecks.Count == 1 && learner.PendingChecks[0].DeliveredSuffix == "Today we use WASAPI here"
+                        && learner.PendingChecks[0].EditorRuntimeId == editorId, "the final text is watched for corrections");
+                    Check(take.Log.IndexOf("wasapi", StringComparison.OrdinalIgnoreCase) < 0, "and never logged");
+                }
+            }
         }
     }
 }

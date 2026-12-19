@@ -145,8 +145,7 @@ namespace Murmur.App.Core
             try
             {
                 File.WriteAllBytes(temp, bytes);
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                AtomicFile.ReplaceWithRetry(temp, path);
             }
             finally
             {
@@ -2457,10 +2456,13 @@ namespace Murmur.App.Core
                 int dot = i;
                 i++;
                 bool clusterDot = (dot + 1 < len && text[dot + 1] == '.') || (dot > 0 && text[dot - 1] == '.');
-                if (clusterDot || IsProtectedPosition(protectedMatches, dot) || IsProtectedEndPosition(protectedMatches, dot)
-                    || IsInsideLiteralSpan(literalSpans, dot))
-                    continue;
-                if (lastEnd != dot || lastStart < 0)
+                if (clusterDot) continue;
+                bool insideProtected = IsProtectedPosition(protectedMatches, dot);
+                // A dot right after a protected token, or the token's own last character ("3 p.m."), is
+                // never changed but still ends the sentence.
+                bool protectedEnd = IsProtectedEndPosition(protectedMatches, insideProtected ? dot + 1 : dot);
+                if (!protectedEnd && (insideProtected || IsInsideLiteralSpan(literalSpans, dot))) continue;
+                if (protectedEnd || lastEnd != dot || lastStart < 0)
                 {
                     sentenceWords = 0;
                     lastStart = -1;

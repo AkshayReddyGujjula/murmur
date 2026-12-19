@@ -189,6 +189,7 @@ namespace Murmur.App.Settings
             if (Selected() == null) return;
             string selected = _preview.SelectionLength > 0 ? _preview.SelectedText.Replace("\r\n", " ").Trim() : "";
             string initialTerm = selected.Length > 0 && selected.Length <= TextRules.MaxPhraseLength ? selected : "";
+            if (initialTerm.Length > 0 && SettingsIpc.SendTeachPrefill(initialTerm)) return;
             if (SettingsIpc.Post(SettingsIpc.OpenTeachWord, IntPtr.Zero)) return;
             using (TeachWordDialog dialog = new TeachWordDialog(Host))
             {

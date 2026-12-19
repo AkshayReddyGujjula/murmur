@@ -210,6 +210,16 @@ namespace Murmur.App.Core
             }
 
             List<string> variants = Variants(term, aliases);
+            // Variants drops aliases that already read as the term; report them so callers can settle them.
+            if (aliases != null)
+            {
+                foreach (string alias in aliases)
+                {
+                    string known = NormalizeHeard(alias);
+                    if (known.Length > 0 && SameAsTerm(term, known) && !result.SkippedAlreadyKnown.Contains(known))
+                        result.SkippedAlreadyKnown.Add(known);
+                }
+            }
             VocabularyRule existing = null;
             foreach (VocabularyRule rule in rules.Vocabulary)
                 if (rule != null && rule.Term != null && String.Equals(rule.Term.Trim(), term, StringComparison.OrdinalIgnoreCase)) { existing = rule; break; }

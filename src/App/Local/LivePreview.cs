@@ -63,6 +63,7 @@ namespace Murmur.App.Local
         public const double MaxDuty = 0.45;
         public const int MinWindowMs = 3500;
         public const int MaxStrideMs = 5000;
+        public const int ConsecutiveErrorLimit = 3;
 
         private LivePreviewProfile profile;
         private int currentWindowMs;
@@ -77,6 +78,7 @@ namespace Murmur.App.Local
         private int mildDriftStreak;
         private int severeDriftStreak;
         private int healthyFastStreak;
+        private int consecutiveErrors;
         private bool disabledForTake;
         private string disabledReason = "";
         private int backoffSteps;
@@ -308,9 +310,14 @@ namespace Murmur.App.Local
             if (disabledForTake || aborted || profile == null) return;
             if (!ok)
             {
-                Disable("Live preview paused after a worker error.");
+                // A single failed decode is usually a transient RAM or worker hiccup: skip it
+                // (its timing says nothing about speed) and give up only on a run of failures.
+                consecutiveErrors++;
+                if (consecutiveErrors >= ConsecutiveErrorLimit)
+                    Disable("Live preview paused after repeated worker errors.");
                 return;
             }
+            consecutiveErrors = 0;
             if (audioMs <= 0 || runMs <= 0) return;
 
             // Floor the denominator at 5 s to account for fixed overhead on short windows.
@@ -421,6 +428,7 @@ namespace Murmur.App.Local
             mildDriftStreak = 0;
             severeDriftStreak = 0;
             healthyFastStreak = 0;
+            consecutiveErrors = 0;
             disabledForTake = false;
             disabledReason = "";
             backoffSteps = 0;

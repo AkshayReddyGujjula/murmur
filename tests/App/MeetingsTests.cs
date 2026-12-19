@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using Murmur.App.Audio;
@@ -32,6 +33,8 @@ namespace Murmur.Tests.App
                 CheckPromotedWavWriterAndBackup();
                 CheckManifestRoundTrip();
                 CheckChunkerBoundaries();
+                CheckChunkerResumeSeam();
+                CheckTransientRetry();
                 CheckJsonlAndExportRendering();
                 CheckSpeakerAssignmentAndRewrite();
                 CheckEchoDeduplication();
@@ -556,6 +559,67 @@ namespace Murmur.Tests.App
             Check(capEndSec >= 27.4 && capEndSec <= 27.8, "hard cap cut at lowest-energy point at 27.5s (got " + capEndSec + "s)");
             MeetingChunkSpec flushed = capChunker.Flush();
             Check(flushed != null && flushed.ContiguousWithPrevious, "flush emits remaining tail marked contiguous");
+        }
+
+        // Feeds silence, 2 s of speech, then silence from a resume offset and returns the
+        // single chunk that produces.
+        private static MeetingChunkSpec ResumeChunk(long offset, int quietFrames)
+        {
+            MeetingChunker chunker = new MeetingChunker("You", MeetingChunker.DefaultSpeechRms, offset);
+            int quietSamples = quietFrames * MeetingChunker.FrameSamples;
+            chunker.Feed(new short[quietSamples], 0, quietSamples);
+            chunker.Feed(MakeTone(32000, 300.0, 0.2), 0, 32000);
+            List<MeetingChunkSpec> chunks = chunker.Feed(new short[32000], 0, 32000);
+            Check(chunks != null && chunks.Count == 1, "resumed chunker emits one chunk");
+            return chunks[0];
+        }
+
+        private static void CheckChunkerResumeSeam()
+        {
+            const int frame = MeetingChunker.FrameSamples;
+            // Transcripts store milliseconds, so a resume offset need not sit on a frame boundary.
+            long[] offsets = new long[] { 100L * frame, 100L * frame + 1, 100L * frame + 700, 100L * frame + frame - 1, 500L };
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                long offset = offsets[i];
+                // Speech at or just after the seam: the lead-in stops at the seam, never before it.
+                for (int quiet = 0; quiet <= MeetingChunker.PaddingFrames; quiet++)
+                {
+                    MeetingChunkSpec near = ResumeChunk(offset, quiet);
+                    Check(near.CoreStartSample == offset, "lead-in clamps to the seam (offset " + offset + ", quiet " + quiet + ", got " + near.CoreStartSample + ")");
+                    Check(near.ContiguousWithPrevious, "chunk at the seam is contiguous so overlapping words are trimmed");
+                    Check(near.CoreEndSample >= offset + quiet * frame + 32000, "clamped chunk still covers all the speech");
+                }
+                // Speech well after the seam keeps its full lead-in and is a separate utterance.
+                MeetingChunkSpec far = ResumeChunk(offset, 10);
+                Check(far.CoreStartSample == offset + (10 - MeetingChunker.PaddingFrames) * frame, "speech after a gap keeps its lead-in (offset " + offset + ")");
+                Check(!far.ContiguousWithPrevious, "speech after a gap is not contiguous");
+                Check(far.ReadStartSample >= offset, "speech after a gap reads nothing from before the seam");
+            }
+
+            MeetingChunkSpec fresh = ResumeChunk(0, 0);
+            Check(fresh.CoreStartSample == 0 && !fresh.ContiguousWithPrevious, "a fresh track has no previous chunk");
+
+            // The tail flush agrees with the same seam.
+            long seam = 100L * frame + 700;
+            MeetingChunker tail = new MeetingChunker("You", MeetingChunker.DefaultSpeechRms, seam);
+            tail.Feed(MakeTone(16900, 300.0, 0.2), 0, 16900);
+            MeetingChunkSpec flushed = tail.Flush();
+            Check(flushed != null && flushed.CoreStartSample == seam && flushed.CoreEndSample == seam + 16900 && flushed.ContiguousWithPrevious, "flushed resume chunk spans exactly the new audio");
+        }
+
+        // MeetingWiring (not compiled into this group) runs this helper with its own error list.
+        private static void CheckTransientRetry()
+        {
+            Func<string, bool> transient = delegate(string r) { return r == "transient"; };
+            int calls = 0;
+            Check(MeetingRetry.Once<string>(delegate { calls++; return calls == 1 ? "transient" : "ok"; }, transient) == "ok" && calls == 2, "a transient failure is retried in place");
+            calls = 0;
+            Check(MeetingRetry.Once<string>(delegate { calls++; return "transient"; }, transient) == "transient" && calls == 2, "a lasting failure is retried only once");
+            calls = 0;
+            Check(MeetingRetry.Once<string>(delegate { calls++; return "fatal"; }, transient) == "fatal" && calls == 1, "a permanent failure is not retried");
+            calls = 0;
+            Check(MeetingRetry.Once<string>(delegate { calls++; return "ok"; }, transient) == "ok" && calls == 1, "a success is not repeated");
         }
 
         private static void CheckJsonlAndExportRendering()
@@ -1087,6 +1151,38 @@ namespace Murmur.Tests.App
                     Check(quiet.State == MeetingSessionState.Recording, "quiet meeting still recording after 1.5 s (" + quiet.State + ")");
                     Check(quiet.StopAndWait(10000), "quiet meeting stops cleanly");
                     Check(quiet.State == MeetingSessionState.Finished, "quiet meeting finished after stop");
+                }
+
+                // Recordings that cannot be completed on disk (full disk, drive removed) still let the meeting finish.
+                using (MeetingSession broken = new MeetingSession(quietOpts, new FakeTranscriber()))
+                {
+                    const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                    int notCompleted = 0;
+                    broken.Diagnostic += delegate(string line) { if (line.Contains("could not be completed on disk")) notCompleted++; };
+                    broken.Start();
+                    foreach (string track in new[] { "micWav", "systemWav" })
+                    {
+                        object wav = typeof(MeetingSession).GetField(track, hidden).GetValue(broken);
+                        object inner = wav.GetType().GetField("inner", hidden).GetValue(wav);
+                        ((FileStream)inner.GetType().GetField("stream", hidden).GetValue(inner)).Dispose();
+                    }
+                    Check(broken.StopAndWait(10000) && broken.State == MeetingSessionState.Finished, "a meeting on a broken disk still finishes");
+                    Check(notCompleted == 2, "each unfinished recording is logged (" + notCompleted + ")");
+                }
+
+                // A failed audio write (disk full) warns once and never reaches the chunker.
+                using (MeetingSession full = new MeetingSession(quietOpts, new FakeTranscriber()))
+                using (var wav = new Murmur.App.Meetings.CrashSafeWavWriter(Path.Combine(dir, "full.wav")))
+                {
+                    const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                    object inner = wav.GetType().GetField("inner", hidden).GetValue(wav);
+                    ((FileStream)inner.GetType().GetField("stream", hidden).GetValue(inner)).Dispose();
+                    typeof(MeetingSession).GetField("micWav", hidden).SetValue(full, wav);
+                    List<string> warnings = new List<string>();
+                    full.Warning += warnings.Add;
+                    MethodInfo onMic = typeof(MeetingSession).GetMethod("OnMicSamples", hidden);
+                    for (int i = 0; i < 2; i++) onMic.Invoke(full, new object[] { new short[160], 0, 160 });
+                    Check(warnings.Count == 1 && warnings[0] == MeetingSession.AudioNotSavedWarning, "a failed audio write warns once (" + warnings.Count + ")");
                 }
 
                 // 4) Regression: a spill file that can't be deleted (scanner holding it) must not replay or lose jobs.

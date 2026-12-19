@@ -42,7 +42,10 @@ namespace Murmur.Tests.App
                 Console.WriteLine("PASS: toggle, hold, hybrid, chord cancel, repeat, injected, AltGr, Esc, extras, mouse, hook/RegisterHotKey de-dup, foreign-input detection.");
                 TestForeignInputClassification();
                 TestForeignInputDetails();
-                Console.WriteLine("PASS: window-switch chords, bounded foreign-input details and target-aware classification.");
+                TestForceRelease();
+                TestHookSessionLock();
+                TestDesktopGuard();
+                Console.WriteLine("PASS: window-switch chords, bounded foreign-input details and target-aware classification, lost key-ups, session lock and desktop guard.");
                 string baseDir = Path.Combine(Path.GetTempPath(), "murmur-input-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(baseDir);
                 TestSettings(baseDir);
@@ -310,6 +313,132 @@ namespace Murmur.Tests.App
             Check(Down(h, Space, 110).Action == ShortcutAction.Start, "hold start");
             h.SetTakeActive(false); // Program refused the start (e.g. sign-in window open)
             Check(Up(h, Space, 900).Action == ShortcutAction.None, "no stop for a refused take");
+        }
+
+        private static bool NothingDown(int vk) { return false; }
+
+        private static ShortcutMachine HeldSpace(ShortcutMode mode)
+        {
+            ShortcutMachine m = Machine("Ctrl+Space", mode);
+            Down(m, LCtrl, 1000);
+            Check(Down(m, Space, 1010).Action == ShortcutAction.Start && m.TriggerHeld, mode + " press starts");
+            return m;
+        }
+
+        // After Win+L or a UAC prompt the key-ups never arrive, the swallowed Space included.
+        private static void TestForceRelease()
+        {
+            ShortcutMachine hold = HeldSpace(ShortcutMode.Hold);
+            hold.Reconcile(NothingDown, 0);
+            Check(hold.TriggerHeld, "an ordinary reconcile cannot see a swallowed key");
+            InputResult result = hold.ForceReleaseAll(NothingDown, 1100);
+            Check(result.Action == ShortcutAction.Stop && !result.Swallow && !result.Mask && !hold.TriggerHeld, "hold: a lost release stops the take");
+            Check(hold.ForceReleaseAll(NothingDown, 1200).Action == ShortcutAction.None, "a second reset does nothing");
+            InputResult late = Up(hold, Space, 1300);
+            Check(late.Action == ShortcutAction.None && !late.Swallow, "a late release is an ordinary key-up");
+            hold.SetTakeActive(false);
+            Check(Down(hold, Space, 2000).Action == ShortcutAction.None, "Ctrl was forgotten too");
+            Up(hold, Space, 2010);
+            Check(Chord(hold, 3000, 400)[0].Action == ShortcutAction.Start, "the next press starts a take at once");
+
+            ShortcutMachine hybrid = HeldSpace(ShortcutMode.Hybrid);
+            Check(hybrid.ForceReleaseAll(NothingDown, 1010 + hybrid.Config.HoldThresholdMs).Action == ShortcutAction.Stop
+                && !hybrid.TriggerHeld, "hybrid: a lost release after a long hold stops the take");
+            ShortcutMachine tap = HeldSpace(ShortcutMode.Hybrid);
+            Check(tap.ForceReleaseAll(NothingDown, 1020).Action == ShortcutAction.Lock && !tap.TriggerHeld && tap.TakeActive,
+                "hybrid: a lost release of a tap locks the take on like any tap");
+
+            ShortcutMachine toggle = HeldSpace(ShortcutMode.Toggle);
+            Check(toggle.ForceReleaseAll(NothingDown, 9000).Action == ShortcutAction.None && !toggle.TriggerHeld && toggle.TakeActive,
+                "toggle: the take goes on and the key is free again");
+            Check(Chord(toggle, 10000, 50)[0].Action == ShortcutAction.Stop, "toggle: the next press stops it");
+
+            ShortcutMachine stillDown = HeldSpace(ShortcutMode.Hold);
+            Check(stillDown.ForceReleaseAll(delegate(int vk) { return true; }, 5000).Action == ShortcutAction.None && stillDown.TriggerHeld,
+                "keys that are really down stay held");
+            Check(Up(stillDown, Space, 5100).Action == ShortcutAction.Stop, "their real release still counts");
+            ShortcutMachine ctrlDown = HeldSpace(ShortcutMode.Hold);
+            Check(ctrlDown.ForceReleaseAll(delegate(int vk) { return vk == LCtrl; }, 5000).Action == ShortcutAction.Stop, "only the trigger key was lost");
+            ctrlDown.SetTakeActive(false);
+            Check(Down(ctrlDown, Space, 6000).Action == ShortcutAction.Start, "Ctrl is still known to be down");
+
+            ShortcutMachine modifier = Machine("RCtrl", ShortcutMode.Hold);
+            Check(Down(modifier, RCtrl, 100).Action == ShortcutAction.Start, "modifier-only hold starts");
+            Check(modifier.ForceReleaseAll(NothingDown, 900).Action == ShortcutAction.Stop, "modifier-only: a lost release stops the take");
+
+            ShortcutMachine escape = HeldSpace(ShortcutMode.Toggle);
+            Check(Down(escape, Esc, 2000).Action == ShortcutAction.Cancel, "Esc cancels");
+            Check(escape.ForceReleaseAll(NothingDown, 2100).Action == ShortcutAction.None && !Up(escape, Esc, 2200).Swallow, "a swallowed Esc is forgotten");
+
+            ShortcutMachine mouse = Machine("Ctrl+Space", ShortcutMode.Hold);
+            ShortcutConfig config = mouse.Config;
+            config.Mouse = MouseTrigger.XButton2;
+            mouse.Configure(config);
+            Check(Down(mouse, 0x06, 100).Action == ShortcutAction.Start, "side button hold starts");
+            Check(mouse.ForceReleaseAll(delegate(int vk) { return vk == 0x06; }, 500).Action == ShortcutAction.None && mouse.TriggerHeld, "a held side button stays held");
+            Check(mouse.ForceReleaseAll(NothingDown, 900).Action == ShortcutAction.Stop && !mouse.TriggerHeld, "a lost side button release stops the take");
+            Check(Machine("Ctrl+Space", ShortcutMode.Hold).ForceReleaseAll(NothingDown, 1).Action == ShortcutAction.None, "an idle machine does nothing");
+
+            // The hook died while F9 was held and was reinstalled later: the next tap ends the stale hold.
+            ShortcutMachine stale = Machine("F9", ShortcutMode.Hold);
+            Check(Down(stale, 0x78, 100).Action == ShortcutAction.Start, "F9 hold starts");
+            stale.Reconcile(NothingDown, 0x78);
+            Check(Down(stale, 0x78, 400000).Action == ShortcutAction.None && Up(stale, 0x78, 400100).Action == ShortcutAction.Stop && !stale.TriggerHeld,
+                "the next F9 tap stops the take whose release was lost");
+            stale.SetTakeActive(false);
+            Check(Down(stale, 0x78, 401000).Action == ShortcutAction.Start, "F9 works normally again");
+        }
+
+        private static void TestHookSessionLock()
+        {
+            Check(ShortcutHook.ShouldReinstall(false, true, 0, true) && ShortcutHook.ShouldReinstall(false, false, 5 * 60 * 1000, false),
+                "a dead hook and the periodic refresh reinstall");
+            Check(!ShortcutHook.ShouldReinstall(false, false, 5 * 60 * 1000, true) && !ShortcutHook.ShouldReinstall(false, false, 1000, false),
+                "no reinstall while a trigger is held or too soon");
+            Check(!ShortcutHook.ShouldReinstall(true, true, 5 * 60 * 1000, false), "nothing is reinstalled while the session is locked");
+
+            List<ShortcutAction> actions = new List<ShortcutAction>();
+            using (ShortcutHook hook = new ShortcutHook(actions.Add, NothingDown))
+            {
+                hook.SetSessionLocked(true); // before Start: remembered, nothing to post to
+                FieldInfo locked = typeof(ShortcutHook).GetField("_sessionLocked", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check((bool)locked.GetValue(hook), "session lock is visible at once");
+                hook.SetSessionLocked(false);
+                Check(!(bool)locked.GetValue(hook), "session unlock is visible at once");
+                hook.ResetHeldKeys();
+
+                FieldInfo machineField = typeof(ShortcutHook).GetField("_machine", BindingFlags.Instance | BindingFlags.NonPublic);
+                ShortcutMachine machine = (ShortcutMachine)machineField.GetValue(hook);
+                ShortcutConfig config = new ShortcutConfig();
+                config.Dictation = ShortcutBinding.Parse("F9");
+                config.Mode = ShortcutMode.Hybrid;
+                machine.Configure(config);
+                // Event times are unsigned ticks, so this hold is long whatever the machine's uptime.
+                long pressed = unchecked((uint)Environment.TickCount) - 5000L;
+                Check(machine.Feed(new InputEvent(0x78, true, pressed)).Action == ShortcutAction.Start && machine.TriggerHeld, "F9 press starts");
+                MethodInfo reset = typeof(ShortcutHook).GetMethod("ResetHeldOnHookThread", BindingFlags.Instance | BindingFlags.NonPublic);
+                reset.Invoke(hook, null);
+                Check(actions.Count == 1 && actions[0] == ShortcutAction.Stop && !machine.TriggerHeld, "the lost release reaches the sink");
+                reset.Invoke(hook, null);
+                Check(actions.Count == 1, "a repeated reset sends nothing");
+            }
+        }
+
+        private static void TestDesktopGuard()
+        {
+            Check(DesktopGuard.IsDefaultDesktopName("Default") && DesktopGuard.IsDefaultDesktopName("default"), "the user desktop is recognised");
+            foreach (string other in new string[] { "Winlogon", "Screen-saver", "", null })
+                Check(!DesktopGuard.IsDefaultDesktopName(other), "not the user desktop: " + other);
+            try
+            {
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return false; };
+                Check(!DesktopGuard.IsDefaultInputDesktop(), "seam reports a secure desktop");
+                DesktopGuard.IsDefaultDesktopOverride = delegate { return true; };
+                Check(DesktopGuard.IsDefaultInputDesktop(), "seam reports the user desktop");
+            }
+            finally { DesktopGuard.IsDefaultDesktopOverride = null; }
+            // The real answer depends on whether this session is locked, so only the call is checked.
+            Console.WriteLine("Real input desktop is the default one: " + DesktopGuard.IsDefaultInputDesktop());
         }
 
         private static void TestDeduper()

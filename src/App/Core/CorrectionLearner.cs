@@ -25,7 +25,7 @@ namespace Murmur.App.Core
     }
 
     // One in-flight post-delivery edit check. Only a bounded suffix of the delivered text is
-    // kept (never a whole transcript), and only in memory. Polls run at +7 s and +25 s, plus
+    // kept (never a whole transcript), and only in memory. Polls run at +7 s, +25 s and +90 s, plus
     // opportunistically when the next take starts; repeated polls of the same delivery never
     // count as independent observations.
     public sealed class PendingCorrectionCheck
@@ -53,6 +53,8 @@ namespace Murmur.App.Core
         private const int MaxReplacementLength = 40;
         private const int MaxPendingChecks = 8;
         private const int MaxDeliveredSuffixLength = 512;
+        // Seconds after the delivery. The last poll catches corrections made on a later read-through.
+        private static readonly int[] PollSeconds = { 7, 25, 90 };
 
         private sealed class Candidate
         {
@@ -316,13 +318,9 @@ namespace Murmur.App.Core
         {
             List<CorrectionSuggestion> ready = new List<CorrectionSuggestion>();
             PendingCorrectionCheck check = EnsureTracked(deliveryId, delivered, IntPtr.Zero, IntPtr.Zero, null);
-            if (check.PollCount < 2) check.PollCount++;
-            if (check.PollCount == 1) check.NextPollUtc = check.DeliveredUtc.AddSeconds(25);
-            if (check.PollCount >= 2)
-            {
-                check.Expired = true;
-                check.NextPollUtc = check.DeliveredUtc.AddSeconds(25);
-            }
+            if (check.PollCount < PollSeconds.Length) check.PollCount++;
+            if (check.PollCount < PollSeconds.Length) check.NextPollUtc = check.DeliveredUtc.AddSeconds(PollSeconds[check.PollCount]);
+            else check.Expired = true;
             if (String.IsNullOrEmpty(delivered) || String.IsNullOrEmpty(edited)) return ready;
 
             string heard;
@@ -415,7 +413,7 @@ namespace Murmur.App.Core
             check.DeliveredSuffix = suffix;
             check.DeliveredUtc = DateTime.UtcNow;
             check.PollCount = 0;
-            check.NextPollUtc = check.DeliveredUtc.AddSeconds(7);
+            check.NextPollUtc = check.DeliveredUtc.AddSeconds(PollSeconds[0]);
             check.Expired = false;
             pendingQueue.Add(check);
             pendingByDelivery.Add(deliveryId, check);

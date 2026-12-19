@@ -31,6 +31,8 @@ namespace Murmur.Tests.App
             public int StartResult;
             public int UnprepareStillPlaying;
             public bool EmitOnAdd;
+            public short[] ResetPartial;
+            private readonly Queue<IntPtr> queued = new Queue<IntPtr>();
             public int OpenCalls;
             public int PrepareCalls;
             public int AddCalls;
@@ -116,7 +118,36 @@ namespace Murmur.Tests.App
                 {
                     FillDone(headerPtr, 0x2000);
                 }
+                else
+                {
+                    // Like the real driver: a requeued buffer is no longer done.
+                    WAVEHDR header = (WAVEHDR)Marshal.PtrToStructure(headerPtr, typeof(WAVEHDR));
+                    header.dwBytesRecorded = 0;
+                    header.dwFlags = header.dwFlags & ~0x1u;
+                    Marshal.StructureToPtr(header, headerPtr, false);
+                    lock (gate) { queued.Enqueue(headerPtr); }
+                }
                 return 0;
+            }
+
+            // Completes the oldest queued buffers in order, each filled with its own sample
+            // value, then signals the callback once.
+            public void CompleteQueued(params short[] samples)
+            {
+                lock (gate)
+                {
+                    for (int i = 0; i < samples.Length; i++) CompleteLocked(queued.Dequeue(), samples[i], 512);
+                    callback.Set();
+                }
+            }
+
+            private static void CompleteLocked(IntPtr headerPtr, short sample, int count)
+            {
+                WAVEHDR header = (WAVEHDR)Marshal.PtrToStructure(headerPtr, typeof(WAVEHDR));
+                for (int i = 0; i < count; i++) Marshal.WriteInt16(header.lpData, i * 2, sample);
+                header.dwBytesRecorded = (uint)(count * 2);
+                header.dwFlags = header.dwFlags | 0x1;
+                Marshal.StructureToPtr(header, headerPtr, false);
             }
 
             public int Start(IntPtr handle)
@@ -135,6 +166,15 @@ namespace Murmur.Tests.App
                 lock (gate)
                 {
                     ResetCalls++;
+                    // waveInReset hands back every queued buffer, the oldest one partly filled.
+                    while (queued.Count > 0)
+                    {
+                        IntPtr headerPtr = queued.Dequeue();
+                        short[] partial = ResetPartial;
+                        ResetPartial = null;
+                        if (partial != null) CompleteLocked(headerPtr, partial[0], partial.Length);
+                        else CompleteLocked(headerPtr, 0, 0);
+                    }
                     return 0;
                 }
             }
@@ -666,12 +706,17 @@ namespace Murmur.Tests.App
 
             public void EnqueueInvalidated()
             {
+                EnqueueStatus(WasapiPacketStatus.DeviceInvalidated, WasapiNative.AudclntEDeviceInvalidated);
+            }
+
+            public void EnqueueStatus(WasapiPacketStatus status, int hresult)
+            {
                 AutoResetEvent ev;
                 lock (gate)
                 {
                     FakeWasapiPacket p = new FakeWasapiPacket();
-                    p.Status = WasapiPacketStatus.DeviceInvalidated;
-                    p.HResult = WasapiNative.AudclntEDeviceInvalidated;
+                    p.Status = status;
+                    p.HResult = hresult;
                     packets.Enqueue(p);
                     ev = callback;
                 }
@@ -1547,7 +1592,7 @@ namespace Murmur.Tests.App
                 meter.Start();
                 WaitUntil(delegate { return fallbackMic.StartCalls == 1 && levels > 0; }, "WASAPI failure falls back to waveIn meter");
                 Check(errors == 0, "successful waveIn fallback emits no user error");
-                Check(!takeBuf.IsAvailable, "take buffer is marked unavailable after WASAPI fallback");
+                Check(takeBuf.IsAvailable && takeBuf.SampleCount > 0, "waveIn fallback records into the take buffer");
                 Check(badWasapi.CloseCalls == 1, "failed WASAPI instance was cleaned up");
                 Check(diags.Count > 0, "fallback logged a diagnostic");
 
@@ -1560,7 +1605,7 @@ namespace Murmur.Tests.App
                 takeBuf.Discard();
             }
 
-            // Also verify WASAPI Start() failure falls back to waveIn and marks take buffer unavailable.
+            // Also verify WASAPI Start() failure falls back to a recording waveIn session.
             FakeWasapiCapture badStart = new FakeWasapiCapture("wasapi-start-fail", null);
             badStart.StartResult = unchecked((int)0x88890004);
             FakeMic fallbackMic2 = new FakeMic("wavein-fallback-2", null);
@@ -1578,7 +1623,7 @@ namespace Murmur.Tests.App
             {
                 meter2.Start();
                 WaitUntil(delegate { return fallbackMic2.StartCalls == 1 && levels2 > 0; }, "WASAPI Start failure falls back to waveIn");
-                Check(!takeBuf2.IsAvailable, "take buffer unavailable after WASAPI Start failure");
+                Check(takeBuf2.IsAvailable && takeBuf2.SampleCount > 0, "waveIn records after WASAPI Start failure");
                 meter2.Stop();
                 WaitUntil(delegate { return fallbackMic2.CloseCalls == 1; }, "second fallback waveIn closed");
             }
@@ -1586,6 +1631,30 @@ namespace Murmur.Tests.App
             {
                 meter2.Dispose();
                 takeBuf2.Discard();
+            }
+
+            // The take is unavailable only when neither backend can start.
+            FakeMic deadMic = new FakeMic("wavein-dead", null);
+            deadMic.OpenResult = 2;
+            TakeAudioBuffer takeBuf3 = new TakeAudioBuffer();
+            takeBuf3.Begin(11);
+            int errors3 = 0;
+            MicLevelMeter meter3 = new MicLevelMeter(
+                delegate { throw new InvalidOperationException("simulated"); },
+                delegate { return deadMic; },
+                takeBuf3,
+                delegate { return Environment.TickCount; });
+            meter3.Error += delegate { Interlocked.Increment(ref errors3); };
+            try
+            {
+                meter3.Start();
+                WaitUntil(delegate { return errors3 == 1 && !meter3.IsRunning; }, "both capture backends failing is reported once");
+                Check(!takeBuf3.IsAvailable, "take buffer is unavailable when no capture backend can start");
+            }
+            finally
+            {
+                meter3.Dispose();
+                takeBuf3.Discard();
             }
         }
 
@@ -3322,6 +3391,7 @@ namespace Murmur.Tests.App
             fake.EnqueuePacket(packet, frames, false);
             FakeWasapiCapture fake2 = new FakeWasapiCapture("capstart2", null);
             fake2.Format = mono48;
+            fake2.EnqueuePacket(packet, frames, false);
             Queue<IWasapiCapture> queue = new Queue<IWasapiCapture>();
             queue.Enqueue(fake);
             queue.Enqueue(fake2);
@@ -3392,38 +3462,6 @@ namespace Murmur.Tests.App
                 takeBuf.Discard();
             }
 
-            // WaveIn fallback must never raise CaptureStarted.
-            FakeWasapiCapture bad = new FakeWasapiCapture("capstart-bad", null);
-            bad.OpenResult = unchecked((int)0x88890004);
-            bad.OpenError = "simulated WASAPI init failure";
-            FakeMic mic = new FakeMic("capstart-wavein", null);
-            mic.EmitOnAdd = true;
-            TakeAudioBuffer fallbackBuf = new TakeAudioBuffer();
-            fallbackBuf.Begin(2);
-            int fallbackStarted = 0;
-            int fallbackLevels = 0;
-            MicLevelMeter fallbackMeter = new MicLevelMeter(
-                delegate { return bad; },
-                delegate { return mic; },
-                fallbackBuf,
-                delegate { return Environment.TickCount; });
-            fallbackMeter.CaptureStarted += delegate { Interlocked.Increment(ref fallbackStarted); };
-            fallbackMeter.Level += delegate { Interlocked.Increment(ref fallbackLevels); };
-            try
-            {
-                fallbackMeter.Start();
-                WaitUntil(delegate { return mic.StartCalls == 1 && fallbackLevels > 0; }, "waveIn fallback becomes active");
-                Thread.Sleep(40);
-                Check(fallbackStarted == 0, "CaptureStarted does not fire for waveIn fallback");
-                fallbackMeter.Stop();
-                WaitUntil(delegate { return mic.CloseCalls == 1; }, "fallback waveIn closed");
-            }
-            finally
-            {
-                fallbackMeter.Dispose();
-                fallbackBuf.Discard();
-            }
-
             // Cancelled session during WASAPI open must never raise CaptureStarted.
             FakeWasapiCapture blocked = new FakeWasapiCapture("capstart-cancel", null);
             blocked.OpenRelease.Reset();
@@ -3452,6 +3490,322 @@ namespace Murmur.Tests.App
                 blocked.OpenRelease.Set();
                 cancelMeter.Dispose();
                 cancelBuf.Discard();
+            }
+        }
+
+        private static byte[] MakeMono48Packet(int frames, out float[] input)
+        {
+            input = new float[frames];
+            byte[] packet = new byte[frames * 4];
+            for (int i = 0; i < frames; i++)
+            {
+                input[i] = (float)(0.4 * Math.Sin(2.0 * Math.PI * 1000.0 * (double)i / 48000.0));
+                WriteFloat(packet, i * 4, input[i]);
+            }
+            return packet;
+        }
+
+        private static FakeWasapiCapture NewMono48Capture(string label)
+        {
+            FakeWasapiCapture fake = new FakeWasapiCapture(label, null);
+            fake.Format = new AudioFormat(AudioSampleEncoding.IeeeFloat, 48000, 1, 32, 32, 4, false);
+            return fake;
+        }
+
+        private static void CheckSame(short[] actual, short[] expected, int expectedCount, string name)
+        {
+            Check(actual.Length == expectedCount, name + " length " + actual.Length + " vs " + expectedCount);
+            for (int i = 0; i < expectedCount; i++)
+            {
+                if (actual[i] != expected[i]) throw new Exception(name + " differs at " + i + " (" + actual[i] + " vs " + expected[i] + ")");
+            }
+        }
+
+        private static MicLevelMeter NewFallbackMeter(FakeMic mic, TakeAudioBuffer takeBuf)
+        {
+            FakeWasapiCapture bad = new FakeWasapiCapture("fallback-bad", null);
+            bad.OpenResult = unchecked((int)0x88890004);
+            MicLevelMeter meter = new MicLevelMeter(
+                delegate { return bad; },
+                delegate { return mic; },
+                takeBuf,
+                delegate { return Environment.TickCount; });
+            meter.EnableDsp = false;
+            meter.FirstPacketTimeoutMs = 30000; // a loaded test machine must not trip it
+            return meter;
+        }
+
+        private static void TestCaptureStartedWaitsForFirstPacket()
+        {
+            float[] input;
+            byte[] packet = MakeMono48Packet(480, out input);
+            FakeWasapiCapture fake = NewMono48Capture("started-first-packet");
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            int started = 0;
+            int samplesAtStart = -1;
+            MicLevelMeter meter = new MicLevelMeter(delegate { return fake; }, null, takeBuf, delegate { return 1000; });
+            meter.FirstPacketTimeoutMs = 30000;
+            meter.CaptureStarted += delegate { samplesAtStart = takeBuf.SampleCount; Interlocked.Increment(ref started); };
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return fake.StartCalls == 1; }, "WASAPI stream starts");
+                Thread.Sleep(60);
+                Check(started == 0, "CaptureStarted does not fire before any audio arrives");
+                fake.EnqueuePacket(new byte[0], 0, false);
+                Thread.Sleep(30);
+                Check(started == 0, "an empty packet is not audio");
+                // Driver-flagged silence still proves the stream is flowing.
+                fake.EnqueuePacket(packet, 480, true);
+                WaitUntil(delegate { return started == 1; }, "CaptureStarted fires on the first packet");
+                Check(samplesAtStart > 0, "the first packet is in the take buffer when CaptureStarted fires");
+                int before = takeBuf.SampleCount;
+                fake.EnqueuePacket(packet, 480, false);
+                WaitUntil(delegate { return takeBuf.SampleCount > before; }, "second packet arrives");
+                Thread.Sleep(20);
+                Check(started == 1, "CaptureStarted fires once");
+                meter.Stop();
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWasapiFirstPacketDeadline()
+        {
+            FakeWasapiCapture fake = NewMono48Capture("first-packet-deadline");
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            int started = 0;
+            List<string> errors = new List<string>();
+            MicLevelMeter meter = new MicLevelMeter(delegate { return fake; }, null, takeBuf, delegate { return 1000; });
+            Check(meter.FirstPacketTimeoutMs == 3000 && meter.PacketFlowTimeoutMs == 3000, "a new meter uses the production deadlines");
+            meter.FirstPacketTimeoutMs = 50;
+            meter.CaptureStarted += delegate { Interlocked.Increment(ref started); };
+            meter.Error += delegate(string m) { lock (errors) { errors.Add(m); } };
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return fake.CloseCalls == 1 && !meter.IsRunning; }, "a device that never delivers audio is closed");
+                Check(errors.Count == 1 && errors[0] == "Microphone did not start (no audio received).", "first-packet deadline reports one error");
+                Check(started == 0, "CaptureStarted never fires without audio");
+                Check(takeBuf.IsAvailable && takeBuf.SampleCount == 0, "no audio is invented for a dead device");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        // Every mid-take fault keeps what was heard, including the resampler's filter delay,
+        // and the audio is complete before the error is reported.
+        private static void TestWasapiFaultKeepsAudioAndTail()
+        {
+            float[] input;
+            byte[] packet = MakeMono48Packet(4800, out input);
+            PcmResampler reference = new PcmResampler(48000, 16000);
+            short[] expected = new short[4000];
+            int expectedCount = reference.Process(input, 0, input.Length, expected, 0);
+            int withoutTail = expectedCount;
+            expectedCount += reference.Flush(expected, expectedCount);
+            Check(expectedCount > withoutTail, "reference has a resampler tail");
+
+            string[] expectedErrors = new string[]
+            {
+                "Microphone stopped delivering audio.",
+                "Microphone disconnected or changed.",
+                "Microphone capture stopped ("
+            };
+            for (int mode = 0; mode < expectedErrors.Length; mode++)
+            {
+                FakeWasapiCapture fake = NewMono48Capture("fault-" + mode);
+                fake.EnqueuePacket(packet, 4800, false);
+                TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+                takeBuf.Begin(1);
+                int samplesAtError = -1;
+                int sinkSamples = 0;
+                int started = 0;
+                List<string> errors = new List<string>();
+                MicLevelMeter meter = new MicLevelMeter(delegate { return fake; }, null, takeBuf, delegate { return 1000; });
+                meter.EnableDsp = false;
+                if (mode == 0) meter.PacketFlowTimeoutMs = 50;
+                meter.BackupSink = delegate(short[] pcm, int count) { Interlocked.Add(ref sinkSamples, count); };
+                meter.CaptureStarted += delegate { Interlocked.Increment(ref started); };
+                meter.Error += delegate(string m) { samplesAtError = takeBuf.SampleCount; lock (errors) { errors.Add(m); } };
+                try
+                {
+                    meter.Start();
+                    WaitUntil(delegate { return started == 1; }, "fault case " + mode + " captures first");
+                    if (mode == 1) fake.EnqueueInvalidated();
+                    if (mode == 2) fake.EnqueueStatus(WasapiPacketStatus.Error, unchecked((int)0x80004005));
+                    WaitUntil(delegate { return fake.CloseCalls == 1 && !meter.IsRunning; }, "fault case " + mode + " ends the session");
+                    Check(errors.Count == 1 && errors[0].StartsWith(expectedErrors[mode], StringComparison.Ordinal), "fault case " + mode + " reports one clear error");
+                    Check(takeBuf.IsAvailable, "fault case " + mode + " keeps the take available");
+                    CheckSame(takeBuf.SnapshotInt16(), expected, expectedCount, "fault case " + mode + " audio with tail");
+                    Check(samplesAtError == expectedCount, "fault case " + mode + " flushes the tail before reporting");
+                    Check(sinkSamples == expectedCount, "fault case " + mode + " backs up the tail too");
+                }
+                finally
+                {
+                    meter.Dispose();
+                    takeBuf.Discard();
+                }
+            }
+        }
+
+        private static void TestWaveInFallbackRecords()
+        {
+            FakeMic mic = new FakeMic("wavein-records", null);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            int started = 0;
+            int samplesAtStart = -1;
+            List<short> sink = new List<short>();
+            MicLevelMeter meter = NewFallbackMeter(mic, takeBuf);
+            meter.CaptureStarted += delegate { samplesAtStart = takeBuf.SampleCount; Interlocked.Increment(ref started); };
+            meter.BackupSink = delegate(short[] pcm, int count) { lock (sink) { for (int i = 0; i < count; i++) sink.Add(pcm[i]); } };
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return mic.StartCalls == 1; }, "waveIn fallback starts");
+                Thread.Sleep(40);
+                Check(started == 0, "waveIn CaptureStarted waits for the first buffer");
+                mic.CompleteQueued(1);
+                WaitUntil(delegate { return started == 1 && mic.AddCalls == 5; }, "waveIn CaptureStarted fires after the first buffer");
+                Check(samplesAtStart == 512, "the first waveIn buffer is stored when CaptureStarted fires");
+                mic.CompleteQueued(2, 3);
+                WaitUntil(delegate { return mic.AddCalls == 7; }, "waveIn buffers are requeued");
+                // Three buffers complete at once and wrap around the header ring.
+                mic.CompleteQueued(4, 5, 6);
+                WaitUntil(delegate { return mic.AddCalls == 10; }, "wrapped waveIn buffers are requeued");
+                meter.Stop();
+
+                short[] captured = takeBuf.SnapshotInt16();
+                Check(captured.Length == 6 * 512, "every waveIn sample is kept, got " + captured.Length);
+                for (int i = 0; i < captured.Length; i++)
+                {
+                    if (captured[i] != (short)(i / 512 + 1)) throw new Exception("waveIn audio out of order at " + i + ": " + captured[i]);
+                }
+                short[] backed;
+                lock (sink) { backed = sink.ToArray(); }
+                CheckSame(backed, captured, captured.Length, "waveIn backup sink");
+                Check(started == 1, "waveIn CaptureStarted fires once");
+                WaitUntil(delegate { return mic.CloseCalls == 1; }, "waveIn closes after Stop");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWaveInGracefulStopKeepsTail()
+        {
+            FakeMic mic = new FakeMic("wavein-tail", null);
+            mic.ResetPartial = new short[100];
+            mic.ResetPartial[0] = 9;
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            MicLevelMeter meter = NewFallbackMeter(mic, takeBuf);
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return mic.StartCalls == 1; }, "waveIn tail capture starts");
+                mic.CompleteQueued(1);
+                WaitUntil(delegate { return mic.AddCalls == 5; }, "first tail buffer processed");
+                mic.CompleteQueued(2, 3);
+                meter.Stop();
+                short[] captured = takeBuf.SnapshotInt16();
+                Check(captured.Length == 3 * 512 + 100, "waveIn Stop keeps filled and partly filled buffers, got " + captured.Length);
+                Check(captured[0] == 1 && captured[512] == 2 && captured[1024] == 3 && captured[1536] == 9 && captured[captured.Length - 1] == 9, "waveIn tail keeps its order");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWaveInDspMatchesProcessor()
+        {
+            FakeMic mic = new FakeMic("wavein-dsp", null);
+            TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+            takeBuf.Begin(1);
+            MicLevelMeter meter = NewFallbackMeter(mic, takeBuf);
+            meter.EnableDsp = true;
+            int clipped = 0;
+            meter.ClippingDetected += delegate { Interlocked.Increment(ref clipped); };
+            try
+            {
+                meter.Start();
+                WaitUntil(delegate { return mic.StartCalls == 1; }, "waveIn DSP capture starts");
+                mic.CompleteQueued(8000, short.MaxValue);
+                WaitUntil(delegate { return takeBuf.SampleCount == 1024 && clipped == 1; }, "waveIn DSP processes audio and reports clipping");
+
+                MicAudioProcessor dsp = new MicAudioProcessor(16000);
+                dsp.Reset();
+                short[] expected = new short[1024];
+                float[] mono = new float[512];
+                for (int b = 0; b < 2; b++)
+                {
+                    float value = (b == 0 ? 8000f : 32767f) / 32768.0f;
+                    for (int i = 0; i < 512; i++) mono[i] = value;
+                    dsp.ProcessInPlace(mono, 512);
+                    for (int i = 0; i < 512; i++) expected[b * 512 + i] = PcmResampler.FloatToInt16(mono[i]);
+                }
+                CheckSame(takeBuf.SnapshotInt16(), expected, 1024, "waveIn DSP audio");
+            }
+            finally
+            {
+                meter.Dispose();
+                takeBuf.Discard();
+            }
+        }
+
+        private static void TestWaveInWatchdogs()
+        {
+            for (int mode = 0; mode < 2; mode++)
+            {
+                FakeMic mic = new FakeMic("wavein-watchdog-" + mode, null);
+                TakeAudioBuffer takeBuf = new TakeAudioBuffer();
+                takeBuf.Begin(1);
+                MicLevelMeter meter = NewFallbackMeter(mic, takeBuf);
+                int started = 0;
+                List<string> errors = new List<string>();
+                meter.CaptureStarted += delegate { Interlocked.Increment(ref started); };
+                meter.Error += delegate(string m) { lock (errors) { errors.Add(m); } };
+                if (mode == 0) meter.FirstPacketTimeoutMs = 50;
+                else meter.PacketFlowTimeoutMs = 50;
+                try
+                {
+                    meter.Start();
+                    if (mode == 1)
+                    {
+                        WaitUntil(delegate { return mic.StartCalls == 1; }, "stalling waveIn starts");
+                        mic.CompleteQueued(7);
+                    }
+                    WaitUntil(delegate { return mic.CloseCalls == 1 && !meter.IsRunning; }, "waveIn watchdog " + mode + " ends the session");
+                    Check(errors.Count == 1, "waveIn watchdog " + mode + " reports once");
+                    if (mode == 0)
+                    {
+                        Check(errors[0] == "Microphone did not start (no audio received)." && started == 0, "waveIn first-buffer deadline");
+                        Check(takeBuf.SampleCount == 0, "dead waveIn device records nothing");
+                    }
+                    else
+                    {
+                        Check(errors[0] == "Microphone stopped delivering audio." && started == 1, "waveIn mid-take stall");
+                        Check(takeBuf.IsAvailable && takeBuf.SampleCount == 512, "audio before a waveIn stall is kept");
+                    }
+                }
+                finally
+                {
+                    meter.Dispose();
+                    takeBuf.Discard();
+                }
             }
         }
 
@@ -3711,6 +4065,13 @@ namespace Murmur.Tests.App
                 TestTakeBackupCancelRaceAndCancelledCleanup();
                 TestTakeAudioBufferCapEvents();
                 TestMicLevelMeterCaptureStartedAndBackupSink();
+                TestCaptureStartedWaitsForFirstPacket();
+                TestWasapiFirstPacketDeadline();
+                TestWasapiFaultKeepsAudioAndTail();
+                TestWaveInFallbackRecords();
+                TestWaveInGracefulStopKeepsTail();
+                TestWaveInDspMatchesProcessor();
+                TestWaveInWatchdogs();
                 TestDownmixerColdStartStability();
 
                 Console.WriteLine("PASS: LevelMath, AudioFormat/downmix, PcmResampler (48k/44.1k/odd-packet streaming & anti-aliasing), TakeAudioBuffer (chunking/cap/overwrite/rescue lifecycle), WASAPI capture/silent/invalidated/fallback and MicLevelMeter lifecycle (graceful stop drain + resampler tail flush), MicAudioProcessor DSP (75 Hz HPF/noise-floor-gated AGC/limiter/clipping), smart multi-channel downmix (SNR-weighted, smoothed, clipped/dead/inverted-safe), crash-safe WAV writer, and async backup recorder (exclusive create, validated repair, recovery, retention, overflow fail-open).");

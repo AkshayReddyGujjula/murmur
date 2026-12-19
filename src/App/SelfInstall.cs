@@ -53,8 +53,7 @@ namespace Murmur.App
             // zone mark and inherits normal permissions. Existing data is untouched.
             string staging = Path.Combine(directory, "Murmur.next.exe");
             File.WriteAllBytes(staging, bytes);
-            if (File.Exists(installed)) File.Replace(staging, installed, null);
-            else File.Move(staging, installed);
+            Core.AtomicFile.ReplaceWithRetry(staging, installed);
             CreateShortcut(installed, directory);
             Launch(installed, directory);
             return true;

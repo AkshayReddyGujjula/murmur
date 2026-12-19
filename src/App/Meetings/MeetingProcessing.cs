@@ -20,6 +20,17 @@ namespace Murmur.App.Meetings
         public long EndMs { get { return CoreEndSample * 1000L / CrashSafeWavWriter.SampleRate; } }
     }
 
+    // Runs a transcription attempt and repeats it once, in place, when the failure is transient,
+    // so a passing engine fault does not leave a hole in the meeting transcript.
+    public static class MeetingRetry
+    {
+        public static T Once<T>(Func<T> attempt, Func<T, bool> isTransientFailure)
+        {
+            T result = attempt();
+            return isTransientFailure(result) ? attempt() : result;
+        }
+    }
+
     // Streaming energy/VAD chunker for a single 16 kHz mono s16 track.
     // Buffers zero PCM samples in RAM — only 100 ms frame RMS energies (<= 300 floats).
     // Target chunk size ~6-12 s, hard cap 30 s, cutting at low-energy points with 0.25 s read padding.
@@ -41,6 +52,7 @@ namespace Murmur.App.Meetings
         private readonly string track;
         private readonly float speechThreshold;
         private readonly List<float> chunkEnergies = new List<float>(HardMaxFrames + 8);
+        private readonly int originSamples; // sub-frame part of a resume offset; 0 for live capture
         private long totalSamplesSeen;
         private long currentFrameSumSq;
         private int currentFrameCount;
@@ -61,6 +73,13 @@ namespace Murmur.App.Meetings
             this.track = string.IsNullOrEmpty(track) ? "You" : track;
             this.speechThreshold = speechThreshold > 0f ? speechThreshold : DefaultSpeechRms;
             this.totalSamplesSeen = initialSampleOffset > 0 ? initialSampleOffset : 0;
+            if (initialSampleOffset > 0)
+            {
+                // Resuming a partly transcribed track: the audio before the offset is already in
+                // the transcript, so treat it as an emitted chunk ending exactly at the offset.
+                this.originSamples = (int)(initialSampleOffset % FrameSamples);
+                this.lastEmittedEndFrame = initialSampleOffset / FrameSamples;
+            }
         }
 
         public long SpeechFramesTotal { get { return speechFramesTotal; } }
@@ -95,7 +114,7 @@ namespace Murmur.App.Meetings
                     float rms = (float)Math.Sqrt((double)currentFrameSumSq * Inv32768Sq / (double)currentFrameCount);
                     currentFrameSumSq = 0;
                     currentFrameCount = 0;
-                    long frameIndex = (totalSamplesSeen / FrameSamples) - 1;
+                    long frameIndex = ((totalSamplesSeen - originSamples) / FrameSamples) - 1;
                     MeetingChunkSpec chunk = ProcessFrame(frameIndex, rms);
                     if (chunk != null)
                     {
@@ -115,7 +134,7 @@ namespace Murmur.App.Meetings
                 float rms = (float)Math.Sqrt((double)currentFrameSumSq * Inv32768Sq / (double)currentFrameCount);
                 currentFrameSumSq = 0;
                 currentFrameCount = 0;
-                long frameIndex = totalSamplesSeen / FrameSamples;
+                long frameIndex = (totalSamplesSeen - originSamples) / FrameSamples;
                 if (inSpeech)
                 {
                     chunkEnergies.Add(rms);
@@ -273,8 +292,8 @@ namespace Murmur.App.Meetings
 
         private MeetingChunkSpec BuildChunk(long startFrame, long endFrame, long availableSamples)
         {
-            long coreStart = startFrame * FrameSamples;
-            long coreEnd = Math.Min(availableSamples, endFrame * FrameSamples);
+            long coreStart = startFrame * FrameSamples + originSamples;
+            long coreEnd = Math.Min(availableSamples, endFrame * FrameSamples + originSamples);
             if (coreEnd <= coreStart) coreEnd = Math.Min(availableSamples, coreStart + FrameSamples);
             long padSamples = 4000; // 0.25 s read padding
             long readStart = Math.Max(0, coreStart - padSamples);

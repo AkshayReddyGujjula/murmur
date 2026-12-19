@@ -104,6 +104,15 @@ namespace Murmur.App.Core
         }
     }
 
+    // What UI Automation says about typing into the focused element. Unknown means no reliable
+    // answer (slow provider, unverified element) and must not block on its own.
+    public enum LiveTargetEditableState
+    {
+        Unknown = 0,
+        Editable = 1,
+        NotEditable = 2
+    }
+
     // Reuses AutoPaste's delivery guards: no terminals, no password fields, no elevated or
     // unknown-integrity targets, and the exact same foreground window + focused control as at start.
     // Search and omnibox boxes (e.g. browser search bars) are allowed; Enter and Tab are never sent.
@@ -112,6 +121,33 @@ namespace Murmur.App.Core
         public static bool AttachesLeftForTyping(char c)
         {
             return UnicodeTextInjector.AttachesLeftForTyping(c);
+        }
+
+        // True only when the focused element is known to take text. isEditableKnown=false is the
+        // Unknown state: callers refuse only when the answer is known and false.
+        public static bool EvaluateEditable(UiaTextTailResult tail, string processName, string className, out bool isEditableKnown)
+        {
+            LiveTargetEditableState state = EvaluateEditable(tail, processName, className);
+            isEditableKnown = state != LiveTargetEditableState.Unknown;
+            return state == LiveTargetEditableState.Editable;
+        }
+
+        // Pure. Says nothing about password fields in the verified classes: those are refused by
+        // CheckStart and CheckContinue, which must still run.
+        public static LiveTargetEditableState EvaluateEditable(UiaTextTailResult tail, string processName, string className)
+        {
+            if (LiveTargetClassifier.IsVerifiedClass(processName, className)) return LiveTargetEditableState.Editable;
+            if (tail.TimedOut || !tail.IdentityVerified) return LiveTargetEditableState.Unknown;
+            if (tail.IsPassword) return LiveTargetEditableState.NotEditable;
+            if (tail.IsEnabledKnown && !tail.IsEnabled) return LiveTargetEditableState.NotEditable;
+            if (tail.ValuePatternPresent && tail.ValueIsReadOnly) return LiveTargetEditableState.NotEditable;
+            if (tail.Supported || tail.TextPatternPresent || tail.ValuePatternPresent
+                || tail.ControlTypeId == UiaPasswordCheck.ControlTypeEdit
+                || tail.ControlTypeId == UiaPasswordCheck.ControlTypeDocument
+                || tail.ControlTypeId == UiaPasswordCheck.ControlTypeComboBox)
+                return LiveTargetEditableState.Editable;
+            // A known control type with neither pattern: buttons, lists, panes, links and so on.
+            return tail.ControlTypeId != 0 ? LiveTargetEditableState.NotEditable : LiveTargetEditableState.Unknown;
         }
 
         public static bool CheckStart(IntPtr window, IntPtr focus, PasteDecision decision, out string reason)
@@ -679,7 +715,16 @@ namespace Murmur.App.Core
 
         public static LiveTargetTier Classify(LiveTypingTarget target, out string editorRuntimeId)
         {
+            UiaTextTailResult initialTail;
+            return Classify(target, out editorRuntimeId, out initialTail);
+        }
+
+        // initialTail is the one UIA read made here, for LiveTypingGuard.EvaluateEditable. When no
+        // read was made (IME open, terminal, refused route, test probe) it evaluates to Unknown.
+        public static LiveTargetTier Classify(LiveTypingTarget target, out string editorRuntimeId, out UiaTextTailResult initialTail)
+        {
             editorRuntimeId = "";
+            initialTail = new UiaTextTailResult(false, false, "", false);
             if (target == null) return LiveTargetTier.TierC_CommittedOnly;
             string process = target.ProcessName;
             string cls = target.ClassName;
@@ -715,6 +760,7 @@ namespace Murmur.App.Core
                 {
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
                         target.WindowHandle, target.FocusHandle, 1, UiaPasswordCheck.DefaultTailTimeoutMilliseconds);
+                    initialTail = tail;
                     bool tailReady = tail.Supported && !tail.TimedOut && !tail.IsPassword && tail.IdentityVerified;
                     if (tailReady) editorRuntimeId = tail.ElementRuntimeId;
                     uiaAvailable = tailReady && !heuristicDenied;
@@ -1202,6 +1248,9 @@ namespace Murmur.App.Core
         public const int VerifiedMaxDirectAppendChars = 160;
         public const string EmptyLeftInPlaceMessage = "Typed text left in place - press Ctrl+Z to undo";
         public const string DivergedClipboardOnlyMessage = "Final text copied — replace typed text manually";
+        private const int MinAnchorWords = 3;
+        private const int MaxAnchorSkippedWords = 2;
+        private const int MinAnchorDriftWords = 4;
         private static readonly string[] StandaloneFillers = { "um", "uh", "erm", "uhm", "er", "ah", "hmm" };
 
         // Counts trailing standalone filler words (ignoring outer punctuation and case) so
@@ -1491,36 +1540,50 @@ namespace Murmur.App.Core
             // An early comma or capital must not strand the rest of the take on the clipboard: when the
             // words agree, keep the typed punctuation and only finish the tail.
             int typedEnd, finalEnd;
-            if (AlignWords(typed, final, out typedEnd, out finalEnd) && !ContainsLineBreakOrTab(final.Substring(0, finalEnd)))
-            {
-                int tailBackspaces = typed.Length - typedEnd;
-                string tail = final.Substring(finalEnd);
-                bool typeable = !ContainsLineBreakOrTab(tail) && tail.Length <= maxDirectAppendChars;
-                if (tailBackspaces == 0)
-                {
-                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
-                    plan.Action = tail.Length == 0 ? ReconcileAction.ExactMatch
-                        : typeable ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
-                    if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = tail;
-                    else plan.PasteText = tail;
-                    plan.OverlayMessage = "Typed";
-                    return plan;
-                }
-                if (tailBackspaces <= maxTailFixChars && typeable && !ContainsSurrogateOrCombiningMark(typed, typedEnd))
-                {
-                    plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
-                    plan.Action = ReconcileAction.TailPatch;
-                    plan.Backspaces = tailBackspaces;
-                    plan.TypeText = tail;
-                    plan.OverlayMessage = "Typed";
-                    return plan;
-                }
-            }
+            if (AlignWords(typed, final, out typedEnd, out finalEnd)
+                && TryPlanTail(plan, typed, final, typedEnd, finalEnd, maxTailFixChars, maxDirectAppendChars))
+                return plan;
+
+            // A word the final pass heard differently early on must not strand the rest either: when
+            // the last typed words are in the final text too, finish from there.
+            int prefixTypedEnd, prefixFinalEnd;
+            AlignWordTokens(typed, final, out prefixTypedEnd, out prefixFinalEnd);
+            if (TryAlignSuffixAnchor(typed, final, prefixTypedEnd, prefixFinalEnd, maxTailFixChars, out typedEnd, out finalEnd)
+                && TryPlanTail(plan, typed, final, typedEnd, finalEnd, maxTailFixChars, maxDirectAppendChars))
+                return plan;
 
             plan.Action = ReconcileAction.DivergedClipboardOnly;
             plan.ClipboardText = final;
             plan.OverlayMessage = DivergedClipboardOnlyMessage;
             return plan;
+        }
+
+        // Keeps typed[0..typedEnd) as it stands and plans the rest of the final text after it.
+        // Leaves the plan untouched when that cannot be done safely.
+        private static bool TryPlanTail(ReconcilePlan plan, string typed, string final, int typedEnd, int finalEnd,
+            int maxTailFixChars, int maxDirectAppendChars)
+        {
+            if (ContainsLineBreakOrTab(final.Substring(0, finalEnd))) return false;
+            int tailBackspaces = typed.Length - typedEnd;
+            string tail = final.Substring(finalEnd);
+            bool typeable = !ContainsLineBreakOrTab(tail) && tail.Length <= maxDirectAppendChars;
+            if (tailBackspaces == 0)
+            {
+                plan.Action = tail.Length == 0 ? ReconcileAction.ExactMatch
+                    : typeable ? ReconcileAction.TailPatch : ReconcileAction.PasteRemainder;
+                if (plan.Action == ReconcileAction.TailPatch) plan.TypeText = tail;
+                else plan.PasteText = tail;
+            }
+            else
+            {
+                if (tailBackspaces > maxTailFixChars || !typeable || ContainsSurrogateOrCombiningMark(typed, typedEnd)) return false;
+                plan.Action = ReconcileAction.TailPatch;
+                plan.Backspaces = tailBackspaces;
+                plan.TypeText = tail;
+            }
+            plan.PreservedEarlierWording = PrefixesDiffer(typed, final, typedEnd, finalEnd);
+            plan.OverlayMessage = "Typed";
+            return true;
         }
 
         private static bool PrefixesDiffer(string typed, string final, int typedEnd, int finalEnd)
@@ -1531,14 +1594,98 @@ namespace Murmur.App.Core
         internal static bool AlignWords(string typed, string final, out int typedEnd, out int finalEnd)
         {
             if (!AlignWordTokens(typed, final, out typedEnd, out finalEnd)) return false;
-            // Typed "change" against a final "change.": the full stop still belongs to the tail.
-            if (typedEnd == typed.Length && !IsSentencePunctuation(typed[typedEnd - 1]))
+            finalEnd = LeaveMissingPunctuation(typed, final, typedEnd, finalEnd);
+            return true;
+        }
+
+        // Typed "change" against a final "change.": the full stop still belongs to the tail.
+        private static int LeaveMissingPunctuation(string typed, string final, int typedEnd, int finalEnd)
+        {
+            if (typedEnd != typed.Length || IsSentencePunctuation(typed[typedEnd - 1])) return finalEnd;
+            int finalStart = WordStart(final, finalEnd);
+            while (finalEnd > finalStart && UnicodeTextInjector.AttachesLeftForTyping(final[finalEnd - 1])
+                && IsSentencePunctuation(final[finalEnd - 1]))
+                finalEnd--;
+            return finalEnd;
+        }
+
+        private struct WordSpan
+        {
+            public string Word;
+            public int Start;
+            public int End;
+        }
+
+        private static List<WordSpan> WordSpans(string text)
+        {
+            List<WordSpan> spans = new List<WordSpan>();
+            int index = 0;
+            while (true)
             {
-                int finalStart = WordStart(final, finalEnd);
-                while (finalEnd > finalStart && UnicodeTextInjector.AttachesLeftForTyping(final[finalEnd - 1])
-                    && IsSentencePunctuation(final[finalEnd - 1]))
-                    finalEnd--;
+                while (index < text.Length && Char.IsWhiteSpace(text[index])) index++;
+                int start = index;
+                string word = NextWord(text, ref index);
+                if (word == null) return spans;
+                spans.Add(new WordSpan { Word = word, Start = start, End = index });
             }
+        }
+
+        private static bool HasLetterOrDigit(string word)
+        {
+            for (int i = 0; i < word.Length; i++)
+                if (Char.IsLetterOrDigit(word[i])) return true;
+            return false;
+        }
+
+        private static int CountEndingBy(List<WordSpan> spans, int end)
+        {
+            int count = 0;
+            while (count < spans.Count && spans[count].End <= end) count++;
+            return count;
+        }
+
+        // Finds where the end of the typed text sits in the final text when an earlier word differs:
+        // at least three matching words in a row, ending at the last typed word or up to two
+        // words (and maxTailFixChars) before it. minTypedEnd/minFinalEnd end the prefix that
+        // already aligned; no matched word may lie inside it.
+        //
+        // A phrase can occur more than once. The longest match wins, then the one with the fewest
+        // words after it, then the one closest to where the typed words should be, then the rightmost. A place too many words off is never used:
+        // anchoring there would silently drop or repeat what was said in between.
+        internal static bool TryAlignSuffixAnchor(string typed, string final, int minTypedEnd, int minFinalEnd,
+            int maxTailFixChars, out int typedEnd, out int finalEnd)
+        {
+            typedEnd = 0;
+            finalEnd = 0;
+            List<WordSpan> typedWords = WordSpans(typed), finalWords = WordSpans(final);
+            int typedFirst = CountEndingBy(typedWords, minTypedEnd), finalFirst = CountEndingBy(finalWords, minFinalEnd);
+            int bestTyped = -1, bestFinal = -1, bestWords = 0, bestDrift = 0;
+            for (int skipped = 0; skipped <= MaxAnchorSkippedWords; skipped++)
+            {
+                int t = typedWords.Count - 1 - skipped;
+                if (t - typedFirst + 1 < MinAnchorWords) break;
+                int expected = finalFirst + t - typedFirst;
+                int maxDrift = Math.Max(MinAnchorDriftWords, (t - typedFirst + 1) / 4);
+                for (int f = finalWords.Count - 1; f >= finalFirst; f--)
+                {
+                    int drift = Math.Abs(f - expected);
+                    if (drift > maxDrift) continue;
+                    int words = 0;
+                    for (int n = 0; t - n >= typedFirst && f - n >= finalFirst
+                        && WordsEqual(typedWords[t - n].Word, finalWords[f - n].Word); n++)
+                        if (HasLetterOrDigit(typedWords[t - n].Word)) words++;
+                    if (words < MinAnchorWords || words < bestWords
+                        || (words == bestWords && (t != bestTyped || drift >= bestDrift))) continue;
+                    bestTyped = t;
+                    bestFinal = f;
+                    bestWords = words;
+                    bestDrift = drift;
+                }
+            }
+            // Checked last: a shorter match that needs fewer backspaces would be the wrong place.
+            if (bestTyped < 0 || typed.Length - typedWords[bestTyped].End > maxTailFixChars) return false;
+            typedEnd = typedWords[bestTyped].End;
+            finalEnd = LeaveMissingPunctuation(typed, final, typedEnd, finalWords[bestFinal].End);
             return true;
         }
 

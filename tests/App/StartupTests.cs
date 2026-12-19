@@ -5,9 +5,11 @@ using System.Reflection;
 using System.Runtime.Serialization;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 using Murmur.App;
 using Murmur.App.Audio;
 using Murmur.App.Core;
+using Murmur.App.Local;
 using Murmur.App.Ui;
 
 namespace Murmur.Tests.App
@@ -36,7 +38,9 @@ namespace Murmur.Tests.App
                 CheckMicReadiness();
                 CheckBackupLifecycle();
                 CheckCancelledDeliveryKeepsBackup();
-                Console.WriteLine("PASS: Startup argument boundaries, duplicate signaling, error reporting, honest mic readiness and the take backup lifecycle (" + checks + " checks).");
+                CheckMicFailure();
+                CheckTeachTerm();
+                Console.WriteLine("PASS: Startup argument boundaries, duplicate signaling, error reporting, honest mic readiness and failure, and the take backup lifecycle (" + checks + " checks).");
                 return 0;
             }
             catch (Exception error)
@@ -191,6 +195,131 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A microphone that fails during a take: what was said is transcribed and its recording kept;
+        // one that never delivered anything ends the take with the reason.
+        private static void CheckMicFailure()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "murmur-mic-" + Guid.NewGuid().ToString("N"));
+            TakeBackupRecorder recorder = new TakeBackupRecorder();
+            TakeBackupLifecycle backups = new TakeBackupLifecycle(recorder, Path.Combine(root, "backups"), null, delegate(TakeBackupRecord record, bool clean)
+            {
+                ids[record.TakeId] = record.Id;
+            });
+            ShortcutHook hook = new ShortcutHook(delegate(ShortcutAction action) { });
+            try
+            {
+                using (OverlayWindow overlay = new OverlayWindow())
+                using (MicLevelMeter mic = new MicLevelMeter(new TakeAudioBuffer()))
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return LocalHardwareFacts.Unknown(); }))
+                using (Control ui = new Control())
+                {
+                    ui.CreateControl();
+                    AppSettings settings = new AppSettings();
+                    settings.ModelsDirectory = Path.Combine(root, "models");
+                    settings.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly;
+                    TakeAudioBuffer audio = new TakeAudioBuffer();
+                    TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
+                    Set(app, "_log", new AppLog(Path.Combine(root, "log.txt")));
+                    Set(app, "_overlay", overlay);
+                    Set(app, "_mic", mic);
+                    Set(app, "_local", local);
+                    Set(app, "_localLock", new object());
+                    Set(app, "_cachedChunkLock", new object());
+                    Set(app, "_liveTypeQueue", new Queue<string>());
+                    Set(app, "_liveHeldPrefixWords", new List<string>());
+                    Set(app, "_liveTypedBuilder", new StringBuilder());
+                    Set(app, "_ui", ui);
+                    Set(app, "_settings", settings);
+                    Set(app, "_textRulesPath", Path.Combine(root, "missing-rules.json"));
+                    Set(app, "_backups", backups);
+                    Set(app, "_takeAudio", audio);
+                    Set(app, "_input", hook);
+                    Set(app, "_clipboardRestore", new ClipboardRestore());
+                    MethodInfo failed = typeof(TrayApp).GetMethod("OnMicError", Private);
+
+                    Set(app, "_takeId", 31);
+                    Set(app, "_takeLocal", true);
+                    audio.Begin(31);
+                    Record(backups, 31, 1600);
+                    short[] speech = new short[16000];
+                    for (int i = 0; i < speech.Length; i++) speech[i] = (short)(8000 * Math.Sin(i * 0.2));
+                    audio.Append(speech, 0, speech.Length);
+                    failed.Invoke(app, new object[] { 30, "Microphone disconnected or changed." });
+                    Check(!(bool)Value(app, "_stopping"), "an older take's microphone error ends nothing");
+                    failed.Invoke(app, new object[] { 31, "Microphone disconnected or changed." });
+                    Check((bool)Value(app, "_stopping") && (string)Value(app, "_resultNote") == " \u00B7 microphone stopped", "a lost microphone finishes the take with a notice");
+                    failed.Invoke(app, new object[] { 31, "Microphone stopped delivering audio." });
+                    Check((string)Value(app, "_resultNote") == " \u00B7 microphone stopped", "a second error while finishing changes nothing");
+                    for (int i = 0; i < 500 && (int)Value(app, "_takeId") != 0; i++)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(10);
+                    }
+                    Check((int)Value(app, "_takeId") == 0 && overlay.AccessibleName.StartsWith("Local transcription failed", StringComparison.Ordinal), "the partial audio went to the transcriber");
+                    Check(backups.WaitIdle(8000) && StateOf(recorder, Path.Combine(root, "backups"), 31) == TakeBackupState.Failed, "its recording is kept");
+
+                    // Even a clean delivery keeps the recording: the end is missing.
+                    Record(backups, 32, 1600);
+                    Set(app, "_takeId", 32);
+                    Set(app, "_takeLocal", true);
+                    audio.Begin(32);
+                    audio.Append(speech, 0, speech.Length);
+                    failed.Invoke(app, new object[] { 32, "Microphone disconnected or changed." });
+                    backups.Complete(32, true, TakeBackupPolicy.FailuresOnly);
+                    Check(backups.WaitIdle(8000) && StateOf(recorder, Path.Combine(root, "backups"), 32) == TakeBackupState.Failed, "a cut-off take counts as uncertain");
+                    for (int i = 0; i < 500 && (int)Value(app, "_takeId") != 0; i++)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(10);
+                    }
+
+                    int files = FilesIn(Path.Combine(root, "backups"));
+                    Record(backups, 33, 0);
+                    Set(app, "_takeId", 33);
+                    Set(app, "_takeLocal", true);
+                    Set(app, "_resultNote", null);
+                    audio.Begin(33);
+                    overlay.ShowMode(OverlayMode.Starting, "");
+                    failed.Invoke(app, new object[] { 33, "Microphone did not start (no audio received)." });
+                    Check((int)Value(app, "_takeId") == 0 && overlay.Mode == OverlayMode.Error
+                        && overlay.AccessibleName == "Microphone did not start (no audio received).", "a microphone without any audio ends the take with the reason");
+                    Check((string)Value(app, "_resultNote") == null && !audio.HasRescueAudio, "no empty audio is transcribed or kept");
+                    Check(backups.WaitIdle(8000) && FilesIn(Path.Combine(root, "backups")) == files, "and no empty recording is left");
+
+                    // Claude records with its own microphone.
+                    Set(app, "_takeId", 7);
+                    Set(app, "_takeLocal", false);
+                    audio.Begin(7);
+                    failed.Invoke(app, new object[] { 7, "Microphone could not be opened." });
+                    Check((int)Value(app, "_takeId") == 7 && !(bool)Value(app, "_stopping"), "a Claude take goes on without Murmur's own microphone");
+
+                    System.Windows.Forms.Timer idle = (System.Windows.Forms.Timer)Value(app, "_idleTimer");
+                    if (idle != null) idle.Dispose();
+                }
+            }
+            finally
+            {
+                hook.Dispose();
+                backups.WaitIdle(8000);
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch (Exception) { }
+            }
+        }
+
+        private static object Value(TrayApp app, string field)
+        {
+            return typeof(TrayApp).GetField(field, Private).GetValue(app);
+        }
+
+        // The starting word for Teach a word comes from another process's message.
+        private static void CheckTeachTerm()
+        {
+            Check(TrayApp.SanitizeTeachTerm(null) == "" && TrayApp.SanitizeTeachTerm(" \r\n\t ") == "", "nothing to teach is an empty field");
+            Check(TrayApp.SanitizeTeachTerm("  Kuber\r\nnetes\0 ") == "Kuber  netes", "control characters become spaces");
+            string longest = new string('a', TextRules.MaxPhraseLength);
+            Check(TrayApp.SanitizeTeachTerm(longest + "bc") == longest, "the term is capped");
+            string cut = new string('a', TextRules.MaxPhraseLength - 1);
+            Check(TrayApp.SanitizeTeachTerm(cut + "\U0001F600") == cut, "the cap never leaves half a character");
+        }
 
         private static void CheckSelfInstall()
         {

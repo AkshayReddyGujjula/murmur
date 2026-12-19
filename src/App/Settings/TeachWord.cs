@@ -572,6 +572,11 @@ namespace Murmur.App.Settings
 
         private void FinishRecording(bool test)
         {
+            // Read now: the user can change these while the recording is transcribed.
+
+            string term = _term.Text.Trim();
+            bool phrase = PhraseMode;
+            string prompt = _promptPhrase.Text;
             _timer.Stop();
             if (test) _testRecording = false; else _recording = false;
             if (_mic != null) _mic.Stop();
@@ -592,19 +597,16 @@ namespace Murmur.App.Settings
                 {
                     _transcribing = false;
                     if (test) HandleTestResult(heard, error);
-                    else HandleTeachResult(heard, error);
+                    else HandleTeachResult(heard, error, term, phrase, prompt);
                     UpdateButtons();
                 });
             });
         }
 
-        private void HandleTeachResult(string heard, string error)
+        private void HandleTeachResult(string heard, string error, string term, bool phrase, string prompt)
         {
             if (heard == null) { SetStatus(error, true); RefreshAttempts(); return; }
             _teachAttempts++;
-            string term = _term.Text.Trim();
-            bool phrase = PhraseMode;
-            string prompt = _promptPhrase.Text;
             string variant = VariantForHeard(phrase, prompt, term, heard);
             if (variant == null)
             {

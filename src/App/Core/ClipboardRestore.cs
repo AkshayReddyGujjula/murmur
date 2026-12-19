@@ -7,7 +7,8 @@ namespace Murmur.App.Core
     // Lifetime of the snapshot and settle timer on the tray's STA thread.
     internal sealed class ClipboardRestore : IDisposable
     {
-        internal const int SettleMilliseconds = 650;
+        // Slow targets can read the clipboard more than a second after Ctrl+V.
+        internal const int SettleMilliseconds = 1800;
         private const int RetryMilliseconds = 500;
         private ClipboardSnapshot snapshot;
         private uint sequence;
@@ -30,7 +31,7 @@ namespace Murmur.App.Core
                 written = ClipboardWriter.TrySetTextForPaste(text, privateClipboard, window, previous, sequence,
                     out next, out capped, out timedOut, out writtenMarker, out writtenSequence, out error);
                 if (capped) Log(log, "Clipboard restore skipped: the previous clipboard exceeded 64 MB.");
-                else if (timedOut) Log(log, "Clipboard restore skipped: snapshotting the previous clipboard took too long.");
+                else if (timedOut) Log(log, "Clipboard restore skipped: the previous clipboard took too long to copy or holds only formats that can't be kept.");
             }
             else
             {

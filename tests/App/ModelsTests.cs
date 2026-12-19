@@ -32,6 +32,7 @@ namespace Murmur.Tests.App
                 CheckCatalog(temp);
                 CheckRuntimeArchive(temp);
                 CheckPrivateRuntimeDirectory(temp);
+                CheckDamagedRuntimeReinstall(temp);
                 CheckGgufAndStore(temp);
                 CheckDownload(temp);
                 CheckInterruptedRedirect(temp);
@@ -259,6 +260,38 @@ namespace Murmur.Tests.App
                 "extracted files inherit the private directory's principals");
         }
 
+        private static void CheckDamagedRuntimeReinstall(string temp)
+        {
+            const string library = "transcribe.dll";
+            byte[] archive = MakeTarGz(tar => WriteTar(tar, EmbeddedModelCatalog.RuntimePlatform + "/" + library, '0', 2, Encoding.UTF8.GetBytes("ok")));
+            ModelEntry entry = EmbeddedModelCatalog.Create().Entries.First(item => item.Id == EmbeddedModelCatalog.RuntimeId);
+            entry.SizeBytes = entry.Files[0].SizeBytes = archive.Length;
+            entry.Files[0].Sha256 = Hash(archive);
+            entry.Files[0].Url = "https://runtime.invalid/runtime.tar.gz";
+
+            // A finished download in the cache, so nothing is fetched.
+            string root = Path.Combine(temp, "damaged-runtime");
+            RuntimeInstaller.CreatePrivateDirectory(root);
+            string cache = new ModelStore(root).ModelDirectory(entry.Id);
+            Directory.CreateDirectory(cache);
+            File.WriteAllBytes(Path.Combine(cache, entry.Files[0].FileName), archive);
+
+            string destination = Path.Combine(root, "installed");
+            string platform = Path.Combine(destination, EmbeddedModelCatalog.RuntimePlatform);
+            string kept = Path.Combine(platform, "other.dll");
+            Directory.CreateDirectory(platform);
+            File.WriteAllText(kept, "kept");
+            Action<string> verify = folder => { if (!File.Exists(Path.Combine(folder, library))) throw new InvalidDataException("library missing"); };
+            Func<string> install = () => RuntimeInstaller.Install(destination, entry, 1, entry.Files[0].Sha256, verify, null, CancellationToken.None);
+
+            using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Check(Throws<InvalidDataException>(() => install(), "damaged runtime in use").Message == "library missing" && File.Exists(kept),
+                    "a damaged runtime in use keeps its verification error");
+            Check(install() == platform && File.Exists(Path.Combine(platform, library)), "a damaged runtime is replaced");
+            string broken = Directory.GetDirectories(root, "installed.broken-*").Single();
+            Check(File.ReadAllText(Path.Combine(broken, EmbeddedModelCatalog.RuntimePlatform, "other.dll")) == "kept", "the damaged folder is moved aside, not deleted");
+        }
+
         private static void CheckGgufAndStore(string temp)
         {
             byte[] gguf = MakeGguf();
@@ -384,6 +417,7 @@ namespace Murmur.Tests.App
             Throws<FileNotFoundException>(() => store.ImportFolder(folder), "folder import requires its complete layout");
             string tokens = Path.Combine(folder, "tokens.txt");
             File.WriteAllText(tokens, "test token");
+            Directory.CreateDirectory(Path.Combine(store.Root, ".import-leftover")); // a crashed import; gone below
             InstalledModel imported = store.ImportFolder(folder);
             Check(imported.Id.StartsWith("custom-", StringComparison.Ordinal) && imported.Runtime == "sherpa-onnx"
                 && imported.Files.Count == 4 && store.ListInstalled(true).Count == 1, "known folder layout imported and listed");

@@ -23,6 +23,7 @@ namespace Murmur.App
         private System.Windows.Forms.Timer _livePreviewTimer;
         private System.Windows.Forms.Timer _liveTypeTimer;
         private System.Windows.Forms.Timer _livePatchTimer;
+        private PendingLivePatchState _pendingLivePatch;   // set while _livePatchTimer's patch is not settled
         private CancellationTokenSource _livePreviewCancellation;
         private LivePreviewScheduler _liveScheduler;
         private LocalAgreementCommitter _liveCommitter;
@@ -54,6 +55,8 @@ namespace Murmur.App
         private bool _liveUseSpeculative;
         private string _liveQueuedCommittedText;
         private LiveInputSender _liveSenderOverride;
+        private const int ReloadKickIntervalMs = 5000;
+        private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
         private const int MaxCatchUpTailRetries = 5;
@@ -106,6 +109,21 @@ namespace Murmur.App
         // waits on a real completion signal instead of polling _liveInFlight.
         private ManualResetEventSlim _liveStreamDone;
 
+        // What a final tail patch still owes the user: if something else ends it first, the text is
+        // preserved exactly as after a failed patch. Memory only.
+        private sealed class PendingLivePatchState
+        {
+            public int TakeId;
+            public ReconcilePlan Plan;
+            public string TypedText;
+            public string FinalText;
+            public TakeTarget Origin;
+            public string Note;
+            public bool PressEnter;
+            public bool HasLineBreakCommand;
+            public string EditorRuntimeId;
+        }
+
         // Background chunk cache for long rolling takes (>34.5 s): sealed chunks store only
         // their core range + decoded text (no PCM), so key-up decodes just the tail.
         private sealed class CachedChunkEntry
@@ -150,6 +168,9 @@ namespace Murmur.App
         private int _cachedChunkNextCoreStart;
         private bool _cachedChunkDecodeInFlight;
         private bool _cachedChunkFailed;
+        private int _cachedChunkFailedAtTick;
+        private int _cachedChunkFailCount;         // in this take
+        private const int ChunkRetryDelayMs = 10000, MaxChunkFailures = 5;
         // Identifies the newest background decode. A worker from an older run or take finds a
         // different token and may not touch the in-flight flag, the failure flag or the cache.
         private int _cachedChunkRunToken;
@@ -297,7 +318,9 @@ namespace Murmur.App
                     // The logical editor's id (in memory only) ties every later tail read to the
                     // editor the take started in, even inside one shared browser window.
                     string editorRuntimeId;
-                    _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId);
+                    UiaTextTailResult initialTail;
+                    _liveTargetTier = LiveTargetClassifier.Classify(_liveTarget, out editorRuntimeId, out initialTail);
+                    if (_liveTypingEligible) CheckLiveTargetEditable(takeId, initialTail, ref editorRuntimeId);
                     _liveTarget = new LiveTypingTarget(_liveTarget.WindowHandle, _liveTarget.FocusHandle, _liveTarget.Decision,
                         _liveTarget.ProcessName, _liveTarget.ClassName, editorRuntimeId);
                 }
@@ -314,6 +337,30 @@ namespace Murmur.App
             }
             _livePreviewTimer.Interval = scheduler.PollIntervalMs;
             _livePreviewTimer.Start();
+        }
+
+        private const int UiaControlTypePane = 50033;
+
+        // Live typing needs an element that takes text: keys sent to a focused button or list would
+        // trigger it. The caption and the final delivery are not affected.
+        private void CheckLiveTargetEditable(int takeId, UiaTextTailResult initialTail, ref string editorRuntimeId)
+        {
+            string process = _liveTarget.ProcessName, className = _liveTarget.ClassName;
+            LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(initialTail, process, className);
+            if (editable == LiveTargetEditableState.NotEditable && initialTail.ControlTypeId == UiaControlTypePane
+                && !String.IsNullOrEmpty(className) && className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
+            {
+                // Chromium builds its accessibility tree on the first request and answers that one
+                // with the bare window pane.
+                UiaTextTailResult retryTail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, _liveTarget.FocusHandle, 1, 60);
+                editable = LiveTypingGuard.EvaluateEditable(retryTail, process, className);
+                if (editable != LiveTargetEditableState.NotEditable && retryTail.IdentityVerified
+                    && !String.IsNullOrEmpty(retryTail.ElementRuntimeId) && String.IsNullOrEmpty(editorRuntimeId))
+                    editorRuntimeId = retryTail.ElementRuntimeId;
+            }
+            if (editable != LiveTargetEditableState.NotEditable) return;
+            _liveTypingEligible = false;
+            _log.Info("Live typing skipped for take " + takeId + ": focused element is not editable.");
         }
 
         // Zero-copy Int16 range writer over the take buffer: segment slices are borrowed
@@ -550,7 +597,7 @@ namespace Murmur.App
                         try { local.StreamReset(); }
                         catch (Exception) { }
                     }
-                    Post(delegate { OnStreamPreviewResult(takeId, state, totalSamplesAtTick, null); });
+                    Post(delegate { OnStreamPreviewResult(takeId, state, totalSamplesAtTick, beginResult); });
                     return;
                 }
                 if (!IsLiveStreamStateCurrent(state))
@@ -621,6 +668,7 @@ namespace Murmur.App
             if (!IsLiveStreamStateCurrent(state)) return;
             if (result == null || !result.Ok)
             {
+                if (result != null && IsLostModelError(result.Error)) KickLocalReloadAfterWorkerError(EnsureLocal());
                 // Any stream error abandons native streaming for this take; the rolling
                 // window takes over on the next ticks and the final pass stays authoritative.
                 // Astra Q8: if words were already live-typed, suspend live typing instead of
@@ -935,6 +983,20 @@ namespace Murmur.App
             return outcome;
         }
 
+        // The worker has no model any more (memory pressure, a crash); a reload brings it back.
+        private static bool IsLostModelError(AsrError error)
+        {
+            return error == AsrError.NotLoaded || error == AsrError.MemoryLimit || error == AsrError.WorkerCrashed;
+        }
+
+        private void KickLocalReloadAfterWorkerError(LocalTranscriber local)
+        {
+            int now = Environment.TickCount;
+            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs) return;
+            _liveLastReloadKickTick = now;
+            local.NoteWorkerModelUnloaded();
+        }
+
         private void OnLivePreviewResult(int takeId, long windowStartMs, long windowEndMs, AsrPreviewResult result)
         {
             if (_disposed || takeId != _takeId || takeId != _livePreviewTakeId)
@@ -944,7 +1006,22 @@ namespace Murmur.App
                 return;
             if (result == null || result.Revision <= _liveLastAppliedRevision)
                 return;
-            if (result.Aborted || result.Error == AsrError.Cancelled || result.Error == AsrError.NotLoaded)
+            if (!result.Aborted && IsLostModelError(result.Error))
+            {
+                _liveLastAppliedRevision = result.Revision;
+                KickLocalReloadAfterWorkerError(EnsureLocal());
+                // Before the first preview of a take the model may just be loading still, which can
+                // take longer than three previews.
+                if (result.Error == AsrError.NotLoaded && _liveRunCount == 0) return;
+                _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, false, false);
+                if (_liveScheduler.DisabledForTake)
+                {
+                    _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
+                    StopLocalLivePreviewTimers();
+                }
+                return;
+            }
+            if (result.Aborted || result.Error == AsrError.Cancelled)
                 return;
 
             _liveLastAppliedRevision = result.Revision;
@@ -2042,6 +2119,12 @@ namespace Murmur.App
         // tabs and panes of a browser or Electron app share both.
         private void TryVerifyAndResumeLiveTyping(IntPtr currentFocus)
         {
+            // A UAC prompt or the lock screen has the keyboard, although the target still looks focused.
+            if (!DesktopGuard.IsDefaultInputDesktop())
+            {
+                PauseGate.NoteFocusLeft();
+                return;
+            }
             if (LatestUpdateHasCommand())
             {
                 PauseLiveTypingForCommand();
@@ -2397,7 +2480,9 @@ namespace Murmur.App
                 bool tailDiverged;
                 int tailVerifiedChars;
                 VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
-                if (tailDiverged) inputDiverged = true;
+                // Also a control that turned read-only or a button that has the focus now.
+                if (tailDiverged || LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName)
+                    == LiveTargetEditableState.NotEditable) inputDiverged = true;
                 else if (tailVerified)
                 {
                     tailVerifiedByUia = true;
@@ -2520,6 +2605,9 @@ namespace Murmur.App
                     _log.Info("Live typing reconciliation clipboard fallback (" + plan.Action + ").");
                     CopyFallbackAware(plan.ClipboardText, plan.OverlayMessage + note);
                     CompleteTakeBackupDelivery(id, false);
+                    // The user pastes the final text themselves: edits to it are learned from as well.
+                    if (target != null && final.Length > 0 && !String.IsNullOrEmpty(target.EditorRuntimeId))
+                        TrackLiveCorrectionDelivery(target, final);
                 }
             }
             finally
@@ -2564,6 +2652,17 @@ namespace Murmur.App
             CancelPendingLivePatchCore(true);
             _pendingDeliveryTakeId = id;
             string editorRuntimeId = target != null ? target.EditorRuntimeId : null;
+            PendingLivePatchState pending = new PendingLivePatchState();
+            pending.TakeId = id;
+            pending.Plan = plan;
+            pending.TypedText = typedText;
+            pending.FinalText = finalText;
+            pending.Origin = origin;
+            pending.Note = note;
+            pending.PressEnter = pressEnter;
+            pending.HasLineBreakCommand = hasLineBreakCommand;
+            pending.EditorRuntimeId = editorRuntimeId;
+            _pendingLivePatch = pending;
             ShortcutHook inputAtPatch = _input;
             Func<bool> shouldAbort = delegate { return inputAtPatch != null && inputAtPatch.ForeignInputGeneration != expectedGen; };
             System.Windows.Forms.Timer patchTimer = new System.Windows.Forms.Timer();
@@ -2598,6 +2697,7 @@ namespace Murmur.App
                 {
                     _log.Info("Live typing tail patch aborted: " + abortError);
                     _pendingDeliveryTakeId = 0;
+                    _pendingLivePatch = null; // settled here
                     CancelPendingLivePatch();
                     HandleTailPatchFailure(id, plan, typedText, finalText, origin, note, pressEnter, hasLineBreakCommand,
                         LiveSendResult.Aborted, abortError, false, editorRuntimeId);
@@ -2614,6 +2714,7 @@ namespace Murmur.App
                     out sendResult, out patchError);
                 if (progress == TailPatchProgress.WaitingForKeys) return;
                 _pendingDeliveryTakeId = 0;
+                _pendingLivePatch = null; // settled here
                 CancelPendingLivePatch();
                 if (progress == TailPatchProgress.Sent)
                 {
@@ -2799,10 +2900,19 @@ namespace Murmur.App
             System.Windows.Forms.Timer timer = _livePatchTimer;
             _livePatchTimer = null;
             if (timer != null) { timer.Stop(); timer.Dispose(); }
+            PendingLivePatchState unsettled = _disposed ? null : _pendingLivePatch;
+            _pendingLivePatch = null;
+            if (unsettled != null) _pendingDeliveryTakeId = 0; // settled below
             ResolveCancelledDelivery();
             // The delivery watch only lives for a pending tail patch; cancelling (or
             // finishing) the patch turns it back off, unless the patch is about to begin.
             if (_input != null && !keepDeliveryWatch) _input.SetDeliveryWatch(false);
+            // Something else took over before the patch was sent: the final text must not get lost.
+            if (unsettled != null)
+                HandleTailPatchFailure(unsettled.TakeId, unsettled.Plan, unsettled.TypedText, unsettled.FinalText, unsettled.Origin,
+                    unsettled.Note, unsettled.PressEnter, unsettled.HasLineBreakCommand, LiveSendResult.Aborted, "Superseded by new take.",
+                    false, unsettled.EditorRuntimeId);
+            TryStartQueuedTake();
         }
 
         private void ClearLiveTakeState()
@@ -2844,6 +2954,7 @@ namespace Murmur.App
             _liveStopReasonsLogged = 0;
             _liveTailUnverifiedLogged = false;
             _liveSenderOverride = null;
+            _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
             _liveStreamingWanted = false;
             _liveStreamingBegun = false;
             _liveStreamingFailed = false;
@@ -2931,6 +3042,8 @@ namespace Murmur.App
                 _cachedChunkRunToken++;
                 _cachedChunkDecodeInFlight = false;
                 _cachedChunkFailed = false;
+                _cachedChunkFailedAtTick = 0;
+                _cachedChunkFailCount = 0;
             }
         }
 
@@ -3078,7 +3191,9 @@ namespace Murmur.App
             lock (CachedChunkLock())
             {
                 if (_cachedChunkDecodeInFlight) return true;
-                if (_cachedChunkFailed) return false;
+                // A failure is often a passing memory problem: try again after a while, a few times.
+                if (_cachedChunkFailed && (_cachedChunkFailCount >= MaxChunkFailures
+                    || unchecked(Environment.TickCount - _cachedChunkFailedAtTick) < ChunkRetryDelayMs)) return false;
                 nextCoreStart = _cachedChunkNextCoreStart;
                 chunkSeconds = ChunkSecondsForLocal(local);
                 maxChunkSamples = ChunkMaxSamplesForLocal(local);
@@ -3108,6 +3223,7 @@ namespace Murmur.App
         private int BeginCachedChunkRunLocked()
         {
             _cachedChunkDecodeInFlight = true;
+            _cachedChunkFailed = false;
             return ++_cachedChunkRunToken;
         }
 
@@ -3120,7 +3236,12 @@ namespace Murmur.App
         private void FailCachedChunkRun(int runId)
         {
             lock (CachedChunkLock())
-                if (runId == _cachedChunkRunToken) _cachedChunkFailed = true;
+            {
+                if (runId != _cachedChunkRunToken) return;
+                _cachedChunkFailed = true;
+                _cachedChunkFailedAtTick = Environment.TickCount;
+                _cachedChunkFailCount++;
+            }
         }
 
         private void SealCachedChunk(int runId, CachedChunkEntry entry)

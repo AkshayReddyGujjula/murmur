@@ -24,6 +24,17 @@ namespace Murmur.App.Core
         public bool IdentityVerified;
         public string ElementRuntimeId;
 
+        // What the focused element is, read in the same probe; never its value or name. Zero or
+        // false when not read. See LiveTypingGuard.EvaluateEditable.
+        public int ControlTypeId;
+        public bool IsEnabledKnown;
+        public bool IsEnabled;
+        public bool TextPatternPresent;    // also true when the pattern exists but its caret could not be read
+        public bool ValuePatternPresent;   // present, and its read-only state was read
+        public bool ValueIsReadOnly;
+        public bool EditableKnown;
+        public bool IsEditable;
+
         public UiaTextTailResult(bool supported, bool hasSelection, string tailText, bool timedOut)
             : this(supported, hasSelection, tailText, timedOut, false, false)
         {
@@ -45,6 +56,14 @@ namespace Murmur.App.Core
             IsPassword = isPassword;
             IdentityVerified = identityVerified;
             ElementRuntimeId = elementRuntimeId ?? "";
+            ControlTypeId = 0;
+            IsEnabledKnown = false;
+            IsEnabled = false;
+            TextPatternPresent = false;
+            ValuePatternPresent = false;
+            ValueIsReadOnly = false;
+            EditableKnown = false;
+            IsEditable = false;
         }
     }
 
@@ -59,7 +78,11 @@ namespace Murmur.App.Core
         internal const int DefaultTailTimeoutMilliseconds = 60;
         internal const int LiveBurstCacheMilliseconds = 250;
         internal const int TakeBurstCacheMilliseconds = 5000;
+        internal const int UiaValuePatternId = 10002;
         internal const int UiaTextPatternId = 10014;
+        internal const int ControlTypeComboBox = 50003;
+        internal const int ControlTypeEdit = 50004;
+        internal const int ControlTypeDocument = 50030;
         internal const int MaxTailChars = 512;
         internal const int MaxWindowTitleChars = 256;
 
@@ -152,16 +175,30 @@ namespace Murmur.App.Core
             void _10(); void _11(); void _12();
 
             [PreserveSig]
-            int GetCurrentPattern(int patternId, out IUIAutomationTextPattern pattern);
+            int GetCurrentPattern(int patternId, [MarshalAs(UnmanagedType.IUnknown)] out object pattern);
 
             void _14(); void _15(); void _16();
 
             [PreserveSig] int get_CurrentProcessId(out int retVal);
-            void _18(); void _19(); void _20(); void _21(); void _22();
-            void _23(); void _24(); void _25(); void _26(); void _27();
+            [PreserveSig] int get_CurrentControlType(out int retVal);
+            void _19(); void _20(); void _21(); void _22(); void _23(); void _24();
+            [PreserveSig] int get_CurrentIsEnabled(out int retVal);
+            void _26(); void _27();
             void _28(); void _29(); void _30(); void _31();
             [PreserveSig] int get_CurrentIsPassword(out int retVal);
             [PreserveSig] int get_CurrentNativeWindowHandle(out IntPtr retVal);
+        }
+
+        [ComImport]
+        [Guid("A94CD8B1-0844-4CD6-9D2D-640537AB39E9")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IUIAutomationValuePattern
+        {
+            void _SetValue();
+            void _get_CurrentValue();
+
+            [PreserveSig]
+            int get_CurrentIsReadOnly(out int retVal);
         }
 
         [ComImport]
@@ -585,6 +622,9 @@ namespace Murmur.App.Core
             if (!request.Wait(requestWait)) return TimedOutTail();
             UiaTextTailResult result = request.Result;
             if (result.ElementRuntimeId == null) result.ElementRuntimeId = "";
+            LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(result, null, null);
+            result.EditableKnown = editable != LiveTargetEditableState.Unknown;
+            result.IsEditable = editable == LiveTargetEditableState.Editable;
             if (result.IsPassword)
             {
                 // Never surface text read from a password control to callers.
@@ -792,36 +832,91 @@ namespace Murmur.App.Core
                 try { hrPassword = element.get_CurrentIsPassword(out isPassword); }
                 catch { return PasswordTail(identityVerified); }
                 if (hrPassword != 0 || isPassword != 0) return PasswordTail(identityVerified);
-                IUIAutomationTextPattern pattern;
-                int hrPattern = element.GetCurrentPattern(UiaTextPatternId, out pattern);
-                if (hrPattern != 0 || pattern == null) return UnsupportedTail();
-                try
-                {
-                    string runtimeId = ReadElementRuntimeId(element);
-                    IUIAutomationTextRangeArray ranges;
-                    int hrSelection = pattern.GetSelection(out ranges);
-                    if (hrSelection != 0 || ranges == null) return UnsupportedTail();
-                    try
-                    {
-                        int count;
-                        int hrLength = ranges.get_Length(out count);
-                        return ReadTailForSelectionCount(hrLength, count, identityVerified, runtimeId,
-                            delegate { return ReadSingleSelectionTail(ranges, maxChars, identityVerified, runtimeId); });
-                    }
-                    finally
-                    {
-                        ReleaseComObject(ranges);
-                    }
-                }
-                finally
-                {
-                    ReleaseComObject(pattern);
-                }
+                UiaTextTailResult traits = ReadElementTraits(element);
+                bool textPatternPresent;
+                UiaTextTailResult tail = ReadElementTail(element, maxChars, identityVerified, out textPatternPresent);
+                // An unreadable tail still says what the element is. Every reader of the text checks
+                // Supported first, so the identity alone authorizes nothing.
+                tail.IdentityVerified = identityVerified;
+                tail.ControlTypeId = traits.ControlTypeId;
+                tail.IsEnabledKnown = traits.IsEnabledKnown;
+                tail.IsEnabled = traits.IsEnabled;
+                tail.TextPatternPresent = textPatternPresent;
+                tail.ValuePatternPresent = traits.ValuePatternPresent;
+                tail.ValueIsReadOnly = traits.ValueIsReadOnly;
+                return tail;
             }
             finally
             {
                 if (element != null) ReleaseComObject(element);
             }
+        }
+
+        private static UiaTextTailResult ReadElementTail(IUIAutomationElement element, int maxChars, bool identityVerified,
+            out bool textPatternPresent)
+        {
+            textPatternPresent = false;
+            object patternObject = null;
+            try
+            {
+                int hrPattern = element.GetCurrentPattern(UiaTextPatternId, out patternObject);
+                IUIAutomationTextPattern pattern = patternObject as IUIAutomationTextPattern;
+                if (hrPattern != 0 || pattern == null) return UnsupportedTail();
+                textPatternPresent = true;
+                string runtimeId = ReadElementRuntimeId(element);
+                IUIAutomationTextRangeArray ranges;
+                int hrSelection = pattern.GetSelection(out ranges);
+                if (hrSelection != 0 || ranges == null) return UnsupportedTail();
+                try
+                {
+                    int count;
+                    int hrLength = ranges.get_Length(out count);
+                    return ReadTailForSelectionCount(hrLength, count, identityVerified, runtimeId,
+                        delegate { return ReadSingleSelectionTail(ranges, maxChars, identityVerified, runtimeId); });
+                }
+                finally
+                {
+                    ReleaseComObject(ranges);
+                }
+            }
+            finally
+            {
+                ReleaseComObject(patternObject); // one wrapper, whichever interface it was used through
+            }
+        }
+
+        // Control type, enabled and read-only state only. A failed read leaves its field unknown.
+        private static UiaTextTailResult ReadElementTraits(IUIAutomationElement element)
+        {
+            UiaTextTailResult traits = UnsupportedTail();
+            object patternObject = null;
+            try
+            {
+                int value;
+                if (element.get_CurrentControlType(out value) == 0) traits.ControlTypeId = value;
+                if (element.get_CurrentIsEnabled(out value) == 0)
+                {
+                    traits.IsEnabledKnown = true;
+                    traits.IsEnabled = value != 0;
+                }
+                if (element.GetCurrentPattern(UiaValuePatternId, out patternObject) == 0)
+                {
+                    IUIAutomationValuePattern pattern = patternObject as IUIAutomationValuePattern;
+                    if (pattern != null && pattern.get_CurrentIsReadOnly(out value) == 0)
+                    {
+                        traits.ValuePatternPresent = true;
+                        traits.ValueIsReadOnly = value != 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                ReleaseComObject(patternObject);
+            }
+            return traits;
         }
 
         private static void ReleaseComObject(object value)
