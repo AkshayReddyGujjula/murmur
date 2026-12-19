@@ -2340,7 +2340,12 @@ namespace Murmur.Tests.App
                         Check(Get<string>(take.App, "_liveTextAfterCaret") == (box == "hidden" ? null : ""), name + "trusted only with the typed words in sight");
                         Check(take.Flag("_liveWordsSeen") == (box != "hidden"), name + "and remembered");
                         Check((take.Log.IndexOf("reason=WordsNotReadable", StringComparison.Ordinal) > 0) == (box == "hidden"), name + "and logged");
-                        if (box != "hidden") continue;
+                        if (box != "hidden")
+                        {
+                            Call(take.App, "ClearLiveTakeState");
+                            Check(!take.Flag("_liveWordsSeen"), name + "but only for this take");
+                            continue;
+                        }
                         take.Key(Back);
                         Check(take.Flag("_liveTypingDiverged"), name + "a key ends live typing as in any box that cannot be read");
                     }

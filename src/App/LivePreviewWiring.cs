@@ -3624,7 +3624,7 @@ namespace Murmur.App
             ForgetInputInTarget();
             _liveTargetInputAtMs = 0;
             _liveWordsAtRest = 0;
-            _liveCaretMoving = _liveCaretReturnOff = _livePauseSeen = false;
+            _liveCaretMoving = _liveCaretReturnOff = _livePauseSeen = _liveWordsSeen = false;
             _liveCaretReturnedAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             ShowLiveTypingPaused(false);
