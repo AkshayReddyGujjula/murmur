@@ -8,6 +8,7 @@ using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Local;
 using Murmur.App.Ui;
+using Murmur.App.Update;
 
 namespace Murmur.App.Settings
 {
@@ -1010,6 +1011,9 @@ namespace Murmur.App.Settings
         internal const string RepositoryUrl = "https://github.com/AkshayReddyGujjula/murmur";
         internal const string LatestReleaseUrl = RepositoryUrl + "/releases/latest";
 
+        private CheckBox _autoCheck;
+        private string UpdateIni { get { return Path.Combine(Host.DataDirectory, "update.ini"); } }
+
         public AboutPane(SettingsForm host) : base(host) { }
 
         public override void Build()
@@ -1030,8 +1034,19 @@ namespace Murmur.App.Settings
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
             Section("Updates");
-            Note("Download the newest Murmur-Setup.exe from GitHub (sign in with an account that has access), quit Murmur, then run it. Your settings and history are kept.");
-            Add(Link("Open the latest release", LatestReleaseUrl));
+            _autoCheck = Check("Check for a new version once a day", delegate(bool on)
+            {
+                if (UpdateState.Change(UpdateIni, delegate(UpdateState state) { state.AutoCheck = on; })) Host.ShowSaved();
+                else Host.ShowError("Couldn't save the setting.");
+            });
+            Label status = null;
+            Add(MakeButton("Update Murmur", delegate
+            {
+                status.Text = SettingsIpc.Post(SettingsIpc.UpdateNow, IntPtr.Zero)
+                    ? "Murmur is checking now and shows the result near the clock. This window closes if it installs a new version."
+                    : "Murmur isn't running. Start it, then try again.";
+            }));
+            status = Note("");
             Section("Licences");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +
@@ -1059,6 +1074,6 @@ namespace Murmur.App.Settings
             catch (Exception) { return "(development build)"; }
         }
 
-        public override void Reload() { }
+        public override void Reload() { _autoCheck.Checked = UpdateState.Load(UpdateIni).AutoCheck; }
     }
 }

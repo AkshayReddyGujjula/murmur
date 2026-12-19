@@ -38,7 +38,8 @@ namespace Murmur.App
             if (StartupArguments.IsSettingsFiles(args)) return Murmur.App.Settings.SettingsProgram.RunPane("Files");
             if (StartupArguments.IsHardwareSummary(args)) return Murmur.App.Settings.SettingsProgram.HardwareSummary();
             // Offline file transcription CLI: no tray, mutex, self-install or Claude.
-            if (StartupArguments.IsTranscribe(args)) return Murmur.App.Files.FileTranscriptionCli.Run(args);
+            if (StartupArguments.IsTranscribe(args))
+                using (UpdateBusy.Hold(UpdateBusy.Files)) return Murmur.App.Files.FileTranscriptionCli.Run(args);
 
             try
             {
@@ -51,6 +52,7 @@ namespace Murmur.App
                 ReportFatal(error, "starting Murmur");
                 return 2;
             }
+            finally { UpdateRestart.Finish(); } // starts the new version after an update
         }
 
         private static int Start(string[] args)
@@ -70,7 +72,7 @@ namespace Murmur.App
                 {
                     // Ask the running tray to show its status. Never wait, enumerate processes or
                     // use window messages that could steal focus from the current app.
-                    if (!StartupArguments.IsBackground(args) && !InstanceSignal.TryReveal(user))
+                    if (args.Length == 0 && !InstanceSignal.TryReveal(user))
                         StartupFailure.ShowMessage("Murmur is already running. Look for its waveform icon in the notification area (including hidden icons).");
                     return 0;
                 }
@@ -90,15 +92,15 @@ namespace Murmur.App
                         Application.EnableVisualStyles();
                         Application.SetCompatibleTextRenderingDefault(false);
                         // Explicit launches confirm the shortcut; login/autostart launches stay quiet.
-                        bool background = StartupArguments.IsBackground(args);
-                        return RunTray(background, reveal);
+                        bool background = StartupArguments.IsBackground(args) || StartupArguments.IsAfterUpdate(args);
+                        return RunTray(args, background, reveal);
                     }
                     finally { probe.ReleaseMutex(); }
                 }
             }
         }
 
-        private static int RunTray(bool background, InstanceSignal reveal)
+        private static int RunTray(string[] args, bool background, InstanceSignal reveal)
         {
             bool fatal = false;
             string dataDirectory = DataDirectory();
@@ -121,7 +123,7 @@ namespace Murmur.App
 
             using (TrayApp tray = new TrayApp())
             {
-                tray.Start(background, reveal);
+                tray.Start(args, background, reveal);
                 Application.Run();
             }
             return fatal ? 2 : 0;
@@ -936,7 +938,7 @@ namespace Murmur.App
             return _engine == null ? EngineState.Stopped : _engine.State;
         }
 
-        public void Start(bool background, InstanceSignal reveal)
+        public void Start(string[] args, bool background, InstanceSignal reveal)
         {
             _log.Info("Murmur started.");
             _background = background;
@@ -990,6 +992,7 @@ namespace Murmur.App
             // Login/autostart launches stay quiet; an explicit launch confirms the shortcut without
             // activating or touching the microphone.
             if (!background && !setup) AnnounceLaunch();
+            StartUpdates(args);
         }
 
         // 0.3 made Claude opt-in. An install that was on Claude or Auto was moved to Local when
@@ -1372,21 +1375,6 @@ namespace Murmur.App
             {
                 _messages = null;
                 _log.Error("Settings window messages unavailable.", error);
-            }
-        }
-
-        // The repository is private, so Murmur can't check for or download updates itself: the browser,
-        // signed in to GitHub, does. Running the downloaded Murmur-Setup.exe updates this copy (SelfInstall).
-        private void OpenReleases()
-        {
-            try
-            {
-                using (Process.Start(new ProcessStartInfo(Murmur.App.Settings.AboutPane.LatestReleaseUrl) { UseShellExecute = true })) { }
-            }
-            catch (Exception error)
-            {
-                _log.Error("Could not open the releases page.", error);
-                if (_tray != null) _tray.Notify("Murmur", "Could not open the GitHub releases page.");
             }
         }
 
@@ -4289,7 +4277,7 @@ namespace Murmur.App
             menu.Add(Separator());
 
             menu.Add(Item("Settings…", OpenSettings));
-            menu.Add(Item("Update Murmur…", OpenReleases));
+            if (_updates != null) menu.Add(Item(_updates.MenuLabel, _updates.UpdateNow));
             menu.Add(Item("Run setup…", OpenSetup));
             if (ClaudeAllowed && !File.Exists(_claudePath) && _installProcess == null)
                 menu.Add(Item("Install Claude Code...", delegate { OfferClaudeInstall(); }));
@@ -4584,6 +4572,7 @@ namespace Murmur.App
             _reveal = null; // Program owns the event and closes it after the tray is disposed.
             if (_input != null) _input.Dispose();
             if (_messages != null) _messages.Dispose();
+            StopUpdates();
             if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();

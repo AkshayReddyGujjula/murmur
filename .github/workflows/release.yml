@@ -52,7 +52,7 @@ jobs:
 
           Then click into any text box, press **Ctrl+Space**, speak, press **Ctrl+Space** again, and paste with **Ctrl+V**.
 
-          To update, quit Murmur from its tray icon and run the new Murmur-Setup.exe. Your settings are kept.
+          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC. From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe. Your settings are kept. Murmur also looks for a new version once a day and tells you once.
 
           Murmur transcribes on your PC with an offline speech model by default: your voice stays on your computer and no account is needed. Transcribing with Claude Code is opt-in only (Settings > Engine), because Anthropic's terms may not allow that automated use of Claude Code. Updating from 0.2.x moves installs that used Claude to the offline model, with a one-time notice. Murmur is not affiliated with Anthropic.
 

@@ -289,7 +289,7 @@ namespace Murmur.App.Settings
             UpdateButtons();
             try
             {
-                _activation = await Task.Run(delegate { return work(token); });
+                _activation = await Task.Run(delegate { using (UpdateBusy.Hold(UpdateBusy.Models)) return work(token); });
                 if (!IsDisposed) SetStatus(finished, false);
             }
             catch (OperationCanceledException) { if (!IsDisposed) SetStatus(cancelled, false); }
