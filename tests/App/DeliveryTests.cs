@@ -2957,7 +2957,7 @@ namespace Murmur.Tests.App
             IntPtr focus = box;
             bool partial = false, abort = false;
             List<uint> messages = new List<uint>();
-            Action afterRead = null;
+            Action afterRead = null, afterSelect = null;
             Action<string> whileFailing = null;
             try
             {
@@ -2982,7 +2982,12 @@ namespace Murmur.Tests.App
                         if (afterRead != null) afterRead();
                     }
                     else if (message == NotepadTyping.EmSetSel && start < 0) from = to;
-                    else if (message == NotepadTyping.EmSetSel) { from = start; to = end; }
+                    else if (message == NotepadTyping.EmSetSel)
+                    {
+                        from = start;
+                        to = end;
+                        if (afterSelect != null) afterSelect();
+                    }
                     else
                     {
                         content = content.Substring(0, from) + text + content.Substring(to);
@@ -3045,6 +3050,10 @@ namespace Murmur.Tests.App
                 Check(send(1, "x") == LiveSendResult.TargetChanged && messages.Count == 1, "Notepad: a dialog that opens meanwhile stops the edit");
                 afterRead = null;
                 focus = box;
+                afterSelect = delegate { abort = true; };
+                Check(send(1, "x") != LiveSendResult.Sent && !partial && from == content.Length && to == from, "Notepad: stopped with the characters selected: they stay, and the selection is taken back");
+                afterSelect = null;
+                abort = false;
                 Check(content == before && keys == 0, "Notepad: SendInput is never used");
                 className = "RICHEDIT50W";
                 Check(send(1, "x") == LiveSendResult.Sent && messages.Count == 0 && keys == 1, "every other box still gets SendInput");

@@ -54,6 +54,11 @@ namespace Murmur.App.Core
                     Deselect(box); // it may still be selected later
                     return 0;
                 }
+                if (shouldAbort()) // the user may have typed or left in the meantime
+                {
+                    Deselect(box);
+                    return 0;
+                }
             }
             if (send(box, EmReplaceSel, ref start, ref end, text)) return (uint)inputs;
             // Not answered in time. Windows drops a message the box had not started on, and one it had
