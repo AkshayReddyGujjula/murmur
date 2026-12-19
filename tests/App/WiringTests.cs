@@ -3887,6 +3887,8 @@ namespace Murmur.Tests.App
                 MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
                 "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
+            Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
+                && Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone stopped delivering audio.").Alert == Murmur.App.Ui.PillAlert.MicStopped, "a stuck microphone needs a restart, not a cable");
             foreach (string copied in new[] { "Final text copied \u2014 replace typed text manually", "Copied the missing part. Click at the end, then Ctrl+V",
                 "Couldn't tell what is missing - copied the whole text", "Focus changed - final text copied", "Copied - press Ctrl+V to paste",
                 "Copied - this app runs as administrator; press Ctrl+V", "Copied - not pasted into a password field" })
@@ -3904,7 +3906,7 @@ namespace Murmur.Tests.App
             string[] announced = { "Copied the missing part", "Couldn't tell what is missing - copied the whole text" };
             System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
                 @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|"
-                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))[^;{]*;");
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
             System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
             object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
             List<string> used = new List<string>();

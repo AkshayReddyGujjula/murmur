@@ -13,7 +13,7 @@ namespace Murmur.App.Ui
         NoSpeech, NoText, NothingToPaste, PasswordBox, CouldntCopy, ClipboardChanged, TypedTextLeft,
         WindowChangedRecent, WindowChangedPasteLast, TypingUnfinishedRecent, TypingUnfinishedPasteLast,
         TranscriptionFailed, TranscriptionTimeout, TranscriptionMemory, TranscriptionModel, RetryFailed, DictationFailed,
-        MicNotStarted, MicMissing, MicStopped,
+        MicNotStarted, MicMissing, MicStopped, MicStuck,
         NoModel, EngineNotReady, ClaudeMissing, ClaudeSignIn, ClaudeSetup, ClaudeSignInOpen, ClaudeFailed,
         MeetingFinishing, MeetingNeedsModel, MeetingNotStarted, MeetingAudioNotSaved
     }
@@ -90,6 +90,7 @@ namespace Murmur.App.Ui
                 case PillAlert.MicNotStarted: return "Microphone didn't start, check it's connected";
                 case PillAlert.MicMissing: return "No microphone found, connect one";
                 case PillAlert.MicStopped: return "Microphone stopped, check it's connected";
+                case PillAlert.MicStuck: return "Microphone is stuck, restart Murmur";
                 case PillAlert.NoModel: return "No speech model yet, see Settings > Models";
                 case PillAlert.EngineNotReady: return "Speech engine isn't ready, see Settings > Engine";
                 case PillAlert.ClaudeMissing: return "Claude Code not found, open the tray menu";
@@ -135,6 +136,7 @@ namespace Murmur.App.Ui
             "Microphone could not be opened (error 2)", PillAlert.MicMissing, // MMSYSERR_BADDEVICEID: no input device
             "Microphone could not be opened", PillAlert.MicNotStarted,
             "Microphone did not start", PillAlert.MicNotStarted,
+            "Microphone meter could not release its device", PillAlert.MicStuck,
             "Microphone ", PillAlert.MicStopped,
             "Sign in needed", PillAlert.ClaudeSignIn,
             "Claude needs one-time setup", PillAlert.ClaudeSetup,
