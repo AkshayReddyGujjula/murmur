@@ -467,6 +467,26 @@ namespace Murmur.App.Core
             return estimate < 0 ? null : raw.Substring(0, start + estimate);
         }
 
+        // An empty box is not an empty string everywhere: Chrome reports a line break, an object mark or the
+        // first letter of its label.
+        private static readonly char[] EmptyBoxChars = { ' ', '\r', '\n', '\t', '\u00A0', '\u200B', '\uFEFF', '\uFFFC' };
+
+        internal static string TrimBox(string text)
+        {
+            return (text ?? "").Trim(EmptyBoxChars);
+        }
+
+        internal static string TrimBoxEnd(string text)
+        {
+            return (text ?? "").TrimEnd(EmptyBoxChars);
+        }
+
+        // What editors change on their own: spaces at a line end and, in Word, the quotes. Same length.
+        internal static string PlainChars(string text)
+        {
+            return (text ?? "").Replace('\u00A0', ' ').Replace('\u2018', '\'').Replace('\u2019', '\'').Replace('\u201C', '"').Replace('\u201D', '"');
+        }
+
         // Whether text was edited from known rather than being another text: most edits leave a longer
         // run as it was, and a short rest must still begin like the original.
         internal static bool SharesText(string text, string known)
@@ -1289,7 +1309,7 @@ namespace Murmur.App.Core
             }
             int compareLen = Math.Min(typedText.Length, tail.TailText.Length);
             string expectedSuffix = typedText.Substring(typedText.Length - compareLen);
-            if (tail.TailText.EndsWith(expectedSuffix, StringComparison.Ordinal))
+            if (LiveSeal.PlainChars(tail.TailText).EndsWith(LiveSeal.PlainChars(expectedSuffix), StringComparison.Ordinal))
             {
                 verified = true;
                 verifiedChars = tail.TailText.Length;

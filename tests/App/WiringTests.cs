@@ -70,6 +70,7 @@ namespace Murmur.Tests.App
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
+                BoxesAsChromeReportsThem();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
                 LeavingEarlyAndStoppingAway();
@@ -357,6 +358,7 @@ namespace Murmur.Tests.App
             public string After;            // what follows the caret; null: an editor that does not tell
             public long Now = 1000;
             public int TailReads;
+            public int SlowReads;           // this many reads time out first
             public LiveSendResult? FailNextSend;
             public Action AfterSend;
             private IntPtr clickRoot;
@@ -398,7 +400,7 @@ namespace Murmur.Tests.App
                 UiaPasswordCheck.TailProbeOverride = delegate(IntPtr window, IntPtr focus, int maxChars)
                 {
                     TailReads++;
-                    if (TailTimesOut) return new UiaTextTailResult(false, false, "", true);
+                    if (TailTimesOut || SlowReads-- > 0) return new UiaTextTailResult(false, false, "", true);
                     string text = Document.ToString();
                     if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
                     UiaTextTailResult result = new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
@@ -1250,6 +1252,127 @@ namespace Murmur.Tests.App
                 Speak(take, "We went to the big ship and then");
                 Check(Final(take, "We went to the big ship and then home.") == "We went to the big and then home.", "spacing after an edit without caret-aware insertion");
             }
+        }
+
+        // What real Chrome boxes answered: an empty box is no empty string, the text after the caret is only
+        // certain after the first words, and a read can take half a second.
+        private static void BoxesAsChromeReportsThem()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string empty in new[] { "|", "|\n", "|\uFFFC", "\uFFFC|", "\n|", "|M", "|\u200B" })
+                {
+                    using (AwayHarness take = EditTake(tier, "a draft ", ""))
+                    {
+                        Speak(take, "that was here");
+                        take.Edit(empty.Split('|')[0], empty.Split('|')[1]);
+                        PressAndWait(take, Enter);
+                        Check(!take.Paused, tier + ": a sent message leaves an empty box, however it is reported (" + (int)(empty + "  ").Replace("|", "")[0] + ")");
+                        Speak(take, "that was here and this is new");
+                        Check(take.Text.TrimStart('\uFFFC', '\n') == "and this is new", tier + ": the next words start the next message (" + take.Text + ")");
+                    }
+                }
+                // The whole label comes back as text, as it was when the take started.
+                foreach (bool startedEmpty in new[] { true, false })
+                {
+                    using (AwayHarness take = EditTake(tier, "", "Message someone"))
+                    {
+                        if (startedEmpty) Set(take.App, "_liveEmptyTextAfter", "Message someone");
+                        Set(take.App, "_liveTextAfterCaret", "\n");
+                        Speak(take, "hello big world");
+                        take.Edit("", "Message someone");
+                        PressAndWait(take, Enter);
+                        Check(take.Paused == !startedEmpty, tier + ": text after the caret is a label only when it was there at the start");
+                    }
+                }
+                // One read after the first words, in the background; tried again when nothing useful came.
+                using (AwayHarness take = EditTake(tier))
+                {
+                    Set(take.App, "_liveTextAfterCaret", "M");
+                    Set(take.App, "_liveTextAfterReadsLeft", 3);
+                    take.After = " tail";
+                    take.SlowReads = 1;
+                    take.Poll(400);
+                    take.Poll(400);
+                    Thread.Sleep(50);
+                    Check(take.TailReads == 0, tier + ": not before the first words");
+                    Speak(take, "hello big world");
+                    take.Poll(30);
+                    Check(take.TailReads == 0, tier + ": nor before they can have arrived");
+                    take.Poll(400);
+                    WaitForTailReads(take, 1);
+                    Check(Get<string>(take.App, "_liveTextAfterCaret") == "M", tier + ": a read that timed out changes nothing");
+                    take.Poll(400);
+                    Check(take.TailReads == 1, tier + ": and is not repeated at once");
+                    take.Poll(2000);
+                    WaitForTailReads(take, 2);
+                    Check(Get<string>(take.App, "_liveTextAfterCaret") == " tail", tier + ": the next one tells what follows the dictation");
+                    take.Poll(2000);
+                    take.Poll(2000);
+                    Thread.Sleep(20);
+                    Check(take.TailReads == 2, tier + ": and it is the last one");
+                }
+                // A box that shows something else, or input meanwhile, proves nothing.
+                foreach (string fault in new[] { "other text", "key", "other box" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Set(take.App, "_liveTextAfterReadsLeft", 1);
+                        Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "chrome.exe", "Chrome_WidgetWin_1", "42.1"));
+                        Speak(take, "hello big world");
+                        take.After = "wrong";
+                        if (fault == "other text") take.Edit("something else");
+                        if (fault == "other box") take.EditorId = "42.7";
+                        take.Poll(30);
+                        take.Poll(400);
+                        if (fault == "key") InvokeHookKeyboardForWiring(take.Hook, LeftKey);
+                        WaitForTailReads(take, 1);
+                        Check(Get<string>(take.App, "_liveTextAfterCaret") == "", tier + ", " + fault + ": the read is not used");
+                    }
+                }
+            }
+            // A browser that was just started had no text to read at take start: the later read names the box.
+            using (AwayHarness take = EditTake(LiveTargetTier.TierC_CommittedOnly))
+            {
+                Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "chrome.exe", "Chrome_WidgetWin_1", null));
+                Set(take.App, "_liveTextAfterCaret", null);
+                Set(take.App, "_liveTextAfterReadsLeft", 3);
+                take.After = "";
+                Speak(take, "We went to the big ship");
+                take.Poll(30);
+                take.Poll(400);
+                WaitForTailReads(take, 1);
+                take.Edit("We went to the big ");
+                PressAndWait(take, Back);
+                Speak(take, "We went to the big ship and then");
+                Check(take.Text == "We went to the big and then", "and edits are followed from then on (" + take.Text + ")");
+            }
+            // A slow box at the end of the take is waited for.
+            foreach (int slow in new[] { 1, 2 })
+            {
+                using (AwayHarness take = EditTake(LiveTargetTier.TierA_Verified))
+                {
+                    Speak(take, "We went to the big ship");
+                    take.Edit("We went to the big ");
+                    take.Key(Back);
+                    take.SlowReads = slow;
+                    Check(Final(take, "We went to the big ship and then home.") == (slow == 1 ? "We went to the big and then home." : "We went to the big >>and then home."),
+                        "one slow read at the end is no reason to stop (" + slow + ")");
+                }
+            }
+            // Editors swap a space at the line end and the quotes; the text is still the same.
+            bool verified, diverged;
+            LiveTypingReconciler.VerifyUiaTail("he said \"it's\" fine", new UiaTextTailResult(true, false, "he said \u201Cit\u2019s\u201D\u00A0fine", false, false, true),
+                out verified, out diverged);
+            Check(verified && !diverged, "swapped quotes and spaces still verify");
+        }
+
+        // The background read, then its result on the UI thread.
+        private static void WaitForTailReads(AwayHarness take, int reads)
+        {
+            for (int i = 0; i < 400 && take.TailReads < reads; i++) Thread.Sleep(5);
+            Check(take.TailReads == reads, "the background read came (" + take.TailReads + ")");
+            for (int i = 0; i < 10; i++) { Thread.Sleep(5); Application.DoEvents(); }
         }
 
         // Typing without edits reads nothing new, and nothing about an edit reaches the log.

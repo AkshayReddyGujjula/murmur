@@ -2890,7 +2890,7 @@ namespace Murmur.App
                         return;
                     }
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        window, focus, UiaPasswordCheck.MaxTailChars, 180);
+                        window, focus, UiaPasswordCheck.MaxTailChars, 180, false, true);
                     if (Volatile.Read(ref _takeId) != takeId) return;
                     if (tail.IsPassword)
                     {
@@ -4167,7 +4167,7 @@ namespace Murmur.App
             ThreadPool.QueueUserWorkItem(delegate
             {
                 UiaTextTailResult tail = new UiaTextTailResult();
-                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(reading.WindowHandle, reading.FocusHandle, UiaPasswordCheck.MaxTailChars, 250, true); }
+                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(reading.WindowHandle, reading.FocusHandle, UiaPasswordCheck.MaxTailChars, 250, true, true); }
                 catch (Exception) { }
                 Post(delegate
                 {

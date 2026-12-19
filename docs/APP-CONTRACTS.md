@@ -1817,7 +1817,15 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   unfound seal shows "Couldn't place the last words - copy them from Recent". Recent and the statistics keep
   the whole transcript; "Paste last" (`PasteLastText`) gives only the part after the last edit; correction
   learning compares only that part. Text around the caret stays in memory for the take, is never logged and
-  never read from a password box; reads made while typing do not ask for the text after the caret. A modifier
+  never read from a password box; reads made while typing do not ask for the text after the caret.
+  Reads that do ask for it keep both sides inside the box (`TextPattern.DocumentRange`), since in Chrome a
+  range grown from the caret runs on into the page. An empty box is not an empty string there
+  (`LiveSeal.TrimBox`, `IsEmptyBox`): it reads as a line break, an object mark or the first letter of its label.
+  What follows the caret is therefore read again once per take, in the background, 300 ms after the first
+  words (`ReadTextAfterFirstWords`, at most three tries, used only when the box shows those words and nothing
+  was pressed meanwhile); it also supplies the editor id when a freshly started browser gave none at take
+  start. A read that times out means "try again": the next check while speaking, up to 600 ms at take end.
+  Non-breaking spaces and curly quotes count as the plain ones when the typed text is compared. A modifier
   key held for over 1 s pauses the same way instead of ending live typing.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** With
   `UseVoiceCommands` off (the default) no command or cue is looked for, so none can hold or stop live typing;

@@ -214,6 +214,11 @@ namespace Murmur.App.Core
 
             [PreserveSig]
             int GetSelection(out IUIAutomationTextRangeArray ranges);
+
+            void _GetVisibleRanges();
+
+            [PreserveSig]
+            int get_DocumentRange(out IUIAutomationTextRange range);
         }
 
         [ComImport]
@@ -237,7 +242,10 @@ namespace Murmur.App.Core
             int Clone(out IUIAutomationTextRange clone);
 
             void _Compare();
-            void _CompareEndpoints();
+
+            [PreserveSig]
+            int CompareEndpoints(int endpoint, IUIAutomationTextRange other, int otherEndpoint, out int result);
+
             void _ExpandToEnclosingUnit();
             void _FindAttribute();
             void _FindText();
@@ -252,6 +260,9 @@ namespace Murmur.App.Core
 
             [PreserveSig]
             int MoveEndpointByUnit(int endpoint, int unit, int count, out int moved);
+
+            [PreserveSig]
+            int MoveEndpointByRange(int endpoint, IUIAutomationTextRange other, int otherEndpoint);
         }
 
         private sealed class ProbeRequest
@@ -589,7 +600,9 @@ namespace Murmur.App.Core
             get { lock (Sync) { return tailWorkerBusy || liveTailWaiters > 0; } }
         }
 
-        // withTextAfter costs three more calls into the editor, so reads made while typing never ask for it.
+        // withTextAfter also reads the text after the caret and keeps both sides inside the box: in Chrome a
+        // range grown from the caret runs on into the page. That costs several more calls into the editor, so
+        // reads made while typing, which only compare the end of the text, never ask for it.
         internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
             bool lowPriority, bool withTextAfter = false)
         {
@@ -796,15 +809,23 @@ namespace Murmur.App.Core
             return readSingleSelection();
         }
 
-        private static string ReadTextAfter(IUIAutomationTextRange caret)
+        // Grows one end of the range (0: start, 1: end) and pulls it back when it left the box.
+        private static bool Grow(IUIAutomationTextRange range, int endpoint, int chars, IUIAutomationTextRange box)
+        {
+            int moved, beyond;
+            if (range.MoveEndpointByUnit(endpoint, 0, chars, out moved) != 0) return false;
+            if (box == null) return true;
+            return range.CompareEndpoints(endpoint, box, endpoint, out beyond) == 0
+                && ((chars < 0 ? beyond >= 0 : beyond <= 0) || range.MoveEndpointByRange(endpoint, box, endpoint) == 0);
+        }
+
+        private static string ReadTextAfter(IUIAutomationTextRange caret, IUIAutomationTextRange box)
         {
             IUIAutomationTextRange ahead = null;
             try
             {
-                int moved;
                 string text;
-                if (caret.Clone(out ahead) != 0 || ahead == null
-                    || ahead.MoveEndpointByUnit(1, 0, MaxTextAfterChars, out moved) != 0
+                if (caret.Clone(out ahead) != 0 || ahead == null || !Grow(ahead, 1, MaxTextAfterChars, box)
                     || ahead.GetText(MaxTextAfterChars, out text) != 0) return null;
                 return text ?? "";
             }
@@ -814,10 +835,10 @@ namespace Murmur.App.Core
             }
         }
 
-        private static UiaTextTailResult ReadSingleSelectionTail(IUIAutomationTextRangeArray ranges, int maxChars,
+        private static UiaTextTailResult ReadSingleSelectionTail(IUIAutomationTextPattern pattern, IUIAutomationTextRangeArray ranges, int maxChars,
             bool withTextAfter, bool identityVerified, string runtimeId)
         {
-            IUIAutomationTextRange range;
+            IUIAutomationTextRange range, box = null;
             int hrElement = ranges.GetElement(0, out range);
             try
             {
@@ -827,10 +848,10 @@ namespace Murmur.App.Core
                 if (!String.IsNullOrEmpty(selected))
                     return new UiaTextTailResult(true, true, "", false, false, identityVerified, runtimeId);
 
-                string textAfter = withTextAfter ? ReadTextAfter(range) : null;
-                int moved;
+                string textAfter = null;
+                if (withTextAfter && pattern.get_DocumentRange(out box) == 0 && box != null) textAfter = ReadTextAfter(range, box);
                 // Expand only the start endpoint. The end stays at the caret.
-                if (range.MoveEndpointByUnit(0, 0, -maxChars, out moved) != 0) return UnsupportedTail();
+                if (!Grow(range, 0, -maxChars, box)) return UnsupportedTail();
                 string tail;
                 if (range.GetText(maxChars, out tail) != 0) return UnsupportedTail();
                 UiaTextTailResult result = new UiaTextTailResult(true, false, tail, false, false, identityVerified, runtimeId);
@@ -839,6 +860,7 @@ namespace Murmur.App.Core
             }
             finally
             {
+                ReleaseComObject(box);
                 ReleaseComObject(range);
             }
         }
@@ -902,7 +924,7 @@ namespace Murmur.App.Core
                     int count;
                     int hrLength = ranges.get_Length(out count);
                     return ReadTailForSelectionCount(hrLength, count, identityVerified, runtimeId,
-                        delegate { return ReadSingleSelectionTail(ranges, maxChars, withTextAfter, identityVerified, runtimeId); });
+                        delegate { return ReadSingleSelectionTail(pattern, ranges, maxChars, withTextAfter, identityVerified, runtimeId); });
                 }
                 finally
                 {
