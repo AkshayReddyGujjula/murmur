@@ -51,6 +51,7 @@ namespace Murmur.Tests.App
                 CheckTeachWord();
                 CheckWave2Settings();
                 CheckCorrectionReviewExample();
+                CheckSettingsFitTheScreen();
                 CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
                 CheckPaneHelpers();
@@ -323,6 +324,59 @@ namespace Murmur.Tests.App
                 && EnginePane.BackupPolicyIndex(TakeBackupPolicy.Off) == 2 && EnginePane.BackupPolicyLabels.Length == 3, "backup policy picker order");
             Check(BackupRecoveryDialog.FormatDuration(65000) == "1:05" && BackupRecoveryDialog.FormatDuration(0) == "0:00"
                 && BackupRecoveryDialog.FormatSize(512) == "512 B" && BackupRecoveryDialog.FormatSize(2048).Contains("KB"), "backup list formatting");
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, int[] lParam);
+
+        // The window never gets larger than the screen it is on, and everything in it can be scrolled to.
+        private static void CheckSettingsFitTheScreen()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-small-screen-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            Rectangle screen = new Rectangle(0, 0, 1500, 900);
+            SettingsForm.WorkAreaOverride = delegate { return screen; };
+            try
+            {
+                using (SettingsForm form = new SettingsForm(folder, "General"))
+                {
+                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    Action<string> fits = delegate(string what)
+                    {
+                        Check(form.Width <= screen.Width && form.Height <= screen.Height, what + ": " + form.Size + " on " + screen.Size);
+                        Check(form.MinimumSize.Width <= screen.Width && form.MinimumSize.Height <= screen.Height, what + ": the smallest size fits too");
+                        ListBox nav = (ListBox)typeof(SettingsForm).GetField("_nav", flags).GetValue(form);
+                        Check(nav.Top >= 0 && nav.Bottom <= nav.Parent.ClientSize.Height, what + ": the section list ends inside the window (" + nav.Bottom + " of " + nav.Parent.ClientSize.Height + ")");
+                        foreach (Control control in Descendants(form))
+                            if (control is SettingsPane)
+                                Check(((SettingsPane)control).AutoScroll && control.Bottom <= control.Parent.ClientSize.Height, what + ": the page ends inside the window");
+                    };
+                    fits("at first");
+                    Size normal = form.Size;
+                    Action<int> scaling = delegate(int dpi)
+                    {
+                        int width = normal.Width * dpi / 96, height = normal.Height * dpi / 96;
+                        SendMessage(form.Handle, 0x02E0, new IntPtr(dpi | dpi << 16), new[] { 0, 0, width, height }); // WM_DPICHANGED
+                    };
+                    scaling(192);
+                    fits("at 200%");
+                    Check(form.Height == screen.Height, "and takes the whole height");
+                    screen = new Rectangle(0, 0, 1366, 700);
+                    typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
+                    fits("on a lower screen with the same scaling");
+                    screen = new Rectangle(0, 0, 1500, 900);
+                    scaling(96);
+                    Check(form.Size == normal, "back at 100% it has its normal size: " + form.Size);
+                    form.Size = new Size(normal.Width + 50, normal.Height + 40);
+                    typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
+                    Check(form.Size == new Size(normal.Width + 50, normal.Height + 40), "a size the user chose stays");
+                }
+            }
+            finally
+            {
+                SettingsForm.WorkAreaOverride = null;
+                Directory.Delete(folder, true);
+            }
         }
 
         private static void CheckCorrectionReviewExample()
