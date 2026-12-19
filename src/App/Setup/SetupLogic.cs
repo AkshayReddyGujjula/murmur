@@ -317,6 +317,24 @@ namespace Murmur.App.Setup
         }
     }
 
+    // Setup's question about live words, over the LivePreview setting. "Both" is offered only to someone
+    // who already chose it in Settings, so running setup again shows the real choice.
+    internal static class LiveWordChoices
+    {
+        private static readonly LivePreviewMode[] Order = { LivePreviewMode.CaptionPill, LivePreviewMode.TypeLive, LivePreviewMode.Off, LivePreviewMode.Both };
+        private static readonly string[] Labels = { "On the pill", "Typed straight into the app", "Not until I finish", "On the pill and typed into the app" };
+
+        public static string[] For(LivePreviewMode current)
+        {
+            string[] labels = (string[])Labels.Clone();
+            if (current != LivePreviewMode.Both) Array.Resize(ref labels, Labels.Length - 1);
+            return labels;
+        }
+
+        public static LivePreviewMode At(int index) { return Order[index]; }
+        public static int IndexOf(LivePreviewMode mode) { return Array.IndexOf(Order, mode); }
+    }
+
     // The wizard's choices. Only fields the user changed are written over a freshly loaded
     // settings.ini, so the Settings window or the tray menu can change other things meanwhile.
     internal sealed class SetupChoices
@@ -328,6 +346,7 @@ namespace Murmur.App.Setup
         public ShortcutMode Mode;
         public bool AutoPaste, MeetingConsent;
         public PasteDestination PasteInto;
+        public LivePreviewMode LivePreview;
         private SetupChoices _baseline;
 
         public static SetupChoices From(AppSettings s)
@@ -352,6 +371,7 @@ namespace Murmur.App.Setup
             c.Mode = s.ShortcutMode;
             c.AutoPaste = s.AutoPaste;
             c.PasteInto = s.PasteInto;
+            c.LivePreview = s.LivePreview;
             c.MeetingConsent = s.MeetingConsentAcknowledged;
             return c;
         }
@@ -371,6 +391,7 @@ namespace Murmur.App.Setup
             if (Mode != b.Mode) s.ShortcutMode = Mode;
             if (AutoPaste != b.AutoPaste) s.AutoPaste = AutoPaste;
             if (PasteInto != b.PasteInto) s.PasteInto = PasteInto;
+            if (LivePreview != b.LivePreview) s.LivePreview = LivePreview;
             if (MeetingConsent && !b.MeetingConsent) s.MeetingConsentAcknowledged = true;
         }
 

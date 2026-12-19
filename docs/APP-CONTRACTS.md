@@ -1194,15 +1194,16 @@ switched on without the consent tick):
    creates and deletes a test file, and removes folders it created. The tray's consent text with a
    required tick (sets `MeetingConsentAcknowledged`), and the meeting shortcut.
 7. Try it: saves the choices first so the tray uses them; a multi-line box; ✓ when text arrives in one
-   change of at least two characters (auto paste or Ctrl+V; typing adds one at a time). Auto paste and
-   Paste into are saved as they change.
+   change of at least two characters (auto paste or Ctrl+V; typing adds one at a time) or is typed live
+   (`Keys.Packet`). Auto paste and Paste into are saved as they change, and so is "Show my words" while
+   you speak (`LivePreview`; hidden for Claude only, which sends no words before the end).
 8. Finish: Start with Windows (default on for a first run, else the current state), a ✓/✗ summary with
    Fix links to the page, Open Settings, Done.
 
 **Saving.** `SetupChoices` holds the wizard's fields and a baseline; `ApplyTo` writes only fields that
 differ from the baseline over a freshly loaded settings.ini (so tray menu or Settings changes made
 meanwhile survive), `AppSettings.Save` writes atomically, the baseline moves, and `Murmur.SettingsChanged`
-is posted. Saves happen on entering Try it, for its paste options, after a model download, and on Done
+is posted. Saves happen on entering Try it, for its options, after a model download, and on Done
 (which also sets `SetupCompleted=True` and calls `Autostart.Set`). Skipping meetings never withdraws an
 earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsDiff` ignores them).
 
