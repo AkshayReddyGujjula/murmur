@@ -64,7 +64,7 @@ namespace Murmur.App.Update
         {
             GhResult result = _gh("api --hostname github.com repos/" + Repository + "/releases/latest --jq .tag_name", LookupTimeoutMs);
             if (!result.Ok) throw Failed(result, UpdateFailure.CheckFailed);
-            string tag = result.Output.Trim();
+            string tag = WithoutColours(result.Output).Trim();
             ReleaseVersion version = tag.StartsWith("v", StringComparison.Ordinal) ? ReleaseVersion.Parse(tag.Substring(1)) : null;
             if (version == null || !version.IsPlain) throw new UpdateException(UpdateFailure.CheckFailed, "the latest release has no plain vX.Y.Z tag");
             return version;
@@ -110,14 +110,21 @@ namespace Murmur.App.Update
         {
             if (result.Missing) return new UpdateException(UpdateFailure.GhMissing, "gh.exe not found");
             if (result.TimedOut) return new UpdateException(UpdateFailure.TimedOut, "gh did not finish in time");
-            Match http = Regex.Match(result.Error, @"HTTP ([0-9]{3})");
+            string error = WithoutColours(result.Error);
+            Match http = Regex.Match(error, @"HTTP ([0-9]{3})");
             string status = http.Success ? http.Groups[1].Value : "";
             string detail = "gh exit code " + result.ExitCode + (http.Success ? ", HTTP " + status : "");
             if (result.ExitCode == 4 || status == "401") return new UpdateException(UpdateFailure.SignedOut, detail);
             if (status == "404") return new UpdateException(UpdateFailure.NoAccess, detail);
-            if (!http.Success && Regex.IsMatch(result.Error, "error connecting|dial tcp|no such host|proxyconnect|tls|timeout|connection|network", RegexOptions.IgnoreCase))
+            if (!http.Success && Regex.IsMatch(error, "error connecting|dial tcp|no such host|proxyconnect|tls|timeout|connection|network", RegexOptions.IgnoreCase))
                 return new UpdateException(UpdateFailure.Offline, detail);
             return new UpdateException(other, detail);
+        }
+
+        // A gh that colours its output anyway must not hide the tag or the error codes.
+        private static string WithoutColours(string text)
+        {
+            return Regex.Replace(text ?? "", "\u001B\\[[0-9;:]*[A-Za-z]", "");
         }
     }
 

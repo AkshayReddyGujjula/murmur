@@ -101,6 +101,9 @@ namespace Murmur.Tests.App
                     Console.Error.Write("A new version of gh is available: v2.99.0\nTo upgrade, run: gh upgrade\n");
                     Console.Out.Write("v0.4.0\n");
                     return 0;
+                case "ansi": // a gh that colours its answer anyway
+                    Console.Out.Write("\u001b[32mv0.4.0\u001b[0m\n");
+                    return 0;
                 case "hang":
                     Thread.Sleep(60000);
                     return 0;
@@ -288,6 +291,10 @@ namespace Murmur.Tests.App
                     Check(result.Ok && result.Output.Replace("\r", "").Trim() == "v0.4.0" && result.Error.Length > 0, "gh's " + mode + " on stderr does not hide its answer");
                     Check(new Releases(cli.Run).Latest().Text == "0.4.0", "the version is still read when gh prints a " + mode);
                 }
+                Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "ansi");
+                result = cli.Run("x", 20000);
+                Check(result.Ok && result.Output.IndexOf('\u001b') >= 0, "the coloured answer arrived");
+                Check(new Releases(cli.Run).Latest().Text == "0.4.0", "a coloured tag is still read as the version");
                 Environment.SetEnvironmentVariable("MURMUR_TEST_GH", "flood");
                 result = cli.Run("x", 20000);
                 Check(!result.Ok && result.ExitCode == 3 && result.Output.Length == 400000 && result.Error.Length == 400000, "large output on both pipes does not block");
@@ -332,6 +339,7 @@ namespace Murmur.Tests.App
         private static void CheckLookup()
         {
             Check(LookupFailure(new GhResult { Output = "v0.2.1\n" }) == null, "a normal answer");
+            Check(LookupFailure(new GhResult { Output = "\u001b[32mv0.2.1\u001b[0m\r\n" }) == null, "a coloured answer");
             Check(LookupFailure(new GhResult { Missing = true }) == UpdateFailure.GhMissing, "gh missing");
             Check(LookupFailure(new GhResult { TimedOut = true }) == UpdateFailure.TimedOut, "timeout");
             Check(LookupFailure(Error(4, "To get started with GitHub CLI, please run:  gh auth login")) == UpdateFailure.SignedOut, "signed out");
