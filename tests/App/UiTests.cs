@@ -55,6 +55,7 @@ namespace Murmur.Tests.App
                 CheckTrayMenuHelper();
                 CheckMenuItemFlags();
                 CheckAmpersandsAreShown();
+                CheckLongDialogTexts();
                 CheckTrayIconConstruction();
                 CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
@@ -782,6 +783,23 @@ namespace Murmur.Tests.App
                 {
                     int without = TextEnd(kind.Value, "ii", enabled), with = TextEnd(kind.Value, "i&i", enabled);
                     Check(without > 0 && with > without + 3, "the & in a " + (enabled ? "" : "disabled ") + kind.Key + " is drawn (ends at " + with + ", without it " + without + ")");
+                }
+        }
+
+        private static void CheckLongDialogTexts()
+        {
+            string text = "";
+            for (int i = 0; i < 8; i++) text += "A warning that has to be read to its end before anyone says yes to it. ";
+            float windows;
+            using (Graphics graphics = Graphics.FromHwnd(IntPtr.Zero)) windows = graphics.DpiX / 96f;
+            foreach (float scale in new[] { 1f, 1.5f, 2f })
+                using (Font font = Theme.CreateFont(scale / windows, 1f, FontStyle.Regular))
+                using (Label label = new Label { Text = text, Font = font, UseMnemonic = false })
+                {
+                    int needed = label.GetPreferredSize(new Size(488, 0)).Height;
+                    Check(Theme.DialogTextHeight(text, font, 488, 900) >= needed, "a long question is shown to its end at " + scale);
+                    Check(Theme.DialogTextHeight(text, font, 488, 120) == 120, "but never higher than the screen at " + scale);
+                    Check(Theme.DialogTextHeight("Delete it?", font, 488, 900) < 2 * font.Height, "a short one stays short at " + scale);
                 }
         }
 

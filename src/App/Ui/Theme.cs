@@ -244,11 +244,14 @@ namespace Murmur.App.Ui
                     }
                     int clientWidth = Math.Max(520, total + 32);
                     int labelWidth = clientWidth - 32;
-                    int labelHeight = TextRenderer.MeasureText(text ?? "", dialogFont,
-                        new Size(labelWidth, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
-                    labelHeight = Math.Max(dialogFont.Height, Math.Min(labelHeight, 280));
+                    int buttonHeight = Math.Max(30, dialogFont.Height + 12);
+                    // The font grows with display scaling, so only the screen limits the text.
+                    dialog.ClientSize = new Size(clientWidth, 100);
+                    int titleBar = dialog.Height - dialog.ClientSize.Height;
+                    Screen screen = owner != null ? Screen.FromHandle(owner.Handle) : Screen.FromPoint(Control.MousePosition);
+                    int labelHeight = DialogTextHeight(text, dialogFont, labelWidth, screen.WorkingArea.Height - titleBar - (16 + 14 + buttonHeight + 16));
                     int buttonsY = 16 + labelHeight + 14;
-                    dialog.ClientSize = new Size(clientWidth, buttonsY + 30 + 16);
+                    dialog.ClientSize = new Size(clientWidth, buttonsY + buttonHeight + 16);
 
                     Label message = new Label { Text = text, AutoSize = false };
                     message.SetBounds(16, 16, labelWidth, labelHeight);
@@ -260,7 +263,7 @@ namespace Murmur.App.Ui
                     {
                         int index = i;
                         Button button = new Button { Text = buttons[i] };
-                        button.SetBounds(right - widths[i], buttonsY, widths[i], 30);
+                        button.SetBounds(right - widths[i], buttonsY, widths[i], buttonHeight);
                         right -= widths[i] + 8;
                         button.Click += delegate { result = index; dialog.Close(); };
                         dialog.Controls.Add(button);
@@ -277,6 +280,12 @@ namespace Murmur.App.Ui
             {
                 return fallback;
             }
+        }
+
+        internal static int DialogTextHeight(string text, Font font, int width, int room)
+        {
+            int needed = TextRenderer.MeasureText(text ?? "", font, new Size(width, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+            return Math.Max(font.Height, Math.Min(needed, room));
         }
 
         private static void Hook(Control control)
