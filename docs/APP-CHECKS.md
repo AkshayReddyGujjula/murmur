@@ -38,8 +38,8 @@ Report anything odd with the last lines of `build\data\app\murmur.log` (tray →
     gets the text (with auto paste on). Tray → Paste last dictation pastes it there again. The menu names
     your microphone. With the desktop in front, Paste last dictation only copies and says so.
 14. **Edit while dictating**: Settings → Engine → Live preview → Type live into the app. Dictate into
-    Notepad, change a word with the keyboard, go back to the end and keep talking. The edit stays and
-    nothing appears twice.
+    Notepad, change a word in the middle with the keyboard, leave the cursor there and keep talking. The
+    cursor goes back to the end, the edit stays and nothing appears twice.
 15. **Voice commands**: on a new install, "new line" is typed as words. After turning voice commands on in
     Settings → Text it starts a new line.
 16. **Pill alerts**: mute the microphone in Windows and dictate. The pill says so, and Settings → General

@@ -1853,7 +1853,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   that changed nothing is no edit. The same sentence can stand in a box twice, so after any key or click in the
   target (`LiveCaretMayHaveMoved`) the typed text alone proves nothing: the text after the caret must be the
   same too (`FollowsSameText`), here and in the read at take end, unless the box never told it.
-  Anything else stays paused. Confirmed, the take is **sealed**: the raw transcript up to the last word on
+  Anything else stays paused, and the caret may be put back (below). Confirmed, the take is **sealed**: the raw transcript up to the last word on
   screen is finished with, and what follows is typed like a new take at the caret, so no backspace can reach
   the edit. The sealed part is found again in every later hypothesis and in the final transcript by its words
   (`LiveSeal.FindEnd`, see "The missing part"); when it cannot be found nothing is typed. At take end the caret is checked once more
@@ -1886,6 +1886,18 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   last patch at take end. The box must show the same in two reads at least 300 ms apart, as words can land late,
   and the match must be at least 16 characters or the whole box, and possible in one place only. Keys, further
   clicks, unclassified input or a stopped live typing rule it out: then the user may have deleted the words.
+  **The caret goes back by itself (`ReturnLiveCaret`).** When a check finds it elsewhere in the same followed box
+  (after an edit in the middle or a plain click) with nothing selected, and a word arrives that was not
+  recognized yet 700 ms after the last key or click there, `UiaPasswordCheck.TryMoveCaret` looks for the end of
+  the dictation on the reader's worker, off the UI thread, for at most 150 ms: counted back from the end of the
+  box when the text after the dictation ran to it, otherwise where its 64 characters stand exactly once within
+  4096 characters ahead and 2048 behind. The text after that place must be the known one and the text before it
+  must share a run with the dictation. Right before the move the take, the foreground window, the input counter and
+  held keys and buttons are checked again. `Select` on an empty range moves the caret; at the very end of the
+  box, where text typed after a `Select` got lost in Lexical and ProseMirror, the UI thread sends Ctrl+End after
+  the same checks. Neither proves anything: typing goes on only when a later ordinary check confirms the place.
+  At most two tries until the next key or click in the box, then it stays paused. No text is ever changed, and boxes without
+  a UIA text pattern (Win32 Edit, WinForms TextBox) never get here.
 - **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** With
   `UseVoiceCommands` off (the default) no command or cue is looked for, so none can hold or stop live typing;
   only `Anywhere` snippets and trailing fillers are. With it on: voice commands
@@ -1957,8 +1969,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,
   `EmptyBox`, `OtherText`, `OtherPlace`, …; in the fallback line also `NotChecked` when the box was not read and
   `Confirmed`), `Live typing resumed (reason=AfterTypedText|AfterEditedText|AfterLostWords)`, `Live
-  typing: the last N of M characters never arrived.` and `Live typing fallback (reason=…, caret=…,
-  cut=Found|NotFound, typed=N, missing=M)`.
+  typing caret return (result=Selected|CtrlEnd|NotFound|Interrupted|…, try=N)`, `Live typing stays paused: the
+  caret did not go back (tries=2)`, `Live typing: the last N of M characters never arrived.` and `Live typing
+  fallback (reason=…, caret=…, cut=Found|NotFound, typed=N, missing=M)`.
 - **Caret, context vocabulary & correction learning.** `CaretInsertionFormatter.FormatForCaret` (setting
   `CaretAwareInsertion`, default on) adjusts spacing and a lowered first letter from the take-start UIA tail
   only when it is verified, non-password and the delivery target is still the start window/focus; code,

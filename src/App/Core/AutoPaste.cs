@@ -89,6 +89,7 @@ namespace Murmur.App.Core
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const ushort VK_RETURN = 0x0D;
         private const ushort VK_INSERT = 0x2D;
+        private const ushort VK_END = 0x23;
         private const ushort VK_RCONTROL = 0xA3;
         private const ushort VK_RMENU = 0xA5;
         // Unassigned key sent before releasing Alt or Win so the release does
@@ -720,17 +721,29 @@ namespace Murmur.App.Core
             return TrySendPaste(CaptureTarget(), PasteChord.CtrlV, false, out error);
         }
 
+        private static readonly KeyStroke[] CtrlEndStrokes = { new KeyStroke(VK_CONTROL, false), new KeyStroke(VK_END, false),
+            new KeyStroke(VK_END, true), new KeyStroke(VK_CONTROL, true) };
+
+        // The caret to the end of the focused box. The caller has checked the target and the held keys.
+        internal static bool SendCtrlEnd(out string error)
+        {
+            return SendStrokes(CtrlEndStrokes, out error);
+        }
+
+        internal static Func<KeyStroke[], bool> SendStrokesOverride { get; set; } // test seam; null in production
+
         // One SendInput call so no physical input interleaves with the batch.
         internal static bool SendStrokes(KeyStroke[] strokes, out string error)
         {
             error = null;
+            if (SendStrokesOverride != null) return SendStrokesOverride(strokes);
             try
             {
                 INPUT[] inputs = new INPUT[strokes.Length];
                 for (int i = 0; i < strokes.Length; i++)
                 {
                     ushort key = strokes[i].VirtualKey;
-                    bool extended = key == VK_RCONTROL || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN || key == VK_INSERT;
+                    bool extended = key == VK_RCONTROL || key == VK_RMENU || key == VK_LWIN || key == VK_RWIN || key == VK_INSERT || key == VK_END;
                     inputs[i].type = INPUT_KEYBOARD;
                     inputs[i].ki.wVk = key;
                     inputs[i].ki.wScan = 0;

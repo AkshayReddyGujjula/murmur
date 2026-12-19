@@ -543,6 +543,23 @@ namespace Murmur.App.Core
             return found;
         }
 
+        // How far before the end of a box the text after the dictation begins, or -1 when it is not there. end is
+        // the last text of the box; blank characters behind after do not count.
+        internal static int CharsFromEnd(string end, string after)
+        {
+            string text = TrimBoxEnd(end), expected = TrimBoxEnd(after);
+            return text.Length > 0 && text.EndsWith(expected, StringComparison.Ordinal) ? end.Length - text.Length + expected.Length : -1;
+        }
+
+        // How far behind the caret after begins (negative: before it). False unless it stands there exactly once.
+        internal static bool FindOnce(string behind, string ahead, string after, out int offset)
+        {
+            string text = behind + ahead;
+            int at = text.IndexOf(after, StringComparison.Ordinal);
+            offset = at - behind.Length;
+            return at >= 0 && text.IndexOf(after, at + 1, StringComparison.Ordinal) < 0;
+        }
+
         // False when nothing stands before end or a sentence closes there: the next capital is then only the
         // one every transcript or sentence starts with.
         internal static bool IsInSentence(string raw, int end)
@@ -603,7 +620,7 @@ namespace Murmur.App.Core
             return index;
         }
 
-        private static string[] Words(string text)
+        internal static string[] Words(string text)
         {
             return text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         }

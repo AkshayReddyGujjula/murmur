@@ -14,6 +14,9 @@ namespace Murmur.App.Core
         Unknown
     }
 
+    // What became of one try to put the caret back; see UiaPasswordCheck.TryMoveCaret.
+    internal enum CaretMove { Unreadable, Timeout, OtherBox, Selection, NotFound, Interrupted, AtBoxEnd, Selected, CtrlEnd }
+
     public struct UiaTextTailResult
     {
         public bool Supported;
@@ -93,6 +96,7 @@ namespace Murmur.App.Core
         // and cache logic so tests can verify caching and hung-provider timeouts deterministically).
         internal static Func<IntPtr, IntPtr, PasswordCheckResult> ProbeOverride { get; set; }
         internal static Func<IntPtr, IntPtr, int, UiaTextTailResult> TailProbeOverride { get; set; }
+        internal static Func<string, Func<string, string, bool>, Func<bool>, CaretMove> CaretMoveOverride { get; set; }
         internal static Func<long> ClockOverride { get; set; }
         internal static Func<IntPtr, string> WindowTitleOverride { get; set; }
 
@@ -263,6 +267,9 @@ namespace Murmur.App.Core
 
             [PreserveSig]
             int MoveEndpointByRange(int endpoint, IUIAutomationTextRange other, int otherEndpoint);
+
+            [PreserveSig]
+            int Select();
         }
 
         private sealed class ProbeRequest
@@ -306,6 +313,8 @@ namespace Murmur.App.Core
             public readonly int MaxChars;
             public readonly bool WithTextAfter;
             public readonly Func<IntPtr, IntPtr, int, UiaTextTailResult> CustomProbe;
+            public Func<IUIAutomation, CaretMove> Move;   // set: moves the caret instead of reading
+            public CaretMove Moved;
             public bool Completed;
             public UiaTextTailResult Result;
 
@@ -549,7 +558,8 @@ namespace Murmur.App.Core
                     else
                     {
                         if (uia == null) uia = (IUIAutomation)new CUIAutomation();
-                        req.Result = QueryTailBeforeCaret(uia, req.Window, req.Focus, req.MaxChars, req.WithTextAfter);
+                        if (req.Move != null) req.Moved = req.Move(uia);
+                        else req.Result = QueryTailBeforeCaret(uia, req.Window, req.Focus, req.MaxChars, req.WithTextAfter);
                     }
                 }
                 catch
@@ -600,34 +610,23 @@ namespace Murmur.App.Core
             get { lock (Sync) { return tailWorkerBusy || liveTailWaiters > 0; } }
         }
 
-        // withTextAfter also reads the text after the caret and keeps both sides inside the box: in Chrome a
-        // range grown from the caret runs on into the page. That costs several more calls into the editor, so
-        // reads made while typing, which only compare the end of the text, never ask for it.
-        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
-            bool lowPriority, bool withTextAfter = false)
+        // False when the worker was not free or had no answer in time.
+        private static bool RunOnTailWorker(TailRequest request, int wait, bool lowPriority)
         {
-            if (window == IntPtr.Zero) return UnsupportedTail();
-            if (maxChars <= 0) return UnsupportedTail();
-            int boundedMax = maxChars > MaxTailChars ? MaxTailChars : maxChars;
-            int wait = timeoutMs > 0 ? timeoutMs : DefaultTailTimeoutMilliseconds;
-            Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe = TailProbeOverride;
             Stopwatch elapsed = Stopwatch.StartNew();
-            TailRequest request;
-
             lock (Sync)
             {
-                if (lowPriority && (tailWorkerBusy || liveTailWaiters > 0)) return TimedOutTail();
+                if (lowPriority && (tailWorkerBusy || liveTailWaiters > 0)) return false;
                 if (!lowPriority) liveTailWaiters++;
                 try
                 {
                     while (tailWorkerBusy)
                     {
                         int remaining = wait - (int)elapsed.ElapsedMilliseconds;
-                        if (remaining <= 0 || !Monitor.Wait(Sync, remaining)) return TimedOutTail();
+                        if (remaining <= 0 || !Monitor.Wait(Sync, remaining)) return false;
                     }
-                    if (elapsed.ElapsedMilliseconds >= wait) return TimedOutTail();
+                    if (elapsed.ElapsedMilliseconds >= wait) return false;
                     EnsureTailWorkerLocked();
-                    request = new TailRequest(window, focus, boundedMax, withTextAfter, customProbe);
                     activeTailRequest = request;
                     tailWorkerBusy = true;
                     WakeTailWorker.Set();
@@ -640,7 +639,21 @@ namespace Murmur.App.Core
 
             int requestWait = wait - (int)elapsed.ElapsedMilliseconds;
             if (requestWait <= 0) requestWait = 1;
-            if (!request.Wait(requestWait)) return TimedOutTail();
+            return request.Wait(requestWait);
+        }
+
+        // withTextAfter also reads the text after the caret and keeps both sides inside the box: in Chrome a
+        // range grown from the caret runs on into the page. That costs several more calls into the editor, so
+        // reads made while typing, which only compare the end of the text, never ask for it.
+        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
+            bool lowPriority, bool withTextAfter = false)
+        {
+            if (window == IntPtr.Zero) return UnsupportedTail();
+            if (maxChars <= 0) return UnsupportedTail();
+            int boundedMax = maxChars > MaxTailChars ? MaxTailChars : maxChars;
+            int wait = timeoutMs > 0 ? timeoutMs : DefaultTailTimeoutMilliseconds;
+            TailRequest request = new TailRequest(window, focus, boundedMax, withTextAfter, TailProbeOverride);
+            if (!RunOnTailWorker(request, wait, lowPriority)) return TimedOutTail();
             UiaTextTailResult result = request.Result;
             if (result.ElementRuntimeId == null) result.ElementRuntimeId = "";
             LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(result, null, null);
@@ -863,6 +876,115 @@ namespace Murmur.App.Core
                 ReleaseComObject(box);
                 ReleaseComObject(range);
             }
+        }
+
+        private const int CaretMoveMs = 150;
+        private const int MaxSearchAhead = 4096, MaxSearchBehind = 2048;
+
+        // Puts the caret back to where after begins, the text that followed the dictation. Changes no text,
+        // and success is no proof: the caller reads again before anything is typed. isPlace judges the text
+        // before and after the place, mayMove is asked last. A place at the very end of the box is only
+        // reported, as text typed after a Select there can get lost (Lexical, ProseMirror). Not on the UI thread.
+        internal static CaretMove TryMoveCaret(IntPtr window, IntPtr focus, string editorRuntimeId, string after,
+            Func<string, string, bool> isPlace, Func<bool> mayMove)
+        {
+            if (CaretMoveOverride != null) return CaretMoveOverride(after, isPlace, mayMove);
+            Stopwatch elapsed = Stopwatch.StartNew();
+            TailRequest request = new TailRequest(window, focus, 0, false, null);
+            // A slow editor may answer long after the caller has given up.
+            request.Move = uia => MoveCaret(uia, window, focus, editorRuntimeId, after, isPlace,
+                () => elapsed.ElapsedMilliseconds < CaretMoveMs && mayMove());
+            return RunOnTailWorker(request, CaretMoveMs, false) ? request.Moved : CaretMove.Timeout;
+        }
+
+        private static CaretMove MoveCaret(IUIAutomation uia, IntPtr window, IntPtr focus, string editorRuntimeId, string after,
+            Func<string, string, bool> isPlace, Func<bool> mayMove)
+        {
+            bool identityVerified;
+            IUIAutomationElement element = ResolveTailElement(uia, window, focus, out identityVerified);
+            if (element == null) return CaretMove.Unreadable;
+            object patternObject = null;
+            try
+            {
+                int isPassword;
+                if (element.get_CurrentIsPassword(out isPassword) != 0 || isPassword != 0) return CaretMove.Unreadable;
+                if (!identityVerified || !String.Equals(ReadElementRuntimeId(element), editorRuntimeId, StringComparison.Ordinal)) return CaretMove.OtherBox;
+                element.GetCurrentPattern(UiaTextPatternId, out patternObject);
+                IUIAutomationTextPattern pattern = patternObject as IUIAutomationTextPattern;
+                return pattern == null ? CaretMove.Unreadable : MoveCaret(pattern, after, isPlace, mayMove);
+            }
+            finally
+            {
+                ReleaseComObject(patternObject);
+                ReleaseComObject(element);
+            }
+        }
+
+        private static CaretMove MoveCaret(IUIAutomationTextPattern pattern, string after, Func<string, string, bool> isPlace, Func<bool> mayMove)
+        {
+            IUIAutomationTextRangeArray ranges = null;
+            IUIAutomationTextRange caret = null, box = null, place = null, before = null;
+            try
+            {
+                int count, fromEnd;
+                string text;
+                if (pattern.GetSelection(out ranges) != 0 || ranges == null || ranges.get_Length(out count) != 0 || count == 0) return CaretMove.Unreadable;
+                if (count > 1) return CaretMove.Selection;
+                if (ranges.GetElement(0, out caret) != 0 || caret == null || caret.GetText(1, out text) != 0
+                    || pattern.get_DocumentRange(out box) != 0 || box == null) return CaretMove.Unreadable;
+                if (!String.IsNullOrEmpty(text)) return CaretMove.Selection;
+                if (!FindPlace(caret, box, after, out place, out fromEnd)
+                    || place.Clone(out before) != 0 || before == null || !Grow(before, 0, -MaxTailChars, box) || before.GetText(-1, out text) != 0
+                    || !isPlace(text, ReadTextAfter(place, box))) return CaretMove.NotFound;
+                if (fromEnd == 0) return CaretMove.AtBoxEnd;
+                if (!mayMove()) return CaretMove.Interrupted;
+                return place.Select() == 0 ? CaretMove.Selected : CaretMove.Unreadable;
+            }
+            finally
+            {
+                ReleaseComObject(before);
+                ReleaseComObject(place);
+                ReleaseComObject(box);
+                ReleaseComObject(caret);
+                ReleaseComObject(ranges);
+            }
+        }
+
+        // place becomes an empty range where after begins. Text that ran to the end of the box is counted back
+        // from there; a longer one must stand exactly once around the caret.
+        private static bool FindPlace(IUIAutomationTextRange caret, IUIAutomationTextRange box, string after, out IUIAutomationTextRange place, out int fromEnd)
+        {
+            fromEnd = -1;
+            string ahead;
+            if (after.Length < MaxTextAfterChars)
+            {
+                if (box.Clone(out place) != 0 || place == null || place.MoveEndpointByRange(0, box, 1) != 0
+                    || !Grow(place, 0, -(after.Length + 32), box) || place.GetText(-1, out ahead) != 0) return false;
+                fromEnd = LiveSeal.CharsFromEnd(ahead ?? "", after);
+                return fromEnd >= 0 && place.MoveEndpointByRange(0, box, 1) == 0 && Step(place, -fromEnd);
+            }
+            string behind;
+            int offset;
+            return caret.Clone(out place) == 0 && place != null && place.MoveEndpointByRange(1, box, 1) == 0 && place.GetText(MaxSearchAhead, out ahead) == 0
+                && place.MoveEndpointByRange(1, caret, 1) == 0 && Grow(place, 0, -MaxSearchBehind, box) && place.GetText(-1, out behind) == 0
+                && LiveSeal.FindOnce(behind ?? "", ahead ?? "", after, out offset)
+                && place.MoveEndpointByRange(0, caret, 0) == 0 && Step(place, offset);
+        }
+
+        // Moves an empty range by that many characters of text. Editors count an emoji or a line end
+        // differently, so the text between the two places decides.
+        private static bool Step(IUIAutomationTextRange range, int chars)
+        {
+            int endpoint = chars < 0 ? 0 : 1, left = chars;
+            for (int i = 0; i < 4 && left != 0; i++)
+            {
+                int moved;
+                string covered;
+                if (range.MoveEndpointByUnit(endpoint, 0, left, out moved) != 0 || range.GetText(-1, out covered) != 0) return false;
+                int length = (covered ?? "").Length;
+                left = chars < 0 ? chars + length : chars - length;
+            }
+            return left == 0 && range.MoveEndpointByRange(1 - endpoint, range, endpoint) == 0;
         }
 
         private static UiaTextTailResult QueryTailBeforeCaret(IUIAutomation uia, IntPtr window, IntPtr focus, int maxChars, bool withTextAfter)

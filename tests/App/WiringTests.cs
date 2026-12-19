@@ -77,6 +77,9 @@ namespace Murmur.Tests.App
                 BoxesAsChromeReportsThem();
                 BoxThatHidesItsText();
                 WordsLostWhileLeaving();
+                CaretGoesBack();
+                CaretStaysWhenInDoubt();
+                CaretWaitsForTheUser();
                 EditFollowingCostsAndPrivacy();
                 EditedTakeKeepsWholeTranscript();
                 EveryEndingKeepsTheTextOnce();
@@ -353,6 +356,8 @@ namespace Murmur.Tests.App
             UnicodeTextInjector.MouseButtonHeldOverride = null;
             UnicodeTextInjector.SendInputOverride = null;
             UiaPasswordCheck.TailProbeOverride = null;
+            UiaPasswordCheck.CaretMoveOverride = null;
+            AutoPaste.SendStrokesOverride = null;
             ImeState.ProbeOverride = null;
             DesktopGuard.IsDefaultDesktopOverride = delegate { return true; }; // also when the tests run on a locked PC
         }
@@ -376,6 +381,9 @@ namespace Murmur.Tests.App
             public LiveSendResult? FailNextSend;
             public int PartialInputs = -1;  // the next send gets only this many events through
             public Action AfterSend;
+            public int CaretMoves, CtrlEnds;
+            public Action BeforeMove;       // runs between the search and the last look
+            public Func<bool> Select;       // what Select really does; null: it moves the caret
             private IntPtr clickRoot;
             private bool clickInClient;
             private readonly string logPath = Path.Combine(Path.GetTempPath(), "murmur-away-" + Guid.NewGuid().ToString("N") + ".log");
@@ -419,9 +427,54 @@ namespace Murmur.Tests.App
                     string text = Document.ToString();
                     if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
                     UiaTextTailResult result = new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
-                    result.TextAfter = After;
+                    result.TextAfter = After == null || After.Length <= UiaPasswordCheck.MaxTextAfterChars ? After : After.Substring(0, UiaPasswordCheck.MaxTextAfterChars);
                     return result;
                 };
+                UiaPasswordCheck.CaretMoveOverride = MoveCaret;
+                AutoPaste.SendStrokesOverride = delegate(KeyStroke[] keys)
+                {
+                    Check(keys.Length == 4 && keys[0].VirtualKey == 0x11 && !keys[0].KeyUp && keys[1].VirtualKey == 0x23 && !keys[1].KeyUp
+                        && keys[2].VirtualKey == 0x23 && keys[2].KeyUp && keys[3].VirtualKey == 0x11 && keys[3].KeyUp, "Ctrl+End, and Ctrl is let go");
+                    CtrlEnds++;
+                    if (Select == null || Select()) PlaceCaret(Text.Length + After.Length);
+                    return true;
+                };
+            }
+
+            // The search of UiaPasswordCheck in this box, on the caller's thread.
+            private CaretMove MoveCaret(string after, Func<string, string, bool> isPlace, Func<bool> mayMove)
+            {
+                CaretMoves++;
+                if (PasswordTail) return CaretMove.Unreadable;
+                if (Selection) return CaretMove.Selection;
+                string box = Text + After;
+                int place;
+                if (after.Length < UiaPasswordCheck.MaxTextAfterChars)
+                {
+                    place = LiveSeal.CharsFromEnd(box, after);
+                    if (place < 0) return CaretMove.NotFound;
+                    place = box.Length - place;
+                }
+                else
+                {
+                    if (!LiveSeal.FindOnce(Text, After, after, out place)) return CaretMove.NotFound;
+                    place += Text.Length;
+                }
+                string before = box.Substring(0, place), behind = box.Substring(place);
+                if (before.Length > UiaPasswordCheck.MaxTailChars) before = before.Substring(before.Length - UiaPasswordCheck.MaxTailChars);
+                if (behind.Length > UiaPasswordCheck.MaxTextAfterChars) behind = behind.Substring(0, UiaPasswordCheck.MaxTextAfterChars);
+                if (!isPlace(before, behind)) return CaretMove.NotFound;
+                if (BeforeMove != null) BeforeMove();
+                if (behind.Length == 0) return CaretMove.AtBoxEnd;
+                if (!mayMove()) return CaretMove.Interrupted;
+                if (Select == null || Select()) PlaceCaret(place);
+                return CaretMove.Selected;
+            }
+
+            public void PlaceCaret(int place)
+            {
+                string box = Text + After;
+                Edit(box.Substring(0, place), box.Substring(place));
             }
 
             // Document and After are the box on either side of the caret.
@@ -488,6 +541,11 @@ namespace Murmur.Tests.App
             {
                 Now += advanceMs;
                 Call(App, "PollLiveTypingPauseResume");
+                while (Flag("_liveCaretMoving"))
+                {
+                    System.Threading.Thread.Sleep(1);
+                    Application.DoEvents();
+                }
             }
 
             public void Leave()
@@ -1650,6 +1708,211 @@ namespace Murmur.Tests.App
         }
 
         // VS Code reads as the first letter of "The editor is not accessible" whatever stands in it.
+        // The user stops somewhere in the box, 700 ms pass, and then more words arrive.
+        private static void SpeakAgain(AwayHarness take, string words)
+        {
+            take.Poll(30);
+            take.Poll(800);
+            take.Say(words, "");
+            take.Poll(400);
+        }
+
+        // Words spoken after an edit in the middle, or after a plain click elsewhere, go to the end of the
+        // dictation, and the rest of the box stays as the user left it.
+        private static void CaretGoesBack()
+        {
+            const string said = "we walked to the old harbour this morning", more = said + " and then home", longAfter = " Regards, Ann. PS: please bring the small lamp, the big one has been broken since Friday.";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { "", "\n", " Regards", longAfter, longAfter + " " + longAfter.Substring(0, 40) })
+                {
+                    foreach (string how in new[] { "click", "click behind it", "edit", "edit, then away", "edit twice", "two takes of words" })
+                    {
+                        if (how == "click behind it" && after.Trim().Length == 0) continue;
+                        using (AwayHarness take = EditTake(tier, "Dear Ann, ", after))
+                        {
+                            Set(take.App, "_liveTextAfterCaret", after.Substring(0, Math.Min(64, after.Length)));
+                            string name = tier + ", " + how + ", " + after.Length + " characters after: ";
+                            Speak(take, said);
+                            take.Click(FakeTarget, true);
+                            string text = said;
+                            if (how == "click behind it") take.PlaceCaret(take.Text.Length + 4);
+                            else take.PlaceCaret(30);
+                            if (how.StartsWith("edit", StringComparison.Ordinal))
+                            {
+                                take.Key(Back);
+                                take.Document.Length -= 4;
+                                text = said.Remove(16, 4);
+                            }
+                            if (how == "edit, then away") take.Leave();
+                            string box = take.Text + take.After, spoken = more;
+                            if (how == "edit, then away")
+                            {
+                                take.Poll(800);
+                                take.Say(more, "");
+                                take.Foreground = FakeTarget;
+                                take.Poll(30);
+                                take.Poll(800);
+                            }
+                            else SpeakAgain(take, more);
+                            Check(take.Text + take.After == box && take.Text.Length == ("Dear Ann, " + text).Length, name + "the caret is back and nothing else has changed (" + take.Text + "|" + take.After + ")");
+                            Check(take.CaretMoves == 1 && take.CtrlEnds == (after.Length == 0 ? 1 : 0) && take.Paused, name + "moved once, and typing waits for the next look");
+                            take.Poll(400);
+                            Check(!take.Paused, name + "then it goes on");
+                            take.Drain();
+                            if (how == "edit twice")
+                            {
+                                take.Key(Back);
+                                take.PlaceCaret(20);
+                                take.Document.Length -= 5;
+                                text = text.Remove(5, 5);
+                                spoken = more + " before dark";
+                                SpeakAgain(take, spoken);
+                                take.Poll(400);
+                                take.Drain();
+                            }
+                            else if (how == "two takes of words")
+                            {
+                                spoken = more + " before dark";
+                                Speak(take, spoken);
+                            }
+                            string rest = spoken.Substring(said.Length);
+                            Check(take.Text + take.After == "Dear Ann, " + text + rest + after, name + "the new words stand at the end once (" + take.Text + "|" + take.After + ")");
+                            string log = take.Log;
+                            Check(log.IndexOf("caret return (result=" + (after.Length == 0 ? "CtrlEnd" : "Selected") + ", try=1)", StringComparison.Ordinal) > 0
+                                && log.IndexOf("harb", StringComparison.Ordinal) < 0 && log.IndexOf("Regards", StringComparison.Ordinal) < 0 && log.IndexOf("421.7", StringComparison.Ordinal) < 0, name + "logged without any text");
+                            string end = Final(take, spoken + " again.");
+                            Check(end + take.After == "Dear Ann, " + text + rest + " again." + after, name + "and the end is right [" + end + "]");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Anything unsure leaves the caret where the user put it, and nothing is typed.
+        private static void CaretStaysWhenInDoubt()
+        {
+            const string said = "we walked to the old harbour this morning", more = said + " and then home";
+            string twice = " " + new string('x', 70) + " " + new string('x', 70);
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string after in new[] { "", " Regards" })
+                {
+                    foreach (string doubt in new[] { "selection", "other box", "password", "other text", "other text, caret at its end", "not seen yet", "end is gone", "after twice", "unreadable", "key before the move", "modifier", "mouse", "other window", "take ends",
+                        "select does nothing", "select goes elsewhere", "timeout" })
+                    {
+                        using (AwayHarness take = EditTake(tier, "", doubt == "after twice" ? twice : after))
+                        {
+                            string name = tier + ", " + doubt + ", '" + after + "': ";
+                            if (doubt == "after twice") Set(take.App, "_liveTextAfterCaret", twice.Substring(1, 64));
+                            Speak(take, said);
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret(20);
+                            int lands = 0;
+                            if (doubt == "selection") take.Selection = true;
+                            if (doubt == "other box") take.EditorId = "42.9";
+                            if (doubt == "other text") take.Edit("Quite another page of words", " and its end" + after);
+                            if (doubt == "other text, caret at its end") take.Edit("Quite another page of words", after);
+                            if (doubt == "not seen yet")
+                            {
+                                Set(take.App, "_liveWordsSeen", false);
+                                take.Edit("w", "e" + after);
+                            }
+                            if (doubt == "end is gone") take.Edit("we walked to", after == "" ? new string('z', 600) : " the old harbour");
+                            if (doubt == "unreadable") Set(take.App, "_liveTextAfterCaret", null);
+                            if (doubt == "key before the move") take.BeforeMove = delegate { InvokeHookKeyboardForWiring(take.Hook, Back); };
+                            if (doubt == "modifier") take.BeforeMove = delegate { take.Modifier = true; };
+                            if (doubt == "mouse") take.BeforeMove = delegate { take.MouseHeld = true; };
+                            if (doubt == "other window") take.BeforeMove = delegate { take.Foreground = AwayHarness.Other; };
+                            if (doubt == "take ends") take.BeforeMove = delegate { Set(take.App, "_stopping", true); };
+                            if (doubt == "select does nothing") take.Select = delegate { return false; };
+                            if (doubt == "select goes elsewhere") take.Select = delegate { take.PlaceCaret(5 + lands++); return false; };
+                            if (doubt == "timeout") UiaPasswordCheck.CaretMoveOverride = delegate { take.CaretMoves++; return CaretMove.Timeout; };
+                            string box = take.Text + take.After;
+                            int caret = take.Text.Length, sent = take.Sent.Count;
+                            take.Poll(30);
+                            take.Poll(800);
+                            if (doubt == "password") take.PasswordTail = true;
+                            take.Say(more, "");
+                            for (int i = 0; i < 12; i++) take.Poll(400);
+                            Check(take.Text + take.After == box && take.Sent.Count == sent && take.CtrlEnds == (after == "" && doubt.StartsWith("select ", StringComparison.Ordinal) ? 2 : 0), name + "nothing is typed (" + take.Text + "|" + take.After + ")");
+                            if (doubt != "select goes elsewhere") Check(take.Text.Length == caret, name + "and the caret stays (" + take.Text + "|" + take.After + ")");
+                            Check(take.Paused || doubt == "password", name + "still paused");
+                            bool tries = doubt.StartsWith("select ", StringComparison.Ordinal) || doubt == "timeout" || doubt == "after twice" || doubt == "other text" || doubt == "not seen yet" || doubt == "end is gone";
+                            if (tries) Check(take.CaretMoves == 2 && take.Log.IndexOf("caret did not go back (tries=2)", StringComparison.Ordinal) > 0, name + "two tries and the reason in the log (" + take.CaretMoves + ")");
+                            else Check(take.CaretMoves <= 2, name + "at most two tries");
+                            if (doubt == "selection" || doubt == "other box" || doubt == "password" || doubt == "unreadable" || doubt == "other text, caret at its end") Check(take.CaretMoves == 0, name + "not even tried");
+                            if (doubt != "select does nothing") continue;
+                            // The user does something new: two new tries.
+                            take.Select = null;
+                            take.Click(FakeTarget, true);
+                            SpeakAgain(take, more + " before dark");
+                            take.Poll(400);
+                            take.Drain();
+                            Check(take.Text == more + " before dark" && take.After == after, name + "a new click starts anew (" + take.Text + "|" + take.After + ")");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nobody is pulled away while editing, or only because the last words are still being recognized.
+        private static void CaretWaitsForTheUser()
+        {
+            const string said = "we walked to the old harbour this morning";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (bool click in new[] { true, false })
+                {
+                    using (AwayHarness take = EditTake(tier, "", " Regards"))
+                    {
+                        string name = tier + (click ? ", click: " : ", key: ");
+                        Speak(take, said);
+                        if (click) take.Click(FakeTarget, true);
+                        else take.Key(LeftKey);
+                        take.PlaceCaret(20);
+                        take.Poll(30);
+                        take.Poll(300);
+                        take.Say(said + " and", "then");
+                        take.Poll(350);
+                        take.Poll(350);
+                        take.Poll(350);
+                        Check(take.CaretMoves == 0, name + "words from before the edit do not call the caret");
+                        take.Key(Back);
+                        take.Say(said + " and then", "home");
+                        take.Poll(350);
+                        take.Poll(340);
+                        Check(take.CaretMoves == 0, name + "nor do words while the user is typing");
+                        take.Poll(400);
+                        take.Say(said + " and then", "home");
+                        take.Poll(400);
+                        Check(take.CaretMoves == 0 && take.Paused, name + "nor the same words again");
+                        take.Say(said + " and then", "home before");
+                        take.Key(Back);
+                        take.Poll(30);
+                        take.Poll(800);
+                        take.Poll(400);
+                        Check(take.CaretMoves == 0, name + "nor words from before the next key");
+                        take.Say(said + " and then", "home before dark");
+                        take.Poll(400);
+                        Check(take.CaretMoves == 1, name + "a new word does");
+                        take.Poll(400);
+                        take.Drain();
+                        Check(take.Text.StartsWith(said + " and then", StringComparison.Ordinal) && take.After == " Regards", name + "and everything follows (" + take.Text + ")");
+                    }
+                }
+                // The caret stands in its place: nothing to move.
+                using (AwayHarness take = EditTake(tier, "", " Regards"))
+                {
+                    Speak(take, said);
+                    take.Click(FakeTarget, true);
+                    SpeakAgain(take, said + " and");
+                    take.Drain();
+                    Check(!take.Paused && take.CaretMoves == 0 && take.Text == said + " and", tier + ": a caret in its place is left alone");
+                }
+            }
+        }
+
         private static void BoxThatHidesItsText()
         {
             foreach (LiveTargetTier tier in Tiers)

@@ -97,6 +97,10 @@ namespace Murmur.App
         private int _liveTargetClicks;            // ... and clicks in the target
         private int _liveShownChars = -1;         // how much of the typed text a read showed when its end was missing
         private long _liveShownAtMs;              // and when it did so first
+        private long _liveTargetInputAtMs;        // when the last such key or click came
+        private int _liveWordsAtRest;             // how many words were recognized until then
+        private int _liveCaretMoves;              // tries to put the caret back since then
+        private bool _liveCaretMoving;            // one is on its way
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
         private Func<long> _livePauseClockOverride;
@@ -1270,6 +1274,7 @@ namespace Murmur.App
             _liveLastRawCommitted = update.CommittedText ?? "";
             _liveLastRawTentative = update.TentativeText ?? "";
             if (!PauseGate.IsPaused) NoteLiveTypedRaw();
+            if (!PauseGate.IsPaused || !LiveTargetAtRest()) _liveWordsAtRest = LiveWordCount();
             bool commandSpoken;
             bool whole = UpdateLiveSnapshot(typingMode, out commandSpoken);
 
@@ -2002,7 +2007,7 @@ namespace Murmur.App
                     HandleForeignInputDuringTakeOnUi("InputMissed", true);
                     return;
                 }
-                _liveCaretUnverified = true;
+                NoteInputInTarget();
                 if (usable) EnterLiveTypingPendingClickVerify("InputMissed");
             }
             IntPtr targetWindow = _liveTarget.WindowHandle;
@@ -2026,7 +2031,7 @@ namespace Murmur.App
                     HandleForeignInputDuringTakeOnUi(key ? "Key" : "Click", key);
                     return;
                 }
-                _liveCaretUnverified = true;
+                NoteInputInTarget();
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
                 else _liveTargetLeft = true;
                 if (usable) EnterLiveTypingPendingClickVerify("Key", true); // else the read at the end of the take decides
@@ -2034,7 +2039,7 @@ namespace Murmur.App
             }
             if (disposition == ForeignInputDisposition.VerifyOnTargetClick && inTargetClientRect)
             {
-                _liveCaretUnverified = true;
+                NoteInputInTarget();
                 _liveTargetClicks++;
             }
             if (!usable) return; // the read at the end of the take decides
@@ -2198,7 +2203,7 @@ namespace Murmur.App
                 if (gate.IsPaused) EnterLiveTypingPauseAway();
                 return;
             }
-            if (action == LiveResumeAction.VerifyNow) TryVerifyAndResumeLiveTyping(currentFocus);
+            if (action == LiveResumeAction.VerifyNow && !_liveCaretMoving) TryVerifyAndResumeLiveTyping(currentFocus);
         }
 
         private const int MaxTextAfterReads = 3;
@@ -2358,6 +2363,7 @@ namespace Murmur.App
             if (place == LiveCaretPlace.Elsewhere)
             {
                 KeepPausedForCaret(typedText.Length > 0);
+                ReturnLiveCaret(focus, tail, candidateGen);
                 return;
             }
 
@@ -2418,8 +2424,87 @@ namespace Murmur.App
         private void ForgetInputInTarget()
         {
             _liveTargetEdited = _liveTargetLeft = _liveTargetAway = false;
-            _liveTargetClicks = 0;
+            _liveTargetClicks = _liveCaretMoves = 0;
             _liveShownChars = -1;
+        }
+
+        private void NoteInputInTarget()
+        {
+            _liveCaretUnverified = true;
+            _liveTargetInputAtMs = PauseClockMs();
+            _liveWordsAtRest = LiveWordCount();
+            _liveCaretMoves = 0;
+        }
+
+        private bool LiveTargetAtRest()
+        {
+            return PauseClockMs() - _liveTargetInputAtMs >= LivePauseResumeGate.EditSettleMs;
+        }
+
+        private int LiveWordCount()
+        {
+            return LiveSeal.Words(LiveSpeculativePatcher.JoinParts(_liveLastRawCommitted, _liveLastRawTentative)).Length;
+        }
+
+        private const int MaxCaretMoves = 2;
+
+        // The caret stands elsewhere in the same box and the user speaks again: back to the end of the
+        // dictation with it, also after a click without an edit. Only words that arrive once the user has
+        // let go of keyboard and mouse count, so nobody is pulled away from an edit. Nothing is typed here:
+        // the next checks resume when they find the caret in its place.
+        private void ReturnLiveCaret(IntPtr focus, UiaTextTailResult tail, long generation)
+        {
+            if (_liveCaretMoves > MaxCaretMoves || !CanResumeAfterEdit || !_liveHasLatestUpdate || LiveWordCount() <= _liveWordsAtRest
+                || tail.HasSelection || tail.TextAfter == null || FollowsSameText(tail)
+                || !UiaPasswordCheck.EditorIdentityMatches(_liveTarget.EditorRuntimeId, tail.ElementRuntimeId)) return;
+            if (++_liveCaretMoves > MaxCaretMoves)
+            {
+                _log.Info("Live typing stays paused: the caret did not go back (tries=" + MaxCaretMoves + ").");
+                return;
+            }
+            _liveCaretMoving = true;
+            int takeId = _takeId;
+            IntPtr window = _liveTarget.WindowHandle;
+            string editor = _liveTarget.EditorRuntimeId, after = _liveTextAfterCaret, expected = LiveSeal.TrimBoxEnd(after);
+            string known = LiveSeal.PlainChars(LiveSeal.TrimBox((_takeTextBeforeCaret ?? "") + _liveTypedBuilder));
+            int least = _liveWordsSeen ? 1 : 12;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CaretMove result;
+                try
+                {
+                    result = UiaPasswordCheck.TryMoveCaret(window, focus, editor, after,
+                        delegate(string textBefore, string textAfter)
+                        {
+                            string before = LiveSeal.PlainChars(LiveSeal.TrimBox(textBefore));
+                            return before.Length >= least && LiveSeal.SharesText(before, known)
+                                && textAfter != null && String.Equals(LiveSeal.TrimBoxEnd(textAfter), expected, StringComparison.Ordinal);
+                        },
+                        delegate { return takeId == _takeId && MayMoveLiveCaret(window, generation); });
+                }
+                catch (Exception) { result = CaretMove.Unreadable; }
+                Post(delegate { if (takeId == _takeId) OnLiveCaretMoved(result, window, generation); });
+            });
+        }
+
+        // Asked right before the caret moves, also on the reader's thread.
+        private bool MayMoveLiveCaret(IntPtr window, long generation)
+        {
+            return !_stopping && !_disposed && CurrentForeignGeneration() == generation && QueryLiveForeground() == window
+                && !UnicodeTextInjector.IsModifierHeld() && !UnicodeTextInjector.IsMouseButtonHeld();
+        }
+
+        private void OnLiveCaretMoved(CaretMove result, IntPtr window, long generation)
+        {
+            _liveCaretMoving = false;
+            if (_liveTarget == null || !PauseGate.IsPaused || !IsLiveTypingUsable()) return;
+            if (result == CaretMove.AtBoxEnd)
+            {
+                string reason;
+                bool mayMove = CheckLiveTarget(_liveTarget, true, false, out reason) == LiveSendResult.Sent && MayMoveLiveCaret(window, generation);
+                result = !mayMove ? CaretMove.Interrupted : AutoPaste.SendCtrlEnd(out reason) ? CaretMove.CtrlEnd : CaretMove.Unreadable;
+            }
+            _log.Info("Live typing caret return (result=" + result + ", try=" + _liveCaretMoves + ").");
         }
 
         // Words sent in the moment before Alt+Tab may never reach the box. Then exactly the last part of the
@@ -3357,6 +3442,9 @@ namespace Murmur.App
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterReadAtMs = 0;
             ForgetInputInTarget();
+            _liveTargetInputAtMs = 0;
+            _liveWordsAtRest = 0;
+            _liveCaretMoving = false;
             _livePausedAwayLogged = false;
             _liveTakeStartForeignGeneration = 0;
             _liveLastClassifiedForeignGeneration = 0;

@@ -84,7 +84,7 @@ Murmur is silent. It plays no sounds; the pill shows you what's happening.
 ### Good to know
 
 - **See your words as you speak.** They appear on the pill. To have them typed straight into the app, choose that during setup or in **Settings → Engine → Live preview**. A PC that is too slow for it shows the words when you finish.
-- **Edit while you dictate.** When your words are typed live, you can fix something in between: make the change, put the cursor back at the end of your text and keep talking. Murmur leaves your edit alone. In an app whose text box Murmur can't read, live typing stops at your first key press. If Murmur can't add the rest by itself, it copies it for you to paste.
+- **Edit while you dictate.** When your words are typed live, you can fix something anywhere in your dictation and keep talking. Murmur puts the cursor back at the end and leaves your edit alone. In an app whose text box Murmur can't read, live typing stops at your first key press. If Murmur can't add the rest by itself, it copies it for you to paste.
 - **Voice commands are off at first.** Turn on **Use voice commands and spoken corrections** in **Settings → Text** to say "new line", "new paragraph", "scratch that" or "press enter", and to correct yourself out loud.
 - **Something went wrong?** **Settings → General** lists the recent problems. The list never holds your words.
 - **Which microphone?** The Murmur menu shows its name. Murmur follows the one chosen in Windows.

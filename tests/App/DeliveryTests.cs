@@ -1984,6 +1984,19 @@ namespace Murmur.Tests.App
             bool rewound;
             LivePatchPlan again = shortened.PlanUpdate("we walked to the old harbour", "", LiveTargetTier.TierA_Verified, true, out rewound);
             Check(!rewound && again.Backspaces == 0 && again.InsertText == "ked to the old harbour", "and are planned again");
+            // Where the text after the dictation begins.
+            foreach (string[] c in new[] {
+                // end of the box | the text after | how far before the end, or -1
+                new[] { "to the harbour", "", "0" }, new[] { "to the harbour\n", "", "1" }, new[] { "to the harbour \n\n", "\n\n", "3" },
+                new[] { "to the harbour Regards", " Regards", "8" }, new[] { "to the harbour Regards\r\n", " Regards", "10" }, new[] { "to the harbour Regards", " Regards\n", "8" },
+                new[] { "to the harbour regards", " Regards", "-1" }, new[] { "to the harbour", " Regards", "-1" }, new[] { "\n\n", "", "-1" }, new[] { "", "", "-1" } })
+                Check(LiveSeal.CharsFromEnd(c[0], c[1]).ToString() == c[2], "from the end: '" + c[0] + "' and '" + c[1] + "' (" + LiveSeal.CharsFromEnd(c[0], c[1]) + ")");
+            int offset;
+            Check(LiveSeal.FindOnce("we walked ", "home. Regards", ". Reg", out offset) && offset == 4, "ahead of the caret (" + offset + ")");
+            Check(LiveSeal.FindOnce("we walked home. Reg", "ards", ". Reg", out offset) && offset == -5, "behind it (" + offset + ")");
+            Check(LiveSeal.FindOnce("we walked home. R", "egards", ". Reg", out offset) && offset == -3, "and around it (" + offset + ")");
+            Check(!LiveSeal.FindOnce("one. Reg", " two. Reg", ". Reg", out offset) && !LiveSeal.FindOnce("a", "aa", "aa", out offset), "twice is nowhere");
+            Check(!LiveSeal.FindOnce("we walked", " home", ". Reg", out offset), "not there");
             // The place up to which an earlier wording was accepted goes with the words it stood in.
             LiveSpeculativePatcher locked = new LiveSpeculativePatcher("the colour of the harbour we saw", "the colour of the harbour we saw");
             LivePatchPlan first = locked.PlanUpdate("The colour of the harbour we saw today", "", LiveTargetTier.TierB_Guarded, true, out rewound);
