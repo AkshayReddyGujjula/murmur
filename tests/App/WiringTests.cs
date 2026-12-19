@@ -3776,6 +3776,12 @@ namespace Murmur.Tests.App
                     take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
                     Call(take.App, "OnTakeApproachingCap", 5);
                     Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && notices.Count == 0, "1 min left shows on the pill only");
+                    Set(take.App, "_recordedAlertUtc", DateTime.UtcNow.AddSeconds(-5));
+                    Call(take.App, "ShowRecordingPill");
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "putting it back does not list it again");
+                    Call(take.App, "NotifyUnlessOnPill", "Other", "something the pill does not say");
+                    Check(notices.Count == 1, "an alert about something else does not swallow a tray notice");
+                    notices.Clear();
                     Call(take.App, "OnNoMicSound", 4, false);
                     Check(!take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.MicSilent), "another take's microphone is ignored");
                     Call(take.App, "OnNoMicSound", 5, false);
@@ -3878,9 +3884,10 @@ namespace Murmur.Tests.App
         {
             foreach (string failure in new[] { LiveTypingReconciler.EmptyLeftInPlaceMessage, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
                 MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
-                "No local model installed - see Settings > Models", "Local engine runtime not found - see Settings > Engine" })
+                "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
-            foreach (string copied in new[] { LiveTypingReconciler.DivergedClipboardOnlyMessage, "Focus changed - final text copied", "Copied - press Ctrl+V to paste" })
+            foreach (string copied in new[] { LiveTypingReconciler.DivergedClipboardOnlyMessage, "Focus changed - final text copied", "Copied - press Ctrl+V to paste",
+                "Copied - this app runs as administrator; press Ctrl+V", "Copied - not pasted into a password field" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
             foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
                 Check(Murmur.App.Ui.PillAlerts.Get(TrayApp.AlertFor(error)).IsError, "every engine error has a red alert: " + error);

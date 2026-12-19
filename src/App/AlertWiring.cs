@@ -13,6 +13,7 @@ namespace Murmur.App
         private AsrError _lastAsrError;        // why the last local take gave no text
         private PillAlert? _recordedAlert;     // the last alert written down, so one event is listed once
         private DateTime _recordedAlertUtc;
+        private PillAlert? _explained;         // the alert of the latest result, null when it has none
 
         // Shows an alert on the pill, or as a tray notice when the pill is not on screen. With the
         // switch off it is only written down. One that stays is removed with EndAlert.
@@ -28,19 +29,21 @@ namespace Murmur.App
             if (_overlay != null) _overlay.EndAlert(alert);
         }
 
-        // The same for callers that have their own tray notice. False: show that notice.
-        private bool AlertOnPill(PillAlert alert)
+        // The same for callers that have their own tray notice. False: show that notice. Again: put back
+        // what is still true, without listing it twice.
+        private bool AlertOnPill(PillAlert alert, bool again = false)
         {
             if (_disposed || _overlay == null) return false;
             if (_overlay.HasAlert(alert)) return true;
             PillAlertText text = PillAlerts.Get(alert);
-            RecordAlert(text, null);
+            if (!again) RecordAlert(text, null);
             return _settings.PillAlerts && !_overlayFailed && _overlay.ShowAlert(text);
         }
 
         // The overlay asks this for every failed result, refused start and copied-only result.
         private PillAlertText ExplainResult(OverlayMode mode, string message, bool takeEnded)
         {
+            _explained = null;
             if (_disposed) return null;
             PillAlertText text = PillAlerts.ForMessage(mode == OverlayMode.Done, message);
             if (text == null && takeEnded && mode == OverlayMode.Error) text = PillAlerts.Get(PillAlert.DictationFailed);
@@ -52,7 +55,9 @@ namespace Murmur.App
                 code = _lastAsrError.ToString();
             }
             RecordAlert(text, code);
-            return _settings.PillAlerts ? text : null;
+            if (!_settings.PillAlerts) return null;
+            _explained = text.Alert;
+            return text;
         }
 
         internal static PillAlert AlertFor(AsrError error)
@@ -72,10 +77,10 @@ namespace Murmur.App
             }
         }
 
-        // A tray notice for something the pill may be explaining right now; never both.
+        // The tray notice of the result just shown, unless the pill explains that same result.
         private void NotifyUnlessOnPill(string title, string message)
         {
-            if (_overlay == null || !_overlay.AlertShowing) NotifyTray(title, message);
+            if (_overlay == null || _explained == null || !_overlay.HasAlert(_explained.Value)) NotifyTray(title, message);
         }
 
         internal Action<string, string> TrayNoticeForTests { get; set; }

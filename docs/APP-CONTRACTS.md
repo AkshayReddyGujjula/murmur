@@ -1580,7 +1580,7 @@ controller; Program wires them.
   failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
   diarizing pass).
 - **15-minute cap.** At 14 min the recording pill shows the alert `OneMinuteLeft`. With pill alerts off it shows
-  `SetRecordingWarning("1 min left")` (both re-applied after any `ShowMode(Recording)`) and the tray notes to pause at 15 min until recording shows again. At
+  `SetRecordingWarning("1 min left")` (both re-applied after any `ShowMode(Recording)`) and only then the tray notes to pause at 15 min until recording shows again. At
   15 min, if speech is still present (take activity: a speech frame with under 10 s of trailing silence,
   or the latest running-preview Silero verdict hears speech with under 10 s of trailing silence) and the
   session is unlocked on the default-input desktop, the take finishes with a "· continued at 15 min" note
