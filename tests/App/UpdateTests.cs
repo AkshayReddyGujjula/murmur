@@ -116,10 +116,10 @@ namespace Murmur.Tests.App
         private static string Self { get { return Assembly.GetExecutingAssembly().Location; } }
 
         // A tiny program with the VERSION resource build.mjs embeds.
-        private static byte[] BuildRelease(string version)
+        private static byte[] BuildRelease(string version, string name = "Murmur")
         {
             string folder = Folder("build");
-            string resource = Path.Combine(folder, "Murmur.VERSION"), exe = Path.Combine(folder, "Murmur.exe");
+            string resource = Path.Combine(folder, "Murmur.VERSION"), exe = Path.Combine(folder, name + ".exe");
             File.WriteAllText(resource, version + "\n");
             CompilerParameters options = new CompilerParameters { GenerateExecutable = true, OutputAssembly = exe };
             options.EmbeddedResources.Add(resource);
@@ -301,6 +301,8 @@ namespace Murmur.Tests.App
         {
             Check(EmbeddedVersion.Read(release040) == "0.4.0" && EmbeddedVersion.Read(release050) == "0.5.0" && EmbeddedVersion.Read(release040) == "0.4.0", "embedded versions, read more than once");
             Check(EmbeddedVersion.Read(Encoding.ASCII.GetBytes("<html>")) == null && EmbeddedVersion.Read(File.ReadAllBytes(Self)) == null, "no embedded version");
+            // In the real tray the running program and the download are both called Murmur.
+            Check(EmbeddedVersion.Read(BuildRelease("0.6.0", Assembly.GetExecutingAssembly().GetName().Name)) == "0.6.0", "a download with the running program's own assembly name");
             Rig rig = new Rig();
             rig.Service.UpdateNow();
             Check(rig.Commands.Count == 2 && rig.Commands[0] == "api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name", "the lookup command");
@@ -465,6 +467,14 @@ namespace Murmur.Tests.App
                 rig.Service.UpdateNow();
                 Check(rig.Installed == Convert.ToBase64String(release040) && rig.Restarts == 1, "'" + step + "' works at the next click");
             }
+            Rig broken = new Rig();
+            string installed = Path.Combine(broken.Install, "Murmur.exe"), kept = Path.Combine(broken.Install, "Murmur.previous.exe");
+            broken.Host.Installer.Move = delegate(string from, string to) { if (to == installed) throw new IOException("locked"); File.Move(from, to); };
+            broken.Service.UpdateNow();
+            Check(!File.Exists(installed) && File.ReadAllText(kept) == "old" && broken.Restarts == 0, "even a failed way back keeps the old version and its tray");
+            broken.Host.Installer.Move = File.Move;
+            broken.Service.UpdateNow();
+            Check(broken.Restarts == 1 && File.ReadAllText(kept) == "old" && broken.Installed == Convert.ToBase64String(release040), "the next click repairs that");
             Rig scanned = new Rig();
             int locked = 0;
             scanned.Host.Installer.Move = delegate(string from, string to) { if (locked++ % 3 != 2) throw new IOException("scanner"); File.Move(from, to); };
@@ -682,9 +692,9 @@ namespace Murmur.Tests.App
             File.WriteAllText(Path.Combine(data, "update.ini"), "AvailableVersion=99.0.0");
             typeof(TrayApp).GetField("_dataDir", Private).SetValue(app, data);
             typeof(TrayApp).GetField("_log", Private).SetValue(app, new Murmur.App.Core.AppLog(log));
+            UpdateRestart.ReadyEvent = "Local\\Murmur.Test." + Guid.NewGuid().ToString("N");
             using (EventWaitHandle ready = new EventWaitHandle(false, EventResetMode.ManualReset, UpdateRestart.ReadyEvent))
             {
-                ready.Reset();
                 foreach (string[] args in new[] { new string[0], new[] { "--background" }, new[] { "--update-failed" }, new[] { "--updated" } })
                 {
                     Check(!ready.WaitOne(0), "no signal yet");

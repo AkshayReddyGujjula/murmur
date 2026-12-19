@@ -55,7 +55,7 @@ namespace Murmur.App
     {
         internal static UpdateInstaller Pending;   // set once the files are swapped
 
-        internal static string ReadyEvent { get { return "Local\\Murmur.Updated." + Program.UserKey(); } }
+        internal static string ReadyEvent = "Local\\Murmur.Updated." + Program.UserKey();   // tests use their own
 
         internal static void Finish()
         {

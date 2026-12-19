@@ -2016,7 +2016,8 @@ Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT
 ## Updates (`src/App/Update/`, namespace `Murmur.App.Update`)
 
 Test file: `tests/App/UpdateTests.cs` (group `Update`). `TrayUpdates.cs` (namespace `Murmur.App`) is the
-wiring: the tray's half (`partial class TrayApp`), `UpdateBusy` and `UpdateRestart`.
+wiring: the tray's half (`partial class TrayApp`), `UpdateBusy` and `UpdateRestart`. The other files use only
+`Core.AtomicFile` and `StartupArguments` from outside the module.
 
 **gh.** The repository is private, so Murmur asks the GitHub CLI already signed in on the PC (`GhCli`). Murmur
 never reads, passes, stores or logs a token, and makes no network call of its own for updates. `gh.exe` comes

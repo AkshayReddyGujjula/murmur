@@ -29,6 +29,8 @@ namespace Murmur.App.Update
         // Throws when a step fails; Murmur.exe is then the old version again.
         public void Install(byte[] bytes)
         {
+            // An earlier update could not even put the old version back: do that first.
+            if (!File.Exists(_exe) && File.Exists(_previous)) Retry(delegate { Move(_previous, _exe); });
             Retry(delegate { Write(_next, bytes); });
             Retry(delegate { Delete(_previous); });
             Retry(delegate { Move(_exe, _previous); });
