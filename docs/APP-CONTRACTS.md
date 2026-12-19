@@ -1912,7 +1912,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   **The caret goes back by itself (`ReturnLiveCaret`), but edits always win.** Words alone never prove that an
   edit is over. The user must have paused and speak again (`LiveUserSpeaksAgain`): the recognizer looked at 1.2 s
   of audio after the last new word without another one (`NoteLiveWords`, measured in `LiveAgreementUpdate.HeardMs`
-  and not in time, so a slow or busy PC is no pause), and then two new words or a committed one came, counted
+  and not in time, so a slow or busy PC is no pause), and then two new words or a committed one came (more than
+  ever before in the take, as a last word may drop out in the silence and return), counted
   from 700 ms after the last key or click. The pause may begin before or during the edit; a key or click after
   the first new word needs a new one. The last key or click must be 1.2 s old. A click, caret key or editing
   key within 3 s after a return (not Enter or Ctrl+C) ends returns for the take. When a check then finds the

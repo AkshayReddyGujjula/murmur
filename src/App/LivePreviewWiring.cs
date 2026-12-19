@@ -2559,7 +2559,7 @@ namespace Murmur.App
             else if (heardMs - _liveLastWordHeardMs >= SpeechPauseMs && !(PauseGate.IsPaused && _livePauseSeen && words > _liveWordsAtPause))
             {
                 _livePauseSeen = true;
-                _liveWordsAtPause = words;
+                _liveWordsAtPause = _liveWordsHeard; // not words: a last word may drop out in the silence and come back
             }
         }
 
@@ -3190,7 +3190,7 @@ namespace Murmur.App
                 bool editable = LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName) != LiveTargetEditableState.NotEditable;
                 // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
                 bool enough = !inputDiverged || (!ImeState.IsComposing(_liveTarget.FocusHandle)
-                    && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim()));
+                    && (typedText.Length >= 16 || LiveSeal.TrimBox(tail.TailText) == typedText.Trim() || StandsRightAfterTypedText(LiveSeal.PlainChars(tail.TailText))));
                 bool samePlace = !mayHaveMoved || FollowsSameText(tail);
                 if (tailVerified && editable && enough && samePlace)
                 {

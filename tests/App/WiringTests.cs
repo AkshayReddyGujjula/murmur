@@ -73,6 +73,7 @@ namespace Murmur.Tests.App
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
                 SentMessages();
+                HarmlessKeyAtTheEnd();
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
                 BoxesAsChromeReportsThem();
@@ -1463,6 +1464,33 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A key right before or after key-up that leaves the caret at the end is no reason to copy the rest, also
+        // after an earlier edit.
+        private static void HarmlessKeyAtTheEnd()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string how in new[] { "Ctrl+C", "arrow and back" })
+                foreach (bool earlierEdit in new[] { false, true })
+                foreach (bool afterKeyUp in new[] { false, true })
+                foreach (string more in new[] { " so", " and then we walked home" })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        Speak(take, "We went to the big ship");
+                        if (earlierEdit) { take.Edit("We went to the big "); PressAndWait(take, Back); }
+                        string raw = "We went to the big ship" + more;
+                        Speak(take, raw);
+                        string typed = take.Text;
+                        if (afterKeyUp) Set(take.App, "_stopping", true);
+                        if (how == "Ctrl+C") take.Key(0x43, AwayHarness.Ctrl); else { take.Key(LeftKey); take.Key(0x27); }
+                        string end = Final(take, raw + " again.");
+                        Check(end == typed + " again.", tier + ", " + how + (earlierEdit ? ", after an edit" : "") + (afterKeyUp ? ", after key-up" : "") + ", '" + more + "': the rest is typed [" + end + "]");
+                    }
+                }
+            }
+        }
+
         // The same sentence stands in the box twice and the user goes behind the other one: nothing may be
         // typed there, and above all nothing deleted.
         private static void SameWordsTwiceInTheBox()
@@ -2128,7 +2156,7 @@ namespace Murmur.Tests.App
             const string said = "we walked to the old harbour this morning", more = said + " and then home";
             foreach (LiveTargetTier tier in Tiers)
             {
-                foreach (string what in new[] { "click at the end", "edit", "away", "stuck, then click", "stuck, then away", "stuck, then key", "stuck, take ends", "stuck, take is dropped", "stuck, other message", "stuck, box not known",
+                foreach (string what in new[] { "click at the end", "edit", "keys go on", "slow keys go on", "away", "stuck, then click", "stuck, then away", "stuck, then key", "stuck, take ends", "stuck, take is dropped", "stuck, other message", "stuck, box not known",
                     "nothing said", "key in an unreadable box", "stopped twice", "stop before words", "password", "stop at the end" })
                 {
                     using (AwayHarness take = EditTake(tier, "", " Regards"))
@@ -2225,6 +2253,25 @@ namespace Murmur.Tests.App
                             Check(Signs(take) == "bars ", name + "paused");
                             SpeakAgain(take, more);
                             Check(!take.Paused && Signs(take) == "", name + "and on (" + Signs(take) + ")");
+                        }
+                        else if (what.EndsWith("keys go on", StringComparison.Ordinal))
+                        {
+                            // The user edits in the middle and speaks: the words wait on purpose.
+                            take.Click(FakeTarget, true);
+                            take.PlaceCaret(20);
+                            int polls = what == "keys go on" ? 2 : 7;
+                            string speech = said;
+                            for (int key = 0; key < 8; key++)
+                            {
+                                take.Key(0x41);
+                                take.Document.Append('a');
+                                for (int i = 0; i < polls; i++)
+                                {
+                                    take.Say(speech += " on", "");
+                                    take.Poll(400);
+                                    Check(Signs(take) == "bars ", name + "no request while keys come (" + Signs(take) + ")");
+                                }
+                            }
                         }
                         else if (what == "away")
                         {
@@ -2372,7 +2419,7 @@ namespace Murmur.Tests.App
             const string said = "we walked to the old harbour this morning";
             foreach (LiveTargetTier tier in Tiers)
             {
-                foreach (string how in new[] { "last words late, then thinking", "one uncertain word", "one settled word", "two uncertain words", "word right after the key", "key after speaking again", "slow PC", "busy PC", "silence known", "Ctrl+C" })
+                foreach (string how in new[] { "last words late, then thinking", "one uncertain word", "one settled word", "two uncertain words", "last word drops out and returns", "short breath", "word right after the key", "key after speaking again", "slow PC", "busy PC", "silence known", "Ctrl+C" })
                 {
                     using (AwayHarness take = EditTake(tier, "", " Regards"))
                     {
@@ -2399,6 +2446,24 @@ namespace Murmur.Tests.App
                             take.Poll(1200);
                             take.Poll(1200);
                             take.Say(said + " and then we went", "");
+                        }
+                        else if (how == "last word drops out and returns")
+                        {
+                            take.Quiet(700);
+                            take.Say(said.Substring(0, said.LastIndexOf(' ')), "");
+                            take.Quiet(800);
+                            take.Say(said, "");
+                            for (int i = 0; i < 4; i++) take.Poll(400);
+                            Check(take.CaretMoves == 0, name + "nobody spoke");
+                            take.Say(said + " and then", "");
+                            moves = true;
+                        }
+                        else if (how == "short breath")
+                        {
+                            take.Poll(600);
+                            take.Say(said + " and", "");
+                            take.Quiet(900);
+                            take.Say(said + " and then we", "");
                         }
                         else if (how == "silence known")
                         {
