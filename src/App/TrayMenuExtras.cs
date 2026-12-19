@@ -48,6 +48,24 @@ namespace Murmur.App
             return "Microphone: " + (name.Length <= MicNameLength ? name : name.Substring(0, MicNameLength - 1).TrimEnd() + "\u2026");
         }
 
+        private bool MenuStartsTake { get { return (_takeId == 0 || _stopping) && !_queuedByCap; } }
+
+        private TrayItem DictationItem()
+        {
+            if (!MenuStartsTake) return Item("Stop dictation", OnHotkey);
+            return Item("Start dictation", delegate { Post(StartFromMenu); }); // once the menu has closed
+        }
+
+        // The menu took the focus. Without the user's window back in front, the take would belong to the
+        // taskbar: no live typing, and the text would be pasted nowhere.
+        private void StartFromMenu()
+        {
+            string why;
+            if (MenuStartsTake && _front != null && !_front.TryBringBack(_settings.RestoreMinimizedTarget, out why))
+                _log.Info("Dictation started from the menu without a window to go back to: " + why);
+            OnHotkey();
+        }
+
         private TrayItem PasteLastItem()
         {
             string shortcut = _settings.PasteLastShortcut.IsEmpty ? "" : "   " + _settings.PasteLastShortcut.Label;

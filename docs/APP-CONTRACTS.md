@@ -347,6 +347,7 @@ replace that session's clipboard. Neither test mode sends input.
   brings back the window the user was in before the menu (`FrontWindow`: a foreground event hook that
   skips Murmur, the taskbar and other shell windows) and then runs the same Paste last. If that window
   is gone, hidden, does not come back or ends up with nothing focused, or the desktop was in front, the text is only copied.
+  "Start dictation" in the tray menu brings the window back the same way; without one it starts anyway.
 - **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
   process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
   answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless

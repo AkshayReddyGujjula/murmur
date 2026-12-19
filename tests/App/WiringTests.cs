@@ -4368,6 +4368,22 @@ namespace Murmur.Tests.App
             }
         }
 
+        private sealed class FakeFront : IWindowApi
+        {
+            public IntPtr Front = new IntPtr(0x600); // the taskbar
+            public int Activations;
+            public IntPtr Foreground() { return Front; }
+            public bool Exists(IntPtr window) { return true; }
+            public uint ProcessOf(IntPtr window) { return 10; }
+            public long ProcessStart(uint processId) { return 1000; }
+            public IntPtr FocusOf(IntPtr window) { return new IntPtr(0x501); }
+            public bool IsHung(IntPtr window) { return false; }
+            public bool IsMinimized(IntPtr window) { return false; }
+            public void Unminimize(IntPtr window) { }
+            public void Activate(IntPtr window, IntPtr focus) { Activations++; Front = window; }
+            public void Wait(int milliseconds) { }
+        }
+
         private static void PasteLastInTheTrayMenu()
         {
             using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
@@ -4400,6 +4416,28 @@ namespace Murmur.Tests.App
                 Check(micLine(), "the menu names the microphone");
                 string shortened = TrayApp.MicHeader("Microphone Array (Intel\u00ae Smart Sound Technology for Digital Microphones)");
                 Check(shortened == "Microphone: Microphone Array (Intel\u00ae Smar\u2026", "a long name is shortened (got \"" + shortened + "\")");
+
+                // "Start dictation" goes back to the user's window first; "Stop dictation" moves nothing.
+                FakeFront windows = new FakeFront();
+                FrontWindow front = new FrontWindow(windows, delegate { return "AppWindow"; }, 99, null);
+                front.Note(new IntPtr(0x500));
+                Set(take.App, "_front", front);
+                Set(take.App, "_overlayFailed", true); // so no take really starts
+                Func<string, bool> offers = delegate(string text)
+                {
+                    return ((List<Murmur.App.Ui.TrayItem>)Call(take.App, "BuildMenu")).Exists(delegate(Murmur.App.Ui.TrayItem i) { return i.Text == text; });
+                };
+                Check(offers("Start dictation") && !offers("Stop dictation"), "the menu offers to start");
+                Call(take.App, "StartFromMenu");
+                Check(windows.Activations == 1 && windows.Front == new IntPtr(0x500), "a start from the menu brings the user's window back");
+                windows.Front = new IntPtr(0x600);
+                Set(take.App, "_takeId", 5);
+                Check(offers("Stop dictation") && !offers("Start dictation"), "the menu offers to stop");
+                Call(take.App, "StartFromMenu"); // a take began while the menu was open
+                Check(windows.Activations == 1 && windows.Front == new IntPtr(0x600), "stopping moves no window");
+                Set(take.App, "_takeId", 0);
+                Set(take.App, "_overlayFailed", false);
+                Set(take.App, "_front", null);
 
                 // No window was in front: the text is copied, never pasted somewhere else.
                 WithBusyClipboard(delegate { Call(take.App, "PasteLastFromMenu"); });

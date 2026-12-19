@@ -4281,7 +4281,7 @@ namespace Murmur.App
                 menu.Add(Separator());
             }
             // While a take finishes, the item queues the next one, unless that is queued at the cap already.
-            menu.Add(Item((_takeId == 0 || _stopping) && !_queuedByCap ? "Start dictation" : "Stop dictation", OnHotkey));
+            menu.Add(DictationItem());
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
             menu.Add(Item("Transcribe a file…", OpenTranscribeFiles));
