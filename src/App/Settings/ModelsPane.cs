@@ -293,7 +293,7 @@ namespace Murmur.App.Settings
                 if (!IsDisposed) SetStatus(finished, false);
             }
             catch (OperationCanceledException) { if (!IsDisposed) SetStatus(cancelled, false); }
-            catch (Exception error) { if (!IsDisposed) SetStatus(error.Message, true); }
+            catch (Exception error) { if (!IsDisposed) SetStatus(ModelDownloader.Describe(error), true); }
             finally
             {
                 if (_cancel != null) { _cancel.Dispose(); _cancel = null; }

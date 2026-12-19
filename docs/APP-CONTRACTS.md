@@ -89,7 +89,7 @@ never block; all timers post into the inbox):
 1. **Start:** create session and terminal, feed `Output` into a `TerminalScreen(OwnedTerminal.TerminalColumns, OwnedTerminal.TerminalRows)`
    (reply callback writes back to the terminal), poll `ScreenParser.Read(screen.Snapshot())`
    every `PollMs`. Ready when Kind==Ready. NeedsSignIn -> Failed("Sign in needed — open the
-   tray menu and choose Sign in"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
+   tray menu and choose Account, then Sign in to Claude"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
    choose Sign in from the tray menu"), Faulted. Timeout -> Failed("Claude did not start"), Faulted.
    Never send Enter or any other key during startup.
 2. **BeginTake** while Ready: if ComposerText is non-empty, first discard it (export, ignore).
@@ -1048,7 +1048,7 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, Run setup again…, overlay position, keep history + limit, clear history, logs
+**Panes.** General (autostart, Run setup again…, recording pill position, keep history + limit, clear history, logs
 folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
@@ -1070,7 +1070,7 @@ with size and delete, .gguf import with progress and cancel, disabled download b
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
 right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
 average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
-from the embedded `VERSION` resource, links, licences note). Ctrl+Tab cycles sections. A row caption, inline
+from the embedded `VERSION` resource, links, licenses note). Ctrl+Tab cycles sections. A row caption, inline
 suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
 is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
 problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
@@ -1963,7 +1963,7 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
-  (open `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
+  (Open transcript for `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
   download, progress and a toggle available after installation. **Label speakers** applies the same
   post-pass to a finished or recovered meeting that still has its system WAV and transcript.
 

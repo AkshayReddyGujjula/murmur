@@ -353,8 +353,8 @@ namespace Murmur.App.Settings
                 }
                 catch (Exception error) { Host.ShowError("Couldn't open setup: " + error.Message); }
             }));
-            Section("Voice indicator");
-            _placement = Combo("Indicator position", new string[] { "Bottom of the screen", "Top of the screen" },
+            Section("Recording pill");
+            _placement = Combo("Recording pill position", new string[] { "Bottom of the screen", "Top of the screen" },
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.Placement = index == 1 ? OverlayPlacement.TopCenter : OverlayPlacement.BottomCenter; }); });
             Row("Position", _placement);
             Section("History");
@@ -605,7 +605,7 @@ namespace Murmur.App.Settings
         // audio in memory only (no backup files at all).
         internal static readonly TakeBackupPolicy[] BackupPolicyOrder = { TakeBackupPolicy.ArchiveAll, TakeBackupPolicy.FailuresOnly, TakeBackupPolicy.Off };
         internal static readonly string[] BackupPolicyLabels = {
-            "Keep all dictations for 3 days (rolling archive)",
+            "Keep all dictations (rolling archive)",
             "Failed and interrupted takes only",
             "Off (keep audio in memory only)" };
 
@@ -695,7 +695,7 @@ namespace Murmur.App.Settings
             Section("Claude lifetime");
             _always = Radio("Always ready", EngineMode.AlwaysReady);
             Add(_always);
-            Note("Starts instantly. Claude stays loaded and uses about 380 MB while idle.");
+            Note("Starts instantly. Claude stays loaded and uses memory while idle.");
             _sleep = Radio("Sleep after", EngineMode.UnloadWhenIdle);
             _minutes = Number("Minutes idle before Claude sleeps", 1, 240, 5, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.IdleUnloadMinutes = value; }); });
             FlowLayoutPanel sleepRow = Flow();
@@ -1047,10 +1047,10 @@ namespace Murmur.App.Settings
                     : "Murmur isn't running. Start it, then try again.";
             }));
             status = Note("");
-            Section("Licences");
+            Section("Licenses");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
                  "Claude Code is installed separately and is covered by Anthropic's terms. " +
-                 "Speech models you import keep their own licences.");
+                 "Speech models you import keep their own licenses.");
         }
 
         private LinkLabel Link(string text, string url)

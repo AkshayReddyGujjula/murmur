@@ -135,7 +135,7 @@ namespace Murmur.App.Settings
                 _list.Items.Add(item);
             }
             _list.EndUpdate();
-            _empty.Text = !Host.Current.KeepHistory ? "History is off. Turn it on in General."
+            _empty.Text = !Host.Current.KeepHistory ? "History is off. Turn it on in Settings > General."
                 : _entries.Count == 0 ? "Nothing yet. Your transcripts appear here."
                 : _list.Items.Count == 0 ? "No transcripts match." : _entries.Count + " saved transcripts.";
             _clear.Enabled = _entries.Count > 0;
