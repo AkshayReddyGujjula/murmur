@@ -23,7 +23,8 @@ namespace Murmur.App.Ui
             int sourceStride,
             int width,
             int height,
-            byte[] destination)
+            byte[] destination,
+            int rows = Int32.MaxValue)   // only this many rows from the top
         {
             if (source == null) throw new ArgumentNullException("source");
             if (destination == null) throw new ArgumentNullException("destination");
@@ -34,7 +35,7 @@ namespace Murmur.App.Ui
             if (sourceStride < rowBytes) throw new ArgumentOutOfRangeException("sourceStride");
             if (destination.Length < rowBytes * height) throw new ArgumentException("Destination is too small.", "destination");
 
-            for (int row = 0; row < height; row++)
+            for (int row = 0; row < Math.Min(height, rows); row++)
             {
                 int src = row * sourceStride;
                 int dst = (height - 1 - row) * rowBytes;
@@ -344,7 +345,8 @@ namespace Murmur.App.Ui
             packedPixels = new byte[bytes];
         }
 
-        internal void Present(IntPtr windowHandle, int x, int y)
+        // rows: how many rows from the top were drawn again since the last call.
+        internal void Present(IntPtr windowHandle, int x, int y, int rows = Int32.MaxValue)
         {
             if (disposed) throw new ObjectDisposedException("OverlayFramePresenter");
             if (frame == null || frameGraphics == null || packedPixels == null)
@@ -359,7 +361,7 @@ namespace Murmur.App.Ui
                 // The screen DC is cheap and follows display changes; the memory DC, DIB and
                 // both pixel buffers stay cached until the dimensions change or the window closes.
                 EnsureSurface(screenDc, width, height);
-                PackFrame();
+                PackFrame(Math.Min(rows, height));
 
                 POINT destination = new POINT();
                 destination.X = x;
@@ -451,16 +453,16 @@ namespace Murmur.App.Ui
             }
         }
 
-        private void PackFrame()
+        private void PackFrame(int rows)
         {
             BitmapData data = frame.LockBits(
-                new Rectangle(0, 0, width, height),
+                new Rectangle(0, 0, width, rows),
                 ImageLockMode.ReadOnly,
                 PixelFormat.Format32bppArgb);
             try
             {
                 int stride = data.Stride;
-                int required = stride * height;
+                int required = stride * rows;
                 if (rawPixels == null || rawPixels.Length < required) rawPixels = new byte[required];
                 Marshal.Copy(data.Scan0, rawPixels, 0, required);
                 OverlayPixels.PackPremultipliedBottomUp(
@@ -468,7 +470,8 @@ namespace Murmur.App.Ui
                     stride,
                     width,
                     height,
-                    packedPixels);
+                    packedPixels,
+                    rows);
             }
             finally
             {

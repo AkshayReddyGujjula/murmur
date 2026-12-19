@@ -68,7 +68,6 @@ namespace Murmur.App.Audio
             principals.Add(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
 
             DirectorySecurity security = new DirectorySecurity();
-            security.SetOwner(user);
             security.SetAccessRuleProtection(true, false);
             foreach (SecurityIdentifier principal in principals)
             {
@@ -81,8 +80,10 @@ namespace Murmur.App.Audio
             }
 
             DirectorySecurity actual = null;
+            bool ownedByUser = false;
             if (!Directory.Exists(full))
             {
+                security.SetOwner(user);
                 Directory.CreateDirectory(full, security);
             }
             else
@@ -93,6 +94,7 @@ namespace Murmur.App.Audio
                 {
                     DirectorySecurity existing = Directory.GetAccessControl(full, AccessControlSections.Access | AccessControlSections.Owner);
                     if (MatchesExpectedAcl(existing, principals)) actual = existing;
+                    ownedByUser = user.Equals(existing.GetOwner(typeof(SecurityIdentifier)));
                 }
                 catch (Exception)
                 {
@@ -100,6 +102,9 @@ namespace Murmur.App.Audio
                 }
                 if (actual == null)
                 {
+                    // An owner may always change the rules, but setting the same owner again needs more than
+                    // the inherited rights of a data folder that was copied to another drive.
+                    if (!ownedByUser) security.SetOwner(user);
                     Directory.SetAccessControl(full, security);
                 }
             }
