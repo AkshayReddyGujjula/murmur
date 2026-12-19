@@ -48,6 +48,7 @@ namespace Murmur.Tests.App
                 TestRulesReader(baseDir);
                 Console.WriteLine("PASS: enter focus re-check, stall-tolerant paste wait, rules reload keeps last good rules.");
                 TestTargetRestore();
+                TestFrontWindow();
                 TestPasteIntoSettings(baseDir);
                 Console.WriteLine("PASS: paste into the original window: restore, guards, return, copy-only fallbacks, settings.");
                 TestLiveTypingGuardsAndFocusStop();
@@ -755,6 +756,54 @@ namespace Murmur.Tests.App
         private static PasteDecision Inject(IntPtr window)
         {
             return AutoPaste.Decide(new PasteTargetInfo { HasWindow = true, ProcessName = "notepad.exe", ClassName = "Notepad", TargetIntegrity = 0x2000, OwnIntegrity = 0x2000 });
+        }
+
+        // Paste last from the tray menu goes to the window the user was in before the menu.
+        private static void TestFrontWindow()
+        {
+            FakeWindows api = Desktop();
+            IntPtr taskbar = new IntPtr(0x300), desktop = new IntPtr(0x301), own = new IntPtr(0x302);
+            api.Add(taskbar, 30, 3000, IntPtr.Zero);
+            api.Add(desktop, 30, 3000, IntPtr.Zero);
+            api.Add(own, 99, 9000, IntPtr.Zero);
+            IntPtr hidden = IntPtr.Zero;
+            Func<IntPtr, string> classOf = delegate(IntPtr w) { return w == hidden ? null : w == taskbar ? "Shell_TrayWnd" : w == desktop ? "Progman" : "AppWindow"; };
+            FrontWindow front = new FrontWindow(api, classOf, 99);
+            string why;
+            Check(!front.TryBringBack(false, out why) && why != null && api.Activations == 0, "with no window known nothing is brought back");
+            front.Note(Browser);
+            front.Note(Editor);
+            front.Note(taskbar);
+            front.Note(own);
+            front.Note(IntPtr.Zero);
+            Check(front.Last.Window == Editor && front.Last.ProcessId == 10 && front.Last.ProcessStart == 1000, "the taskbar and Murmur's own menu do not replace the window");
+            api.Front = taskbar;
+            Check(front.TryBringBack(false, out why) && api.Front == Editor && api.FocusOf(Editor) == EditorBox, "the window comes back with its own focus");
+
+            api.Front = taskbar;
+            hidden = Editor;
+            Check(!front.TryBringBack(false, out why) && api.Front == taskbar, "a window that went into the background for good gets no paste");
+            hidden = Browser;
+            front.Note(Browser);
+            Check(front.Last.Window == Editor, "a window that is hidden again does not count");
+            hidden = IntPtr.Zero;
+            api.LockForeground = true;
+            Check(!front.TryBringBack(false, out why) && api.Front == taskbar, "a window that does not come back gets no paste");
+            api.LockForeground = false;
+            api.Windows[Editor].Minimized = true;
+            Check(!front.TryBringBack(false, out why) && front.TryBringBack(true, out why), "a minimized window follows the setting");
+            api.Starts[10] = 5555;
+            Check(!front.TryBringBack(false, out why), "a restarted app is another window");
+            api.Windows.Remove(Editor);
+            Check(!front.TryBringBack(false, out why), "a closed window gets no paste");
+
+            front.Note(Browser);
+            front.Note(desktop);
+            Check(front.Last == null && !front.TryBringBack(false, out why), "on the desktop there is no window to paste into");
+            foreach (string shell in new[] { "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow" })
+                Check(FrontWindow.KindOf(shell) == FrontWindow.Kind.Shell, shell + " is passed through on the way to the icon");
+            Check(FrontWindow.KindOf("CabinetWClass") == FrontWindow.Kind.App && FrontWindow.KindOf("") == FrontWindow.Kind.App, "Explorer folders and unknown windows count as apps");
+            using (FrontWindow real = new FrontWindow()) Check(real.Start(), "Windows accepts the hook");
         }
 
         private static void TestTargetRestore()

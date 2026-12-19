@@ -342,7 +342,10 @@ replace that session's clipboard. Neither test mode sends input.
   paste". A one-time `PasteTargetChosen=True` migration moves pre-0.2 files that had `PasteInto=CurrentWindow`
   without `PasteTargetChosen` to `OriginalWindow`, while preserving any explicit `ReturnToPreviousWindow`
   value in the file; once saved with `PasteTargetChosen=True`, explicit choices (including `CurrentWindow`)
-  are kept. Paste last always targets the current window.
+  are kept. Paste last always targets the current window. "Paste last dictation" in the tray menu first
+  brings back the window the user was in before the menu (`FrontWindow`: a foreground event hook that
+  skips Murmur, the taskbar and other shell windows) and then runs the same Paste last. If that window
+  is gone, hidden or does not come back, or the desktop was in front, the text is only copied.
 - **Switching back.** Before copying, the start window must still exist (`IsWindow`), belong to the same
   process instance (PID and `GetProcessTimes` creation time, so a reused HWND or restarted app fails),
   answer `SendMessageTimeout(WM_NULL)` within 250 ms, and not be minimized unless
@@ -1124,7 +1127,7 @@ focus loss or after 30 s. It cannot stop Windows acting on the Win key itself.
 `ModelPaths.DefaultRoot(AppDataLocation.Root)` = `<data>\models`. Relative or multi-line values
 load as the default.
 
-The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent,
+The tray menu keeps only: status headers, Start/Stop/Cancel dictation, Auto paste, Recent, Paste last dictation,
 Settings…, Update Murmur (Update to X once a check found X), Run setup…, Install Claude Code
 (when missing), Account (sign in, first-time setup, restart Claude engine), Quit.
 

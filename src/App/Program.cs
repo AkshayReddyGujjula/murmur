@@ -975,6 +975,7 @@ namespace Murmur.App
             // publishes real facts, MaybePrewarmLocalAfterStartupProbe warms the model and
             // Vulkan shaders before take #1 (Astra E2: never with Unknown facts).
             if (LocalAllowed) KickHardwareFactsRefresh(true);
+            StartFrontWindow();
             _tray = new TrayIcon(BuildMenu);
             _tray.SetState(false, "Murmur");
             _trayRetry = new System.Windows.Forms.Timer();
@@ -2097,6 +2098,14 @@ namespace Murmur.App
         {
             if (_takeId != 0 || _overlayFailed) return;
             CancelPendingPaste();
+            string text = PasteLastText();
+            if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
+            _resultNote = null;
+            Deliver(text, null, "last transcript", true); // always the current window
+        }
+
+        private string PasteLastText()
+        {
             string text = null;
             if (_settings.KeepHistory)
             {
@@ -2104,9 +2113,7 @@ namespace Murmur.App
                 if (items.Count > 0) text = items[0].Text;
             }
             else text = _lastTranscript;
-            if (string.IsNullOrEmpty(text)) { _overlay.ShowResult(false, "Nothing to paste yet"); return; }
-            _resultNote = null;
-            Deliver(text, null, "last transcript", true); // always the current window
+            return text;
         }
 
         // explicitPaste: paste-last pastes even with auto paste off (DeliveryRules).
@@ -4297,6 +4304,7 @@ namespace Murmur.App
                 if (_lastTranscript != null) recent.Children.Add(CopyItem(_lastTranscript, "last"));
             }
             menu.Add(recent);
+            menu.Add(PasteLastItem());
             menu.Add(Separator());
 
             menu.Add(Item("Settings…", OpenSettings));
@@ -4602,6 +4610,7 @@ namespace Murmur.App
             if (_input != null) _input.Dispose();
             if (_messages != null) _messages.Dispose();
             StopUpdates();
+            StopFrontWindow();
             if (_suspendedBy != null) _suspendedBy.Dispose();
             _hotkeys.Dispose();
             _mic.Dispose();
