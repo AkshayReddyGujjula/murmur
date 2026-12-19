@@ -603,7 +603,10 @@ public sealed class ShortcutHook : IDisposable { // WH_KEYBOARD_LL (+ WH_MOUSE_L
   the following Right Alt down. Other apps' injected input is processed normally.
 - **Esc** cancels (and is swallowed) only while a take is active and `EscapeCancels` is on, except
   recognized Escape window-switch chords (`Ctrl+Shift+Esc` Task Manager, `Ctrl+Esc` Start menu,
-  `Alt+Esc`, `Win+Esc`) which pass through to Windows.
+  `Alt+Esc`, `Win+Esc`) which pass through to Windows. An open menu gets it first: when the last key or click of the
+  take was a right click, the menu key or Shift+F10 (arrow keys may follow), in whatever window, one press of Esc
+  reaches the app and only the next one cancels (`ShortcutMachine.MenuOpen`). The hook thread notes this itself from the input it queues,
+  as Esc can come before the tray has handled the click. The `RegisterHotKey` fallback sees no clicks, so there Esc always cancels.
 - **Extras.** `PasteLastShortcut` re-delivers the newest Recent entry (or the in-memory last transcript
   when history is off) through the same password, elevation, terminal and clipboard rules as a take, and
   **always pastes**, even with auto paste off (`DeliveryRules.ShouldPaste(autoPaste, explicitPaste)`);

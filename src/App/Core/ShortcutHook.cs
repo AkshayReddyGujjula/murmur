@@ -474,6 +474,7 @@ namespace Murmur.App.Core
         private void QueueForeignInput(ForeignInputInfo info)
         {
             _foreignInputFlag = 1;
+            _machine.MenuOpen = OpensMenu(info) || (_machine.MenuOpen && IsCaretKey(info)); // the arrow keys only move about in it
             if (_foreignInputDetails.Count == MaxForeignInputDetails) _foreignInputDetails.Dequeue();
             _foreignInputDetails.Enqueue(info);
             Post(MsgForeign, IntPtr.Zero);

@@ -79,6 +79,7 @@ namespace Murmur.Tests.App
                 SameWordsTwiceInTheBox();
                 EditsMadeWithTheMouse();
                 NothingIsTypedIntoAnOpenMenu();
+                EscapeClosesTheMenuAndTheTakeGoesOn();
                 BoxesAsChromeReportsThem();
                 BoxThatHidesItsText();
                 WordsLostWhileLeaving();
@@ -619,8 +620,10 @@ namespace Murmur.Tests.App
             }
 
             // The hook's message loop does not run here: drain its queue, then pump the UI thread.
+            public bool HoldInput;          // the UI thread is busy: what the hook saw waits
             public void DeliverInput()
             {
+                if (HoldInput) return;
                 typeof(ShortcutHook).GetMethod("DrainForeignInputDetails", Private).Invoke(Hook, null);
                 Application.DoEvents();
             }
@@ -1856,6 +1859,38 @@ namespace Murmur.Tests.App
                         if (then == "Paste") take.Edit(text = said + " the list");
                         for (int i = 0; i < 12; i++) { take.Poll(400); if (!take.Paused) take.Drain(); }
                         Check(!take.Paused && take.Text == text + " and Ann" && take.After == after, name + "then it goes on behind what is there (" + take.Text + "|" + take.After + ")");
+                    }
+                }
+            }
+        }
+
+        // With Esc as the cancel key, the first one closes the menu and live typing goes on; the second one cancels.
+        private static void EscapeClosesTheMenuAndTheTakeGoesOn()
+        {
+            const string said = "please send the report to Mark", more = said + " and Ann";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string open in new[] { "right click", "menu key" })
+                foreach (bool atOnce in new[] { false, true })
+                {
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        string name = tier + ", " + open + (atOnce ? ", Esc at once: " : ", Esc later: ");
+                        ShortcutMachine machine = (ShortcutMachine)typeof(ShortcutHook).GetField("_machine", Private).GetValue(take.Hook);
+                        machine.SetTakeActive(true); // the hook's own thread does not run here
+                        Speak(take, said);
+                        take.HoldInput = atOnce; // both come before the tray has handled the first
+                        if (open == "right click") take.Click(FakeTarget, true, true); else take.Key(0x5D);
+                        if (!atOnce) for (int i = 0; i < 10; i++) take.Poll(100);
+                        take.HoldInput = false;
+                        take.Key(0x1B);
+                        machine.Feed(new InputEvent(0x1B, false, 0)); // let go
+                        Check(machine.TakeActive && !take.Flag("_liveMenuOpen"), name + "the take lives and the menu is closed");
+                        take.Say(more, "");
+                        for (int i = 0; i < 10; i++) { take.Poll(400); if (!take.Paused) take.Drain(); }
+                        Check(!take.Paused && take.Text == more, name + "live typing goes on (" + take.Text + ")");
+                        take.Key(0x1B);
+                        Check(!machine.TakeActive, name + "the second one cancels");
                     }
                 }
             }

@@ -59,6 +59,7 @@ namespace Murmur.App.Core
         private int _heldCount;
         private int _heldNonModifierCount;
         private bool _active;            // a take exists (from Start until Program reports it ended)
+        private bool _menuOpen;          // the last key or click of this take opened a menu, in whatever window
         private int _holding;            // which trigger is physically held: 0, Keyboard or Mouse
         private bool _pressStartedTake;  // the held press began the take (its release may stop/lock)
         private long _pressTime;
@@ -80,7 +81,14 @@ namespace Murmur.App.Core
         public void SetTakeActive(bool active)
         {
             _active = active;
-            if (!active) _pressStartedTake = false;
+            if (!active) _pressStartedTake = _menuOpen = false;
+        }
+
+        // Set by the hook: Esc then closes the menu, and only the next press cancels the take.
+        public bool MenuOpen
+        {
+            get { return _menuOpen; }
+            set { _menuOpen = value && _active; }
         }
 
         // Forget keys Windows says are no longer down (a key-up we never saw, e.g.
@@ -163,6 +171,11 @@ namespace Murmur.App.Core
             }
             if (vk == VkEscape && _active && _config.EscapeCancels)
             {
+                if (_menuOpen)
+                {
+                    _menuOpen = false;
+                    return result;
+                }
                 _active = false;
                 _holding = 0;
                 _pressStartedTake = false;

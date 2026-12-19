@@ -72,7 +72,7 @@ Want it to paste for you? Click the Murmur icon next to the clock and turn on **
 | **Ctrl+Space** | Start a take. Speak once the bars appear. |
 | **Ctrl+Space** again | Finish, finalize and copy the transcript. |
 | Hold **Ctrl+Space** | Speak while you hold it. Letting go finishes. |
-| **Esc** while recording | Cancel and discard the take. |
+| **Esc** while recording | Cancel and discard the take. With a right-click menu open, the first press only closes the menu. |
 | **Green tick** | The transcript was copied; automatic paste is also attempted when enabled. |
 | **A message on the pill** | Something went wrong. It says what happened and what to do. |
 | **Recent** in the tray menu | Copy a previous transcript again. |

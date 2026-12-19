@@ -33,6 +33,7 @@ namespace Murmur.Tests.App
                 TestModifierOnlyChord();
                 TestRepeatInjectedAltGr();
                 TestEscape();
+                TestEscapeClosesMenuFirst();
                 TestExtrasAndMouse();
                 TestTakeSync();
                 TestDeduper();
@@ -272,6 +273,63 @@ namespace Murmur.Tests.App
             off.EscapeCancels = false;
             m.Configure(off);
             Check(Down(m, Esc, 4000).Action == ShortcutAction.None, "Esc ignored when Esc cancel is off");
+        }
+
+        // Esc closes the menu that the last key or click opened, and only the next press cancels.
+        private static void TestEscapeClosesMenuFirst()
+        {
+            const int MenuKey = 0x5D, F10 = 0x79, ArrowDown = 0x28, Right = 0x204, Left = 0x201;
+            foreach (string how in new[] { "right click", "right click, held", "menu key", "Shift+F10", "right click, arrow key", "right click, stop",
+                "right click, left click", "right click, letter", "F10", "left click", "Ctrl+Esc first", "right click before the take", "take ended" })
+            {
+                List<ShortcutAction> actions = new List<ShortcutAction>();
+                List<ForeignInputInfo> details = new List<ForeignInputInfo>();
+                HashSet<int> down = new HashSet<int>();
+                using (ShortcutHook hook = new ShortcutHook(actions.Add, down.Contains))
+                {
+                    hook.ForeignInputDetail += details.Add;
+                    ShortcutMachine machine = (ShortcutMachine)typeof(ShortcutHook).GetField("_machine", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(hook);
+                    Action<int> press = delegate(int vk) { InvokeHookKeyboard(hook, vk); InvokeHookKeyboard(hook, vk, false); };
+                    Action trigger = delegate { down.Add(LCtrl); InvokeHookKeyboard(hook, LCtrl); press(Space); down.Remove(LCtrl); InvokeHookKeyboard(hook, LCtrl, false); };
+                    if (how == "right click before the take") InvokeHookMouse(hook, Right);
+                    trigger();
+                    if (how.StartsWith("right click", StringComparison.Ordinal) && how != "right click before the take") InvokeHookMouse(hook, Right);
+                    if (how == "menu key") press(MenuKey);
+                    if (how == "Shift+F10" || how == "F10")
+                    {
+                        if (how == "Shift+F10") { down.Add(0x10); InvokeHookKeyboard(hook, LShift); down.Add(LShift); }
+                        press(F10);
+                        down.Clear();
+                        InvokeHookKeyboard(hook, LShift, false);
+                    }
+                    if (how == "right click, arrow key") press(ArrowDown);
+                    if (how == "right click, stop") trigger();
+                    if (how == "left click" || how == "right click, left click") InvokeHookMouse(hook, Left);
+                    if (how == "right click, letter") press(KeyC);
+                    if (how == "Ctrl+Esc first") { InvokeHookMouse(hook, Right); down.Add(0x11); press(Esc); down.Clear(); }
+                    if (how == "take ended")
+                    {
+                        InvokeHookMouse(hook, Right);
+                        machine.SetTakeActive(false); // what the hook thread does when the tray reports it
+                        trigger();
+                    }
+                    bool through = how == "right click" || how == "right click, held" || how == "menu key" || how == "Shift+F10" || how == "right click, arrow key" || how == "right click, stop";
+                    long before = hook.ForeignInputGeneration;
+                    for (int i = 0; i < (how == "right click, held" ? 20 : 1); i++) { InvokeHookKeyboard(hook, Esc); down.Add(Esc); }
+                    down.Clear();
+                    InvokeHookKeyboard(hook, Esc, false);
+                    Check(actions.Contains(ShortcutAction.Cancel) == !through && machine.TakeActive == through, how + ": the first Esc " + (through ? "only closes the menu" : "cancels"));
+                    Check(hook.ForeignInputGeneration > before == through, how + ": live typing hears of an Esc that the app got");
+                    if (!through) continue;
+                    press(Esc);
+                    Check(actions[actions.Count - 1] == ShortcutAction.Cancel && !machine.TakeActive, how + ": the second one cancels");
+                }
+            }
+            ShortcutMachine m = HeldSpace(ShortcutMode.Toggle);
+            m.MenuOpen = true;
+            Check(!Down(m, Esc, 2000).Swallow && !Down(m, Esc, 2500).Swallow && !Up(m, Esc, 2600).Swallow && m.TakeActive, "an Esc for the menu reaches the app, with its repeats and its release");
+            InputResult cancel = Down(m, Esc, 3000);
+            Check(cancel.Swallow && cancel.Action == ShortcutAction.Cancel, "and the next one does not");
         }
 
         private static void TestExtrasAndMouse()
