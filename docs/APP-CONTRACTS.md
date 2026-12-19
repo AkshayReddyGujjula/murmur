@@ -1716,6 +1716,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`Update(..., pauseDetected, hasRealWordTimestamps)`). Committed text is strictly append-only; tentative text is
   everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable prefix is
   force-committed so the window slides. Models without word timestamps distribute words across the window.
+  What is new in a window is decided by word time, except next to a pause: there Cohere 2B gives wrong times
+  (the last old word moves into the silence, the first new ones move before it). When the times show a gap of
+  250 ms or more at the split, `CountCommittedByText` takes the split that fits the text of the last committed
+  words best; new words that stood before the gap get its end as their time. A number stays tentative until
+  the word after it is agreed ("six hundred and" becomes "680") or 1 s of silence follows.
   Native streaming commits from the worker and bypasses this committer.
 - **Activity, VAD & pause state.** `TakeAudioBuffer` tracks incremental 20 ms frame RMS while appending;
   every tick reads an O(1) `TakeActivitySnapshot` even while a decode is in flight (speech frames, trailing
