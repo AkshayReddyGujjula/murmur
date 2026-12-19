@@ -141,6 +141,7 @@ public sealed class AppSettings {
     public EngineMode Engine = EngineMode.UnloadWhenIdle;
     public int IdleUnloadMinutes = 60;          // clamp 1..240
     public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
+    public bool PillAlerts = true;              // Settings > General > Show alerts on the recording pill (read live)
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
@@ -423,7 +424,8 @@ replace that session's clipboard. Neither test mode sends input.
   and never an Enter.
 - **Reporting.** "Pasted" only after injection succeeded. Otherwise the overlay and tray show the
   clipboard-only state with the chord to press, or the password or clipboard-changed state. The
-  pre-copy password refusal also raises a tray notification when the overlay is unavailable.
+  pre-copy password refusal also raises a tray notification when the overlay is unavailable. With
+  `PillAlerts` on, the pill says it instead and no tray notice is raised (see "Pill alerts").
 
 Existing INI files use Always ready and 15 minutes when those engine settings are absent or invalid.
 Murmur reloads `text-rules.json` by modification time (through `TextRulesReader`) and processes completed
@@ -753,6 +755,8 @@ public sealed class MicLevelMeter : IDisposable {
     public event Action<string> Error;    // device open failure / invalidation; never throws from Start
     public event Action<string> Diagnostic;
     public event Action ClippingDetected;
+    public event Action<bool> NoSound;    // once per take: every raw sample of its first 3 s was exactly zero
+                                          // (SilentStartDetector); true = muted in Windows. Capture goes on
     public event Action CaptureStarted;   // first published packet/buffer, not device open
     public bool IsRunning { get; }
     public bool EnableDsp { get; set; }   // default true: smart downmix + MicAudioProcessor before resampling
@@ -805,12 +809,19 @@ public sealed class OverlayWindow : Form {
     public void ShowMode(OverlayMode mode, string text); // UI thread. Recording: red dot + ~24 live bars,
                                                   // ~132x36. Starting: three pulsing dots. Working: shimmer
                                                   // dots. Done: check + text (e.g. "Copied"), hides after 1.1 s.
-                                                  // Error: red text, width fits text (max 420), hides after 3.5 s.
+                                                  // Error: red text, width fits text (max the work area), hides
+                                                  // after 3.5 s.
     public void ShowResult(bool copied, string description, string finalCaption = null); // Done/Error; a Done with
                                                   // finalCaption keeps the caption card showing the final text
     public void SetRecordingWarning(string warning); // Recording only, UI thread: short warning right of the
                                                   // waveform (e.g. "1 min left"); ""/null removes it; pill widens;
-                                                  // the next ShowMode/ShowResult clears it
+                                                  // the next ShowMode/ShowResult clears it (PillAlerts off only)
+    public Func<OverlayMode, string, bool, PillAlertText> Explain { get; set; } // asked by ShowResult and
+                                                  // ShowMode(Error); null = the plain result
+    public bool ShowAlert(PillAlertText alert);   // UI thread. False: the pill is not on screen, use the tray
+    public void EndAlert(PillAlert alert);        // ends one that stays, e.g. LiveTypingWaiting
+    public void SetLiveTypingPaused(bool paused); // Recording only, UI thread: two amber bars right of the waveform
+                                                  // after 0.4 s (132 -> 150 px); the end of the recording clears it
     public void SetLiveCaption(string committed, string tentative, int previewStrideMs); // Recording only: offline
                                                   // live caption card under the stock pill ("" + "" drops it)
     public void FreezeLiveCaptionForFinal(string committed); // key-up: Working dots; committed text stays in the
@@ -832,6 +843,29 @@ public sealed class TrayIcon : IDisposable {
     // 10.75pt Segoe UI). Headers render dimmed (Muted) and non-clickable.
 }
 ```
+
+### Pill alerts (`src/App/Ui/PillAlerts.cs`, `PillAlertLayer.cs`, `src/App/AlertWiring.cs`)
+
+The pill stretches sideways to say what went wrong and what to do, and springs back. Motion and pixels:
+`docs/OVERLAY-MOTION-2026-11-03.md`.
+
+- **Use it.** `TrayApp.ShowAlert(PillAlert.X)` and `EndAlert(PillAlert.X)` (UI thread). `ShowAlert` writes the
+  alert down, shows it on the pill, and falls back to a tray notice when the pill is not on screen. A caller
+  with its own tray notice uses `AlertOnPill`: false means "show yours". Never both for one event.
+- **Texts.** Every text is in `PillAlerts.Get`: what happened, then what to do. Amber needs the user, red has
+  failed. `PillAlerts.ForMessage` maps the sentences that already go to `ShowResult` / `ShowMode(Error)`, so
+  those callers need no change; a failed take whose sentence is unknown gets `DictationFailed`. Launch hints
+  that carry the shortcut ("... not found - ...") keep their own text.
+- **One at a time.** A newer alert replaces the old one, but a warning waits behind an error. An alert lasts
+  4-7 s by length. `OneMinuteLeft` and `LiveTypingWaiting` stay until they are no longer true, and come back
+  after a newer alert has been read. The end of a recording drops both. A result waits for the alert on it.
+- **Switch off** (`PillAlerts=false`): a plain result, "1 min left" through `SetRecordingWarning`, and the tray
+  notices. Alerts that have no such notice are only written down.
+- **Recent problems** (`Core/ProblemLog.cs`). Every alert goes to the log and to `problems.txt` in the app data
+  folder: UTC time, tab, the fixed text with an `AsrError` name at most. Never a transcript, window title, file
+  content, vocabulary or the original message. Settings > General > Troubleshooting shows the last 20 with Copy
+  and Clear. Both processes write it, so a line is appended and readers skip what they cannot parse.
+- **Screen readers.** `AccessibleName` is "Murmur: <alert>", or "Murmur recording, live typing paused".
 
 ### Theme (`src/App/Ui/Theme.cs`, namespace `Murmur.App.Ui`)
 
@@ -1051,8 +1085,8 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, Run setup again…, recording pill position, keep history + limit, clear history, logs
-folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
+**Panes.** General (autostart, Run setup again…, recording pill position, alerts on the pill, keep history +
+limit, clear history, recent problems with Copy and Clear, logs folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
 error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
 Auto / Claude only / Local only with a one-line explanation; Claude lifetime with idle minutes 1–240;
@@ -1550,8 +1584,8 @@ controller; Program wires them.
   the overlay shows Working. Failures keep the audio for rescue (10 min) and show "Local transcription
   failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
   diarizing pass).
-- **15-minute cap.** At 14 min the recording pill shows `SetRecordingWarning("1 min left")` (re-applied
-  after any `ShowMode(Recording)`) and the tray notes to pause at 15 min until recording shows again. At
+- **15-minute cap.** At 14 min the recording pill shows the alert `OneMinuteLeft`. With pill alerts off it shows
+  `SetRecordingWarning("1 min left")` (both re-applied after any `ShowMode(Recording)`) and only then the tray notes to pause at 15 min until recording shows again. At
   15 min, if speech is still present (take activity: a speech frame with under 10 s of trailing silence,
   or the latest running-preview Silero verdict hears speech with under 10 s of trailing silence) and the
   session is unlocked on the default-input desktop, the take finishes with a "· continued at 15 min" note
@@ -1794,12 +1828,15 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `FocusLostDeliverRemainder` auto-paste into the original window re-verifies the UIA caret tail right
   after `SwitchBack` before sending `Ctrl+V`. `SetDeliveryWatch` keeps keyboard/mouse foreign-input
   detection live continuously through a pending final tail patch after take-end clears `takeActive`.
-- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands,
-  `Anywhere` snippets and self-corrections run only in the final `TextPipeline` pass. Live typing pauses for
-  the rest of the take when a hard voice-command/`Anywhere` snippet phrase appears anywhere in cleaned
-  committed or tentative text (including across the seam via `ContainsHardCommandAcross`), or an active
-  self-correction cue appears in cleaned committed text (cue must
-  be followed by another word; `"actually"` only after comma/sentence punctuation). It holds back trailing
+- **Voice commands & self-corrections during live typing (`LiveTypingCommandGuard`).** Voice commands
+  and `Anywhere` snippets are carried out only by the final `TextPipeline` pass, and live typing finds them in
+  the raw text with the same rule (`VoiceCommandSet.FindFirst`: a whole clause, so "please send the file" and
+  "a new line of products" are ordinary words). Text from a command on is held back; only a command whose
+  closing punctuation is in the committed text ends live typing until the final pass ("send" never does, it
+  counts only at the very end of a take). Spoken corrections use the final pass's own rule
+  (`TextPipeline.ApplyCorrections`): a Tier A editor gets the corrected words live; elsewhere a correction of
+  words already committed is held back and then left to the final pass, and every other "sorry", "I mean" or
+  "actually" is typed as spoken. The caption shows everything as spoken. Live typing also holds back trailing
   tokens matching any proper prefix of a multi-word trigger (e.g. `"scratch"` before `"that"`, `"my sign"`
   before `"my sign off"`) and trailing standalone fillers (`um/uh/erm/uhm/er/ah/hmm` when fillers are
   removed) until resolved; final passes reconcile cleanly.
@@ -1928,9 +1965,11 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   worker and overlay pill never conflict.
 - **Warnings.** Bluetooth Hands-Free endpoints (`Hands-Free`/`HFP`/`AG Audio`) show a one-line warning in
   the pill and tray note at start (`Bluetooth headset in call mode: audio quality limited`). If loopback
-  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged. A failed WAV
+  opens cleanly but stays silent for > 60 s while the mic hears speech, a hint is logged and
+  `OtherSideSilent` is raised once (pill alert `MeetingOtherSideSilent`). A failed WAV
   write during capture (disk full) is caught per block, warned once per meeting ("Meeting audio could not
-  be saved. Check free disk space."), and that block is dropped from chunking; capture continues.
+  be saved. Check free disk space.", pill alert `MeetingAudioNotSaved`), and that block is dropped from
+  chunking; capture continues.
 - **Record only one app** (test group `AppLoopback`, `tests/App/AppLoopbackTests.cs`). Settings
   `MeetingCaptureAppOnly` (default false = all system audio) and `MeetingCaptureApp` (bare exe file name,
   remembered even while off). When on, `TrayApp.ConfigureMeetingCapture` (`src/App/MeetingCaptureWiring.cs`)

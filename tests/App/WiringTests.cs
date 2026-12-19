@@ -64,6 +64,8 @@ namespace Murmur.Tests.App
                 OtherEditorOrCaretWaitsThenResumes();
                 TargetEditDivergesForGood();
                 CommandWhileAwayStopsCatchUp();
+                CommandWordsInSpeechKeepTyping();
+                SpokenCorrectionsTypeCorrected();
                 LeavingEarlyAndStoppingAway();
                 LateCaretProbeKeepsRecoveredContext();
                 CommittedOnlyResumesInsideAWord();
@@ -84,6 +86,10 @@ namespace Murmur.Tests.App
                 QueuedStartIsUsedOnce();
                 QueuedTakeReadsTheCaretLater();
                 SecondMeetingIsRefused();
+                PillAlertsReplaceTrayNotices();
+                PillAlertsOffIsTheOldWay();
+                PillAlertWordsMatchTheApp();
+                PillAlertWordsMatchTheSource();
                 InterruptedTailPatchKeepsTheText();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
@@ -823,23 +829,118 @@ namespace Murmur.Tests.App
             {
                 using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
                 {
-                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(null));
-                    take.Say("hello", "");
-                    take.Leave();
-                    take.Say("hello one two scratch that", "");
-                    Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules)); // only the preflight sees it
-                    take.Return();
-                    Check(take.Flag("_liveTypingPausedForCommand") && take.Text == "hello", "the preflight finds the command before typing");
-                }
-                using (AwayHarness take = new AwayHarness(LiveTargetTier.TierA_Verified, speculative))
-                {
                     Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
                     take.Say("hello", "");
                     take.Leave();
-                    take.Say("hello one two", "scratch that");
+                    take.Say("hello. One two. Scratch that.", "");
                     Check(take.Flag("_liveTypingPausedForCommand"), "an update while away finds the command too");
                     take.Return();
                     Check(take.Text == "hello", "and nothing is typed on return");
+                }
+            }
+        }
+
+        private static AwayHarness RulesTake(LiveTargetTier tier, bool speculative)
+        {
+            AwayHarness take = new AwayHarness(tier, speculative, true);
+            TextRules rules = new TextRules();
+            Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
+            Set(take.App, "_textPipeline", new TextPipeline(rules));
+            return take;
+        }
+
+        // The three ways live typing writes: verified, guarded, and committed words only.
+        private static readonly LiveTargetTier[] Tiers = { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly };
+
+        // Words of commands and corrections inside ordinary speech never end live typing.
+        private static void CommandWordsInSpeechKeepTyping()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string said in new[] { "Please send the file to Ann today", "We need a new line of products here", "I am sorry, I was late again",
+                    "I mean, it works for me now", "It is this, actually, that one there", "Send the report to Bob at noon" })
+                {
+                    using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                    {
+                        string[] words = said.Split(' ');
+                        // One word at a time, each first tentative and then committed.
+                        for (int i = 0; i <= words.Length; i++)
+                        {
+                            take.Say(String.Join(" ", words, 0, i), i < words.Length ? words[i] : "");
+                            take.TypeQueued();
+                        }
+                        Check(!take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible") && take.Text == said,
+                            tier + ": ordinary speech goes on [" + said + "] got [" + take.Text + "]");
+                    }
+                }
+
+                // A real command is never shown and waits for the final pass once it cannot change any more.
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                {
+                    take.Say("Buy milk.", "");
+                    take.TypeQueued();
+                    take.Say("Buy milk. New", "");
+                    take.Say("Buy milk. New", "line.");
+                    take.TypeQueued();
+                    Check(take.Text == "Buy milk." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a possible command is held back (" + take.Text + ")");
+                    take.Say("Buy milk. New line", "");
+                    take.Say("Buy milk. New line", "of");
+                    take.Say("Buy milk. New line of shoes", "");
+                    take.TypeQueued();
+                    Check(take.Text == "Buy milk. New line of shoes", tier + ": and typed when it was none (" + take.Text + ")");
+                    take.Say("Buy milk. New line of shoes. New line.", "");
+                    Check(take.Flag("_liveTypingPausedForCommand") && !take.Text.EndsWith("line.", StringComparison.Ordinal), tier + ": a certain command waits for the final pass");
+                }
+                // "Send" alone is a command only at the end of the take.
+                using (AwayHarness take = RulesTake(tier, tier != LiveTargetTier.TierC_CommittedOnly))
+                {
+                    take.Say("It is ready.", "");
+                    take.TypeQueued();
+                    take.Say("It is ready. Send.", "");
+                    take.TypeQueued();
+                    Check(take.Text == "It is ready." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a closing Send is held back");
+                    take.Say("It is ready. Send. Then we go", "");
+                    take.TypeQueued();
+                    Check(take.Text.StartsWith("It is ready. Send", StringComparison.Ordinal) && take.Text.EndsWith("we go", StringComparison.Ordinal), tier + ": and typed when more follows (" + take.Text + ")");
+                }
+            }
+        }
+
+        // "Tuesday, sorry, Wednesday": typed corrected where committed words may be replaced, and left
+        // to the final pass everywhere else, without a wrong word or a prefix break.
+        private static void SpokenCorrectionsTypeCorrected()
+        {
+            foreach (bool seam in new[] { false, true })
+            {
+                using (AwayHarness take = RulesTake(LiveTargetTier.TierA_Verified, true))
+                {
+                    take.Say("Meet on Tuesday", "");
+                    if (seam) take.Say("Meet on Tuesday", ", sorry, Wednesday");
+                    take.Say("Meet on Tuesday, sorry, Wednesday", "");
+                    take.Say("Meet on Tuesday, sorry, Wednesday at three", "o'clock");
+                    Check(take.Text == "Meet on Wednesday at three o'clock" && take.Recorded == take.Text, "a verified editor gets the corrected word (" + take.Text + ")");
+                }
+            }
+            using (AwayHarness take = RulesTake(LiveTargetTier.TierB_Guarded, true))
+            {
+                take.Say("Meet on", "Tuesday");
+                take.Say("Meet on", "Tuesday, sorry, Wednesday");
+                Check(take.Text == "Meet on Wednesday", "a guarded editor gets a tentative correction (" + take.Text + ")");
+            }
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierB_Guarded, LiveTargetTier.TierC_CommittedOnly })
+            {
+                using (AwayHarness take = RulesTake(tier, tier == LiveTargetTier.TierB_Guarded))
+                {
+                    take.Say("Meet on Tuesday", "");
+                    take.TypeQueued();
+                    take.Say("Meet on Tuesday", ", sorry, Wednesday");
+                    Check(take.Text == "Meet on Tuesday" && !take.Flag("_liveTypingPausedForCommand"), tier + ": a correction of committed words is held back");
+                    take.Say("Meet on Tuesday, sorry, Wednesday at three", "");
+                    take.TypeQueued();
+                    Check(take.Text == "Meet on Tuesday" && take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible"),
+                        tier + ": and left to the final pass (" + take.Text + ")");
+                    ReconcilePlan plan = take.Finish("Meet on Wednesday at three.");
+                    Check(plan.Action == ReconcileAction.TailPatch && plan.Backspaces == 7 && plan.TypeText == "Wednesday at three.", tier + ": which replaces the word");
                 }
             }
         }
@@ -3630,6 +3731,223 @@ namespace Murmur.Tests.App
                 UiaPasswordCheck.WindowTitleOverride = null;
                 ResetLiveSeams();
             }
+        }
+
+        // The tray app with the real alert wiring; notices that would reach the tray are collected.
+        private static List<string> AlertRig(TakeHarness take, string folder, bool on)
+        {
+            List<string> notices = new List<string>();
+            take.Settings.PillAlerts = on;
+            take.App.TrayNoticeForTests = delegate(string title, string text) { notices.Add(title + ": " + text); };
+            Set(take.App, "_dataDir", folder);
+            take.Overlay.Explain = (Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>)Delegate.CreateDelegate(
+                typeof(Func<Murmur.App.Ui.OverlayMode, string, bool, Murmur.App.Ui.PillAlertText>), take.App, typeof(TrayApp).GetMethod("ExplainResult", Private));
+            return notices;
+        }
+
+        private static string TempFolder()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-alerts-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        private static void PillAlertsReplaceTrayNotices()
+        {
+            string folder = TempFolder();
+            try
+            {
+                const string secret = @"C:\Users\someone\private model";
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_lastAsrError", AsrError.WorkerCrashed);
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: " + secret);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: Transcription failed, try again", "the pill says why");
+                    Check(notices.Count == 0, "and there is no tray notice for the same thing");
+                    Check(Get<string>(take.App, "_lastResultNotice").EndsWith(secret, StringComparison.Ordinal), "the tray menu keeps the full reason");
+                    List<Problem> problems = ProblemLog.Read(ProblemLog.PathIn(folder));
+                    Check(problems.Count == 1 && problems[0].Text == "Transcription failed, try again (WorkerCrashed)", "the list has the fixed text and the code");
+                    Check(take.Log.Contains("Alert TranscriptionFailed: Transcription failed, try again (WorkerCrashed)"), "so has the log");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    take.Speak(1);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && notices.Count == 0, "1 min left shows on the pill only");
+                    Set(take.App, "_recordedAlertUtc", DateTime.UtcNow.AddSeconds(-5));
+                    Call(take.App, "ShowRecordingPill");
+                    Check(take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.OneMinuteLeft) && ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "putting it back does not list it again");
+                    Call(take.App, "NotifyUnlessOnPill", "Other", "something the pill does not say");
+                    Check(notices.Count == 1, "an alert about something else does not swallow a tray notice");
+                    notices.Clear();
+                    Call(take.App, "OnNoMicSound", 4, false);
+                    Check(!take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.MicSilent), "another take's microphone is ignored");
+                    Call(take.App, "OnNoMicSound", 5, false);
+                    Check(take.Overlay.AccessibleName == "Murmur: No sound from your microphone, is it muted?" && !take.Flag("_stopping"), "a silent microphone is reported and the take goes on");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    Check(take.Overlay.AccessibleName == "Murmur: Microphone is muted, turn it on in Windows", "muted in Windows says so");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: Click back into your text to continue", "other code shows an alert with one call");
+                    take.App.EndAlert(Murmur.App.Ui.PillAlert.LiveTypingWaiting);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left", "and ends it");
+                    Call(take.App, "OnMicError", 5, "Microphone stopped delivering audio.");
+                    Check(take.Flag("_stopping") && take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Working
+                        && take.Overlay.AccessibleName == "Murmur: Microphone stopped, check it's connected" && notices.Count == 0, "a stopped microphone is explained while the take finishes");
+                    take.WaitForTakeEnd();
+                    Check(take.Overlay.AccessibleName.StartsWith("Murmur: ", StringComparison.Ordinal) && notices.Count == 0, "the failure after it is on the pill as well (got " + take.Overlay.AccessibleName + ")");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 6, "each is listed once (" + ProblemLog.Read(ProblemLog.PathIn(folder)).Count + ")");
+                    ProblemLog.Clear(ProblemLog.PathIn(folder));
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Error && take.Overlay.AccessibleName == "Murmur: No microphone found, connect one" && notices.Count == 0,
+                        "a missing microphone ends the take with its reason");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 1, "listed once");
+
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyUnknown;
+                    decision.Chord = PasteChord.CtrlShiftV;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null, null);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Done && notices.Count == 0 && take.Overlay.HasAlert(Murmur.App.Ui.PillAlert.Copied), "copied but not pasted is explained");
+
+                    // Nothing on screen to stretch: the tray notice comes instead.
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Hidden, "");
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(notices.Count == 1 && notices[0] == "Murmur: Live typing stopped, keep talking", "a hidden pill falls back to the tray");
+                    Set(take.App, "_overlayFailed", true);
+                    Set(take.App, "_takeId", 5);
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Hidden && !take.Overlay.AlertShowing, "a broken pill stays away");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, true);
+                    Murmur.App.Meetings.MeetingSession meeting =
+                        (Murmur.App.Meetings.MeetingSession)FormatterServices.GetUninitializedObject(typeof(Murmur.App.Meetings.MeetingSession));
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("stateLock", Private).SetValue(meeting, new object());
+                    typeof(Murmur.App.Meetings.MeetingSession).GetField("state", Private).SetValue(meeting, Murmur.App.Meetings.MeetingSessionState.Recording);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Meeting, "01:02");
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    Check(!take.Overlay.AlertShowing, "an old meeting is ignored");
+                    Set(take.App, "_meeting", meeting);
+                    Call(take.App, "OnOtherSideSilent", meeting);
+                    take.Overlay.UpdateMeetingCaption("01:03");
+                    Check(take.Overlay.AccessibleName == "Murmur: Can't hear the others, check your sound output" && notices.Count == 0, "a silent other side is shown beside the clock");
+                    Set(take.App, "_meeting", null);
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void PillAlertsOffIsTheOldWay()
+        {
+            string folder = TempFolder();
+            try
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                    Call(take.App, "OnTakeApproachingCap", 5);
+                    Check(take.Overlay.AccessibleName == "Murmur: 1 min left" && !take.Overlay.AlertShowing, "the old warning on the pill");
+                    Call(take.App, "OnNoMicSound", 5, true);
+                    take.App.ShowAlert(Murmur.App.Ui.PillAlert.LiveTypingStopped);
+                    Check(!take.Overlay.AlertShowing && notices.Count == 0, "what is new is only written down");
+                    Call(take.App, "FailLocalTake", 5, "Local transcription failed: out of luck");
+                    Check(take.Overlay.AccessibleName == "Local transcription failed: out of luck" && !take.Overlay.AlertShowing, "a plain red X");
+                    Check(notices.Count == 1 && notices[0] == "Dictation failed: Local transcription failed: out of luck", "and the reason in a tray notice");
+                    PasteDecision decision = new PasteDecision();
+                    decision.Route = PasteRoute.ClipboardOnlyElevated;
+                    Call(take.App, "BeginAutoPaste", new AutoPasteTarget(FakeTarget, 0, Guid.NewGuid()), decision, false, null, null, null, 0, null, null, null);
+                    Check(notices.Count == 2 && notices[1].StartsWith("Transcript copied: Windows blocks automatic paste", StringComparison.Ordinal) && !take.Overlay.AlertShowing, "so is a skipped paste");
+                    Check(ProblemLog.Read(ProblemLog.PathIn(folder)).Count == 5, "the list is kept either way");
+                }
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    List<string> notices = AlertRig(take, folder, false);
+                    Set(take.App, "_takeLocal", true);
+                    Call(take.App, "OnMicError", 5, "Microphone could not be opened (error 2).");
+                    Check(notices.Count == 1 && notices[0] == "Microphone problem: " + TrayNotices.Microphone("Microphone could not be opened (error 2).")
+                        && take.Overlay.AccessibleName == "Microphone could not be opened (error 2).", "a missing microphone: the old text and one notice");
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        // The sentences the app really uses must all reach an alert, also after someone rewords them.
+        private static void PillAlertWordsMatchTheApp()
+        {
+            foreach (string failure in new[] { LiveTypingReconciler.EmptyLeftInPlaceMessage, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
+                MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
+                "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
+            Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
+                && Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone stopped delivering audio.").Alert == Murmur.App.Ui.PillAlert.MicStopped, "a stuck microphone needs a restart, not a cable");
+            foreach (string copied in new[] { "Final text copied \u2014 replace typed text manually", "Copied the missing part. Click at the end, then Ctrl+V",
+                "Couldn't tell what is missing - copied the whole text", "Focus changed - final text copied", "Copied - press Ctrl+V to paste",
+                "Copied - this app runs as administrator; press Ctrl+V", "Copied - not pasted into a password field" })
+                Check(Murmur.App.Ui.PillAlerts.ForMessage(true, copied) != null, "has an alert: " + copied);
+            foreach (AsrError error in Enum.GetValues(typeof(AsrError)))
+                Check(Murmur.App.Ui.PillAlerts.Get(TrayApp.AlertFor(error)).IsError, "every engine error has a red alert: " + error);
+        }
+
+        // Reads the app's source: a result message without an alert, or an alert for a message that
+        // nothing shows any more, fails here. The build script runs the tests in the repository folder.
+        private static void PillAlertWordsMatchTheSource()
+        {
+            string[] normal = { "Copied", "Pasted", "Typed" };
+            // Reworded in the live-edit branch; drop this list once that is merged.
+            string[] announced = { "Copied the missing part", "Couldn't tell what is missing - copied the whole text" };
+            System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
+                @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|"
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
+            System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
+            object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
+            List<string> used = new List<string>();
+            string wrong = "";
+            int messages = 0;
+            string root = Path.Combine(Environment.CurrentDirectory, "src", "App");
+            foreach (string folder in new[] { "", "Audio", "Core", "Engine", "Local" })
+                foreach (string file in Directory.GetFiles(Path.Combine(root, folder), "*.cs"))
+                    foreach (System.Text.RegularExpressions.Match statement in shown.Matches(File.ReadAllText(file, Encoding.UTF8)))
+                        foreach (System.Text.RegularExpressions.Match match in literal.Matches(statement.Value))
+                        {
+                            string text = System.Text.RegularExpressions.Regex.Unescape(match.Groups["text"].Value), done = statement.Groups["done"].Value;
+                            bool mapped = Array.IndexOf(normal, text) >= 0;
+                            for (int t = 0; t < 2; t++)
+                            {
+                                if (done == (t == 0 ? "false" : "true")) continue;
+                                string first = null;
+                                for (int i = 0; i < tables[t].Length; i += 2)
+                                {
+                                    string prefix = (string)tables[t][i];
+                                    // "... (error " + code: the rest is only known at run time.
+                                    if (match.Groups["more"].Success && prefix.StartsWith(text, StringComparison.Ordinal)) used.Add(prefix);
+                                    if (first == null && text.StartsWith(prefix, StringComparison.Ordinal)) first = prefix;
+                                }
+                                if (first != null) { mapped = true; used.Add(first); }
+                            }
+                            if (statement.Groups["other"].Success) continue; // not always shown
+                            messages++;
+                            if (!mapped) wrong += "\n  no alert for, in " + Path.GetFileName(file) + ": " + text;
+                        }
+            Check(messages > 60, "the messages were found (" + messages + ")");
+            foreach (object[] table in tables)
+                for (int i = 0; i < table.Length; i += 2)
+                    if (!used.Contains((string)table[i]) && Array.IndexOf(announced, (string)table[i]) < 0) wrong += "\n  never shown: " + table[i];
+            Check(wrong == "", "result messages and alerts differ:" + wrong);
+        }
+
+        private static object[] AlertTable(string name)
+        {
+            return (object[])typeof(Murmur.App.Ui.PillAlerts).GetField(name, BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
         }
 
         private static void SecondMeetingIsRefused()

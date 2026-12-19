@@ -54,7 +54,7 @@ namespace Murmur.Tests.App
                 TestLiveTypingGuardsAndFocusStop();
                 TestLiveTypingReconciliation();
                 TestLiveTypingCommandGuardAndUnicode();
-                TestLiveTypingCommandGuardNarrowing();
+                TestLiveTypingFindsCommandsLikeFinalPass();
                 TestLiveTypingPacing();
                 TestTailPatchDelivery();
                 TestUiaPasswordCheck();
@@ -1247,24 +1247,14 @@ namespace Murmur.Tests.App
             rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
             LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
 
-            Check(!guard.ContainsCommandOrCorrection("best hiking trails near lake tahoe"), "ordinary speech not paused");
-            Check(guard.ContainsCommandOrCorrection("best hiking trails scratch that"), "scratch that pauses live typing");
-            Check(guard.ContainsCommandOrCorrection("first sentence new line"), "new line pauses live typing");
-            Check(guard.ContainsCommandOrCorrection("hello, sorry, hi"), "self-correction cue pauses live typing");
-            Check(guard.ContainsCommandOrCorrection("thanks my sign off"), "anywhere snippet pauses live typing");
             Check(guard.EndsWithCommandPrefix("please scratch"), "multi-word command prefix held back");
             Check(guard.EndsWithCommandPrefix("insert a new"), "new-line prefix held back");
             Check(guard.EndsWithCommandPrefix("thanks my"), "3-word snippet 1-word prefix held back");
             Check(guard.EndsWithCommandPrefix("thanks my sign") && guard.TrailingCommandPrefixWordCount("thanks my sign") == 2, "3-word snippet 2-word prefix held back");
             Check(guard.TrailingCommandPrefixWordCount(new[] { "thanks", "my", "sign" }) == 2, "raw-word multi-token prefix count is 2");
-            Check(guard.TrailingCommandPrefixWordCount("thanks my sign off") == 0 && guard.ContainsCommandOrCorrection("thanks my sign off"), "completed 3-word trigger is a full match, not a proper prefix");
+            Check(guard.TrailingCommandPrefixWordCount("thanks my sign off") == 0, "completed 3-word trigger is a full match, not a proper prefix");
             Check(!guard.EndsWithCommandPrefix("thanks my sign board"), "non-matching continuation releases held prefix");
             Check(!guard.EndsWithCommandPrefix("hello world"), "normal ending not held back");
-
-            // Verbatim disables command/correction pauses.
-            rules.Verbatim = true;
-            LiveTypingCommandGuard verbatimGuard = new LiveTypingCommandGuard(rules);
-            Check(!verbatimGuard.ContainsCommandOrCorrection("scratch that new line"), "verbatim disables command pause");
 
             // Unicode injection: strips Enter/Tab/control chars and unpaired surrogates, keeps valid pairs atomic, tags MRMR.
             Check(UnicodeTextInjector.SanitizeForTyping("hi\r\nthere\t!\x01") == "hithere!", "Enter/Tab/control stripped");
@@ -1285,42 +1275,38 @@ namespace Murmur.Tests.App
             Check(events[5].Unicode && events[5].ScanCode == 'a' && events[5].KeyUp && events[5].ExtraInfo == AutoPaste.InjectedTag, "unicode up tagged MRMR");
         }
 
-        private static void TestLiveTypingCommandGuardNarrowing()
+        // Live typing and the final pass must agree on what a command is.
+        private static void TestLiveTypingFindsCommandsLikeFinalPass()
         {
             TextRules rules = new TextRules();
             rules.Snippets.Add(new SnippetRule { Trigger = "my sign off", Text = "Best,\r\nAlex", Anywhere = true, Enabled = true });
             LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
+            TextPipeline pipeline = new TextPipeline(rules);
+            int end;
+            bool closed;
 
-            Check(guard.ContainsCommandOrCorrection("hello, sorry, hi"), "full guard keeps self-correction pauses");
-            Check(guard.ContainsHardCommand("thanks my sign off") && guard.ContainsHardCommand("please scratch that")
-                && guard.ContainsHardCommand("first sentence new line"), "hard commands detect commands and anywhere snippets");
-            Check(!guard.ContainsHardCommand("scratch") && !guard.ContainsHardCommand("that")
-                && guard.ContainsHardCommandAcross("scratch", "that")
-                && guard.ContainsHardCommandAcross("scratch", " that")
-                && !guard.ContainsHardCommandAcross("scratch", "this"), "hard commands cross the live text boundary");
-            Check(!guard.ContainsHardCommand("hello, sorry, hi") && !guard.ContainsHardCommand("this is actually great")
-                && !guard.ContainsHardCommand("I mean it") && !guard.ContainsHardCommand("no wait maybe")
-                && !guard.ContainsHardCommand("wait no"), "hard commands ignore correction cues");
+            foreach (string text in new[] { "Please send the file to Ann", "We need a new line of products", "I am sorry, I was late",
+                "It is this, actually, that one", "thanks my sign off", "best hiking trails scratch that", "Send. And then we left." })
+            {
+                Check(guard.FindCommand(text, out end, out closed) < 0, "no command: " + text);
+                Check(pipeline.ApplyCorrections(text) == text, "no correction: " + text);
+            }
+            foreach (string command in new[] { "New line", "new paragraph", "Scratch that", "um, newline", "my sign off" })
+            {
+                string before = "Buy milk. ";
+                int at = guard.FindCommand(before + command, out end, out closed);
+                Check(at >= before.Length - 1 && !closed, "an unfinished command may still change: " + command);
+                at = guard.FindCommand(before + command + ". Buy bread", out end, out closed);
+                Check(at >= before.Length - 1 && closed && end == before.Length + command.Length + 1, "a finished command: " + command);
+            }
+            Check(guard.FindCommand("New line. Scratch that.", out end, out closed) == 0 && end == 9, "the first command is found");
+            Check(guard.FindCommand("It is ready. Send.", out end, out closed) == 12 && !closed, "Send can always become ordinary speech");
 
-            Check(guard.ContainsActiveCorrection("ship it on Tuesday, sorry, Wednesday"), "active correction with following word");
-            Check(guard.ContainsActiveCorrection("choose Alice, no wait, Bob")
-                && guard.ContainsActiveCorrection("hello, i mean, Bob")
-                && guard.ContainsActiveCorrection("it is this, actually, that"), "active correction cue variants");
-            Check(!guard.ContainsActiveCorrection("ship it on Tuesday, sorry")
-                && !guard.ContainsActiveCorrection("hello, i mean")
-                && !guard.ContainsActiveCorrection("hello, actually"), "trailing correction cue is not active yet");
-            Check(!guard.ContainsActiveCorrection("this is actually good")
-                && !guard.ContainsActiveCorrection("I actually think so"), "casual actually in tentative text never fires");
-            Check(!guard.ContainsActiveCorrection("please scratch that") && !guard.ContainsActiveCorrection("best hiking trails"),
-                "hard commands and ordinary speech are not corrections");
-
+            Check(pipeline.ApplyCorrections("Meet on Tuesday, sorry, Wednesday at three") == "Meet on Wednesday at three", "a correction as in the final pass");
             rules.FixSelfCorrections = false;
-            LiveTypingCommandGuard noCorrections = new LiveTypingCommandGuard(rules);
-            Check(!noCorrections.ContainsActiveCorrection("Tuesday, sorry, Wednesday"), "disabled self-corrections never trigger active correction");
+            Check(new TextPipeline(rules).ApplyCorrections("Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday", "corrections switched off");
             rules.Verbatim = true;
-            LiveTypingCommandGuard verbatim = new LiveTypingCommandGuard(rules);
-            Check(!verbatim.ContainsHardCommand("scratch that") && !verbatim.ContainsActiveCorrection("Tuesday, sorry, Wednesday"),
-                "verbatim disables hard and active guards");
+            Check(new LiveTypingCommandGuard(rules).FindCommand("Scratch that.", out end, out closed) < 0, "verbatim takes have no commands");
         }
 
         private static void TestLiveTargetClassification()

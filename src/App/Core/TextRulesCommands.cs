@@ -267,6 +267,29 @@ namespace Murmur.App.Core
             return pieces;
         }
 
+        // The first command in text[0, end), matched exactly as Split does, or -1. closed: its closing
+        // punctuation is there, so more words can no longer turn it into ordinary speech.
+        internal int FindFirst(string text, out int end, out bool closed)
+        {
+            end = -1;
+            closed = false;
+            if (IsEmpty || String.IsNullOrEmpty(text)) return -1;
+            for (int start = 0; start < text.Length; start = end)
+            {
+                end = start;
+                while (end < text.Length && !IsBoundary(text, end)) end++;
+                closed = end < text.Length;
+                if (closed) end++;
+                Entry entry = Match(text, start, closed ? end - 1 : end);
+                if (entry == null) continue;
+                if (entry.Action != Action.PressEnter) return start;
+                // "Send" is a command only at the very end of a take, which is not known yet.
+                closed = false;
+                if (OnlyNoiseAfter(text, end)) return start;
+            }
+            return -1;
+        }
+
         private Entry Match(string text, int start, int end)
         {
             while (start < end && char.IsWhiteSpace(text[start])) start++;

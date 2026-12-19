@@ -1185,6 +1185,30 @@ namespace Murmur.Tests.App
                     Check(warnings.Count == 1 && warnings[0] == MeetingSession.AudioNotSavedWarning, "a failed audio write warns once (" + warnings.Count + ")");
                 }
 
+                // A minute of speech without a sound from the other side is reported once.
+                using (MeetingSession lonely = new MeetingSession(quietOpts, new FakeTranscriber()))
+                {
+                    const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                    Type type = typeof(MeetingSession);
+                    System.Diagnostics.Stopwatch minute = new System.Diagnostics.Stopwatch();
+                    MeetingChunker mic = new MeetingChunker("You");
+                    MeetingChunker other = new MeetingChunker("Them");
+                    typeof(MeetingChunker).GetField("speechFramesTotal", hidden).SetValue(mic, 30L);
+                    type.GetField("micChunker", hidden).SetValue(lonely, mic);
+                    type.GetField("systemChunker", hidden).SetValue(lonely, other);
+                    type.GetField("loopbackOpened", hidden).SetValue(lonely, true);
+                    type.GetField("elapsedClock", hidden).SetValue(lonely, minute);
+                    int silent = 0;
+                    lonely.OtherSideSilent += delegate { silent++; };
+                    MethodInfo check = type.GetMethod("CheckSilentLoopbackHint", hidden);
+                    check.Invoke(lonely, null);
+                    Check(silent == 0, "not before a minute has passed");
+                    typeof(System.Diagnostics.Stopwatch).GetField("elapsed", hidden).SetValue(minute, 61 * System.Diagnostics.Stopwatch.Frequency);
+                    check.Invoke(lonely, null);
+                    check.Invoke(lonely, null);
+                    Check(silent == 1, "the silent other side is reported once (" + silent + ")");
+                }
+
                 // 4) Regression: a spill file that can't be deleted (scanner holding it) must not replay or lose jobs.
                 string spill3 = Path.Combine(dir, "pending-held.jsonl");
                 using (DiskBackedChunkQueue q3 = new DiskBackedChunkQueue(spill3, 2))

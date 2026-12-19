@@ -54,6 +54,7 @@ namespace Murmur.Tests.App
                 CheckFilesDefaults();
                 CheckPaneHelpers();
                 CheckTextPaneUnsavedRows();
+                CheckRecentProblems();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
             }
@@ -742,6 +743,68 @@ namespace Murmur.Tests.App
             AppSettings after = new AppSettings();
             change(after);
             Check(SettingsDiff.Compare(new AppSettings(), after) == expected, "reload diff: " + name);
+        }
+
+        // The switch for alerts on the pill, and the list of recent problems. Copy is not pressed: it
+        // would reach the clipboard of this PC.
+        private static void CheckRecentProblems()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-problems-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string ini = Path.Combine(folder, "settings.ini"), path = ProblemLog.PathIn(folder);
+                Check(new AppSettings().PillAlerts && AppSettings.Load(ini).PillAlerts, "alerts on the pill are on by default");
+                AppSettings settings = new AppSettings();
+                settings.PillAlerts = false;
+                settings.Save(ini);
+                Check(!AppSettings.Load(ini).PillAlerts, "turning them off is kept");
+
+                Check(ProblemLog.Read(path).Count == 0, "no file, no problems");
+                DateTime start = new DateTime(2026, 12, 19, 9, 0, 0, DateTimeKind.Utc);
+                for (int i = 0; i < 25; i++) Check(ProblemLog.Add(path, start.AddMinutes(i), "Problem " + i), "a problem is written");
+                System.Collections.Generic.List<Problem> problems = ProblemLog.Read(path);
+                Check(problems.Count == 20 && problems[0].Text == "Problem 24" && problems[19].Text == "Problem 5", "the last 20 are shown, the newest first");
+                Check(problems[0].TimeUtc == start.AddMinutes(24) && problems[0].TimeUtc.Kind == DateTimeKind.Utc, "with their time");
+                File.AppendAllText(path, "garbage\r\n\tno time\r\n2026-12-19T10:00:00\t\r\n");
+                ProblemLog.Add(path, start, "Two\tlines\r\nhere");
+                problems = ProblemLog.Read(path);
+                Check(problems.Count == 20 && problems[0].Text == "Two lines  here" && problems[1].Text == "Problem 24", "damaged lines are skipped and a text stays on one line");
+                for (int i = 0; i < 2000; i++) ProblemLog.Add(path, start.AddHours(i), "Problem number " + i);
+                Check(new FileInfo(path).Length < 20000 && ProblemLog.Read(path)[19].Text == "Problem number 1980", "the file stays small");
+
+                using (SettingsForm form = new SettingsForm(folder, "General"))
+                {
+                    CheckBox alerts = null;
+                    ListView list = null;
+                    Button clear = null, copy = null;
+                    foreach (Control control in Descendants(form))
+                    {
+                        if (control is CheckBox && control.Text == "Show alerts on the recording pill") alerts = (CheckBox)control;
+                        if (control is ListView && control.AccessibleName == "Recent problems") list = (ListView)control;
+                        if (control is Button && control.Text == "Clear") clear = (Button)control;
+                        if (control is Button && control.Text == "Copy" && list != null && copy == null) copy = (Button)control;
+                    }
+                    Check(alerts != null && list != null && clear != null && copy != null, "General has the switch, the list, Copy and Clear");
+                    Check(!alerts.Checked, "the saved choice is shown");
+                    alerts.Checked = true;
+                    Check(AppSettings.Load(ini).PillAlerts, "ticking it saves");
+                    Check(list.Items.Count == 20 && list.Items[0].SubItems[1].Text == "Problem number 1999" && list.Items[0].Text.Length > 5, "the list shows time and text");
+                    Check(GeneralPane.ProblemsText(list).Split('\n').Length == 21 && GeneralPane.ProblemsText(list).Contains("\tProblem number 1980\r\n"), "Copy takes all of them");
+                    typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(clear, new object[] { EventArgs.Empty });
+                    Check(list.Items.Count == 0 && !File.Exists(path) && !clear.Enabled && !copy.Enabled, "Clear empties the list and the file");
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static System.Collections.Generic.IEnumerable<Control> Descendants(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                yield return child;
+                foreach (Control inner in Descendants(child)) yield return inner;
+            }
         }
 
         private static void CheckHistoryRemove()

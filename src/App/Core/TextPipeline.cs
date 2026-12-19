@@ -1577,6 +1577,15 @@ namespace Murmur.App.Core
             return ApplyPunctuationInternal(text, PunctuationMode.Balanced, false, literalSpans);
         }
 
+        // The spoken corrections of the final pass ("Tuesday, sorry, Wednesday") on raw text, for live typing.
+        internal string ApplyCorrections(string transcript)
+        {
+            if (verbatim || !fixSelfCorrections || string.IsNullOrEmpty(transcript)) return transcript;
+            List<ProtectedMatch> protectedMatches = null;
+            try { return FixCorrections(transcript, ref protectedMatches); }
+            catch (RegexMatchTimeoutException) { return transcript; }
+        }
+
         public string ApplyWithContext(string transcript, string[] contextTerms, out bool pressEnter, out bool hasLineBreakCommand)
         {
             string result = Apply(transcript, out pressEnter, out hasLineBreakCommand);

@@ -50,3 +50,41 @@ Validation:
 Live microphone responsiveness and actual on-screen frame pacing still require user
 acceptance. The desktop inspection helper was unavailable in the preceding session;
 renderer capture does not establish live window appearance or timing.
+
+## Alerts, breathing dot and paused sign (2026-12-19)
+
+The owner asked for the reasons of warnings and failures on the pill itself. This replaces the decision
+above to keep error text off the pill. Settings > General > "Show alerts on the recording pill" (on by
+default) turns the alerts off and brings back the plain red X and the tray notices. The dot and the paused
+sign are part of the pill either way.
+
+Stretch:
+
+- `PillAlertLayer` widens the pill over whatever it shows, on its own clock. The pill underneath is not
+  touched, so the waveform keeps moving and the pill is the same to the pixel once the alert has gone.
+- It opens on a spring with damping 0.56 and speed 17, which passes its width by about 12% and settles, and
+  closes with damping 0.80 and speed 20. Its height gives way by up to 15% while it stretches.
+- The text slides in 14 px from the left, fading in over 0.18 s after 0.09 s, and fades out in 0.12 s.
+- A result first draws its X or tick in the circle. The pill opens 0.38 s after that, and hides as a whole
+  when the text has been read.
+- The widening is an even number of pixels, so the pill stays centred on the same pixels. The surface grows
+  only while an alert or the sign is there, and never past the work area. The caption card does not move.
+- Amber text is a warning. A failure has red text, or white text beside its red X. The border takes 55% of
+  the same colour.
+- While Murmur is working, the three dots move to the left end to make room for the text.
+
+Red dot:
+
+- It swells by 20% and back once every 2.3 s on a cosine, from 2.7 to 3.24 px radius, with its opacity
+  between 0.86 and 1. Its centre moved from 16 to 14.5 px so that it stays clear of the first bar at full size.
+- The breath advances only while microphone packets arrive (the last one under 0.18 s old). Otherwise it
+  stands still where it is.
+
+Paused sign: two amber bars, 2.5 x 10 px, right of the waveform. The pill widens by 18 px, 0.4 s after
+typing pauses, so that a short pause does not flicker.
+
+With Windows animations off, alerts and the sign appear and go at once, and the dot does not breathe.
+Nothing runs while the pill is hidden: there is no new timer.
+
+Pill text used a font in points on a process that already scales with the display, so it was drawn too large
+above 100%. It is now set in pixels. At 100% it is the same.

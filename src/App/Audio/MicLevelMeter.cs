@@ -15,6 +15,9 @@ namespace Murmur.App.Audio
         public event Action<string> Error;
         public event Action<string> Diagnostic;
         public event Action ClippingDetected;
+        // Once per take: every sample since it began was exactly zero for 3 s. True when Windows has
+        // the microphone muted.
+        public event Action<bool> NoSound;
         public event Action CaptureStarted;
 
         private const uint WhdrDone = 0x1;
@@ -59,6 +62,7 @@ namespace Murmur.App.Audio
             public bool ReleaseFailed;
             public bool FaultReported;
             public bool CaptureStartedRaised;
+            public readonly SilentStartDetector SilentStart = new SilentStartDetector();
         }
 
         // If a driver refuses Close it may still signal this callback handle.
@@ -588,6 +592,13 @@ namespace Murmur.App.Audio
                                     + ", firstPacketMs=" + firstPacketMs.ToString("0.0", CultureInfo.InvariantCulture) + ".");
                             }
 
+                            if (session.SilentStart.Feed(silent ? null : raw, byteCount,
+                                format.Encoding == AudioSampleEncoding.IeeeFloat, frameCount, format.SampleRate))
+                            {
+                                IMicMuteState mute = wasapi as IMicMuteState;
+                                RaiseNoSound(session, mute != null && mute.IsMuted());
+                            }
+
                             if (mono.Length < frameCount)
                             {
                                 mono = new float[frameCount];
@@ -1077,6 +1088,7 @@ namespace Murmur.App.Audio
             IntPtr dataPtr = Marshal.ReadIntPtr(headerPtr, WaveHdrOffsetLpData);
             Marshal.Copy(dataPtr, pump.Bytes, 0, bytes);
             Buffer.BlockCopy(pump.Bytes, 0, pump.Pcm, 0, bytes);
+            if (session.SilentStart.Feed(pump.Bytes, bytes, false, samples, TakeAudioBuffer.SampleRate)) RaiseNoSound(session, false);
 
             if (pump.Dsp != null)
             {
@@ -1296,6 +1308,29 @@ namespace Murmur.App.Audio
                 try
                 {
                     handler(message);
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+
+        private void RaiseNoSound(Session session, bool muted)
+        {
+            lock (emitGate)
+            {
+                if (!IsLive(session))
+                {
+                    return;
+                }
+                Action<bool> handler = NoSound;
+                if (handler == null)
+                {
+                    return;
+                }
+                try
+                {
+                    handler(muted);
                 }
                 catch (Exception)
                 {

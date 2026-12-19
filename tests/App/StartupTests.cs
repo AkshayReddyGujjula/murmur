@@ -221,6 +221,7 @@ namespace Murmur.Tests.App
                     AppSettings settings = new AppSettings();
                     settings.ModelsDirectory = Path.Combine(root, "models");
                     settings.TakeBackupPolicy = TakeBackupPolicy.FailuresOnly;
+                    settings.PillAlerts = false; // the full messages; WiringTests covers the alerts
                     TakeAudioBuffer audio = new TakeAudioBuffer();
                     TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
                     Set(app, "_log", new AppLog(Path.Combine(root, "log.txt")));

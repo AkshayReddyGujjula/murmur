@@ -137,6 +137,7 @@ namespace Murmur.App.Core
         public EngineMode Engine = EngineMode.UnloadWhenIdle;
         public int IdleUnloadMinutes = 60;
         public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
+        public bool PillAlerts = true;          // the recording pill stretches to show warnings and errors
         public bool KeepHistory = true;
         public int HistoryLimit = 25;
         public bool AutoPaste = false;
@@ -294,6 +295,11 @@ namespace Murmur.App.Core
                             {
                                 result.IdleUnloadMinutes = parsedInt;
                             }
+                        }
+                        else if (string.Equals(key, "PillAlerts", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool pillAlerts;
+                            if (TryParseBool(value, out pillAlerts)) result.PillAlerts = pillAlerts;
                         }
                         else if (string.Equals(key, "Placement", StringComparison.OrdinalIgnoreCase))
                         {
@@ -603,6 +609,7 @@ namespace Murmur.App.Core
             lines.Add("Engine=" + Engine.ToString());
             lines.Add("IdleUnloadMinutes=" + IdleUnloadMinutes.ToString());
             lines.Add("Placement=" + Placement.ToString());
+            lines.Add("PillAlerts=" + PillAlerts.ToString());
             lines.Add("KeepHistory=" + KeepHistory.ToString());
             lines.Add("HistoryLimit=" + HistoryLimit.ToString());
             lines.Add("AutoPaste=" + AutoPaste.ToString());

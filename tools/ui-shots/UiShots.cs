@@ -243,6 +243,12 @@ namespace Murmur.UiShots
             rules.Vocabulary.Add(new VocabularyRule { Term = "PostgreSQL", SoundsLike = new string[] { "postgress" }, Enabled = true });
             rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "Kind regards,\r\nSample User", Enabled = true, Anywhere = false });
             rules.Save(AppDataLocation.TextRulesPath);
+            string problems = ProblemLog.PathIn(_dataDir);
+            ProblemLog.Clear(problems);
+            int age = 60;
+            foreach (PillAlert alert in Enum.GetValues(typeof(PillAlert)))
+                ProblemLog.Add(problems, DateTime.UtcNow.AddHours(-(age--)), PillAlerts.Get(alert).Text);
+            ProblemLog.Add(problems, DateTime.UtcNow.AddMinutes(-5), PillAlerts.Get(PillAlert.EngineNotReady).Text + " (RuntimeVerificationFailed)");
             Log("Seeded isolated data under " + _dataDir);
         }
 

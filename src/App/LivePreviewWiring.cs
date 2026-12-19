@@ -1237,32 +1237,24 @@ namespace Murmur.App
             if (update == null) return;
             bool typingMode = _liveActiveMode == LivePreviewMode.TypeLive || _liveActiveMode == LivePreviewMode.Both;
 
-            // The raw committed text and the raw combined hypothesis are each cleaned exactly
-            // once; the tentative tail comes from the combined result (the seam filler between
-            // committed and tentative is dropped there).
-            string[] contextTerms = _takeContextTerms;
-            string stableCommitted = ApplyLiveSafeText(update.CommittedText, contextTerms);
-            string cleanedCombined = ApplyLiveSafeText(
-                LiveSpeculativePatcher.JoinParts(update.CommittedText ?? "", update.TentativeText ?? ""), contextTerms);
-            string cleanedTentative = cleanedCombined.StartsWith(stableCommitted, StringComparison.Ordinal)
-                ? "" : ApplyLiveSafeText(update.TentativeText, contextTerms);
-            string cleanCommitted;
-            string cleanTentative;
-            SplitCleanHypothesis(stableCommitted, cleanedCombined, cleanedTentative, out cleanCommitted, out cleanTentative);
+            string rawCommitted = update.CommittedText ?? "", rawTentative = update.TentativeText ?? "";
+            string stableCommitted, cleanCommitted, cleanTentative;
+            CleanLiveHypothesis(rawCommitted, rawTentative, out stableCommitted, out cleanCommitted, out cleanTentative);
+            // The caption goes on showing everything that was said.
+            string captionCommitted = cleanCommitted, captionTentative = cleanTentative;
+            bool commandSpoken = false;
+            if (typingMode && ResolveSpokenEdits(ref rawCommitted, ref rawTentative, out commandSpoken))
+                CleanLiveHypothesis(rawCommitted, rawTentative, out stableCommitted, out cleanCommitted, out cleanTentative);
 
             // Kept on every update, also while paused: catching up types the newest snapshot.
-            _liveLastCleanCommitted = cleanCommitted ?? "";
-            _liveLastCleanTentative = cleanTentative ?? "";
-            _liveLastStableCommitted = stableCommitted ?? "";
+            _liveLastCleanCommitted = cleanCommitted;
+            _liveLastCleanTentative = cleanTentative;
+            _liveLastStableCommitted = stableCommitted;
             _liveHasLatestUpdate = true;
 
             if (typingMode && IsLiveTypingUsable())
             {
-                // Narrowed guard: hard voice commands / anywhere snippets anywhere in the cleaned
-                // text (also one split across the committed/tentative seam), plus an active
-                // self-correction in committed text only. A casual tentative "actually"/"sorry"
-                // never pauses typing for the whole take.
-                if (LatestUpdateHasCommand())
+                if (commandSpoken)
                 {
                     PauseLiveTypingForCommand();
                 }
@@ -1285,17 +1277,69 @@ namespace Murmur.App
             if (_liveActiveMode == LivePreviewMode.CaptionPill || _liveActiveMode == LivePreviewMode.Both)
             {
                 int strideMs = _liveScheduler != null ? _liveScheduler.CurrentStrideMs : 0;
-                _overlay.SetLiveCaption(cleanCommitted, cleanTentative, strideMs);
-                _liveShownCaption |= !String.IsNullOrWhiteSpace(cleanCommitted) || !String.IsNullOrWhiteSpace(cleanTentative);
+                _overlay.SetLiveCaption(captionCommitted, captionTentative, strideMs);
+                _liveShownCaption |= !String.IsNullOrWhiteSpace(captionCommitted) || !String.IsNullOrWhiteSpace(captionTentative);
             }
         }
 
-        private bool LatestUpdateHasCommand()
+        // The raw committed text and the raw combined hypothesis are each cleaned exactly once; the
+        // tentative tail comes from the combined result (the seam filler between committed and
+        // tentative is dropped there).
+        private void CleanLiveHypothesis(string rawCommitted, string rawTentative, out string stableCommitted,
+            out string committed, out string tentative)
         {
-            return _liveCommandGuard != null
-                && (_liveCommandGuard.ContainsHardCommandAcross(_liveLastCleanCommitted, _liveLastCleanTentative)
-                    || _liveCommandGuard.ContainsHardCommand(_liveLastStableCommitted)
-                    || _liveCommandGuard.ContainsActiveCorrection(_liveLastStableCommitted));
+            string[] contextTerms = _takeContextTerms;
+            stableCommitted = ApplyLiveSafeText(rawCommitted, contextTerms);
+            string cleanedCombined = ApplyLiveSafeText(LiveSpeculativePatcher.JoinParts(rawCommitted, rawTentative), contextTerms);
+            string cleanedTentative = cleanedCombined.StartsWith(stableCommitted, StringComparison.Ordinal)
+                ? "" : ApplyLiveSafeText(rawTentative, contextTerms);
+            SplitCleanHypothesis(stableCommitted, cleanedCombined, cleanedTentative, out committed, out tentative);
+        }
+
+        // Commands and spoken corrections, found in the raw text by the rules of the final pass, so
+        // "Please send the file" and "I am sorry" are ordinary words. Text from a command on is held
+        // back; a command that can no longer change ends live typing until the final pass. A spoken
+        // correction is typed corrected where committed words may be replaced, and otherwise left to
+        // the final pass as well. Returns whether the text was changed.
+        private bool ResolveSpokenEdits(ref string committed, ref string tentative, out bool commandSpoken)
+        {
+            commandSpoken = false;
+            string raw = LiveSpeculativePatcher.JoinParts(committed, tentative);
+            int end = 0;
+            bool closed = false;
+            int command = _liveCommandGuard != null ? _liveCommandGuard.FindCommand(raw, out end, out closed) : -1;
+            if (command >= 0)
+            {
+                commandSpoken = closed && end <= committed.Length;
+                tentative = command > committed.Length ? raw.Substring(committed.Length, command - committed.Length).TrimStart() : "";
+                if (command < committed.Length) committed = committed.Substring(0, command);
+                raw = raw.Substring(0, command);
+            }
+
+            TextPipeline pipeline = _textPipeline;
+            string corrected = pipeline != null ? pipeline.ApplyCorrections(raw) : raw;
+            if (String.Equals(corrected, raw, StringComparison.Ordinal)) return command >= 0;
+            string correctedCommitted = pipeline.ApplyCorrections(committed);
+            if (!corrected.StartsWith(correctedCommitted, StringComparison.Ordinal))
+            {
+                // The correction reaches from the tentative into the committed words.
+                int keep = LiveTypingReconciler.CommonPrefixLength(correctedCommitted, corrected);
+                while (keep > 0 && !Char.IsWhiteSpace(corrected[keep - 1])) keep--;
+                correctedCommitted = corrected.Substring(0, keep);
+            }
+            if (_liveUseSpeculative && _liveTargetTier == LiveTargetTier.TierA_Verified)
+            {
+                committed = correctedCommitted;
+                tentative = corrected.Substring(correctedCommitted.Length).TrimStart();
+            }
+            else if (String.Equals(correctedCommitted, committed, StringComparison.Ordinal))
+                tentative = corrected.Substring(committed.Length).TrimStart(); // only tentative words change
+            else
+            {
+                commandSpoken |= !String.Equals(pipeline.ApplyCorrections(committed), committed, StringComparison.Ordinal);
+                tentative = "";
+            }
+            return true;
         }
 
         private void PauseLiveTypingForCommand()
@@ -1534,7 +1578,8 @@ namespace Murmur.App
         private void QueueStableCommitted()
         {
             string typedCommitted = FormatLiveDesiredText(_liveLastStableCommitted);
-            if (String.Equals(typedCommitted, _liveQueuedCommittedText, StringComparison.Ordinal)) return;
+            // Shorter: its last words are held back, as they may be a command.
+            if ((_liveQueuedCommittedText ?? "").StartsWith(typedCommitted, StringComparison.Ordinal)) return;
             if (!HasLiveTypedText())
             {
                 _liveQueuedCommittedText = "";
@@ -1603,18 +1648,6 @@ namespace Murmur.App
                 if (i == 0 && ready.Count > 0 && UnicodeTextInjector.AttachesLeftForTyping(words[0][0]))
                     ready[ready.Count - 1] += words[0];
                 else ready.Add(words[i]);
-            }
-
-            string readyText = String.Join(" ", ready.ToArray());
-            if (_liveCommandGuard != null
-                && (_liveCommandGuard.ContainsHardCommand(readyText) || _liveCommandGuard.ContainsActiveCorrection(readyText)))
-            {
-                _liveTypingPausedForCommand = true;
-                _liveTypeQueue.Clear();
-                _liveModifierWaitWatch = null;
-                StopLiveTypeTimer();
-                _log.Info("Live typing paused: voice command or self-correction completed across held prefix.");
-                return;
             }
 
             // Hold back trailing tokens matching ANY proper prefix of a multi-word trigger
@@ -2123,11 +2156,6 @@ namespace Murmur.App
             if (!DesktopGuard.IsDefaultInputDesktop())
             {
                 PauseGate.NoteFocusLeft();
-                return;
-            }
-            if (LatestUpdateHasCommand())
-            {
-                PauseLiveTypingForCommand();
                 return;
             }
             if (!IsLiveTargetAlive())

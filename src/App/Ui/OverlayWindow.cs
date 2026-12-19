@@ -24,6 +24,9 @@ namespace Murmur.App.Ui
         private const int MonitorDefaultToNearest = 2;
         private const double CaptionFadeSeconds = 0.12;
         private const double PillGlideSeconds = 0.22;
+        private const float AlertPadding = 18f;         // right of an alert's text
+        private const double PausedSignDelay = 0.4;     // a pause that ends at once shows nothing
+        private const double PausedSignSeconds = 0.25;
 
         private readonly Timer timer;
         private readonly object sync = new object();
@@ -39,14 +42,14 @@ namespace Murmur.App.Ui
         private string previousCaption = String.Empty;
         private bool compactResult, previousCompact, animate = true;
         private double lastTick, nextWaveSample;
-        private long levelAt;
+        private double levelAt;
 
         private string caption;
         private float pendingLevel;
         private bool hasLevel;
         private float pendingYouLevel, pendingThemLevel;
         private float smoothYouLevel, smoothThemLevel;
-        private long meetingLevelAt;
+        private double meetingLevelAt;
         private bool faulted;
         private bool disposed;
         private readonly LiveCaptionAnimator liveCaption = new LiveCaptionAnimator();
@@ -55,15 +58,25 @@ namespace Murmur.App.Ui
         private double liveCaptionAt;
         private SizeF cardSize, cardTarget;     // eased caption card size; Empty while no card is drawn
         private LiveCaptionBlock fadingBlock;   // last caption block, fading out after the caption was dropped
-        private long fadingSince;
+        private double fadingSince;
         private bool stackReserved;             // keeps the caption surface (and pill position) for the rest of the take
         private float liftFrom;                 // pill glide: starts this many pixels lower and eases to the top slot
-        private long liftSince;
+        private double liftSince;
         private IntPtr monitor;
         private Rectangle workArea;
         private float displayScale = 1f;
         private int voiceCanvasHeight;
         private bool placeAtTop, layoutDirty;
+        private readonly PillAlertLayer alerts = new PillAlertLayer();
+        private string baseName = "Murmur";     // accessible name without an alert
+        private double breath;                  // seconds the dot has been breathing; stands still without audio
+        private bool livePaused, surfaceWidened;
+        private double pausedSince;
+        private float pausedFrom;
+        private Rectangle testWorkArea;
+        private float testScale;
+        private Func<double> testClock;
+        private double testRestartedAt;
 
         public OverlayWindow() : this(null)
         {
@@ -92,6 +105,10 @@ namespace Murmur.App.Ui
         // Raised once per window when native presentation fails. The overlay has already
         // stopped its animation and hidden itself when this fires; the host should log it.
         public event Action<string> Fault;
+
+        // Set by the tray: the alert that explains a failed or half-finished take, from the mode, its
+        // text and whether a take ended with it. Null (or no handler) shows the plain result.
+        internal Func<OverlayMode, string, bool, PillAlertText> Explain { get; set; }
 
         public bool PlaceAtTop
         {
@@ -138,7 +155,7 @@ namespace Murmur.App.Ui
             {
                 pendingLevel = level;
                 hasLevel = true;
-                levelAt = Stopwatch.GetTimestamp();
+                levelAt = Now();
             }
         }
 
@@ -153,7 +170,7 @@ namespace Murmur.App.Ui
             {
                 pendingYouLevel = youLevel;
                 pendingThemLevel = themLevel;
-                meetingLevelAt = Stopwatch.GetTimestamp();
+                meetingLevelAt = Now();
             }
         }
 
@@ -164,7 +181,7 @@ namespace Murmur.App.Ui
             string next = text ?? String.Empty;
             if (next == caption) return;
             caption = next;
-            AccessibleName = "Meeting recording " + caption;
+            SetBaseName("Meeting recording " + caption);
             Size measured = Measure(OverlayMode.Meeting, caption, displayScale, EnsureDrawCache());
             if (Math.Abs(measured.Width - targetSize.Width) > 8f)
             {
@@ -172,7 +189,7 @@ namespace Murmur.App.Ui
                 targetSize = measured;
                 ApplyBounds(false);
             }
-            Render(animation.Elapsed.TotalSeconds);
+            Render(Elapsed);
         }
 
         // Shows a short warning (e.g. "1 min left") on the recording pill, or removes it when empty.
@@ -184,7 +201,7 @@ namespace Murmur.App.Ui
             string next = warning ?? String.Empty;
             if (next == caption) return;
             caption = next;
-            AccessibleName = caption.Length == 0 ? "Murmur recording" : "Murmur: " + caption;
+            SetBaseName(caption.Length == 0 ? "Murmur recording" : "Murmur: " + caption);
             Size measured = Measure(OverlayMode.Recording, caption, displayScale, EnsureDrawCache());
             if (measured.Width != targetSize.Width)
             {
@@ -192,23 +209,122 @@ namespace Murmur.App.Ui
                 targetSize = measured;
                 ApplyBounds(true); // keeps a pill glide that is still running
             }
-            Render(animation.Elapsed.TotalSeconds);
+            Render(Elapsed);
+        }
+
+        // Stretches the pill sideways to show an alert next to whatever it shows now. UI thread only.
+        // False when the pill is not on screen, so the caller can tell the user another way.
+        internal bool ShowAlert(PillAlertText alert)
+        {
+            return AddAlert(alert, 0);
+        }
+
+        // For an alert that stays while it is true: it no longer is.
+        internal void EndAlert(PillAlert alert)
+        {
+            if (disposed || !alerts.End(alert, Now(), animate)) return;
+            FitAlert();
+            Render(Elapsed);
+        }
+
+        internal bool HasAlert(PillAlert alert) { return state.IsShowing && alerts.Holds(alert); }
+
+        internal bool AlertShowing { get { return state.IsShowing && alerts.Current != null; } }
+
+        private bool AddAlert(PillAlertText alert, double delay)
+        {
+            if (disposed || alert == null || !state.IsShowing) return false;
+            if (alerts.Show(alert, Now(), delay, animate))
+            {
+                FitAlert();
+                Render(Elapsed);
+            }
+            return state.IsShowing; // Render hides the window when it cannot be drawn
+        }
+
+        // Two small amber bars right of the waveform while live typing waits. Recording only, UI thread
+        // only. They appear after a moment, so a pause that ends at once does not flicker.
+        public void SetLiveTypingPaused(bool paused)
+        {
+            if (disposed || paused == livePaused || (paused && state.Mode != OverlayMode.Recording)) return;
+            SwitchPausedSign(paused);
+            UpdateName();
+            ApplyBounds(true);
+        }
+
+        private void SwitchPausedSign(bool paused)
+        {
+            pausedFrom = PausedSign();
+            livePaused = paused;
+            pausedSince = Now() + (paused ? PausedSignDelay : 0);
+        }
+
+        // 0 = no paused sign, 1 = fully shown.
+        private float PausedSign()
+        {
+            if (!livePaused && pausedFrom <= 0f) return 0f;
+            double t = Now() - pausedSince;
+            float eased = animate ? OverlayMotion.Ease(t / PausedSignSeconds) : t >= 0 ? 1f : 0f;
+            float shown = pausedFrom + ((livePaused ? 1f : 0f) - pausedFrom) * eased;
+            if (!livePaused && shown <= 0f) pausedFrom = 0f;
+            return shown;
+        }
+
+        private float PausedSignWidth() { return OverlayVisual.PausedSignWidth * displayScale * PausedSign(); }
+
+        private void SetBaseName(string name)
+        {
+            baseName = name;
+            UpdateName();
+        }
+
+        private void UpdateName()
+        {
+            AccessibleName = alerts.Current != null ? "Murmur: " + alerts.Current.Text
+                : livePaused ? "Murmur recording, live typing paused" : baseName;
+        }
+
+        // Measures the alert once and stretches the pill to it.
+        private void FitAlert()
+        {
+            float width, lead;
+            MeasureAlert(out width, out lead);
+            alerts.MoveTo(width, lead, Now(), animate);
+            UpdateName();
+            ApplyBounds(true);
+        }
+
+        private void MeasureAlert(out float width, out float lead)
+        {
+            width = lead = 0f;
+            if (alerts.Current == null) return;
+            lead = (float)Math.Round(OverlayVisual.AlertLead(state.Mode, compactResult, targetSize.Width / displayScale) * displayScale);
+            float text = EnsureDrawCache().MeasureAlertWidth(alerts.Current.Text, displayScale);
+            float room = AvailableSize().Width - targetSize.Width - (4f + (livePaused ? OverlayVisual.PausedSignWidth : 0f)) * displayScale;
+            int extra = (int)Math.Ceiling(Math.Max(0f, lead + text + AlertPadding * displayScale - targetSize.Width));
+            extra += extra % 2; // an even widening keeps the stock pill's pixel alignment
+            width = Math.Max(0, Math.Min(extra, (int)(room / 2f) * 2));
         }
 
         public void ShowMode(OverlayMode overlayMode, string text)
         {
-            ShowModeCore(overlayMode, text, false);
+            PillAlertText why = overlayMode == OverlayMode.Error && Explain != null ? Explain(overlayMode, text, false) : null;
+            ShowModeCore(overlayMode, text, why != null);
+            AddAlert(why, PillAlertLayer.AfterResultSeconds);
         }
 
         public void ShowResult(bool copied, string description, string finalCaption = null)
         {
-            ShowModeCore(copied ? OverlayMode.Done : OverlayMode.Error, description, true, copied ? finalCaption : null);
+            OverlayMode result = copied ? OverlayMode.Done : OverlayMode.Error;
+            PillAlertText why = Explain != null ? Explain(result, description, true) : null;
+            ShowModeCore(result, description, true, copied ? finalCaption : null);
+            AddAlert(why, PillAlertLayer.AfterResultSeconds);
         }
 
         public void SetLiveCaption(string committed, string tentative, int previewStrideMs)
         {
             if (disposed || state.Mode != OverlayMode.Recording) return;
-            double now = animation.Elapsed.TotalSeconds;
+            double now = Elapsed;
             liveCaption.Update(committed, tentative, now, previewStrideMs);
             UpdateRecordingCaption(now);
         }
@@ -240,13 +356,21 @@ namespace Murmur.App.Ui
         private void BeginCardFadeOut(LiveCaptionBlock block)
         {
             fadingBlock = animate ? block : null;
-            fadingSince = Stopwatch.GetTimestamp();
+            fadingSince = Now();
             if (fadingBlock == null) cardSize = SizeF.Empty;
         }
 
-        private static double SecondsSince(long timestamp)
+        private double Now()
         {
-            return (Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency;
+            return testClock != null ? testClock() : Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        }
+
+        private double SecondsSince(double timestamp) { return Now() - timestamp; }
+
+        // Seconds since the current mode was entered.
+        private double Elapsed
+        {
+            get { return testClock != null ? testClock() - testRestartedAt : animation.Elapsed.TotalSeconds; }
         }
 
         // Extra downward offset of the voice pill while it glides up into its slot above a new caption card.
@@ -291,7 +415,7 @@ namespace Murmur.App.Ui
             if (disposed) return;
             bool wasShowing = state.IsShowing;
             SizeF current = targetSize.Width > 0
-                ? OverlayMotion.Bounds(Width, voiceCanvasHeight, fromSize, targetSize, animation.Elapsed.TotalSeconds, animate).Size : SizeF.Empty;
+                ? OverlayMotion.Bounds(Width, voiceCanvasHeight, fromSize, targetSize, Elapsed, animate).Size : SizeF.Empty;
             previousMode = state.Mode;
             previousCaption = caption;
             previousCompact = compactResult;
@@ -308,9 +432,21 @@ namespace Murmur.App.Ui
             string combinedCaption = !hasCaption ? null
                 : String.IsNullOrWhiteSpace(captionTentative) ? captionText
                 : String.IsNullOrWhiteSpace(captionText) ? captionTentative : captionText + " " + captionTentative;
-            AccessibleName = String.IsNullOrWhiteSpace(combinedCaption) ? caption
-                : (caption.Length == 0 ? combinedCaption : caption + ". " + combinedCaption);
             compactResult = compact;
+            if (overlayMode != OverlayMode.Recording)
+            {
+                // The paused sign and the alerts that stay belong to the recording; any other alert is
+                // read to its end while the take finishes.
+                if (livePaused) SwitchPausedSign(false);
+                if (overlayMode == OverlayMode.Hidden || overlayMode == OverlayMode.Starting || overlayMode == OverlayMode.Meeting)
+                {
+                    alerts.Clear();
+                    pausedFrom = 0f;
+                }
+                else alerts.EndStanding(Now(), animate);
+            }
+            SetBaseName(String.IsNullOrWhiteSpace(combinedCaption) ? caption
+                : (caption.Length == 0 ? combinedCaption : caption + ". " + combinedCaption));
 
             if (overlayMode == OverlayMode.Hidden || !wasShowing || overlayMode == OverlayMode.Meeting)
             {
@@ -343,6 +479,7 @@ namespace Murmur.App.Ui
             else if (previousBlock != null) BeginCardFadeOut(previousBlock);
             else if (fadingBlock == null) cardSize = SizeF.Empty;
             animation.Restart(); lastTick = 0; nextWaveSample = 0;
+            if (testClock != null) testRestartedAt = testClock();
             if (timer.Interval != 15) timer.Interval = 15;
 
             if (overlayMode == OverlayMode.Recording)
@@ -352,6 +489,7 @@ namespace Murmur.App.Ui
                     ResetWave();
                     pendingLevel = 0f;
                     hasLevel = false;
+                    breath = 0;
                     animatedWave.Clear();
                 }
             }
@@ -367,9 +505,16 @@ namespace Murmur.App.Ui
                 }
             }
 
+            if (!alerts.IsIdle(Now()))
+            {
+                float width, lead;
+                MeasureAlert(out width, out lead);
+                alerts.MoveTo(width, lead, Now(), animate);
+            }
             ApplyBounds(wasShowing && !selectMonitor);
             Render(0.0);
             if (state.Mode == OverlayMode.Hidden) return; // Render failed and already concealed the window
+            if (testClock != null) return;
             ShowNoActivate();
             if (!timer.Enabled) timer.Start();
         }
@@ -408,8 +553,10 @@ namespace Murmur.App.Ui
             }
 
             DateTime now = DateTime.UtcNow;
-            double seconds = animation.Elapsed.TotalSeconds;
-            if (state.ShouldHide(now))
+            double seconds = Elapsed, clock = Now();
+            bool result = state.Mode == OverlayMode.Done || state.Mode == OverlayMode.Error;
+            if (alerts.Tick(clock, result, animate)) FitAlert();
+            if (alerts.Current != null && result || testClock != null ? seconds >= ResultSeconds(seconds, clock) : state.ShouldHide(now))
             {
                 ShowMode(OverlayMode.Hidden, null);
                 return;
@@ -420,15 +567,12 @@ namespace Murmur.App.Ui
                 if (seconds >= nextWaveSample)
                 {
                     float level;
-                    lock (sync)
-                    {
-                        double age = (Stopwatch.GetTimestamp() - levelAt) / (double)Stopwatch.Frequency;
-                        level = hasLevel && age < 0.18 ? pendingLevel : 0f;
-                    }
+                    lock (sync) level = AudioArriving(clock) ? pendingLevel : 0f;
                     wave.Push(level);
                     wave.CopyTo(samples);
                     nextWaveSample = seconds + 1.0 / 45.0;
                 }
+                lock (sync) if (AudioArriving(clock)) breath += Math.Max(0, seconds - lastTick);
                 animatedWave.Step(samples, seconds - lastTick);
                 if (liveCaption.VisibleWordCount(seconds) != liveVisibleWords)
                     UpdateRecordingCaption(seconds);
@@ -444,14 +588,20 @@ namespace Murmur.App.Ui
                 float targetYou, targetThem;
                 lock (sync)
                 {
-                    double age = meetingLevelAt > 0 ? (Stopwatch.GetTimestamp() - meetingLevelAt) / (double)Stopwatch.Frequency : 99.0;
+                    double age = meetingLevelAt > 0 ? clock - meetingLevelAt : 99.0;
                     targetYou = age < 0.25 ? pendingYouLevel : 0f;
                     targetThem = age < 0.25 ? pendingThemLevel : 0f;
                 }
                 smoothYouLevel = SmoothDot(smoothYouLevel, targetYou);
                 smoothThemLevel = SmoothDot(smoothThemLevel, targetThem);
                 // Once the entrance spring settles, 30 fps keeps the long-running meeting pill light.
-                if (seconds >= 0.6 && timer.Interval != 33) timer.Interval = 33;
+                int interval = seconds >= 0.6 && !alerts.IsMoving(clock) ? 33 : 15;
+                if (timer.Interval != interval) timer.Interval = interval;
+            }
+            if (surfaceWidened && alerts.IsIdle(clock) && !livePaused && PausedSign() <= 0f)
+            {
+                alerts.Clear();
+                ApplyBounds(true);
             }
             if (layoutDirty)
             {
@@ -462,6 +612,9 @@ namespace Murmur.App.Ui
                     float ratio = displayScale / previousScale;
                     fromSize = new SizeF(fromSize.Width * ratio, fromSize.Height * ratio);
                     targetSize = MeasureVoice(state.Mode);
+                    float width, lead;
+                    MeasureAlert(out width, out lead);
+                    alerts.Resize(width, lead);
                 }
                 RebuildLiveLayout(seconds);
                 ApplyBounds(false);
@@ -471,11 +624,23 @@ namespace Murmur.App.Ui
             Render(seconds);
         }
 
+        // Microphone packets are still coming in. Call inside lock (sync).
+        private bool AudioArriving(double now) { return hasLevel && now - levelAt < 0.18; }
+
+        // When the result shown since `seconds` ago goes away: with its alert, so that can be read.
+        private double ResultSeconds(double seconds, double clock)
+        {
+            if (state.Mode != OverlayMode.Done && state.Mode != OverlayMode.Error) return Double.MaxValue;
+            double own = state.Mode == OverlayMode.Done ? OverlayState.DoneHideSeconds : OverlayState.ErrorHideSeconds;
+            return alerts.Current == null ? own : Math.Max(own, seconds + alerts.EndAt - clock);
+        }
+
         private Size MeasureVoice(OverlayMode mode)
         {
             int resultSize = (int)Math.Round(OverlayMotion.Height * displayScale);
-            return compactResult ? new Size(resultSize, resultSize)
-                : Measure(mode, caption, displayScale, EnsureDrawCache());
+            if (compactResult) return new Size(resultSize, resultSize);
+            Size size = Measure(mode, caption, displayScale, EnsureDrawCache());
+            return new Size(Math.Min(size.Width, AvailableSize().Width), size.Height);
         }
 
         private Size AvailableSize()
@@ -491,7 +656,12 @@ namespace Murmur.App.Ui
             int width = (int)Math.Ceiling(Math.Max(OverlayMotion.RecordingWidth * displayScale, Math.Max(fromSize.Width, targetSize.Width)) + inset);
             int height = (int)Math.Ceiling(Math.Max(fromSize.Height, targetSize.Height) + inset);
             Size available = AvailableSize();
-            return new Size(Math.Min(width, available.Width), Math.Min(height, available.Height));
+            width = Math.Min(width, available.Width);
+            // Room for an alert and the paused sign, in even steps so the pill stays on the same pixels.
+            float extra = alerts.Widest + (livePaused ? OverlayVisual.PausedSignWidth * displayScale : PausedSignWidth());
+            surfaceWidened = extra > 0f;
+            int wider = Math.Min(available.Width - width, (int)Math.Ceiling(extra) + 1);
+            return new Size(width + (surfaceWidened ? wider / 2 * 2 : 0), Math.Min(height, available.Height));
         }
 
         // The voice pill keeps the stock Claude-mode canvas at the top of the surface. With a caption,
@@ -509,7 +679,7 @@ namespace Murmur.App.Ui
             Rectangle old = Bounds;
             float lift = glide && animate && old.Height > 1 ? old.Top + CurrentLift() - bounds.Top : 0f;
             liftFrom = lift > 0.5f ? Math.Min(lift, bounds.Height - voice.Height) : 0f;
-            liftSince = Stopwatch.GetTimestamp();
+            liftSince = Now();
             using (OverlayDpiContext.Enter())
             {
                 if (old != bounds) SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
@@ -521,8 +691,19 @@ namespace Murmur.App.Ui
         {
             if (disposed || state.Mode == OverlayMode.Hidden) return;
             using (OverlayDpiContext.Enter())
-                RenderFrame(seconds, Handle, Width, Height);
+                RenderFrame(seconds, testClock != null ? IntPtr.Zero : Handle, Width, Height);
         }
+
+        // Test seam: lays out and draws for this work area, scale and clock, and never creates or shows
+        // a window. TickForTests then advances it frame by frame.
+        internal void UseTestDisplay(Rectangle area, float scale, Func<double> clock)
+        {
+            testWorkArea = area;
+            testScale = scale;
+            testClock = clock;
+        }
+
+        internal void TickForTests() { OnTick(this, EventArgs.Empty); }
 
         // Test seam: draws and presents at explicit dimensions without creating or showing a
         // window handle. The injected presenter decides what the native layer does.
@@ -601,20 +782,44 @@ namespace Murmur.App.Ui
             }
             RectangleF pill = PillRect(width, seconds);
             RectangleF anchor = pill;
-            double duration = state.Mode == OverlayMode.Done ? OverlayState.DoneHideSeconds
-                : state.Mode == OverlayMode.Error ? OverlayState.ErrorHideSeconds : Double.MaxValue;
+            double clock = Now();
+            double duration = ResultSeconds(seconds, clock);
             float opacity = OverlayMotion.EntranceOpacity(previousMode == OverlayMode.Hidden, seconds, animate)
                 * (animate ? OverlayMotion.Ease((duration - seconds) / 0.18) : 1f);
             float exit = animate ? OverlayMotion.Ease((duration - seconds) / 0.18) : 1f;
             float shrink = 0.94f + 0.06f * exit;
             pill.Inflate(-pill.Width * (1f - shrink) / 2f, -pill.Height * (1f - shrink) / 2f);
-            OverlayVisual.Pill(graphics, pill, opacity, state.Mode == OverlayMode.Meeting, cache);
+
+            // The pill's own content keeps its size and its place at the left end. The paused sign and an
+            // alert only add room to its right.
+            float sign = PausedSign(), signWidth = OverlayVisual.PausedSignWidth * displayScale * sign;
+            float alertWidth = alerts.Extension(clock, animate);
+            RectangleF body = pill, shape = pill;
+            if (signWidth > 0f || alertWidth > 0f)
+            {
+                body.Width = Math.Min(pill.Width, OverlayMotion.Bounds(width, voiceCanvasHeight, fromSize, targetSize, seconds, animate).Width * shrink);
+                shape.Height = pill.Height * alerts.Squash(clock, animate, displayScale);
+                shape.Y += (pill.Height - shape.Height) / 2f;
+            }
+            float alertOpacity = alerts.Opacity(clock, animate), leavingOpacity = alerts.LeavingOpacity(clock, animate);
+            PillAlertText tinted = alertOpacity > 0f ? alerts.Current : alerts.Leaving;
+            OverlayVisual.Pill(graphics, shape, opacity, state.Mode == OverlayMode.Meeting, cache, shape.Height / 2f,
+                tinted == null ? Color.Empty : tinted.IsError ? Theme.Error : Theme.Warning, 0.55f * Math.Max(alertOpacity, leavingOpacity));
             float blend = animate ? OverlayMotion.Ease(seconds / 0.16) : 1f;
+            float dot = animate ? OverlayMotion.Breath(breath) : 0f;
             if (previousMode != OverlayMode.Hidden && blend < 1f)
-                OverlayVisual.Content(graphics, pill, previousMode, previousCompact, previousCaption,
-                    animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate, cache);
-            OverlayVisual.Content(graphics, pill, state.Mode, compactResult, caption,
-                animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate, cache);
+                OverlayVisual.Content(graphics, OverlayVisual.Tucked(body, previousMode, previousCompact, alertWidth, displayScale), previousMode, previousCompact, previousCaption,
+                    animatedWave.Values, smoothYouLevel, smoothThemLevel, 0.6, opacity * (1f - blend), animate, cache, dot, shape);
+            OverlayVisual.Content(graphics, OverlayVisual.Tucked(body, state.Mode, compactResult, alertWidth, displayScale), state.Mode, compactResult, caption,
+                animatedWave.Values, smoothYouLevel, smoothThemLevel, seconds, opacity * blend, animate, cache, dot, shape);
+            if (sign > 0f) OverlayVisual.PausedSign(graphics, body.Right, shape, displayScale, opacity * sign, cache);
+            if (alertOpacity > 0f || leavingOpacity > 0f)
+            {
+                float left = pill.Left + (alerts.Lead(clock, animate) + signWidth) * shrink;
+                bool crossed = compactResult && state.Mode == OverlayMode.Error; // next to a red X the text stays white
+                OverlayVisual.AlertText(graphics, shape, left, alerts.Leaving, crossed, 0f, opacity * leavingOpacity, displayScale, cache);
+                OverlayVisual.AlertText(graphics, shape, left, alerts.Current, crossed, alerts.Slide(clock, animate), opacity * alertOpacity, displayScale, cache);
+            }
 
             LiveCaptionBlock block = liveBlock ?? fadingBlock;
             if (block != null && !cardSize.IsEmpty)
@@ -633,6 +838,12 @@ namespace Murmur.App.Ui
         internal RectangleF PillRect(int width, double seconds)
         {
             RectangleF pill = OverlayMotion.Bounds(width, voiceCanvasHeight, fromSize, targetSize, seconds, animate);
+            float extra = alerts.Extension(Now(), animate) + PausedSignWidth();
+            if (extra > 0f)
+            {
+                pill.Width = Math.Min(width, pill.Width + extra);
+                pill.X = (width - pill.Width) / 2f;
+            }
             pill.Offset(0f, CurrentLift());
             return pill;
         }
@@ -674,10 +885,7 @@ namespace Murmur.App.Ui
                 {
                     int width = (int)Math.Ceiling(cache.MeasureTextWidth(text, scale) + 28f * scale);
                     int minimum = (int)Math.Round(80f * scale);
-                    int maximum = (int)Math.Round(420f * scale);
-                    if (width < minimum) width = minimum;
-                    if (width > maximum) width = maximum;
-                    return new Size(width, height);
+                    return new Size(Math.Max(width, minimum), height); // MeasureVoice keeps it inside the work area
                 }
                 default:
                     return new Size((int)Math.Round(96f * scale), height);
@@ -686,6 +894,12 @@ namespace Murmur.App.Ui
 
         private void RefreshDisplay(bool selectMonitor)
         {
+            if (testClock != null)
+            {
+                workArea = testWorkArea;
+                displayScale = testScale;
+                return;
+            }
             using (OverlayDpiContext.Enter())
             {
                 IntPtr previous = monitor;
