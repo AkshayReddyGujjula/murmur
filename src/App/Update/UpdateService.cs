@@ -29,7 +29,8 @@ namespace Murmur.App.Update
 
         private readonly Host _host;
         private readonly ReleaseVersion _current;
-        private ReleaseVersion _available;         // the newer version the user knows about, or null
+        private ReleaseVersion _available;         // the newer version the menu offers, or null
+        private string _told = "";                 // the newer version the user was told about, as in update.ini
         private DateTime _nextCheckUtc;
         private bool _updating;
 
@@ -42,7 +43,7 @@ namespace Murmur.App.Update
             _host = host;
             _current = ReleaseVersion.Parse(host.CurrentVersion);
             ReleaseVersion known = ReleaseVersion.Parse(UpdateState.Load(host.StatePath).AvailableVersion);
-            if (_current != null && known != null && known.IsNewerThan(_current)) _available = known;
+            if (_current != null && known != null && known.IsNewerThan(_current)) { _available = known; _told = known.Text; }
         }
 
         public string MenuLabel { get { return _available == null ? "Update Murmur" : "Update to " + _available.Text; } }
@@ -201,7 +202,13 @@ namespace Murmur.App.Update
                 return;
             }
             _host.Log("Daily update check: the latest release is " + latest.Text + ".");
-            if (Remember(latest) && !_updating && _host.Busy() == null)
+            if (!_updating && latest.IsNewerThan(_current) && latest.Text != _told && _host.Busy() != null)
+            {
+                _available = latest; // the menu offers it now; the first tick that finds Murmur free tells the user
+                _nextCheckUtc = _host.UtcNow();
+                return;
+            }
+            if (Remember(latest) && !_updating)
                 _host.Notify("Murmur " + latest.Text + " is available", "To install it, click the Murmur icon and choose " + MenuLabel + ".");
         }
 
@@ -209,10 +216,10 @@ namespace Murmur.App.Update
         // a newer version is seen, also across restarts.
         private bool Remember(ReleaseVersion latest)
         {
-            string before = _available == null ? "" : _available.Text;
             _available = latest.IsNewerThan(_current) ? latest : null;
             string now = _available == null ? "" : _available.Text;
-            if (now == before) return false;
+            if (now == _told) return false;
+            _told = now;
             UpdateState.Change(_host.StatePath, delegate(UpdateState state) { state.AvailableVersion = now; });
             return now.Length > 0;
         }
