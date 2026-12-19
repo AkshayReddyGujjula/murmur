@@ -63,14 +63,11 @@ namespace Murmur.App.Setup
 
     // The wizard window: a step strip and title on top, one step in the middle, Back/Next below.
     // All state lives here, so a step can be rebuilt (DPI change) without losing anything.
-    internal sealed class SetupForm : Form
+    internal sealed class SetupForm : ScaledForm
     {
-        private const int WmDpiChanged = 0x02E0;
         internal static readonly string[] StepNames = { "Welcome", "Transcriber", "Microphone", "Offline model", "Shortcuts", "Meetings", "Try it", "Finish" };
         internal const int Welcome = 0, Transcriber = 1, Microphone = 2, OfflineModel = 3, Shortcuts = 4, Meetings = 5, TryIt = 6, Finish = 7;
 
-        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
-        [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
         [DllImport("user32.dll", SetLastError = true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
         internal readonly string DataDirectory, SettingsPath, ExecutablePath, ClaudePath;
@@ -102,7 +99,7 @@ namespace Murmur.App.Setup
         private readonly List<IDisposable> _fonts = new List<IDisposable>();
         private readonly System.Windows.Forms.Timer _suspendTimer, _meterTimer;
         private readonly uint _claudeReply;
-        private int _dpi = 96, _systemDpi = 96, _current = -1;
+        private int _current = -1;
         private bool _suspended;
         private MicLevelMeter _meter;
         private int _meterTick = Environment.TickCount;
@@ -118,7 +115,6 @@ namespace Murmur.App.Setup
             StartWithWindows = !Loaded.SetupCompleted || Autostart.IsEnabled();
             MeetingsEnabled = MeetingConsentTicked = Loaded.MeetingConsentAcknowledged;
             _claudeReply = SettingsIpc.Id(SetupIpc.ClaudeStatusReply);
-            try { _systemDpi = _dpi = (int)GetDpiForSystem(); } catch (EntryPointNotFoundException) { }
 
             Text = SetupProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);
@@ -166,28 +162,12 @@ namespace Murmur.App.Setup
             Go(Welcome);
         }
 
-        internal int Px(int value) { return (int)Math.Round(value * _dpi / 96.0); }
         internal int CurrentStep { get { return _current; } }
 
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            int dpi = _dpi;
-            try { dpi = (int)GetDpiForWindow(Handle); } catch (EntryPointNotFoundException) { }
-            if (dpi > 0 && dpi != _dpi) ApplyDpi(dpi, true);
-        }
+        protected override Size LeastClientSize { get { return new Size(560, 440); } }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WmDpiChanged)
-            {
-                int dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
-                RECT suggested = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
-                if (dpi > 0 && dpi != _dpi) ApplyDpi(dpi, true);
-                Bounds = new Rectangle(suggested.Left, suggested.Top, suggested.Right - suggested.Left, suggested.Bottom - suggested.Top);
-                m.Result = IntPtr.Zero;
-                return;
-            }
             if (_claudeReply != 0 && (uint)m.Msg == _claudeReply)
             {
                 OnClaudeStatus((ClaudeStatus)(int)m.WParam.ToInt64());
@@ -196,10 +176,7 @@ namespace Murmur.App.Setup
             base.WndProc(ref m);
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT { public int Left, Top, Right, Bottom; }
-
-        private void ApplyDpi(int dpi, bool rebuild)
+        protected override void ApplyDpi(int dpi, bool rebuild)
         {
             _dpi = dpi;
             float scale = (float)dpi / _systemDpi;
@@ -215,11 +192,7 @@ namespace Murmur.App.Setup
             _hint.Font = BodyFont;
             _back.Font = _next.Font = BodyFont;
             _back.Padding = _next.Padding = new Padding(Px(8), Px(2), Px(8), Px(2));
-            // Pages scroll, so a small or highly scaled screen gets a window that fits its work area.
-            Rectangle work = Screen.FromPoint(Location).WorkingArea;
-            Size wanted = SizeFromClientSize(new Size(Px(720), Px(580)));
-            Size = new Size(Math.Min(wanted.Width, work.Width - Px(16)), Math.Min(wanted.Height, work.Height - Px(16)));
-            MinimumSize = new Size(Math.Min(SizeFromClientSize(new Size(Px(560), Px(440))).Width, Size.Width), Math.Min(SizeFromClientSize(new Size(Px(560), Px(440))).Height, Size.Height));
+            SetClientSize(new Size(Px(720), Px(580)));
             _content.Padding = new Padding(Px(32), Px(4), Px(24), Px(8));
             PlaceHeader();
             PlaceFooter();

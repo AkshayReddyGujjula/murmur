@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Murmur.App.Core;
 using Murmur.App.Ui;
@@ -14,9 +13,8 @@ namespace Murmur.App.Settings
     // Light, native settings window. Every control saves as it changes: the window reloads the
     // file, applies the one change, saves atomically and tells the tray to reload. A change the
     // tray makes from its own menu shows up the next time this window is activated.
-    internal sealed class SettingsForm : Form
+    internal sealed class SettingsForm : ScaledForm
     {
-        private const int WmDpiChanged = 0x02E0;
         // All colours are the shared dark theme (Ui/Theme.cs); also used by the setup wizard.
         internal static readonly Color Ink = Theme.Text;
         internal static readonly Color Muted = Theme.Muted;
@@ -33,15 +31,10 @@ namespace Murmur.App.Settings
         private static readonly Color SidebarSelected = Theme.Selection;
         private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "Files", "History", "Stats", "About" };
 
-        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
-        [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
-
         internal readonly string DataDirectory, SettingsPath, HistoryPath, TextRulesPath, StatsPath, ExecutablePath;
         internal AppSettings Current;
         internal bool Loading;
         private DateTime _settingsStamp;
-        private int _dpi = 96, _systemDpi = 96;
-        private Rectangle _workArea;
         private readonly Panel _sidebar, _content, _header;
         private readonly ListBox _nav;
         private readonly Label _title, _saved;
@@ -52,13 +45,6 @@ namespace Murmur.App.Settings
         private readonly List<IDisposable> _fonts = new List<IDisposable>();
         private readonly SolidBrush _sidebarBrush = new SolidBrush(Sidebar);
         internal Font HeadingFont, SectionFont, NoteFont;
-
-        // For layout before a window exists.
-        internal static int SystemDpi()
-        {
-            try { return (int)GetDpiForSystem(); }
-            catch (EntryPointNotFoundException) { return 96; }
-        }
 
         public SettingsForm(string dataDirectory) : this(dataDirectory, null) { }
 
@@ -72,7 +58,6 @@ namespace Murmur.App.Settings
             ExecutablePath = Assembly.GetExecutingAssembly().Location;
             Current = AppSettings.Load(SettingsPath);
             _settingsStamp = Stamp(SettingsPath);
-            _systemDpi = _dpi = SystemDpi();
 
             Text = SettingsProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);
@@ -139,63 +124,11 @@ namespace Murmur.App.Settings
             if (index >= 0) _nav.SelectedIndex = index;
         }
 
-        internal int Px(int value) { return (int)Math.Round(value * _dpi / 96.0); }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            int dpi = _dpi;
-            try { dpi = (int)GetDpiForWindow(Handle); } catch (EntryPointNotFoundException) { }
-            if (dpi > 0 && dpi != _dpi)
-            {
-                ApplyDpi(dpi, true);
-                CenterToScreen(); // it was centred with its size for the other scaling
-            }
-        }
-
-        // Test seam: the work area of the screen a window is on.
-        internal static Func<Rectangle, Rectangle> WorkAreaOverride { get; set; }
-
-        // The panes and the section list scroll, so a small or highly scaled screen gets a window that fits it.
-        private Size FitScreen(Size wanted, Rectangle window)
-        {
-            _workArea = WorkAreaOverride != null ? WorkAreaOverride(window) : Screen.FromRectangle(window).WorkingArea;
-            Size least = SizeFromClientSize(new Size(Px(760), Px(520)));
-            MinimumSize = new Size(Math.Min(least.Width, _workArea.Width), Math.Min(least.Height, _workArea.Height));
-            return new Size(Math.Min(wanted.Width, _workArea.Width), Math.Min(wanted.Height, _workArea.Height));
-        }
-
-        // Moved to another screen with the same scaling, which sends no WM_DPICHANGED.
-        protected override void OnResizeEnd(EventArgs e)
-        {
-            base.OnResizeEnd(e);
-            Rectangle before = _workArea;
-            Size size = FitScreen(Size, Bounds);
-            if (_workArea != before) Size = size;
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == WmDpiChanged)
-            {
-                int dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
-                RECT suggested = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
-                if (dpi > 0 && dpi != _dpi) ApplyDpi(dpi, true);
-                Rectangle bounds = Rectangle.FromLTRB(suggested.Left, suggested.Top, suggested.Right, suggested.Bottom);
-                if (WindowState == FormWindowState.Normal) bounds.Size = FitScreen(bounds.Size, bounds);
-                Bounds = bounds;
-                m.Result = IntPtr.Zero;
-                return;
-            }
-            base.WndProc(ref m);
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT { public int Left, Top, Right, Bottom; }
+        protected override Size LeastClientSize { get { return new Size(760, 520); } }
 
         // Fonts follow the monitor (points are rendered at the system DPI, so scale by the ratio)
         // and the few pixel sizes come from Px. Built panes are rebuilt: they reload from disk.
-        private void ApplyDpi(int dpi, bool rebuild)
+        protected override void ApplyDpi(int dpi, bool rebuild)
         {
             _dpi = dpi;
             float scale = (float)dpi / _systemDpi;
@@ -209,7 +142,7 @@ namespace Murmur.App.Settings
             Font = body;
             _title.Font = HeadingFont;
             _brand.Font = SectionFont;
-            Size = FitScreen(SizeFromClientSize(new Size(Px(860), Px(580))), IsHandleCreated ? Bounds : new Rectangle(MousePosition, new Size(1, 1)));
+            SetClientSize(new Size(Px(860), Px(580)));
             _sidebar.Width = Px(188);
             _logo.SetBounds(Px(20), Px(20), Px(28), Px(28));
             _brand.Location = new Point(Px(56), Px(24));

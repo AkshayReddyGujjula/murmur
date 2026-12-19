@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Windows.Forms;
 using Murmur.App;
 using Murmur.App.Core;
 using Murmur.App.Local;
@@ -12,7 +15,8 @@ using Murmur.App.Setup;
 namespace Murmur.Tests.App
 {
     // First-run setup: the decision, folder and drive checks, the speech detector, key translation,
-    // the settings merge and the window-message names. No window, microphone, registry or tray.
+    // the settings merge, the window-message names and the window's size on a small screen (the
+    // window is never shown). No microphone, registry or tray.
     internal static class SetupTests
     {
         private static int checks;
@@ -45,6 +49,7 @@ namespace Murmur.Tests.App
                 CheckSpeechDetector();
                 CheckKeyTranslate();
                 CheckWizardButtons();
+                CheckWizardFitsTheScreen();
                 CheckSpeechModelKindFilter();
                 Console.WriteLine("PASS: setup first-run decision, sync folders, writable check, drive advice, settings round-trip, choices merge, messages, auth parsing, speech and key checks (" + checks + " checks).");
                 return 0;
@@ -61,6 +66,51 @@ namespace Murmur.Tests.App
             string folder = Path.Combine(Path.GetTempPath(), "murmur-setup-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             return folder;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, int[] suggested);
+
+        // Moved to a screen with other scaling, Windows suggests a size without looking at the work area.
+        private static void CheckWizardFitsTheScreen()
+        {
+            string folder = TempFolder(), isolated = Environment.GetEnvironmentVariable("MURMUR_SETUP_ISOLATED");
+            // Smaller than any real screen: Windows itself allows no window much larger than that one.
+            Rectangle screen = new Rectangle(0, 0, 1000, 700);
+            Environment.SetEnvironmentVariable("MURMUR_SETUP_ISOLATED", "1"); // never reaches a running tray
+            ScaledForm.WorkAreaOverride = delegate { return screen; };
+            try
+            {
+                using (SetupForm form = new SetupForm(folder))
+                {
+                    Action<string> fits = delegate(string what)
+                    {
+                        Check(form.Width <= screen.Width && form.Height <= screen.Height, what + " setup fits: " + form.Size + " on " + screen.Size);
+                        Check(form.MinimumSize.Width <= screen.Width && form.MinimumSize.Height <= screen.Height, what + " its smallest size fits too");
+                    };
+                    fits("at first");
+                    Size normal = form.Size;
+                    Action<int> scaling = delegate(int dpi)
+                    {
+                        SendMessage(form.Handle, 0x02E0, new IntPtr(dpi | dpi << 16), new[] { 0, 0, normal.Width * dpi / 96, normal.Height * dpi / 96 }); // WM_DPICHANGED
+                    };
+                    scaling(192);
+                    fits("at 200%");
+                    Check(form.Size == screen.Size, "and takes the whole work area: " + form.Size);
+                    screen = new Rectangle(0, 0, 950, 600);
+                    typeof(Form).GetMethod("OnResizeEnd", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(form, new object[] { EventArgs.Empty });
+                    fits("on a lower screen with the same scaling");
+                    screen = new Rectangle(0, 0, 1000, 700);
+                    scaling(96);
+                    Check(form.Size == normal, "back at 100% setup has its normal size: " + form.Size);
+                }
+            }
+            finally
+            {
+                ScaledForm.WorkAreaOverride = null;
+                Environment.SetEnvironmentVariable("MURMUR_SETUP_ISOLATED", isolated);
+                Directory.Delete(folder, true);
+            }
         }
 
         private static void CheckArguments()
