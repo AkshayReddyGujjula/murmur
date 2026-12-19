@@ -2958,6 +2958,7 @@ namespace Murmur.Tests.App
             bool partial = false, abort = false;
             List<uint> messages = new List<uint>();
             Action afterRead = null;
+            Action<string> whileFailing = null;
             try
             {
                 UnicodeTextInjector.SendInputOverride = delegate(int count) { keys++; return (uint)count; };
@@ -2969,13 +2970,18 @@ namespace Murmur.Tests.App
                 {
                     Check(window == box, "only the focused box gets messages");
                     messages.Add(message);
-                    if (message == failing) return false;
+                    if (message == failing && !(message == NotepadTyping.EmSetSel && start < 0))
+                    {
+                        if (message == NotepadTyping.EmReplaceSel && whileFailing != null) whileFailing(text);
+                        return false;
+                    }
                     if (message == NotepadTyping.EmGetSel)
                     {
                         start = from;
                         end = to;
                         if (afterRead != null) afterRead();
                     }
+                    else if (message == NotepadTyping.EmSetSel && start < 0) from = to;
                     else if (message == NotepadTyping.EmSetSel) { from = start; to = end; }
                     else
                     {
@@ -3005,9 +3011,30 @@ namespace Murmur.Tests.App
                 {
                     failing = message;
                     from = to = content.Length;
-                    Check(send(2, "x") == LiveSendResult.InputFailed && messages[messages.Count - 1] == message, "Notepad: nothing is sent after a failed message");
-                    Check(partial == (message == NotepadTyping.EmReplaceSel), "Notepad: only an unanswered insert counts as a partial send");
+                    Check(send(2, "x") == LiveSendResult.InputFailed && !partial && content == before, "Notepad: a message that fails changes nothing");
+                    Check(from == content.Length && to == from, "Notepad: no selection is left behind");
                 }
+
+                // The insert is not answered in time.
+                failing = NotepadTyping.EmReplaceSel;
+                Check(send(0, "x") == LiveSendResult.InputFailed && !partial, "Notepad: the caret has not moved, so the text was dropped and may be typed again");
+                from = 0;
+                Check(send(0, "x") == LiveSendResult.InputFailed && !partial && from == 0 && to == content.Length, "Notepad: the user's own selection stays");
+                from = to = content.Length;
+                whileFailing = delegate(string text) { content = content.Substring(0, from) + text + content.Substring(to); from = to = from + text.Length; };
+                Check(send(0, " late") == LiveSendResult.Sent && content == before + " late", "Notepad: the caret is behind the text, so it landed late");
+                Check(send(5, "") == LiveSendResult.Sent && content == before && from == content.Length, "Notepad: the same when characters only go");
+                Func<string, int, string, string> landed = delegate(string typed, int backspaces, string text) { return UnicodeTextInjector.AfterPartialSend(typed, backspaces, text, UnicodeTextInjector.LastSentInputs); };
+                whileFailing = delegate { from = to = 1; };
+                Check(send(1, "! word") == LiveSendResult.InputFailed && partial && landed("one two!", 1, "! word") == "one two", "Notepad: a caret elsewhere: never typed again, and the text counts as missing");
+                from = to = content.Length;
+                Check(send(0, " word") == LiveSendResult.InputFailed && partial && landed("one two!", 0, " word") == "one two! ", "Notepad: the same without backspaces");
+                from = to = content.Length;
+                whileFailing = delegate { failing = NotepadTyping.EmGetSel; };
+                Check(send(2, "x") == LiveSendResult.InputFailed && partial && from == content.Length && to == from, "Notepad: no answer at all: never typed again, and the selection is taken back");
+                failing = NotepadTyping.EmReplaceSel;
+                Check(send(2, "") == LiveSendResult.InputFailed && partial && landed("one two", 2, "") == "one t", "Notepad: no answer to a deletion is not a success either");
+                whileFailing = null;
                 failing = 0;
                 from = to = content.Length;
 

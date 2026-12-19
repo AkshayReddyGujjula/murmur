@@ -36,8 +36,9 @@ namespace Murmur.App.Core
             return GetClassNameW(box, name, name.Capacity) > 0 && name.ToString() == "RichEditD2DPT";
         }
 
-        // Answers like SendInput: how many of the inputs went in. All of them, none, or all but one when
-        // the box did not answer in time: the text may still arrive, so nothing may be typed again.
+        // Answers like SendInput: how many of the inputs went in. All of them, none, or only the
+        // backspaces when nobody can tell: the text may still arrive, so nothing may be typed again, and
+        // it counts as missing, because a word twice in the copied part is better than one that is gone.
         internal static uint Send(IntPtr box, int backspaces, string text, int inputs, Func<bool> shouldAbort)
         {
             MessageSender send = SenderOverride ?? SendNative;
@@ -50,12 +51,29 @@ namespace Murmur.App.Core
                 start = end - backspaces;
                 if (!send(box, EmSetSel, ref start, ref end, null))
                 {
-                    // It may still be selected later; the next key would then replace it.
-                    if (SenderOverride == null) PostMessageW(box, EmSetSel, new IntPtr(end), new IntPtr(end));
+                    Deselect(box); // it may still be selected later
                     return 0;
                 }
             }
-            return send(box, EmReplaceSel, ref start, ref end, text) ? (uint)inputs : (uint)inputs - 1;
+            if (send(box, EmReplaceSel, ref start, ref end, text)) return (uint)inputs;
+            // Not answered in time. Windows drops a message the box had not started on, and one it had
+            // started on lands; the box answers again only after that, so the caret then tells which.
+            int from = 0, to = 0;
+            bool answered = send(box, EmGetSel, ref from, ref to, null);
+            if (answered && from == to && from == start + text.Length) return (uint)inputs;
+            // The box selects whole emoji, so the selection may start earlier than asked.
+            bool untouched = answered && to == end && (backspaces > 0 ? from < to : from == start);
+            if (backspaces > 0 && (untouched || !answered)) Deselect(box);
+            return untouched ? 0 : (uint)Math.Min(inputs - 1, Math.Max(1, backspaces * 2)); // never all of them
+        }
+
+        // Takes back the selection of the characters to replace, or the next key would replace them. The
+        // caret goes behind them, and stays where it is when they are not selected (any more).
+        private static void Deselect(IntPtr box)
+        {
+            int start = -1, end = 0;
+            if (SenderOverride != null) SenderOverride(box, EmSetSel, ref start, ref end, null);
+            else PostMessageW(box, EmSetSel, new IntPtr(start), new IntPtr(end));
         }
 
         private static bool SendNative(IntPtr box, uint message, ref int start, ref int end, string text)
