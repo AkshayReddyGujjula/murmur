@@ -2132,6 +2132,7 @@ namespace Murmur.App.Ui
             private const int WmPrintClient = 0x0318;
             private const int ObjIdHScroll = -5;
             private const int ObjIdVScroll = -6;
+            private const int StateUnavailable = 1;
             private readonly Control control;
             private readonly bool themedBorder;
 
@@ -2229,6 +2230,11 @@ namespace Murmur.App.Ui
                 }
                 if (clientCoords) { track.Left -= offsetX; track.Right -= offsetX; track.Top -= offsetY; track.Bottom -= offsetY; }
                 Rectangle bounds = new Rectangle(track.Left, track.Top, track.Right - track.Left, track.Bottom - track.Top);
+                if ((info.rgState[0] & StateUnavailable) != 0) // everything fits: Windows keeps the bar, but it scrolls nothing
+                {
+                    using (SolidBrush brush = new SolidBrush(control.BackColor)) graphics.FillRectangle(brush, bounds);
+                    return;
+                }
                 // Classify by geometry: EDIT controls report a vertical bar under the
                 // horizontal object id on current Windows, so the id is not trusted.
                 bool vertical = bounds.Height >= bounds.Width;

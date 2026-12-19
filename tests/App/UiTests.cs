@@ -57,6 +57,7 @@ namespace Murmur.Tests.App
                 CheckMenuItemFlags();
                 CheckAmpersandsAreShown();
                 CheckLongDialogTexts();
+                CheckIdleScrollBars();
                 CheckTrayIconConstruction();
                 CheckThemeContrastAndPainting();
                 Console.WriteLine("PASS: Ui logo, ICO export, overlay layout, waveform history and tray model (" + checks + " checks).");
@@ -802,6 +803,41 @@ namespace Murmur.Tests.App
                     Check(Theme.DialogTextHeight(text, font, 488, 120) == 120, "but never higher than the screen at " + scale);
                     Check(Theme.DialogTextHeight("Delete it?", font, 488, 900) < 2 * font.Height, "a short one stays short at " + scale);
                 }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        // A bar with nothing to scroll looks like the rest of the box; it comes back with the text.
+        private static void CheckIdleScrollBars()
+        {
+            string full = "";
+            for (int i = 0; i < 60; i++) full += "line " + i + "\r\n";
+            using (TextBox box = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Size = new Size(200, 120) })
+            {
+                Theme.StyleTree(box);
+                box.CreateControl();
+                foreach (bool enabled in new[] { true, false })
+                    foreach (string text in new[] { "short", full, "short" })
+                    {
+                        box.Enabled = enabled;
+                        box.Text = text;
+                        using (Bitmap picture = new Bitmap(box.Width, box.Height))
+                        {
+                            using (Graphics graphics = Graphics.FromImage(picture))
+                            {
+                                IntPtr dc = graphics.GetHdc();
+                                SendMessage(box.Handle, 0x0317, dc, new IntPtr(2)); // WM_PRINT, the frame with the bars
+                                graphics.ReleaseHdc(dc);
+                            }
+                            int drawn = 0;
+                            for (int y = 4; y < picture.Height - 4; y++)
+                                for (int x = picture.Width - 12; x < picture.Width - 4; x++)
+                                    if (picture.GetPixel(x, y).ToArgb() != box.BackColor.ToArgb()) drawn++;
+                            Check((drawn > 0) == (text == full), "a scroll bar is drawn only when there is something to scroll (" + text.Length + " characters, enabled " + enabled + ", " + drawn + " pixels)");
+                        }
+                    }
+            }
         }
 
         private static void CheckMenuItemFlags()
