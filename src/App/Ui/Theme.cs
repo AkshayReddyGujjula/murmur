@@ -663,6 +663,8 @@ namespace Murmur.App.Ui
         {
             if (control == null || !PaintWired.Add(control)) return;
             control.Paint += ThemePaint;
+            CheckBox scaled = control as CheckBox;
+            if ((scaled != null && scaled.Appearance != Appearance.Button) || control is RadioButton || control is NumericUpDown) ReserveScaledRoom(control);
             control.EnabledChanged += delegate { if (!control.IsDisposed) control.Invalidate(); };
             TextBoxBase textBase = control as TextBoxBase;
             if (textBase != null) WatchTextPainter(textBase);
@@ -736,13 +738,44 @@ namespace Murmur.App.Ui
 
         private static float DpiScale(Control control)
         {
-            try
+            return control.IsHandleCreated ? WindowDpi(control.Handle) / 96f : 1f;
+        }
+
+        // WinForms measures check boxes, radio buttons and spinners for 100%. The painters scale their
+        // marks, so on a scaled display the text needs that much more room and the spinner more width.
+        private static void ReserveScaledRoom(Control control)
+        {
+            EventHandler reserve = delegate
             {
-                int dpi = control.DeviceDpi;
-                if (dpi > 0) return dpi / 96f;
+                float scale = DpiScale(control);
+                NumericUpDown number = control as NumericUpDown;
+                if (number != null) { WidenSpinner(number, scale); return; }
+                int extra = (int)Math.Round(21f * (scale - 1f)); // PaintCheckable: inset 2 + mark 14 + gap 5
+                if (control.Padding.Right != extra) control.Padding = new Padding(0, 0, extra, 0);
+            };
+            control.HandleCreated += reserve;
+            NumericUpDown spinner = control as NumericUpDown;
+            if (spinner != null)
+            {
+                spinner.Layout += delegate { reserve(spinner, EventArgs.Empty); }; // each layout puts the 100% width back
+                spinner.Controls[1].HandleCreated += reserve;
             }
-            catch (Exception) { }
-            return 1f;
+            if (control.IsHandleCreated) reserve(control, EventArgs.Empty);
+        }
+
+        private const uint EmSetMargins = 0x00D3;
+        private const int EcRightMargin = 2;
+
+        private static void WidenSpinner(NumericUpDown number, float scale)
+        {
+            if (scale <= 1f || number.Controls.Count < 2) return;
+            Control buttons = number.Controls[0], edit = number.Controls[1];
+            int width = Math.Min((int)Math.Round(16f * scale), number.Width / 2);
+            number.SuspendLayout();
+            if (buttons.Width < width) buttons.SetBounds(buttons.Right - width, buttons.Top, width, buttons.Height);
+            number.ResumeLayout(false);
+            // Resizing the edit box would make WinForms put both back, so its text keeps clear instead.
+            if (edit.IsHandleCreated) SendMessage(edit.Handle, EmSetMargins, new IntPtr(EcRightMargin), new IntPtr(Math.Max(0, edit.Right - buttons.Left) << 16));
         }
 
         private static Color EffectiveBackColor(Control control)
@@ -1164,6 +1197,7 @@ namespace Murmur.App.Ui
                 {
                     if (number.TextAlign == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
                     else if (number.TextAlign == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+                    bounds.Width = Math.Min(bounds.Width, number.Controls[0].Left - control.Left); // see WidenSpinner
                 }
                 TextRenderer.DrawText(graphics, text, control.Font, bounds, DisabledText, flags);
             }
@@ -1664,7 +1698,7 @@ namespace Murmur.App.Ui
                 bool enabled = IsEffectivelyEnabled(track);
                 Color back = track.BackColor == Color.Transparent ? EffectiveBackColor(track) : track.BackColor;
                 using (SolidBrush brush = new SolidBrush(back)) graphics.FillRectangle(brush, bounds);
-                float scale = DpiScale(track);
+                float scale = 1f; // the native slider underneath, which takes the mouse, stays at its 100% size
                 int range = track.Maximum - track.Minimum;
                 double fraction = range <= 0 ? 0 : (double)(track.Value - track.Minimum) / range;
                 if (fraction < 0) fraction = 0;
