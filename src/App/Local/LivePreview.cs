@@ -64,7 +64,7 @@ namespace Murmur.App.Local
             int endSample = StartSample + SampleCount;
             int memory = Math.Min(MemoryMs * ms, Math.Max(SampleCount, maxSamples) - 2 * keep - (endSample - pauseEnd));
             memory = Math.Min(memory, pauseStart - Math.Max(0, soundStart - keep));
-            if (StartSample >= pauseEnd || memory < 500 * ms || pauseStart - StartSample >= memory) return;
+            if (StartSample >= pauseEnd || pauseEnd > endSample || memory < 500 * ms || pauseStart - StartSample >= memory) return;
             StartSample = pauseStart - memory;
             SampleCount = endSample - StartSample;
             WindowStartMs = StartSample / ms;
@@ -122,6 +122,9 @@ namespace Murmur.App.Local
         public bool StartedLate { get; private set; }   // stays on for the take
         private long lastWindowEndMs;
         private long silentUpToMs;   // while catching up: nothing was said before this
+        private long silentFromMs, silentToMs;               // the silence the voice detector heard last
+        private long pauseFromMs, pauseToMs, pauseAfterMs;   // the last one of more than 600 ms, and the end of the one before
+        public bool HasDetector { get; private set; }        // the voice detector runs in this take
 
         // powerProvider/allowOnBattery stay in the signature for existing callers but are no
         // longer polled: CheckPower always passes, so runtime power reads (GetSystemPowerStatus)
@@ -249,6 +252,36 @@ namespace Murmur.App.Local
             calibratedRtf = profile.NominalRtf;
             reason = "";
             return true;
+        }
+
+        // What the voice detector heard at the end of a window: silence from fromMs on. A window without any sound counts too.
+        // Where the model heard a word all the same, the silence begins behind it: the detector misses very quiet speech.
+        public void NoteSilence(long fromMs, long toMs, AsrPreviewResult result)
+        {
+            if (result != null) HasDetector = true;
+            if (fromMs > silentToMs) silentFromMs = fromMs;
+            silentToMs = Math.Max(silentToMs, toMs);
+            if (result != null && result.Words != null)
+                foreach (AsrWord w in result.Words)
+                {
+                    if (w.StartMs <= silentFromMs + 200) continue;
+                    silentFromMs = Math.Max(silentFromMs, w.EndMs);
+                    pauseToMs = Math.Min(pauseToMs, w.StartMs);
+                }
+            if (silentToMs - silentFromMs <= 600) return;
+            if (silentFromMs > pauseToMs) pauseAfterMs = pauseToMs;
+            pauseFromMs = silentFromMs;
+            pauseToMs = silentToMs;
+        }
+
+        // The last pause in samples, up to the last moment known to be silent: what was said since then is never in it.
+        public bool LastPause(out int start, out int end, out int soundStart)
+        {
+            const int ms = TranscribeRequest.SampleRate / 1000;
+            start = (int)pauseFromMs * ms;
+            end = (int)pauseToMs * ms;
+            soundStart = (int)pauseAfterMs * ms;
+            return pauseToMs - pauseFromMs > 600;
         }
 
         // Reverts the last trigger so a silent window does not burn the stride: the next
@@ -492,6 +525,8 @@ namespace Murmur.App.Local
             backoffSteps = 0;
             lateStart = StartedLate = false;
             lastWindowEndMs = silentUpToMs = 0;
+            silentFromMs = silentToMs = pauseFromMs = pauseToMs = pauseAfterMs = 0;
+            HasDetector = false;
         }
 
         private void Disable(string reason)

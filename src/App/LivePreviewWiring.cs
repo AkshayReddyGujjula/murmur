@@ -588,12 +588,15 @@ namespace Murmur.App
             if (!_takeAudio.HasSoundInRange(plan.StartSample, plan.SampleCount))
             {
                 _liveScheduler.CancelLastTrigger(totalAudioMs);
+                _liveScheduler.NoteSilence(plan.WindowStartMs, plan.WindowEndMs, null);
                 NoteLiveWords(totalAudioMs);
                 return;
             }
 
             int pauseStart, pauseEnd, soundStart;
-            if (_liveCommitter.CommittedEndMs > 0 && _takeAudio.FindPause(plan.StartSample + plan.SampleCount, out pauseStart, out pauseEnd, out soundStart))
+            if (_liveCommitter.CommittedEndMs > 0 && (_liveScheduler.HasDetector
+                ? !_livePauseDetected && _liveScheduler.LastPause(out pauseStart, out pauseEnd, out soundStart)
+                : _takeAudio.FindPause(plan.StartSample + plan.SampleCount, out pauseStart, out pauseEnd, out soundStart)))
                 plan.AddMemory(pauseStart, pauseEnd, soundStart, _liveScheduler.CurrentWindowMs * TranscribeRequest.SampleRate / 1000);
 
             ulong revision = ++_liveNextRevision;
@@ -1163,6 +1166,7 @@ namespace Murmur.App
             // activity snapshot drives pauses as the fallback when VadUsed is false.
             if (result.VadUsed)
             {
+                if (result.Ok) _liveScheduler.NoteSilence(windowEndMs - result.VadTrailingSilenceMs, windowEndMs, result);
                 bool wasSpeculativePause = _liveSpeculativePause;
                 _livePauseDetected = result.VadTrailingSilenceMs >= 250;
                 _liveSpeculativePause = result.VadTrailingSilenceMs >= 400;

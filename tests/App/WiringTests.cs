@@ -136,6 +136,7 @@ namespace Murmur.Tests.App
                 PreviewSurvivesWorkerHiccups();
                 SlowPauseDecodesDoNotCostLiveWords();
                 QuietWordsAreNotSilence();
+                BreathsInAPauseAreSilence();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7690,6 +7691,41 @@ namespace Murmur.Tests.App
                 }
                 Check(decodes > 1 && take.Text.StartsWith("worda wordb wordc wordd worde wordf wordg wordh wordi wordj", StringComparison.Ordinal), "quiet words at the start of a late take are typed (" + take.Text + ")");
             }
+        }
+
+        // 2 s of speech, a pause of 5 s with a breath every 400 ms, speech again. The loudness rule sees no pause, the voice detector does.
+        private static void BreathsInAPauseAreSilence()
+        {
+            foreach (bool quietWord in new[] { false, true })
+                using (AwayHarness take = VerifiedTake())
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                {
+                    LivePreviewScheduler scheduler = StartedScheduler();
+                    Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                    audio.Begin(5);
+                    short[] sound = MakeWave3Tone(16000 * 8);
+                    for (int i = 16000 * 2; i < 16000 * 7; i++) sound[i] = (short)(i % 6400 < 3200 ? sound[i] / 50 : sound[i] / 400);
+                    audio.Append(sound, 0, sound.Length);
+                    Set(take.App, "_takeAudio", audio);
+                    Set(take.App, "_localLock", new object());
+                    Set(take.App, "_local", local);
+                    Set(take.App, "_localConfigured", true);
+                    Set(take.App, "_takeLocal", true);
+                    Set(take.App, "_liveScheduler", scheduler);
+                    Set(take.App, "_liveCommitter", new LocalAgreementCommitter(scheduler.TailStabilityMarginMs));
+                    int start, end, soundStart;
+                    Check(!audio.FindPause(16000 * 8, out start, out end, out soundStart), "breaths are too loud for the loudness rule");
+                    ulong revision = 0;
+                    for (int at = 1800; at <= 7200; at += 360)
+                    {
+                        List<AsrWord> words = new List<AsrWord> { new AsrWord { Text = "before", StartMs = 1500, EndMs = 2000 } };
+                        if (quietWord && at > 4300) words.Add(new AsrWord { Text = "quiet", StartMs = 3900, EndMs = 4200 }); // the detector misses it
+                        Call(take.App, "OnLivePreviewResult", 5, 1000L, (long)at, new AsrPreviewResult { Id = 1, Revision = ++revision, WindowStartMs = 1000,
+                            AudioMs = at - 1000, RunMs = 100, Text = "", Words = words.ToArray(), VadUsed = true, VadHasSpeech = true, VadTrailingSilenceMs = at < 7000 ? Math.Max(0, at - 2000) : 100 });
+                    }
+                    Check(scheduler.HasDetector && scheduler.LastPause(out start, out end, out soundStart)
+                        && start == (quietWord ? 4200 : 2000) * 16 && end == 6840 * 16, "the detector hears the pause, up to the last silent window, and never over a word (" + start / 16 + "-" + end / 16 + ")");
+                }
         }
 
         // The decode of the whole take that starts in a pause: the live decodes are refused while it holds the engine.
