@@ -76,6 +76,7 @@ namespace Murmur.Tests.App
                 HeldStopAfterAnEdit();
                 OpenStopAndTheUser();
                 HeldStopOnlyBehindItsSentence();
+                HeldStopAndLineBreaks();
                 HeldStopInOtherWays();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
@@ -1163,6 +1164,65 @@ namespace Murmur.Tests.App
                         PressAndWait(take, Enter, 0x41);
                         SpeakWords(take, "We went home late that day.", "We went home late that day. Then we slept");
                         Check(take.Text == "We met late that day" + (how == "verbatim" ? " Then we slept" : " then we slept"), tier + ", " + how + ": sent and typed by hand (" + take.Text + ")");
+                    }
+                }
+            }
+        }
+
+        // A line break further up leaves the sentence where it was. Enter that sends it, or goes on behind it, does not.
+        private static void HeldStopAndLineBreaks()
+        {
+            const string heard = "We went home late that day.", above = "Dear John,\nthank you.\n";
+            // before the dictation | the box after each look, all with Enter | whether the stop comes
+            string[][] cases = {
+                new[] { above, "Dear John,\n\nthank you.\nWe went home late that day", "yes" },
+                new[] { above, "Dear John,\nthank you.\nWe went\nhome late that day", "yes" },
+                new[] { "", "We went\r\nhome late that day", "yes" },
+                new[] { "", "We went\nhome late that day|We went\nhome\nlate that day", "yes" },
+                new[] { LongTake + ". ", LongTake.Replace(" the ", "\nthe ") + ". We went\nhome late that day", "yes" },
+                new[] { "", "We went home late that day\n", "no" },
+                new[] { "", "We went home late that day\nHi Bob", "no" },
+                new[] { "", "We went home late that day\nWe met late that day", "no" },
+                new[] { "", "We went home late that day\n|We went home late that day\nWe met late that day", "no" },
+                new[] { above, "", "no" },
+                new[] { "", "|We met late that day", "no" },
+                new[] { "", "|We met\nlate that day", "no" },
+                new[] { "", "|We went\nhome late that day", "no" },
+                new[] { "", "We met\nlate that day", "no" },
+                new[] { above, "We met\nlate that day", "no" },
+                new[] { "", "We met him there and we all\nwent home late that day", "no" },
+            };
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string how in new[] { "Balanced", "FewerBreaks", "verbatim" })
+                {
+                    foreach (int shift in new[] { 0, 0x10 })
+                    {
+                        foreach (string[] c in cases)
+                        {
+                            using (AwayHarness take = EditTake(tier, c[0]))
+                            {
+                                SetPunctuation(take, how);
+                                SpeakWords(take, "", heard);
+                                take.Quiet(1300);
+                                string name = tier + ", " + how + (shift != 0 ? ", Shift" : "") + ": " + c[1].Replace("\n", "/");
+                                foreach (string box in c[1].Split('|'))
+                                {
+                                    take.Edit(box);
+                                    take.Key(Enter, shift);
+                                    if (c[2] == "yes") PressAndWait(take, 0x23);
+                                    else if (box.Length > 0 && !box.EndsWith("\n", StringComparison.Ordinal)) PressAndWait(take, 0x41);
+                                    else PressAndWait(take);
+                                }
+                                string left = take.Text;
+                                SpeakWords(take, heard, heard + " Then we slept");
+                                bool begins = left.Length == 0 || left.EndsWith("\n", StringComparison.Ordinal);
+                                string expected = left + (c[2] == "yes" ? ". Then" : begins ? "Then" : how == "verbatim" ? " Then" : " then") + " we slept";
+                                Check(take.Text == expected, name + " (" + take.Text + ")");
+                                string end = Final(take, heard + " Then we slept.");
+                                Check(end == expected + ".", name + ", the end (" + end + ")");
+                            }
+                        }
                     }
                 }
             }
