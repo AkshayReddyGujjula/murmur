@@ -580,6 +580,12 @@ namespace Murmur.App.Local
         private int openCount;
         private string openBoundaryNorm = "";
         private AsrWord openWord;
+        // In a pause every decode heard a full stop behind the last word, and nothing else: then a comma after the pause is
+        // one too. At the end of a sentence the model hears that, in a pause to think often "..." or a comma in between.
+        private string lastWordNorm = "";
+        private bool onlyStops;
+        private bool pauseStopIsSure, openStopIsSure;   // of the stops at pauseStopAt and openStopAt
+        private bool startsSentence;                    // the word after the pause, whatever its case
 
         public LocalAgreementCommitter(int tailStabilityMarginMs = TailStabilityMarginMs)
         {
@@ -608,6 +614,8 @@ namespace Murmur.App.Local
             committed.Clear();
             committedBuilder.Length = 0;
             openStopAt = -1;
+            lastWordNorm = "";
+            onlyStops = false;
             previousUncommitted = new List<AsrWord>();
             currentTentative = new List<AsrWord>();
             committedEndMs = 0;
@@ -666,6 +674,7 @@ namespace Murmur.App.Local
             }
 
             StringBuilder newlyCommitted = new StringBuilder();
+            if (realPause) NoteStopInPause(hypothesis);
             DecideOpenStop(hypothesis);
             ConfirmPendingPunctuation(hypothesis, uncommitted, realPause, hasRealWordTimestamps, newlyCommitted);
             for (int i = 0; i < common; i++)
@@ -679,6 +688,8 @@ namespace Murmur.App.Local
                 if (afterPause)
                 {
                     openStopAt = pauseStopAt;
+                    openStopIsSure = pauseStopIsSure;
+                    if (startsSentence) w = new AsrWord { Text = Capitalized(w.Text), StartMs = w.StartMs, EndMs = w.EndMs };
                     openBoundaryNorm = pendingPunctWordNorm;
                 }
                 ClearPendingPunctuation();
@@ -716,6 +727,7 @@ namespace Murmur.App.Local
                 if (lockInPause)
                 {
                     pauseStopAt = committedBuilder.Length;
+                    pauseStopIsSure = onlyStops;
                     committedBuilder.Append(terminal);
                     newlyCommitted.Append(terminal);
                 }
@@ -778,9 +790,10 @@ namespace Murmur.App.Local
             if (pauseStopAt >= 0)
             {
                 // Settled without the words after it: until the next word is committed, the newest decode that has both decides.
+                if (next == null) pauseStopIsSure &= onlyStops;
                 if (next == null || boundary == null) return;
                 committedBuilder.Length = pauseStopAt;
-                committedBuilder.Append(StopOrComma(boundary.Text));
+                committedBuilder.Append(StopAfterPause(boundary.Text, pauseStopIsSure, out startsSentence));
                 return;
             }
             long boundaryEnd = boundary == null ? pendingPunctWordEndMs : boundary.EndMs;
@@ -796,7 +809,11 @@ namespace Murmur.App.Local
                 int stopAt = committedBuilder.Length;
                 committedBuilder.Append(terminal);
                 newlyCommitted.Append(terminal);
-                if (next == null) pauseStopAt = stopAt;
+                if (next == null)
+                {
+                    pauseStopAt = stopAt;
+                    pauseStopIsSure = onlyStops;
+                }
                 else ClearPendingPunctuation();
             }
             else if (boundary != null)
@@ -820,7 +837,9 @@ namespace Murmur.App.Local
                 string rest = committedBuilder.ToString(openRestAt, committedBuilder.Length - openRestAt);
                 int length = committedBuilder.Length;
                 committedBuilder.Length = openStopAt;
-                committedBuilder.Append(StopOrComma(words[i].Text));
+                bool starts;
+                committedBuilder.Append(StopAfterPause(words[i].Text, openStopIsSure, out starts));
+                if (starts) openWord.Text = Capitalized(openWord.Text);
                 AppendWord(committedBuilder, openWord.Text);
                 openRestAt = committedBuilder.Length;
                 committedBuilder.Append(rest);
@@ -829,11 +848,30 @@ namespace Murmur.App.Local
             }
         }
 
-        private static string StopOrComma(string word)
+        // The stop or comma that a decode with both sides of the pause has behind this word.
+        private static string StopAfterPause(string word, bool isSure, out bool startsSentence)
         {
             string ignored, stop;
             ExtractTrailingTerminalPunct(word, out ignored, out stop);
-            return stop.Length == 0 && word.EndsWith(",", StringComparison.Ordinal) ? "," : stop;
+            if (stop.Length == 0 && word.EndsWith(",", StringComparison.Ordinal)) stop = ",";
+            startsSentence = isSure && (stop == "," || stop == ".");
+            return startsSentence ? "." : stop;
+        }
+
+        private void NoteStopInPause(List<AsrWord> words)
+        {
+            if (words.Count == 0) return;
+            string word, stop;
+            ExtractTrailingTerminalPunct(words[words.Count - 1].Text, out word, out stop);
+            word = NormalizeWord(word);
+            onlyStops = stop == "." && (onlyStops || word != lastWordNorm);
+            lastWordNorm = word;
+        }
+
+        private static string Capitalized(string word)
+        {
+            int at = FirstLetter(word);
+            return at < 0 ? word : word.Substring(0, at) + Char.ToUpperInvariant(word[at]) + word.Substring(at + 1);
         }
 
         private static int FirstLetter(string text)
@@ -851,6 +889,7 @@ namespace Murmur.App.Local
             pendingPunctWordNorm = "";
             pendingTerminalPunct = "";
             pauseStopAt = -1;
+            pauseStopIsSure = startsSentence = false;
         }
 
         private static bool CanAttachTerminalPunctuation(string terminal, long endMs, AsrWord next, bool realPause)

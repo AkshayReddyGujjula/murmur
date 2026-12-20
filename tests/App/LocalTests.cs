@@ -1849,16 +1849,23 @@ namespace Murmur.Tests.App
                 }
             }
             // The first decode with the word after the pause may be wrong: one more word decides about the stop and the capital.
-            foreach (string[] c in new[] { new[] { "home", "then", "home.", "Then", "We went home. Then it" }, new[] { "home.", "Then", "home,", "then", "We went home, then it" } })
+            // A comma then is a full stop when nothing else was heard in the whole pause. No stop at all is none.
+            foreach (string[] c in new[] {
+                new[] { "home", "then", "home.", "Then", "We went home. Then it", "home." }, new[] { "home.", "Then", "home,", "then", "We went home. Then it", "home." },
+                new[] { "home,", "then", "home,", "then", "We went home. Then it", "home." }, new[] { "home.", "Then", "home", "then", "We went home then it", "home." },
+                new[] { "home.", "Then", "home,", "then", "We went home, then it", "home..." }, new[] { "home.", "Then", "home,", "then", "We went home, then it", "home," } })
             {
                 LocalAgreementCommitter open = new LocalAgreementCommitter();
                 AsrWord[] end = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
                 open.Update(end, null, 0, 1200, 4500, true, true);
                 open.Update(end, null, 0, 1300, 4500, true, true);
+                open.Update(new[] { end[0], end[1], Word(510, 700, c[5]) }, null, 0, 1700, 4500, true, true);
+                open.Update(end, null, 0, 2100, 4500, true, true);
                 AsrWord[] first = { end[0], end[1], Word(510, 700, c[0]), Word(2600, 2900, c[1]), Word(2950, 3300, "it") };
                 open.Update(first, null, 0, 3100, 4500, false, true);
                 LiveAgreementUpdate one = open.Update(first, null, 0, 3300, 4500, false, true);
-                Check(one.CommittedText == "We went " + c[0] + " " + c[1] && one.OpenFrom == "We went home".Length, "the word after the pause leaves the stop open (" + one.CommittedText + ")");
+                string settled = c[5] == "home." && c[0] == "home," ? "home. Then" : c[0] + " " + c[1];
+                Check(one.CommittedText == "We went " + settled && one.OpenFrom == "We went home".Length, "the word after the pause leaves the stop open (" + one.CommittedText + ")");
                 AsrWord[] second = { end[0], end[1], Word(510, 700, c[2]), Word(2600, 2900, c[3]), Word(2950, 3300, "it"), Word(3350, 3600, "rained") };
                 LiveAgreementUpdate two = open.Update(second, null, 0, 3800, 4500, false, true);
                 Check(two.CommittedText == c[4] && two.OpenFrom == -1, "the next one settles it (" + two.CommittedText + ")");
