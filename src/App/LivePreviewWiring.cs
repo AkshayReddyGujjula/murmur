@@ -3000,6 +3000,17 @@ namespace Murmur.App
             return LiveSeal.EndsAlike(kept, before) ? clean.Substring(kept.Length) : "";
         }
 
+        // Enter has only broken the text up further above, so it was not sent: every word is as the last look and
+        // live typing left it, but not the blanks. The same text unchanged may be about to go.
+        private bool HasOnlyNewLineBreaks(string box)
+        {
+            string known = LiveSeal.PlainChars((_takeTextBeforeCaret ?? "") + _liveTypedBuilder), shown = LiveSeal.PlainChars(box);
+            if (Char.IsWhiteSpace(shown[shown.Length - 1]) || known.EndsWith(shown, StringComparison.Ordinal)) return false;
+            known = String.Concat(LiveSeal.Words(known));
+            string words = String.Concat(LiveSeal.Words(shown));
+            return shown.Length < UiaPasswordCheck.MaxTailChars ? words == known : known.EndsWith(words, StringComparison.Ordinal);
+        }
+
         private static readonly char[] StopChars = { '.', ',', '!', '?', ';', ':', '\u2026' };
 
         // ". Then" begins with a lone stop, ".NET" does not.
@@ -3041,7 +3052,7 @@ namespace Murmur.App
                 _liveBoxUpToTyped = LiveSeal.PlainChars((_takeTextBeforeCaret ?? "") + _liveTypedBuilder);
                 _liveStopBelongsTo = _liveBoxUpToTyped;
             }
-            if (_liveEnterPressed || LiveSeal.TrimBox(textBeforeCaret).Length == 0) _liveStopBelongsTo = null;
+            if (LiveSeal.TrimBox(textBeforeCaret).Length == 0 || (_liveEnterPressed && (onNewLine || !HasOnlyNewLineBreaks(textBeforeCaret)))) _liveStopBelongsTo = null;
             ClearLiveTypingQueues();
             _liveTypedBuilder.Length = 0;
             _liveQueuedCommittedText = "";
