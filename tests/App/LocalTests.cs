@@ -2445,15 +2445,21 @@ namespace Murmur.Tests.App
             PreviewWindowPlan p2 = sched.PlanNext(4200, 3000, false, false);
             Check(p2.ShouldRun && p2.WindowStartMs == 2000 && p2.WindowEndMs == 4200, "retains 1.0 s of committed audio and trims the rest");
 
-            // After a pause (3-6 s) the window hears 1.5 s of the words before it and 400 ms of the pause.
+            // After a pause (3-6 s) the window hears 1.5 s of the words before it and 800 ms of the pause.
             PreviewWindowPlan memory = new PreviewWindowPlan { WindowStartMs = 4000, StartSample = 64000, SampleCount = 41600 };
             memory.AddMemory(48000, 96000, 0, 3500 * 16);
             Check(memory.WindowStartMs == 1500 && memory.StartSample == 24000 && memory.SampleCount == 81600
-                && memory.CutStart == 51200 && memory.CutCount == 41600, "memory before the pause, and only 400 ms of the pause");
+                && memory.CutStart == 51200 && memory.CutCount == 35200, "memory before the pause, and only 800 ms of the pause");
             AsrPreviewResult heard = new AsrPreviewResult { Words = new[] { new AsrWord { Text = "before", StartMs = 2600, EndMs = 3250 }, new AsrWord { Text = "after", StartMs = 3400, EndMs = 3700 } } };
             memory.ToTakeTime(heard);
-            Check(heard.LeftOutMs == 2600 && heard.Words[0].StartMs == 2600 && heard.Words[0].EndMs == 3200
-                && heard.Words[1].StartMs == 6000 && heard.Words[1].EndMs == 6300, "words go back to where they were said");
+            Check(heard.LeftOutMs == 2200 && heard.Words[0].StartMs == 2600 && heard.Words[0].EndMs == 3200
+                && heard.Words[1].StartMs == 5600 && heard.Words[1].EndMs == 5900, "words go back to where they were said");
+            PreviewWindowPlan full = new PreviewWindowPlan { WindowStartMs = 4000, StartSample = 64000, SampleCount = 48000 };
+            full.AddMemory(48000, 96000, 0, 3500 * 16);
+            Check(full.SampleCount - full.CutCount == 24000 + 12800 + 16000 && full.SampleCount - full.CutCount <= 3500 * 16, "a window with memory is not longer than one without");
+            PreviewWindowPlan tight = new PreviewWindowPlan { WindowStartMs = 4000, StartSample = 64000, SampleCount = 60000 };
+            tight.AddMemory(48000, 96000, 0, 3500 * 16);
+            Check(tight.CutCount > 0 && tight.SampleCount - tight.CutCount == 60000, "it hears less of the words before rather than get longer");
             PreviewWindowPlan same = new PreviewWindowPlan { WindowStartMs = 6100, StartSample = 97600, SampleCount = 41600 };
             same.AddMemory(48000, 96000, 0, 3500 * 16);
             PreviewWindowPlan enough = new PreviewWindowPlan { WindowStartMs = 1000, StartSample = 16000, SampleCount = 84800 };

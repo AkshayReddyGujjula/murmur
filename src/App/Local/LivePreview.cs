@@ -55,21 +55,23 @@ namespace Murmur.App.Local
         public int CutCount;
 
         // After a pause to think the model needs the words before it to tell whether the sentence goes on. A window
-        // that has less than MemoryMs of them hears more, and only 400 ms of the pause: it gets no longer.
+        // that has less than MemoryMs of them hears more, and only 800 ms of the pause: it gets no longer. 600 ms of them
+        // at the end: a word that begins softly is heard only when it goes on.
         public const int MemoryMs = 1500;
 
         public void AddMemory(int pauseStart, int pauseEnd, int soundStart, int maxSamples)
         {
             const int ms = TranscribeRequest.SampleRate / 1000, keep = 200 * ms;
+            int tail = Math.Min(600 * ms, pauseEnd - pauseStart - keep);
             int endSample = StartSample + SampleCount;
-            int memory = Math.Min(MemoryMs * ms, Math.Max(SampleCount, maxSamples) - 2 * keep - (endSample - pauseEnd));
+            int memory = Math.Min(MemoryMs * ms, Math.Max(SampleCount, maxSamples) - keep - tail - (endSample - pauseEnd));
             memory = Math.Min(memory, pauseStart - Math.Max(0, soundStart - keep));
             if (StartSample >= pauseEnd || pauseEnd > endSample || memory < 500 * ms || pauseStart - StartSample >= memory) return;
             StartSample = pauseStart - memory;
             SampleCount = endSample - StartSample;
             WindowStartMs = StartSample / ms;
             CutStart = pauseStart + keep;
-            CutCount = pauseEnd - keep - CutStart;
+            CutCount = pauseEnd - tail - CutStart;
         }
 
         // Puts the word times back to where the words are in the take. A word is on the side its middle is on, and a
