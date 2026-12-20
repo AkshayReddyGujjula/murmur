@@ -592,6 +592,10 @@ namespace Murmur.App
                 return;
             }
 
+            int pauseStart, pauseEnd, soundStart;
+            if (_liveCommitter.CommittedEndMs > 0 && _takeAudio.FindPause(plan.StartSample + plan.SampleCount, out pauseStart, out pauseEnd, out soundStart))
+                plan.AddMemory(pauseStart, pauseEnd, soundStart, _liveScheduler.CurrentWindowMs * TranscribeRequest.SampleRate / 1000);
+
             ulong revision = ++_liveNextRevision;
             CancellationToken cancellation = _livePreviewCancellation.Token;
             _liveInFlight = true;
@@ -631,12 +635,19 @@ namespace Murmur.App
                 // changes, instead of sticking to the load-time style.
                 byte styleOverride = StreamStyleForTake() == AsrStyle.Verbatim ? (byte)2 : (byte)1;
                 Int16SegmentWriter writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.SampleCount);
-                result = local.PreviewInt16(writer, plan.SampleCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
+                if (plan.CutCount > 0)
+                {
+                    int rest = plan.CutStart + plan.CutCount;
+                    writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.CutStart - plan.StartSample);
+                    writer += TakeAudioSegmentWriter(takeId, rest, totalSamplesAtPlan - rest);
+                }
+                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
             }
             catch (Exception error)
             {
                 result = AsrPreviewResult.Failure(0, revision, plan.WindowStartMs, AsrError.RunFailed, error.GetType().Name);
             }
+            plan.ToTakeTime(result);
             MaybeStartSpeculativeFinal(takeId, totalSamplesAtPlan, _liveSpeculativePause, vocabulary, local);
             Post(delegate { OnLivePreviewResult(takeId, plan.WindowStartMs, plan.WindowEndMs, result); });
         }
@@ -1175,7 +1186,7 @@ namespace Murmur.App
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
-            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs,
+            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
                 _livePauseDetected, result.Words != null && result.Words.Length > 0);
             update.HeardMs = windowEndMs;
             if (update.CommittedChanged)
@@ -1350,6 +1361,12 @@ namespace Murmur.App
 
             _liveLastRawCommitted = update.CommittedText ?? "";
             _liveLastRawTentative = update.TentativeText ?? "";
+            if (update.OpenFrom >= 0 && !_liveUseSpeculative)
+            {
+                // Where typed words are never taken back, what may still change waits.
+                _liveLastRawTentative = LiveSpeculativePatcher.JoinParts(_liveLastRawCommitted.Substring(update.OpenFrom), _liveLastRawTentative);
+                _liveLastRawCommitted = _liveLastRawCommitted.Substring(0, update.OpenFrom);
+            }
             if (!PauseGate.IsPaused) NoteLiveTypedRaw();
             NoteLiveWords(update.HeardMs);
             bool commandSpoken;

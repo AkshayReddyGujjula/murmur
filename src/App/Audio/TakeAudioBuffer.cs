@@ -636,6 +636,40 @@ namespace Murmur.App.Audio
             }
         }
 
+        // The last silence of more than 600 ms before endSample that sound follows, and where the sound before it begins.
+        // Silence is what is as quiet as the quietest tenth of the last 29 s, and 20 dB below the loud part of it. With a
+        // noisy background nothing is, and the preview window stays as it is.
+        public bool FindPause(int endSample, out int start, out int end, out int soundStart)
+        {
+            start = end = soundStart = 0;
+            lock (gate)
+            {
+                ExpireIfNeededLocked();
+                if (unavailable) return false;
+                int last = Math.Min(endSample / ActivityFrameSamples, frameRms.Count), first = Math.Max(0, last - 29 * SampleRate / ActivityFrameSamples);
+                if (last - first < 50) return false;
+                float[] sorted = frameRms.GetRange(first, last - first).ToArray();
+                Array.Sort(sorted);
+                float quiet = Math.Max(0.00025f, Math.Min(sorted[sorted.Length / 10] * 2, sorted[sorted.Length * 9 / 10] * 0.1f));
+                int soundFrom = 0, sounds = 0, lastSound = 0, quietFrom = -1;
+                for (int i = first; i < last; i++)
+                {
+                    if (frameRms[i] <= quiet) { if (i - lastSound > 2) sounds = 0; continue; }
+                    if (sounds++ == 0) soundFrom = i;
+                    lastSound = i;
+                    if (sounds < 3) continue;   // a click
+                    if (quietFrom >= 0 && (soundFrom - quietFrom) * ActivityFrameMs > 600)
+                    {
+                        soundStart = end;
+                        start = quietFrom * ActivityFrameSamples;
+                        end = soundFrom * ActivityFrameSamples;
+                    }
+                    quietFrom = i + 1;
+                }
+                return end > 0;
+            }
+        }
+
         // Scans the precomputed 20 ms frame RMS list for [startSample, startSample + sampleCount)
         // with zero PCM copying.
         public bool HasSoundInRange(int startSample, int sampleCount, float minRms = 0.004f)

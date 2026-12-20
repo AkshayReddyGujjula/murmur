@@ -50,7 +50,42 @@ namespace Murmur.App.Local
         public long WindowStartMs;
         public long WindowEndMs;
         public int StartSample;
-        public int SampleCount;
+        public int SampleCount;         // from the first to the last sample, with the part left out
+        public int CutStart;            // the middle of a pause, which the model does not hear: first sample and length
+        public int CutCount;
+
+        // After a pause to think the model needs the words before it to tell whether the sentence goes on. A window
+        // that has less than MemoryMs of them hears more, and only 400 ms of the pause: it gets no longer.
+        public const int MemoryMs = 1500;
+
+        public void AddMemory(int pauseStart, int pauseEnd, int soundStart, int maxSamples)
+        {
+            const int ms = TranscribeRequest.SampleRate / 1000, keep = 200 * ms;
+            int endSample = StartSample + SampleCount;
+            int memory = Math.Min(MemoryMs * ms, Math.Max(SampleCount, maxSamples) - 2 * keep - (endSample - pauseEnd));
+            memory = Math.Min(memory, pauseStart - Math.Max(0, soundStart - keep));
+            if (StartSample >= pauseEnd || memory < 500 * ms || pauseStart - StartSample >= memory) return;
+            StartSample = pauseStart - memory;
+            SampleCount = endSample - StartSample;
+            WindowStartMs = StartSample / ms;
+            CutStart = pauseStart + keep;
+            CutCount = pauseEnd - keep - CutStart;
+        }
+
+        // Puts the word times back to where the words are in the take. A word is on the side its middle is on, and a
+        // word before the pause ends there, or it would be taken for a new one.
+        public void ToTakeTime(AsrPreviewResult result)
+        {
+            if (CutCount == 0 || result == null) return;
+            long cut = CutStart * 1000L / TranscribeRequest.SampleRate, leftOut = CutCount * 1000L / TranscribeRequest.SampleRate;
+            result.LeftOutMs = leftOut;
+            foreach (AsrWord w in result.Words ?? new AsrWord[0])
+            {
+                if ((w.StartMs + w.EndMs) / 2 < cut) { w.EndMs = Math.Min(w.EndMs, cut); continue; }
+                w.StartMs = Math.Max(w.StartMs, cut) + leftOut;
+                w.EndMs += leftOut;
+            }
+        }
     }
 
     // Decides whether live preview is allowed, picks tier-appropriate window/stride cadences,
@@ -477,11 +512,12 @@ namespace Murmur.App.Local
         public bool CommittedChanged;
         public bool TentativeChanged;
         public bool ForcedCommit;
+        public int OpenFrom = -1;         // where the committed text may still change; -1: nowhere
     }
 
     // LocalAgreement-2 over word timestamps (whisper_streaming style).
-    // Committed text is append-only, except for a stop settled in a pause: until the next word is committed it may
-    // go again, without CommittedChanged. Tentative text is everything after the commit frontier.
+    // Committed text is append-only, except for a stop settled in a pause: until the second word after it is committed it
+    // and the capital behind it may change, without CommittedChanged. Tentative text is everything after the commit frontier.
     public sealed class LocalAgreementCommitter
     {
         public const int TailStabilityMarginMs = 300;
@@ -501,6 +537,12 @@ namespace Murmur.App.Local
         private string pendingPunctWordNorm = "";
         private string pendingTerminalPunct = "";
         private int pauseStopAt = -1;   // where the stop begins that was settled in a pause, before the next word
+        // The same when the next word is committed: one more word decides about the stop and the capital after it.
+        private int openStopAt = -1;
+        private int openRestAt;         // behind the next word
+        private int openCount;
+        private string openBoundaryNorm = "";
+        private AsrWord openWord;
 
         public LocalAgreementCommitter(int tailStabilityMarginMs = TailStabilityMarginMs)
         {
@@ -528,6 +570,7 @@ namespace Murmur.App.Local
         {
             committed.Clear();
             committedBuilder.Length = 0;
+            openStopAt = -1;
             previousUncommitted = new List<AsrWord>();
             currentTentative = new List<AsrWord>();
             committedEndMs = 0;
@@ -586,6 +629,7 @@ namespace Murmur.App.Local
             }
 
             StringBuilder newlyCommitted = new StringBuilder();
+            DecideOpenStop(hypothesis);
             ConfirmPendingPunctuation(hypothesis, uncommitted, realPause, hasRealWordTimestamps, newlyCommitted);
             for (int i = 0; i < common; i++)
             {
@@ -594,6 +638,12 @@ namespace Murmur.App.Local
                 ExtractTrailingTerminalPunct(w.Text, out baseWord, out terminal);
                 if (baseWord.Length == 0 && terminal.Length > 0) continue;
 
+                bool afterPause = pauseStopAt >= 0;
+                if (afterPause)
+                {
+                    openStopAt = pauseStopAt;
+                    openBoundaryNorm = pendingPunctWordNorm;
+                }
                 ClearPendingPunctuation();
                 string previousTerminal = "";
                 if (i < previousUncommitted.Count && TokensAgree(previousUncommitted[i].Text, w.Text))
@@ -620,6 +670,12 @@ namespace Murmur.App.Local
                 committed.Add(w);
                 AppendWord(committedBuilder, w.Text);
                 AppendWord(newlyCommitted, w.Text);
+                if (afterPause)
+                {
+                    openWord = w;
+                    openRestAt = committedBuilder.Length;
+                    openCount = committed.Count;
+                }
                 if (lockInPause)
                 {
                     pauseStopAt = committedBuilder.Length;
@@ -630,6 +686,8 @@ namespace Murmur.App.Local
                 string norm = NormalizeWord(w.Text);
                 if (norm.Length > 0) lastCommittedNormalized = norm;
             }
+
+            if (openStopAt >= 0 && committed.Count > openCount) openStopAt = -1;
 
             List<AsrWord> remaining = new List<AsrWord>(Math.Max(0, uncommitted.Count - common));
             for (int i = common; i < uncommitted.Count; i++) remaining.Add(uncommitted[i]);
@@ -649,6 +707,7 @@ namespace Murmur.App.Local
             update.CommittedChanged = newlyCommitted.Length > 0;
             update.TentativeChanged = tentativeChanged;
             update.ForcedCommit = forced;
+            update.OpenFrom = openStopAt;
             return update;
         }
 
@@ -684,7 +743,7 @@ namespace Murmur.App.Local
                 // Settled without the words after it: until the next word is committed, the newest decode that has both decides.
                 if (next == null || boundary == null) return;
                 committedBuilder.Length = pauseStopAt;
-                committedBuilder.Append(observed);
+                committedBuilder.Append(StopOrComma(boundary.Text));
                 return;
             }
             long boundaryEnd = boundary == null ? pendingPunctWordEndMs : boundary.EndMs;
@@ -707,6 +766,44 @@ namespace Murmur.App.Local
             {
                 pendingTerminalPunct = observed;
             }
+        }
+
+        // The first decode after a pause often hears too little to tell whether the sentence goes on.
+        private void DecideOpenStop(List<AsrWord> words)
+        {
+            if (openStopAt < 0) return;
+            string next = NormalizeWord(openWord.Text);
+            for (int i = words.Count - 2; i >= 0; i--)
+            {
+                AsrWord w = words[i + 1];
+                if (NormalizeWord(words[i].Text) != openBoundaryNorm || NormalizeWord(w.Text) != next
+                    || w.StartMs > openWord.EndMs + 300 || w.EndMs < openWord.StartMs - 300) continue;
+                int from = FirstLetter(w.Text), to = FirstLetter(openWord.Text);
+                if (from >= 0 && to >= 0) openWord.Text = openWord.Text.Substring(0, to) + w.Text[from] + openWord.Text.Substring(to + 1);
+                string rest = committedBuilder.ToString(openRestAt, committedBuilder.Length - openRestAt);
+                int length = committedBuilder.Length;
+                committedBuilder.Length = openStopAt;
+                committedBuilder.Append(StopOrComma(words[i].Text));
+                AppendWord(committedBuilder, openWord.Text);
+                openRestAt = committedBuilder.Length;
+                committedBuilder.Append(rest);
+                if (pauseStopAt > openStopAt) pauseStopAt += committedBuilder.Length - length;
+                return;
+            }
+        }
+
+        private static string StopOrComma(string word)
+        {
+            string ignored, stop;
+            ExtractTrailingTerminalPunct(word, out ignored, out stop);
+            return stop.Length == 0 && word.EndsWith(",", StringComparison.Ordinal) ? "," : stop;
+        }
+
+        private static int FirstLetter(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+                if (Char.IsLetterOrDigit(text[i])) return i;
+            return -1;
         }
 
         private void ClearPendingPunctuation()

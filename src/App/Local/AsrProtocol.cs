@@ -950,6 +950,7 @@ namespace Murmur.App.Local
         public bool VadUsed;
         public bool VadHasSpeech;
         public long VadTrailingSilenceMs;
+        public long LeftOutMs;   // set by the app: how much of a pause the window left out
         public bool Ok { get { return Error == AsrError.Ok; } }
 
         internal Frame Encode()

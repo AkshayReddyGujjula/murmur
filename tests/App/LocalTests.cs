@@ -1848,6 +1848,21 @@ namespace Murmur.Tests.App
                     Check(now == expected + " London then", stop + " and then it stays (" + now + ")");
                 }
             }
+            // The first decode with the word after the pause may be wrong: one more word decides about the stop and the capital.
+            foreach (string[] c in new[] { new[] { "home", "then", "home.", "Then", "We went home. Then it" }, new[] { "home.", "Then", "home,", "then", "We went home, then it" } })
+            {
+                LocalAgreementCommitter open = new LocalAgreementCommitter();
+                AsrWord[] end = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
+                open.Update(end, null, 0, 1200, 4500, true, true);
+                open.Update(end, null, 0, 1300, 4500, true, true);
+                AsrWord[] first = { end[0], end[1], Word(510, 700, c[0]), Word(2600, 2900, c[1]), Word(2950, 3300, "it") };
+                open.Update(first, null, 0, 3100, 4500, false, true);
+                LiveAgreementUpdate one = open.Update(first, null, 0, 3300, 4500, false, true);
+                Check(one.CommittedText == "We went " + c[0] + " " + c[1] && one.OpenFrom == "We went home".Length, "the word after the pause leaves the stop open (" + one.CommittedText + ")");
+                AsrWord[] second = { end[0], end[1], Word(510, 700, c[2]), Word(2600, 2900, c[3]), Word(2950, 3300, "it"), Word(3350, 3600, "rained") };
+                LiveAgreementUpdate two = open.Update(second, null, 0, 3800, 4500, false, true);
+                Check(two.CommittedText == c[4] && two.OpenFrom == -1, "the next one settles it (" + two.CommittedText + ")");
+            }
             LocalAgreementCommitter longPause = new LocalAgreementCommitter();
             AsrWord[] home = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
             longPause.Update(home, null, 0, 1200, 4500, true, true);
@@ -2429,6 +2444,22 @@ namespace Murmur.Tests.App
             Check(sched.PlanNext(960, 0, false, false).ShouldRun, "next GPU preview at the 360 ms stride");
             PreviewWindowPlan p2 = sched.PlanNext(4200, 3000, false, false);
             Check(p2.ShouldRun && p2.WindowStartMs == 2000 && p2.WindowEndMs == 4200, "retains 1.0 s of committed audio and trims the rest");
+
+            // After a pause (3-6 s) the window hears 1.5 s of the words before it and 400 ms of the pause.
+            PreviewWindowPlan memory = new PreviewWindowPlan { WindowStartMs = 4000, StartSample = 64000, SampleCount = 41600 };
+            memory.AddMemory(48000, 96000, 0, 3500 * 16);
+            Check(memory.WindowStartMs == 1500 && memory.StartSample == 24000 && memory.SampleCount == 81600
+                && memory.CutStart == 51200 && memory.CutCount == 41600, "memory before the pause, and only 400 ms of the pause");
+            AsrPreviewResult heard = new AsrPreviewResult { Words = new[] { new AsrWord { Text = "before", StartMs = 2600, EndMs = 3250 }, new AsrWord { Text = "after", StartMs = 3400, EndMs = 3700 } } };
+            memory.ToTakeTime(heard);
+            Check(heard.LeftOutMs == 2600 && heard.Words[0].StartMs == 2600 && heard.Words[0].EndMs == 3200
+                && heard.Words[1].StartMs == 6000 && heard.Words[1].EndMs == 6300, "words go back to where they were said");
+            PreviewWindowPlan same = new PreviewWindowPlan { WindowStartMs = 6100, StartSample = 97600, SampleCount = 41600 };
+            same.AddMemory(48000, 96000, 0, 3500 * 16);
+            PreviewWindowPlan enough = new PreviewWindowPlan { WindowStartMs = 1000, StartSample = 16000, SampleCount = 84800 };
+            enough.AddMemory(48000, 96000, 0, 3500 * 16);
+            Check(same.StartSample == 97600 && same.CutCount == 0 && enough.StartSample == 16000 && enough.CutCount == 0,
+                "a window behind the pause, or with enough words before it, stays as it is");
 
             // Mid-take unplugging / Battery Saver / low battery never pause preview.
             power.Current = new PowerState { OnAc = false, BatteryPercent = 10, BatterySaver = true };

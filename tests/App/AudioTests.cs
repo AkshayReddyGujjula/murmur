@@ -4521,6 +4521,24 @@ namespace Murmur.Tests.App
             Check(!buf.HasSoundInRange(0, 1000), "silence has no sound in range");
             Check(!buf.HasSpeechAtMargins(), "silence has no speech at margins");
 
+            // A pause counts when sound follows it: 2 s of speech, 3 s of silence with a click in it, speech again.
+            buf.Begin(1);
+            int pauseStart, pauseEnd, soundStart;
+            buf.Append(MakeActivityTone(32000, 0.2), 0, 32000);
+            buf.Append(new short[24000], 0, 24000);
+            buf.Append(MakeActivityTone(320, 0.2), 0, 320);
+            buf.Append(new short[23680], 0, 23680);
+            Check(!buf.FindPause(80000, out pauseStart, out pauseEnd, out soundStart), "a pause without sound behind it is not over");
+            buf.Append(MakeActivityTone(3200, 0.2), 0, 3200);
+            Check(buf.FindPause(83200, out pauseStart, out pauseEnd, out soundStart)
+                && pauseStart == 32000 && pauseEnd == 80000 && soundStart == 0, "finds the pause and passes over the click");
+            // Background sound 14 dB below the voice: nothing is silence.
+            buf.Begin(1);
+            buf.Append(MakeActivityTone(32000, 0.2), 0, 32000);
+            buf.Append(MakeActivityTone(48000, 0.04), 0, 48000);
+            buf.Append(MakeActivityTone(3200, 0.2), 0, 3200);
+            Check(!buf.FindPause(83200, out pauseStart, out pauseEnd, out soundStart), "a noisy background is no pause");
+
             // Single 8 ms keyboard click impulse: one loud frame, rejected by 2-frame onset debounce.
             buf.Begin(2);
             short[] click = MakeActivityClickFrame();
