@@ -86,6 +86,7 @@ namespace Murmur.App
         private string _liveFinalRaw;             // the transcript of the whole take, before the text rules
         private string _liveSealedRaw = "";       // raw text that is finished with; see LiveSeal
         private string _liveBoxUpToTyped;         // the box up to the last words typed before the last seal
+        private string _liveStopBelongsTo;        // the same, until it was sent or emptied; see HeldStop
         private string _liveTextAfterCaret;       // what followed the caret at the end of the dictation; null: never read
         private string _liveEmptyTextAfter;       // the same at take start, when nothing stood before the caret; else null
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
@@ -98,6 +99,7 @@ namespace Murmur.App
         private bool _liveTargetAway;             // ... and another app was in front, not just a menu or dialog of this one
         private bool _liveTextStillHere;          // ... but a read has shown the same text since then
         private bool _liveSentByEnter;            // ... and the last key that could empty the box was Enter, pressed in this text
+        private bool _liveEnterPressed;           // ... and Enter was among them
         private bool _liveEnterLast;              // ... and the very last key or click was Enter
         private bool _liveOnNewLine;              // the last seal was on a new line that the box does not report before the caret
         private int _liveTargetClicks;            // ... and clicks in the target, or in a menu or other window of its process
@@ -2086,6 +2088,7 @@ namespace Murmur.App
                 else if (info.Vk == 0x0D) _liveEditKeyAtMs = 0;
                 if (edits || info.Vk == 0x0D) _liveEditAudioMs = LiveAudioMs();
                 _liveEnterLast = info.Vk == 0x0D;
+                _liveEnterPressed |= _liveEnterLast;
                 if (info.Vk == 0x0D) _liveSentByEnter |= !info.Shift && (!_liveTargetLeft || _liveTextStillHere);
                 else if (edits && info.Vk != 0x08 && info.Vk != 0x2E) _liveSentByEnter = false; // those two leave an empty box empty
                 if (ShortcutHook.StaysInDocument(info)) _liveTargetEdited = true;
@@ -2574,7 +2577,7 @@ namespace Murmur.App
 
         private void ForgetInputInTarget()
         {
-            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = _liveEnterLast = false;
+            _liveTargetEdited = _liveTargetLeft = _liveTargetAway = _liveSentByEnter = _liveEnterLast = _liveEnterPressed = false;
             _liveTargetClicks = _liveCaretMoves = _liveCaretExcused = 0;
             _liveShownChars = -1;
             _liveEditKeyAtMs = _liveWordsAtEdit = 0;
@@ -2979,25 +2982,31 @@ namespace Murmur.App
 
         private bool LiveCutInSentence { get { return LiveTakeSealed && LiveSeal.IsInSentence(_liveBeforeCut, _liveBeforeCut.Length); } }
 
-        // The stop that was held back when the user edited. It is typed before the first word after the edit, unless
-        // the clean-up drops it there or the user's text has no bare word or closing mark right before the caret.
+        // The stop that was held back when the user edited. It is typed before the first word after the edit, when the
+        // box still ends with the dictated sentence and the clean-up keeps the stop there. In doubt there is none.
         private string HeldStop(string before, string text)
         {
-            if (!LiveTakeSealed) return "";
-            string bare = before.TrimEnd('"', '\'', '\u201D', '\u2019', ')', ']', '}');
-            if (bare.Length == 0 || !Char.IsLetterOrDigit(bare[bare.Length - 1]) || LiveCutInSentence || !Char.IsLetterOrDigit(text[0])) return "";
-            string word = text.Split((char[])null, 2)[0].TrimEnd('.', ',', '!', '?', ';', ':');
-            string clean = ApplyLiveSafeText(_liveBeforeCut + " " + word);
+            if (!LiveTakeSealed || _liveStopBelongsTo == null || LiveCutInSentence) return "";
+            string bare = before.TrimEnd('"', '\'', '\u201D', '\u2019', ')', ']', '}'), first = text.TrimStart('"', '\'', '\u201C', '\u2018', '(', '$', '\u00A3', '\u20AC');
+            if (bare.Length == 0 || !Char.IsLetterOrDigit(bare[bare.Length - 1]) || first.Length == 0 || !Char.IsLetterOrDigit(first[0])
+                || !LiveSeal.EndsAlike(before, _liveStopBelongsTo)) return "";
+            string word = text.Split((char[])null, 2)[0].TrimEnd(StopChars), said = _liveBeforeCut.TrimEnd(' ', '"', '\u201D');
+            string box = before.Substring(Math.Max(0, before.Length - 300)) + said.Substring(said.TrimEnd(StopChars).Length);
+            string clean = ApplyLiveSafeText(box + " " + word);
             if (!clean.EndsWith(word, StringComparison.OrdinalIgnoreCase)) return "";
-            clean = clean.Substring(0, clean.Length - word.Length).TrimEnd(' ', '"', '\u201D');
-            return clean.Substring(clean.TrimEnd('.', ',', '!', '?', ';', ':').Length);
+            clean = clean.Substring(0, clean.Length - word.Length).TrimEnd();
+            string kept = clean.TrimEnd(StopChars);
+            // A word said again after the pause is gone, and the stop before it is another one.
+            return LiveSeal.EndsAlike(kept, before) ? clean.Substring(kept.Length) : "";
         }
+
+        private static readonly char[] StopChars = { '.', ',', '!', '?', ';', ':', '\u2026' };
 
         // ". Then" begins with a lone stop, ".NET" does not.
         private static string LeadingStop(string text)
         {
             int end = 0;
-            while (end < text.Length && ".,!?;:".IndexOf(text[end]) >= 0) end++;
+            while (end < text.Length && Array.IndexOf(StopChars, text[end]) >= 0) end++;
             return end < text.Length && text[end] == ' ' ? text.Substring(0, end) : "";
         }
 
@@ -3030,7 +3039,9 @@ namespace Murmur.App
                 if (end == null) return false;
                 _liveSealedRaw = end;
                 _liveBoxUpToTyped = LiveSeal.PlainChars((_takeTextBeforeCaret ?? "") + _liveTypedBuilder);
+                _liveStopBelongsTo = _liveBoxUpToTyped;
             }
+            if (_liveEnterPressed || LiveSeal.TrimBox(textBeforeCaret).Length == 0) _liveStopBelongsTo = null;
             ClearLiveTypingQueues();
             _liveTypedBuilder.Length = 0;
             _liveQueuedCommittedText = "";
@@ -3857,7 +3868,7 @@ namespace Murmur.App
             _liveHasLatestUpdate = false;
             _liveLastRawCommitted = _liveLastRawTentative = _liveTypedRaw = _liveSealedRaw = _liveBeforeCut = "";
             _liveFinalRaw = null;
-            _liveTextAfterCaret = _liveEmptyTextAfter = _liveBoxUpToTyped = null;
+            _liveTextAfterCaret = _liveEmptyTextAfter = _liveBoxUpToTyped = _liveStopBelongsTo = null;
             _liveTextAfterReadsLeft = 0;
             _liveTextAfterReadAtMs = 0;
             ForgetInputInTarget();

@@ -2158,8 +2158,10 @@ namespace Murmur.App.Core
         private static int LengthWithoutEllipsis(string text, int start, int length)
         {
             int end = start + length;
+            while (end > start && ",;:!?".IndexOf(text[end - 1]) >= 0) end--;
+            int dots = end;
             while (end > start && (text[end - 1] == '.' || text[end - 1] == '\u2026')) end--;
-            bool ellipsis = start + length - end > 1 || (start + length > end && text[end] == '\u2026');
+            bool ellipsis = dots - end > 1 || (dots > end && text[end] == '\u2026');
             return ellipsis && end > start && char.IsLetterOrDigit(text[end - 1]) ? end - start : length;
         }
 

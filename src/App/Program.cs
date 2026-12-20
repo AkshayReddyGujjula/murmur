@@ -2232,7 +2232,7 @@ namespace Murmur.App
                     }
                 }
             }
-            if (decision == null) clipboardText = ForClipboard(clipboardText);
+            if (decision == null || origin == null || window != origin.Window) clipboardText = ForClipboard(clipboardText);
             if (decision != null && decision.Route == PasteRoute.RefusePassword)
             {
                 _log.Info("The " + what + " was not copied or pasted: the focused field is a password box.");

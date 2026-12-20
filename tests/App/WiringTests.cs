@@ -74,6 +74,7 @@ namespace Murmur.Tests.App
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
                 HeldStopAfterAnEdit();
+                HeldStopOnlyBehindItsSentence();
                 HeldStopInOtherWays();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
@@ -991,14 +992,7 @@ namespace Murmur.Tests.App
                         using (AwayHarness take = PauseTake(tier))
                         {
                             if (how == "no caret formatting") Get<AppSettings>(take.App, "_settings").CaretAwareInsertion = false;
-                            else if (how == "verbatim")
-                            {
-                                TextRules rules = new TextRules();
-                                rules.Verbatim = true;
-                                Set(take.App, "_textRules", rules);
-                                Set(take.App, "_textPipeline", new TextPipeline(rules));
-                            }
-                            else Get<TextPipeline>(take.App, "_textPipeline").SetPunctuationMode((PunctuationMode)Enum.Parse(typeof(PunctuationMode), how));
+                            else SetPunctuation(take, how);
                             SpeakWords(take, "", "We went home early that day.");
                             take.Edit("We ran home early that day");
                             PressAndWait(take, Back);
@@ -1032,7 +1026,92 @@ namespace Murmur.Tests.App
                 Deliver(take, overlay, mic, "We went home early that day. Then we slept.", -1, false);
                 string copied = String.Join("|", Copied.ToArray()), paste = (string)Call(take.App, "PasteLastText");
                 Check(take.Text == "We ran home early that day" && copied == " Then we slept." && paste == copied, "copied after an edit (" + take.Text + ">>" + copied + ">>" + paste + ")");
+                // Nor when it goes into another window.
+                foreach (bool other in new[] { true, false })
+                {
+                    TakeTarget origin = new TakeTarget();
+                    origin.Window = other ? FakeTarget : AutoPaste.CaptureTarget().WindowHandle;
+                    if (origin.Window == IntPtr.Zero) continue; // a locked desktop
+                    Set(take.App, "_editedTakeRest", " Then we slept.");
+                    Get<AppSettings>(take.App, "_settings").PasteInto = PasteDestination.CurrentWindow;
+                    Copied.Clear();
+                    UiaPasswordCheck.ProbeOverride = delegate { return PasswordCheckResult.NotPassword; };
+                    try { Call(take.App, "Deliver", ". Then we slept.", origin, "take 5", true, false, null, 0, null, null); }
+                    finally { UiaPasswordCheck.ProbeOverride = null; Call(take.App, "CancelPendingPaste"); }
+                    Check(Copied[0] == (other ? " Then we slept." : ". Then we slept."), "into " + (other ? "another" : "the same") + " window (" + Copied[0] + ")");
+                }
             }
+        }
+
+        // The stop belongs to the dictated sentence: behind any other text, and in doubt, there is none.
+        private static void HeldStopOnlyBehindItsSentence()
+        {
+            // before the dictation | heard | box after the edit | said then | the new words in the box | the same as heard (null: the same)
+            string[][] cases = {
+                new[] { "", "We went home late that day.", "Enter:Hi Bob", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "", "We went home late that day.", "Enter:We met late that day", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "", "We went home late that day.", "Empty:We met late that day", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "Dear John", "We went home late that day.", "Dear John", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "", "We went home late that day.", "We went home late that day because", "We were tired", " we were tired", " We were tired" },
+                new[] { "", "We went to the shop.", "We went to the", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "", "We went home late that day.", "We went home late", "Then we slept", " then we slept", " Then we slept" },
+                new[] { "", "We went home late. The...", "We ran home late. The", "the shop was shut", " the shop was shut", "... the shop was shut" },
+                new[] { "", "We went home late, and...", "We ran home late, and", "and we slept", " and we slept", "... and we slept" },
+                new[] { "", "We went home at nite.", "We went home at night", "Then we slept", ". Then we slept", null },
+                new[] { "Dear John", "We went home late that day.", "Dear John we ran home late that day", "Then we slept", ". Then we slept", null },
+                new[] { "", "We went home late that day.", "We went home (late that day)", "Then we slept", ". Then we slept", null },
+                new[] { "", "We went home late that day.", "We went home late on that day", "Then we slept", ". Then we slept", null },
+                new[] { "", "We went home late that day\u2026", "We ran home late that day", "Then we slept", ". Then we slept", "\u2026 Then we slept" },
+                new[] { "", "We went home late that day.", "We ran home late that day", "\"Then\" is a word", ". \"Then\" is a word", null },
+                new[] { "", "We went home late that day.", "We ran home late that day", "$20 is enough", ". $20 is enough", null },
+            };
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string how in new[] { "Balanced", "FewerBreaks", "verbatim" })
+                {
+                    foreach (string[] c in cases)
+                    {
+                        using (AwayHarness take = EditTake(tier, c[0]))
+                        {
+                            SetPunctuation(take, how);
+                            SpeakWords(take, "", c[1]);
+                            take.Quiet(1300);
+                            string box = c[2].Substring(c[2].IndexOf(':') + 1);
+                            if (box != c[2])
+                            {
+                                take.Edit("");
+                                PressAndWait(take, c[2][1] == 'n' ? Enter : Back);
+                            }
+                            take.Edit(box);
+                            PressAndWait(take, box != c[2] ? 0x41 : Back);
+                            SpeakWords(take, c[1], c[1] + " " + c[3]);
+                            string expected = box + (how == "verbatim" && c[5] != null ? c[5] : c[4]);
+                            Check(take.Text == expected, tier + ", " + how + ": " + c[1] + " became " + c[2] + " (" + take.Text + ")");
+                            string end = Final(take, c[1] + " " + c[3] + ".");
+                            Check(end == expected + ".", tier + ", " + how + ": " + c[1] + " became " + c[2] + ", the end (" + end + ")");
+                        }
+                    }
+                    // Sent, and the next text typed by hand, before the box was read once.
+                    using (AwayHarness take = EditTake(tier))
+                    {
+                        SetPunctuation(take, how);
+                        SpeakWords(take, "", "We went home late that day.");
+                        take.Edit("We met late that day");
+                        PressAndWait(take, Enter, 0x41);
+                        SpeakWords(take, "We went home late that day.", "We went home late that day. Then we slept");
+                        Check(take.Text == "We met late that day" + (how == "verbatim" ? " Then we slept" : " then we slept"), tier + ", " + how + ": sent and typed by hand (" + take.Text + ")");
+                    }
+                }
+            }
+        }
+
+        private static void SetPunctuation(AwayHarness take, string how)
+        {
+            TextRules rules = new TextRules();
+            rules.Verbatim = how == "verbatim";
+            if (!rules.Verbatim) rules.PunctuationMode = (PunctuationMode)Enum.Parse(typeof(PunctuationMode), how);
+            Set(take.App, "_textRules", rules);
+            Set(take.App, "_textPipeline", new TextPipeline(rules));
         }
 
         // What was typed stays the beginning of what comes later, word by word, in every punctuation mode.

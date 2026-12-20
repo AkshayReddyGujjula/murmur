@@ -927,6 +927,7 @@ namespace Murmur.Tests.App
                 new[] { "He knew that... that was late.", "He knew that that was late.", null, null },
                 // After a word with a slash, too.
                 new[] { "It is open 24/7... and free.", "It is open 24/7 and free.", null, null },
+                new[] { "It is open 24/7..., and free\u2026, and/or...!", "It is open 24/7, and free, and/or!", null, null },
                 new[] { "Ask him/her... Then go and/or\u2026", "Ask him/her. Then go and/or.", null, null },
                 new[] { "Open src/app/main.cs... and C:\\work\\notes\u2026 now.", "Open src/app/main.cs and C:\\work\\notes now.", null, null },
                 new[] { "Open src/... or \"src/app...\" now.", "Open src/... or \"src/app...\" now.", null, null },

@@ -681,6 +681,25 @@ namespace Murmur.App.Core
             return false;
         }
 
+        // Whether box, which the user edited, still ends with the sentence that known ends with: at most its last word
+        // is another one, and two of its last three words are there.
+        internal static bool EndsAlike(string box, string known)
+        {
+            string[] now = EndWords(box, 4), was = EndWords(known, 3);
+            int n = now.Length, w = was.Length, same = 0;
+            if (n < 2 || w < 2 || (now[n - 1] != was[w - 1] && now[n - 2] != was[w - 2])) return false;
+            foreach (string word in was)
+                if (Array.IndexOf(now, word) >= 0) same++;
+            return same >= 2;
+        }
+
+        private static string[] EndWords(string text, int count)
+        {
+            string[] words = Words(text), end = new string[Math.Min(count, words.Length)];
+            for (int i = 0; i < end.Length; i++) end[i] = Bare(PlainChars(words[words.Length - end.Length + i]).Trim('(', ')', '[', ']', '{', '}', '\''));
+            return end;
+        }
+
         private static bool SameWords(string a, string b)
         {
             int aEnd, bEnd;
