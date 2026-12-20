@@ -47,7 +47,7 @@ jobs:
 
           ## What's new in 0.4.1
 
-          - **Pause to think.** When your words are typed live into the app, Murmur waits for your next word before it types a full stop. Stopping to think in mid-sentence no longer puts a full stop or "..." there.
+          - **Pause to think.** When your words are typed live into the app, Murmur waits for your next word before it types a full stop. Stopping to think in mid-sentence now rarely leaves a full stop there.
           - **Sentences go on after a pause:** live typing now remembers the words before a pause, also a long one, so it can tell better whether the sentence goes on.
           - **No more "..." for a pause:** Murmur leaves it out, or writes one full stop where a sentence really ends. Verbatim still keeps exactly what was heard.
           - **Tip:** this works best with the small speech detector (1.2 MB). Get it in **Settings > Models**: choose **Download...**, then **Download** next to **Silero VAD v6.2**.
