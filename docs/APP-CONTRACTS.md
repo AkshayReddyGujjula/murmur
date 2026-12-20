@@ -456,11 +456,14 @@ Regex-based passes have a 250 ms match timeout and keep their input if a match t
 
 `RemoveFillers` removes standalone `um`, `uh`, `erm` and `uhm`. Lowercase `er`, `ah` and `hmm`
 are removed away from adjacent numbers and units. `mm` is retained. A filler at the start of a
-sentence leaves the next word capitalized. For example, `So, um. Let's go.` becomes `So. Let's go.`.
+sentence leaves the next word capitalized. For example, `So, um. Let's go.` becomes `So. Let's go.`. After
+`...` it does so only when the filler itself has a capital: `the... um shop` becomes `the shop`.
 Punctuation cleanup collapses consecutive commas and drops commas before sentence-ending marks
 or at the end of the take. Protected text keeps its punctuation. Cleanup can also collapse
 repeated words and two- or three-word phrases across whitespace or a comma, and hyphenated stutters
-with a matching prefix. Allowlisted doubles such as `that, that` keep both words.
+with a matching prefix. Allowlisted doubles such as `that, that` keep both words. One `...` or `…` between a
+repeated single word counts as a gap too when the second one is lower case or "I" (`the... the shop`); `John...
+John said` stays.
 
 **`UseVoiceCommands`** (off by default, also for rules files without the key) is the one switch for New line,
 New paragraph, Scratch that, Press Enter and spoken self-corrections. While it is off those words are ordinary
@@ -517,8 +520,12 @@ line, or follow `to`, `email`, `mail`, or `at`. The domain must end in `com`, `o
 `slash` and `underscore` stay as spoken. `Verbatim` bypasses all text rules.
 A protected-span-aware punctuation stage (`PunctuationMode`: `Balanced`, `FewerBreaks`, `Minimal`)
 runs over the finished text without touching dots inside or directly after code, paths, domains,
-versions or other literal spans. `Balanced` only repairs seam periods before lowercase words and is
-live-safe/idempotent; `FewerBreaks` and `Minimal` run only on the final pass.
+versions or other literal spans. `Balanced` only repairs seam periods before lowercase words. All three modes run
+live as well as on the final pass, so what is typed live already has the chosen punctuation; what they decide about
+a stop depends on nothing behind the next word. An ellipsis (`…` or two and more dots) is a pause, in every mode:
+it goes where the sentence goes on in lower case or with a number, beside other punctuation and at the beginning, and
+is one full stop elsewhere, which the mode may then soften. It stays in Verbatim, in quotes and code, in
+replacements, and in `1...10`, `...args` and `f(...)`.
 
 Murmur emits no feedback audio. Legacy `Sounds` settings are ignored. Tray balloons
 request NIIF_NOSOUND; startup/error dialogs do not use native alert sounds.
@@ -720,6 +727,7 @@ public sealed class TakeAudioBuffer {    // in-memory 16 kHz mono s16, 64 KB seg
     public int ForEachInt16Segment(int startSample, int maxSamples, Action<short[], int, int> visitor);
     public int ForEachInt16Segment(int expectedTakeId, int startSample, int maxSamples, Action<short[], int, int> visitor);
     public TakeActivitySnapshot GetActivitySnapshot();
+    public bool FindPause(int endSample, out int start, out int end, out int soundStart); // loudness rule, see "Offline live preview"
     public bool HasSoundInRange(int startSample, int sampleCount, float minRms = 0.004f);
     public bool HasSpeechAtMargins(int marginMs = 450, int minSpeechFrames = 4);
     public bool TryGetRescueAudio(out TakeAudioSnapshot snapshot);
@@ -1453,7 +1461,8 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   speech-level (-36 dBFS) 20 ms frames with > 1.35 max/min RMS modulation (hum/fan guard) skips
   the VAD pass because the trim span would already be the whole clip. Preview reports
   `vadUsed`, `vadHasSpeech` and `vadTrailingSilenceMs` (returning `Ok` empty text for silent
-  windows), and Silero silence overrides activity pause state in live preview.
+  windows), and Silero silence overrides activity pause state in live preview, where it also tells which pause
+  the window shortens.
 - **Native streaming:** `StreamBegin` lazily creates a dedicated `streamSession` on the same
   loaded model and applies the optimal family extension accepted on the STREAM slot: Parakeet
   Streaming `att_context_right=6`, Parakeet Unified buffered stream 4000/240/240 ms on Vulkan
@@ -1717,6 +1726,20 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`NotLoaded`/`MemoryLimit`/`WorkerCrashed`) on a preview or stream result kick a rate-limited reload
   (`NoteWorkerModelUnloaded()`, at most one per 5 s); on the preview path they count as worker errors,
   except a `NotLoaded` before the first preview of a take (the model may still be loading).
+- **The words before a pause (`PreviewWindowPlan.AddMemory`).** After a pause to think the model needs the words
+  before it to tell whether the sentence goes on. Once something is committed and sound follows a pause of more than
+  600 ms, a window that reaches back less than that takes up to 1.5 s (`MemoryMs`, at least 0.5 s) from before the
+  pause, but nothing from before the pause before it. Of the pause it keeps 200 ms at its start and up to 600 ms at its
+  end, as a word that begins softly lies there, and leaves out the rest (`CutStart`/`CutCount`, sent as two segments).
+  The audio sent gets no longer than the window was or the current window length, so a decode costs no more.
+  `ToTakeTime` maps the word times back to the take: a word is on the side of the cut its middle is on, and one before
+  it ends there at the latest.
+  `MaxWindowMs` for the forced commit grows by the part left out (`LeftOutMs`).
+  Where the pause is comes from the voice detector when it runs in this take (`HasDetector`): `NoteSilence` keeps the
+  silence at the end of each window, `LastPause` gives the last one of more than 600 ms, up to the last moment known to
+  be silent, and a word that the model heard in it all the same ends it. During a pause nothing is added. Only a take
+  without the detector uses the loudness rule, `TakeAudioBuffer.FindPause`: frames as quiet as the quietest tenth
+  of the last 29 s and 20 dB below their loud part. With a noisy background it finds none, and the window stays as it is.
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with seam
   deduplication. The live-edge stability margin comes from the profile: 320 ms (Cohere 2B fast Vulkan),
   150 ms (Nano/Parakeet fast Vulkan and CPU), 180 ms (low-VRAM iGPU). Words ending within the margin of the
@@ -1725,8 +1748,17 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   attach to the preceding word in `PrepareWords`; remaining punctuation-only tokens compare raw text so
   standalone punctuation never stalls agreement. Terminal punctuation at a committed boundary is held as
   pending until confirmed by a real pause (with real word timestamps) or an agreeing next word
-  (`Update(..., pauseDetected, hasRealWordTimestamps)`). Committed text is strictly append-only; tentative text is
-  everything after the commit frontier. If no agreement occurs before `MaxWindowMs`, the stable prefix is
+  (`Update(..., pauseDetected, hasRealWordTimestamps)`). An ellipsis counts as such punctuation. Tentative text is
+  everything after the commit frontier. Committed text is append-only, with one exception: a stop that was settled in a
+  pause, before the word after it was heard. The newest decode with both sides of the pause decides about it, until the
+  second word after it is committed, as the first decode after a pause often hears too little: the stop may go or
+  become a comma, and the next word may change its capital (`DecideOpenStop`, without `CommittedChanged`).
+  `LiveAgreementUpdate.OpenFrom` says from where the committed text is still open (-1: nowhere). Where typed words are
+  never taken back (no speculative typing: Tier C, or the setting off) that part counts as tentative and waits for the second word.
+  The model often writes a comma where a sentence was over. After a pause it becomes a full stop, and the next word gets a
+  capital, only when every decode in the pause heard "." behind the last word and the pause was at least 1.5 s long
+  (`SureStopMs`, `NoteStopInPause`, `StopAfterPause`). With "..." or a comma in between it stays a comma, and where no
+  mark is heard none is added. If no agreement occurs before `MaxWindowMs`, the stable prefix is
   force-committed so the window slides. Models without word timestamps distribute words across the window.
   What is new in a window is decided by word time, except next to a pause: there Cohere 2B gives wrong times
   (the last old word moves into the silence, the first new ones move before it). When the times show a gap of
@@ -1739,7 +1771,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   silence, `PreviewPauseDetected` ≥ 250 ms, `SpeculativePauseDetected` ≥ 400 ms, `PauseEpoch`). Latest Silero
   verdict (`VadUsed && !VadHasSpeech`) wins over activity for silence; a silent VAD window backs off the
   scheduler trigger. Speech resuming after a pause cancels any speculative pause decode and advances its
-  epoch.
+  epoch. The committer's pause (`pauseDetected`) is this state; the pause a window shortens is the one described under
+  "The words before a pause".
 - **Speculative pause pre-finalization.** On a ≥ 400 ms trailing-silence pause of a 1.5–20 s take (not
   streaming), one speculative full `TranscribeInt16` per pause epoch runs on a pool thread (single-flight;
   never alongside background chunk decode). It must not cost live words, whose decodes are refused while it runs: none
@@ -1819,6 +1852,12 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   never retried) stops live typing and marks the take diverged (when text was already typed) so partial words are never
   duplicated. Any focus change, password field, or UIA timeout stops live typing and hands the remainder to `Deliver(..., origin,
   ..., hasLineBreakCommand)` where `TargetRestore.Choose` checks both window and focused control.
+- **A stop waits for the next word (`TrayApp.HoldBackEnd`).** In a pause nobody knows yet whether the sentence is over. A
+  stop at the end of the live text (`.` `!` `?` `;` `…`) is therefore not typed (the caption does show it). It goes out in
+  one piece with the next word, if the clean-up still keeps it there, or with the final pass when the dictation
+  stops. Fillers the clean-up drops are held back with the stop or comma before them. A guess cut short at a stop waits
+  the same way (`LiveSpeculativePatcher.HoldBackSentenceEnd`). When the next word is only a guess and is taken back,
+  its stop goes with it. "..." is never typed (except as above in Verbatim and code).
 - **Three-tier speculative typing (`LiveTargetClassifier`, `LiveSpeculativePatcher`).** With
   `LiveSpeculativeTyping` on and the hook present, targets are classified: `TierA_Verified` (Edit/RichEdit*/
   Notepad edit classes or a UIA TextPattern is available, not IME composing, not a heuristic-denied app),
@@ -1896,7 +1935,16 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveSeal.FindEnd`, see "The missing part"); when it cannot be found nothing is typed. At take end the caret is checked once more
   if an edit is still pending, and only the part after the seal goes through the text rules and delivery. Its
   first word keeps its capital, live and final, unless the transcript before the cut ends a sentence
-  (`LiveSeal.IsInSentence`, `FormatForCaret(keepCapital)`). An empty paragraph after Enter can read as if the caret
+  (`LiveSeal.IsInSentence`, `FormatForCaret(keepCapital)`).
+  A stop that was held back when the user edited is typed before the first word after the edit (`HeldStop`), but only
+  behind the sentence it belongs to: the box must end like the text Murmur last typed (`LiveSeal.EndsAlike`: at most
+  the last word is another one, and two of the last three words are there), with a letter, digit, closing quote or
+  bracket right before the caret, and the clean-up of the box text with the next word must keep the stop. In doubt there is
+  none: behind the user's own punctuation, a space, a new line or other text. Once a read found the box empty, or Enter
+  was pressed, it is gone for good, unless Enter only broke a line further up: every word is as it was, the blanks are
+  not, and the caret is not on a new line (`HasOnlyNewLineBreaks`). When nothing more is said, the missing stop is left
+  out. None of this reads the box again.
+  An empty paragraph after Enter can read as if the caret
   were still on the line above (ProseMirror): when Enter was the last key and a new line break follows the
   caret, the words get no space (`IsOnUnreportedLine`). At the end,
   nothing said since leaves the box and the clipboard alone; with nothing on screen since, the paste first
@@ -2019,7 +2067,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   click came late (a match of at least 16 characters, or of the whole box): confirmed, the part goes in
   there; else `LeaveTextToUser`, the one place for all such endings, copies it ("Copied the missing part.
   Click at the end, then Ctrl+V", `LiveTypingMessages.MissingPartCopied`), whatever `RestoreClipboardAfterPaste` says. A
-  lone full stop counts as nothing missing and leaves the clipboard alone. Only when the place cannot be
+  lone full stop counts as nothing missing and leaves the clipboard alone. What was said after an edit is copied, and given by
+  "Paste last", without the stop before it (`ForClipboard`), also when it is pasted into another window, and so is the
+  rest for a box that cannot be read. Only when the place cannot be
   found the whole text is copied ("Couldn't tell what is missing - copied the whole text",
   `LiveTypingMessages.WholeTextCopied`). The same happens when the typed text
   has a hole (a live decode stalled and a line never arrived): the final text has at least six more words

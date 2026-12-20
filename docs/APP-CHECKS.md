@@ -47,6 +47,19 @@ Report anything odd with the last lines of `build\data\app\murmur.log` (tray →
 17. **Update** (with an older build, 0.3.1 or so, and `gh` signed in): tray → Update Murmur. Murmur
     restarts as the new version with the same settings.
 
+For 18 to 21, set Live preview to *Type live into the app* and install the speech detector first: Settings → Models →
+Download… → *Silero VAD v6.2*. Use Notepad, then a text box in the browser.
+
+18. **Pause in mid-sentence**: say "I went to the", wait 5 s, go on with "old harbour with my friend". No full stop and
+    no "..." appears in the pause. The sentence goes on in lower case and no word is missing or there twice.
+19. **Pause after a sentence**: say a whole sentence, wait 5 s, say another one. The full stop is missing during the pause
+    and comes together with the first word of the next sentence. Stop after that one: its full stop is typed at the end.
+20. **Pause and a click**: say a sentence, pause, click somewhere in the middle of it, keep talking. The cursor goes
+    back to the end, and the full stop and the new sentence are typed there, not at the click.
+21. **Pause and a line break further up**: say two sentences, pause, press Enter between them, put the cursor back at the
+    end and keep talking. The line break stays, and the full stop comes with the next word. Then pause, press Enter at
+    the very end and keep talking: the new line begins without a full stop.
+
 ## macOS
 
 Run the offline suite with `node scripts/build.mjs test`, then build and install from the repository root

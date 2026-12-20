@@ -45,16 +45,12 @@ jobs:
           $notes = @"
           Murmur $env:VERSION for Windows 10 and 11 (64-bit). This is beta software.
 
-          ## What's new in 0.4.0
+          ## What's new in 0.4.1
 
-          - **Edit while you dictate.** With your words typed live into the app, fix something anywhere in your dictation and keep talking. Murmur puts the cursor back at the end and leaves your edit alone.
-          - **Pauses cost far fewer words:** words typed live around a pause are now rarely repeated or left out.
-          - **The pill says what went wrong** and what to do. **Settings > General** lists recent problems.
-          - **Update with one click** from the Murmur menu (see below).
-          - **Paste last dictation** and the name of your microphone are in the Murmur menu.
-          - **Voice commands are off at first**: "new line", "scratch that" and spoken corrections are typed as you say them. Turn them on in **Settings > Text**.
-          - **Dictation backups:** Murmur keeps a recording of each dictation for 3 days, on your PC only. Change this in **Settings > Engine**.
-          - Setup asks how to show your words while you speak, and the windows are clearer on scaled displays.
+          - **Pause to think.** When your words are typed live into the app, Murmur waits for your next word before it types a full stop. Stopping to think in mid-sentence no longer puts a full stop or "..." there.
+          - **Sentences go on after a pause:** live typing now remembers the words before a pause, also a long one, so it can tell better whether the sentence goes on.
+          - **No more "..." for a pause:** Murmur leaves it out, or writes one full stop where a sentence really ends. Verbatim still keeps exactly what was heard.
+          - **Tip:** this works best with the small speech detector (1.2 MB). Get it in **Settings > Models**: choose **Download...**, then **Download** next to **Silero VAD v6.2**.
 
           ## Install in 3 steps
 
