@@ -2053,7 +2053,7 @@ namespace Murmur.App
             // everything it typed, so the live prefix and this final text stay aligned.
             text = FormatDeliveryTextForCaret(text, hasLineBreakCommand);
             _lastTakeWhole = _takeWholeText ?? text;
-            _editedTakeRest = edited && text.Length > 0 ? text : null;
+            _editedTakeRest = edited && text.Length > 0 ? WithoutLeadingStop(text) : null;
             _unplacedText = null;
             if (edited && (rest == null || (_liveTypedBuilder.Length == 0 && !DeliveryRules.HasDeliverableText(text, hasLineBreakCommand))))
             {
@@ -2106,7 +2106,7 @@ namespace Murmur.App
             _voiceEnter = pressEnter; // a "press Enter" voice command: Enter after this paste only
             try
             {
-                if (edited) _unplacedText = text;
+                if (edited) _unplacedText = ForClipboard(text);
                 Deliver(text, origin, "take " + id, false, hasLineBreakCommand, finalCaption, id, editorRuntimeId, expectedBefore);
             }
             finally
@@ -2232,6 +2232,7 @@ namespace Murmur.App
                     }
                 }
             }
+            if (decision == null) clipboardText = ForClipboard(clipboardText);
             if (decision != null && decision.Route == PasteRoute.RefusePassword)
             {
                 _log.Info("The " + what + " was not copied or pasted: the focused field is a password box.");
@@ -3031,14 +3032,15 @@ namespace Murmur.App
         private string FormatTextForTakeCaret(string text)
         {
             if (String.IsNullOrWhiteSpace(text) || _settings == null || _takeTextBeforeCaret == null) return text;
-            string before = _takeTextBeforeCaret + (_liveOnNewLine ? "\n" : "");
+            string before = _takeTextBeforeCaret + (_liveOnNewLine ? "\n" : ""), stop = HeldStop(before, text);
+            before += stop;
             if (!_settings.CaretAwareInsertion || IsVerbatimTake())
             {
                 // Words after an edit never run into the word before them.
-                return LiveTakeSealed && before.Length > 0 && !Char.IsWhiteSpace(before[before.Length - 1])
-                    && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? " " + text : text;
+                return stop + (LiveTakeSealed && before.Length > 0 && !Char.IsWhiteSpace(before[before.Length - 1])
+                    && !Char.IsWhiteSpace(text[0]) && !UnicodeTextInjector.AttachesLeftForTyping(text[0]) ? " " + text : text);
             }
-            return CaretInsertionFormatter.FormatForCaret(text, before, false, _textRules, LiveTakeSealed && _liveCutInSentence);
+            return stop + CaretInsertionFormatter.FormatForCaret(text, before, false, _textRules, LiveCutInSentence);
         }
 
         // Stop pressed on a local take (or a take that moved to the local engine).

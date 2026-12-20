@@ -91,7 +91,7 @@ namespace Murmur.App
         private int _liveTextAfterReadsLeft;      // see ReadTextAfterFirstWords
         private long _liveTextAfterReadAtMs;      // when the next such read is due; 0: not set
         private bool _liveWordsSeen;              // a read has shown the typed words: the box tells its real text
-        private bool _liveCutInSentence;          // the transcript goes on inside a sentence after the sealed part
+        private string _liveBeforeCut = "";       // the last of the sealed part, as the transcript has it now
         private bool _liveTargetEdited;           // keys in the target since the caret was last confirmed
         private string _liveCaretProblem;         // why the caret was last not confirmed: a fixed code for the log
         private bool _liveTargetLeft;             // ... and something that may have led to another text
@@ -1253,7 +1253,7 @@ namespace Murmur.App
         }
 
         // Splits one caret-formatted hypothesis back into its committed and tentative parts.
-        // Formatting only ever touches the first character and may prepend one space, so the
+        // Formatting only ever touches the first character and may prepend a stop and a space, so the
         // boundary moves by that difference. Neither part is trimmed afterwards.
         private void FormatLivePartsForCaret(ref string committed, ref string tentative)
         {
@@ -1759,7 +1759,7 @@ namespace Murmur.App
             {
                 string sanitized = stop + UnicodeTextInjector.SanitizeForTyping(words[i]);
                 // The stop that was held back goes out in one piece with the word after it.
-                stop = i == 0 && words.Length > 1 && WithoutSentenceEnd(sanitized).Length == 0 ? sanitized + " " : "";
+                stop = i == 0 && words.Length > 1 && sanitized.Length > 0 && !LiveTypingReconciler.HasWords(sanitized) ? sanitized + " " : "";
                 if (stop.Length == 0 && sanitized.Length > 0) _liveTypeQueue.Enqueue(sanitized);
             }
             if (_liveTypeQueue.Count > 0)
@@ -2961,7 +2961,7 @@ namespace Murmur.App
             string raw = LiveSpeculativePatcher.JoinParts(committed, tentative);
             int end = LiveSeal.FindEnd(_liveSealedRaw, raw);
             if (end < 0) return false;
-            _liveCutInSentence = LiveSeal.IsInSentence(raw, end);
+            NoteLiveCut(raw, end);
             if (end < committed.Length) committed = committed.Substring(end).TrimStart();
             else
             {
@@ -2971,9 +2971,51 @@ namespace Murmur.App
             return true;
         }
 
+        private void NoteLiveCut(string raw, int end)
+        {
+            int start = Math.Max(0, end - 300); // more than the clean-up looks back
+            _liveBeforeCut = raw.Substring(start, end - start);
+        }
+
+        private bool LiveCutInSentence { get { return LiveTakeSealed && LiveSeal.IsInSentence(_liveBeforeCut, _liveBeforeCut.Length); } }
+
+        // The stop that was held back when the user edited. It is typed before the first word after the edit, unless
+        // the clean-up drops it there or the user's text has no bare word or closing mark right before the caret.
+        private string HeldStop(string before, string text)
+        {
+            if (!LiveTakeSealed) return "";
+            string bare = before.TrimEnd('"', '\'', '\u201D', '\u2019', ')', ']', '}');
+            if (bare.Length == 0 || !Char.IsLetterOrDigit(bare[bare.Length - 1]) || LiveCutInSentence || !Char.IsLetterOrDigit(text[0])) return "";
+            string word = text.Split((char[])null, 2)[0].TrimEnd('.', ',', '!', '?', ';', ':');
+            string clean = ApplyLiveSafeText(_liveBeforeCut + " " + word);
+            if (!clean.EndsWith(word, StringComparison.OrdinalIgnoreCase)) return "";
+            clean = clean.Substring(0, clean.Length - word.Length).TrimEnd(' ', '"', '\u201D');
+            return clean.Substring(clean.TrimEnd('.', ',', '!', '?', ';', ':').Length);
+        }
+
+        // ". Then" begins with a lone stop, ".NET" does not.
+        private static string LeadingStop(string text)
+        {
+            int end = 0;
+            while (end < text.Length && ".,!?;:".IndexOf(text[end]) >= 0) end++;
+            return end < text.Length && text[end] == ' ' ? text.Substring(0, end) : "";
+        }
+
+        private static string WithoutLeadingStop(string text)
+        {
+            return text == null ? null : text.Substring(LeadingStop(text).Length);
+        }
+
+        // What was said after an edit is copied without the stop before it: that belongs behind the user's own text.
+        private string ForClipboard(string text)
+        {
+            string bare = WithoutLeadingStop(text);
+            return bare == _editedTakeRest ? bare : text;
+        }
+
         private string ExtendSealed(string raw, string typed)
         {
-            return LiveSeal.Extend(_liveSealedRaw ?? "", raw, typed,
+            return LiveSeal.Extend(_liveSealedRaw ?? "", raw, WithoutLeadingStop(typed).TrimStart(),
                 delegate(string text) { return ApplyLiveSafeText(_textPipeline != null ? _textPipeline.ApplyCorrections(text) : text); });
         }
 
@@ -3041,7 +3083,7 @@ namespace Murmur.App
                 int end = LiveSeal.FindEnd(_liveSealedRaw, raw);
                 if (end > 0 && LiveSeal.HasHole(_liveSealedRaw, raw, end)) end = -1;
                 rest = end < 0 ? null : raw.Substring(end).Trim();
-                if (end >= 0) _liveCutInSentence = LiveSeal.IsInSentence(raw, end);
+                if (end >= 0) NoteLiveCut(raw, end);
             }
             return true;
         }
@@ -3374,6 +3416,8 @@ namespace Murmur.App
                 return false;
             // What stands before the caret after an edit is not known here, so the new words bring their space.
             if (LiveTakeSealed && typedText.Length == 0) plan.ClipboardText = LiveTypingReconciler.WithLeadingSpace(plan.ClipboardText);
+            // In a box that cannot be read nobody knows what stands there after a click.
+            if (plan.ClipboardText != null && !CanResumeAfterEdit) plan.ClipboardText = WithoutLeadingStop(plan.ClipboardText);
             string ending = _liveTypingDiverged ? "Stopped" : PauseGate.IsPaused ? "Paused" : HasForeignInputNow() ? "LateInput" : "NotConfirmed";
 
             string note = rescued ? " · transcribed locally" : "";
@@ -3652,6 +3696,7 @@ namespace Murmur.App
         // when only punctuation is missing.
         private void LeaveTextToUser(int takeId, string text, bool whole, string reason, int typedChars, string note = "")
         {
+            text = ForClipboard(text);
             bool nothing = !whole && !LiveTypingReconciler.HasWords(text);
             _log.Info("Live typing fallback (reason=" + reason + ", caret=" + (_liveCaretProblem ?? "Confirmed") + ", cut=" + (whole ? "NotFound" : "Found")
                 + ", typed=" + typedChars + ", missing=" + (text ?? "").Length + ").");
@@ -3810,7 +3855,7 @@ namespace Murmur.App
             _liveLastCleanTentative = "";
             _liveLastStableCommitted = "";
             _liveHasLatestUpdate = false;
-            _liveLastRawCommitted = _liveLastRawTentative = _liveTypedRaw = _liveSealedRaw = "";
+            _liveLastRawCommitted = _liveLastRawTentative = _liveTypedRaw = _liveSealedRaw = _liveBeforeCut = "";
             _liveFinalRaw = null;
             _liveTextAfterCaret = _liveEmptyTextAfter = _liveBoxUpToTyped = null;
             _liveTextAfterReadsLeft = 0;

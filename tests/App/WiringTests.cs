@@ -73,6 +73,8 @@ namespace Murmur.Tests.App
                 ThinkingPauses();
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
+                HeldStopAfterAnEdit();
+                HeldStopInOtherWays();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
@@ -770,7 +772,10 @@ namespace Murmur.Tests.App
                 string[][] cases = {
                     new[] { "types the stop", "We went home early that day.", "We went home early that day. Then we slept" },
                     new[] { "types a comma", "We went home early that day,", "We went home early that day, then we slept" },
-                    new[] { "changes a word", "We walked home early that day", "We walked home early that day then we slept" },
+                    new[] { "changes a word", "We walked home early that day", "We walked home early that day. Then we slept" },
+                    new[] { "changes the last word", "We went home early that night", "We went home early that night. Then we slept" },
+                    new[] { "closes a bracket", "We went home (early that day)", "We went home (early that day). Then we slept" },
+                    new[] { "leaves a space", "We went home early that night ", "We went home early that night then we slept" },
                     new[] { "deletes the last word", "We went home early that ", "We went home early that then we slept" },
                     new[] { "sends the message", "", "Then we slept" },
                     new[] { "begins a new line", "We went home early that day\r\n", "We went home early that day\r\nThen we slept" },
@@ -834,6 +839,149 @@ namespace Murmur.Tests.App
                         Check(end == "We went home early that day>>" + "Then we slept.", tier + ": unreadable box (" + end + ")");
                     }
                 }
+            }
+        }
+
+        // The same stop where the words come in another way than one by one.
+        private static void HeldStopInOtherWays()
+        {
+            const string heard = "We went home early that day.", all = heard + " Then we slept";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                // The 15-minute limit in the pause: the first take ends with its stop, and the next one goes on behind it.
+                string box;
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    SpeakWords(take, "", heard);
+                    Check(take.Text == heard.TrimEnd('.'), tier + ": held at the limit (" + take.Text + ")");
+                    box = Final(take, heard);
+                    Check(box == heard, tier + ": the first take ends with it (" + box + ")");
+                }
+                using (AwayHarness take = EditTake(tier, box))
+                {
+                    SpeakWords(take, "", "Then we slept.");
+                    Check(take.Text == all, tier + ": the next take (" + take.Text + ")");
+                    string end = Final(take, "Then we slept.");
+                    Check(end == all + ".", tier + ": the next take ends (" + end + ")");
+                }
+                // The engine was late: many words at once, up to the pause.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    Speak(take, "I was at the. harbour... " + all + ".");
+                    Check(take.Text == "I was at the harbour. " + all, tier + ": all at once (" + take.Text + ")");
+                    Speak(take, "I was at the. harbour... " + all + ". But");
+                    Check(take.Text == "I was at the harbour. " + all + ", but", tier + ": and the next word (" + take.Text + ")");
+                }
+                // Native streaming: the engine takes its own stop back, or keeps it.
+                foreach (string next in new[] { " shop yesterday", ". Then we slept" })
+                {
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        object state = Activator.CreateInstance(typeof(TrayApp).GetNestedType("LiveStreamTakeState", BindingFlags.NonPublic), 5);
+                        Set(take.App, "_liveStreamState", state);
+                        string typed = "";
+                        foreach (string text in new[] { "I went to the old harbour", "I went to the old harbour.", "I went to the old harbour" + next })
+                        {
+                            StreamUpdateResult result = new StreamUpdateResult();
+                            result.Error = AsrError.Ok;
+                            result.CommittedText = result.FullText = text;
+                            Call(take.App, "OnStreamPreviewResult", 5, state, 16000, result);
+                            take.TypeQueued();
+                            Check(take.Text.StartsWith(typed, StringComparison.Ordinal) && take.Text == text.TrimEnd('.'), tier + ": native streaming (" + take.Text + ")");
+                            typed = take.Text;
+                        }
+                        string end = Final(take, typed + ".");
+                        Check(end == typed + ".", tier + ": native streaming, the end (" + end + ")");
+                    }
+                }
+            }
+        }
+
+        // After an edit the stop before the next word goes out with it, when the clean-up keeps it and the user's text
+        // before the caret has none of its own.
+        private static void HeldStopAfterAnEdit()
+        {
+            // heard | box after the edit | heard later | box then | final transcript | box at the end
+            string[][] cases = {
+                new[] { "We went home early that day.", "We ran home early that day", "We went home early that day. then we slept", "We ran home early that day then we slept", "We went home early that day. then we slept.", "We ran home early that day then we slept." },
+                new[] { "We went home early that day.", "We ran home early that day", "We went home early that day. And we slept", "We ran home early that day, and we slept", "We went home early that day. And we slept.", "We ran home early that day, and we slept." },
+                new[] { "We went home early that day...", "We ran home early that day", "We went home early that day... Then we slept", "We ran home early that day. Then we slept", "We went home early that day... Then we slept.", "We ran home early that day. Then we slept." },
+                new[] { "Was it late when you came home?", "Was it early when you came home", "Was it late when you came home? Monday we slept", "Was it early when you came home? Monday we slept", "Was it late when you came home? Monday we slept.", "Was it early when you came home? Monday we slept." },
+                new[] { "I like it when it rains but.", "I liked it when it rains but", "I like it when it rains but. Sometimes it waits", "I liked it when it rains but sometimes it waits", "I like it when it rains but. Sometimes it waits.", "I liked it when it rains but sometimes it waits." },
+                new[] { "We went home early that day. Um.", "We ran home early that day", "We went home early that day. Um. Then we slept", "We ran home early that day. Then we slept", "We went home early that day. Um. Then we slept.", "We ran home early that day. Then we slept." },
+                new[] { "On that day they said we went.", "On that day they said \"we went\"", "On that day they said we went. Then we slept", "On that day they said \"we went\". Then we slept", "On that day they said we went. Then we slept.", "On that day they said \"we went\". Then we slept." },
+                new[] { "On that day they said we went.", "On that day they said (we went.)", "On that day they said we went. Then we slept", "On that day they said (we went.) then we slept", "On that day they said we went. Then we slept.", "On that day they said (we went.) then we slept." },
+                // The final text has other punctuation: it wins, as without an edit.
+                new[] { "We went home early that day.", "We ran home early that day", "We went home early that day. Then we slept", "We ran home early that day. Then we slept", "We went home early that day, then we slept well.", "We ran home early that day then we slept well." },
+                new[] { "We went home early that day", "We ran home early that day", "We went home early that day then we slept", "We ran home early that day then we slept", "We went home early that day. Then we slept well.", "We ran home early that day. Then we slept well." },
+            };
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string[] c in cases)
+                {
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        string name = tier + ", " + c[2] + ": ";
+                        SpeakWords(take, "", c[0]);
+                        take.Quiet(1300);
+                        take.Edit(c[1]);
+                        PressAndWait(take, Back);
+                        int reads = take.TailReads;
+                        SpeakWords(take, c[0], c[2]);
+                        Check(take.Text == c[3] && take.TailReads == reads, name + "speech goes on, and the box is not read for it (" + take.Text + ")");
+                        string end = Final(take, c[4]);
+                        Check(end == c[5], name + "the end (" + end + ")");
+                    }
+                }
+                // Edited once more, after the stop was typed.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    const string heard = "We went home early that day.", more = heard + " Then we slept", all = more + " well. Monday was warm";
+                    SpeakWords(take, "", heard);
+                    take.Edit("We ran home early that day");
+                    PressAndWait(take, Back);
+                    SpeakWords(take, heard, more + " well.");
+                    Check(take.Text == "We ran home early that day. Then we slept well", tier + ": once (" + take.Text + ")");
+                    take.Edit("We ran home early that day. Then we dozed well");
+                    PressAndWait(take, Back);
+                    SpeakWords(take, more + " well.", all);
+                    Check(take.Text == "We ran home early that day. Then we dozed well. Monday was warm", tier + ": twice (" + take.Text + ")");
+                    string end = Final(take, all + ".");
+                    Check(end == "We ran home early that day. Then we dozed well. Monday was warm.", tier + ": twice, the end (" + end + ")");
+                }
+                // The words before the edit are heard differently later: typing goes on.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    SpeakWords(take, "", "We went to the old harbour.");
+                    take.Edit("We ran to the old harbour");
+                    PressAndWait(take, Back);
+                    SpeakWords(take, "We went to the old harbour.", "We went to the old harbour. Then we slept");
+                    Speak(take, "We went to our old harbor. Then we slept well");
+                    Speak(take, "We went to our old harbor. Then we slept well today");
+                    Check(take.Text == "We ran to the old harbour. Then we slept well today", tier + ": reworded before the cut (" + take.Text + ")");
+                }
+                // As heard: no clean-up, but the stop all the same.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    Get<AppSettings>(take.App, "_settings").CaretAwareInsertion = false;
+                    SpeakWords(take, "", "We went home early that day.");
+                    take.Edit("We ran home early that day");
+                    PressAndWait(take, Back);
+                    SpeakWords(take, "We went home early that day.", "We went home early that day. Then we slept");
+                    Check(take.Text == "We ran home early that day. Then we slept", tier + ": without caret formatting (" + take.Text + ")");
+                }
+            }
+            // What was said after the edit is copied, not typed: it does not begin with the stop, and "Paste last" gives the same.
+            using (Murmur.App.Ui.OverlayWindow overlay = new Murmur.App.Ui.OverlayWindow())
+            using (Murmur.App.Audio.MicLevelMeter mic = new Murmur.App.Audio.MicLevelMeter(new Murmur.App.Audio.TakeAudioBuffer()))
+            using (AwayHarness take = PauseTake(LiveTargetTier.TierA_Verified))
+            {
+                SpeakWords(take, "", "We went home early that day.");
+                take.Edit("We ran home early that day");
+                PressAndWait(take, Back);
+                Deliver(take, overlay, mic, "We went home early that day. Then we slept.", -1, false);
+                string copied = String.Join("|", Copied.ToArray()), paste = (string)Call(take.App, "PasteLastText");
+                Check(take.Text == "We ran home early that day" && copied == " Then we slept." && paste == copied, "copied after an edit (" + take.Text + ">>" + copied + ">>" + paste + ")");
             }
         }
 
@@ -3620,8 +3768,8 @@ namespace Murmur.Tests.App
                                 bool edited = ending == "arrow after key-up" || ending == "key in an unreadable box";
                                 // After an edit half a word is rather dropped than brought back.
                                 if (edited && text[0] == "the last word grows") missing = " near the market.";
-                                // And the stop before it belongs to the text the user has edited.
-                                if (edited && text[0] == "stop held back, more said") missing = " Then we had breakfast.";
+                                // And the stop before it belongs to the text the user has edited, or perhaps has.
+                                if ((edited || ending == "click in an unreadable box" || ending == "unreadable box, click elsewhere after key-up") && text[0] == "stop held back, more said") missing = " Then we had breakfast.";
                                 string box = take.Text + take.After;
 
                                 Deliver(take, overlay, mic, final, ending == "partial final patch" ? 5 : -1, ending == "key during the final patch");

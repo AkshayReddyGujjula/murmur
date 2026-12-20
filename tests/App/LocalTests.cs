@@ -1730,6 +1730,19 @@ namespace Murmur.Tests.App
             LiveAgreementUpdate f2 = forced.Update(new[] { Word(100, 1000, "gamma"), Word(1100, 2000, "delta"), Word(9800, 10100, "tail") }, null, 0, 10200, 10000);
             Check(f2.ForcedCommit && f2.CommittedText == "gamma delta" && f2.TentativeText == "tail", "forced commit at W_max");
 
+            // Forced at a stop: the decode that has the word after it decides about the stop.
+            foreach (string end in new[] { "to.", "to" })
+            {
+                LocalAgreementCommitter forcedStop = new LocalAgreementCommitter();
+                forcedStop.Update(new[] { Word(100, 1000, "We"), Word(1100, 2000, "go") }, null, 0, 5000, 10000);
+                LiveAgreementUpdate at = forcedStop.Update(new[] { Word(100, 1000, "I"), Word(1100, 2000, "went"), Word(2100, 3000, "to."), Word(9900, 10150, "London") }, null, 0, 10200, 10000);
+                Check(at.ForcedCommit && at.CommittedText == "I went to" && at.TentativeText == "London", "forced at a stop, which waits (" + at.CommittedText + "|" + at.TentativeText + ")");
+                AsrWord[] both = { Word(2100, 3000, end), Word(9900, 10150, "London"), Word(10200, 10500, "then") };
+                forcedStop.Update(both, null, 1000, 11000, 10000);
+                string now = forcedStop.Update(both, null, 1000, 11200, 10000).CommittedText;
+                Check(now == "I went " + end + " London then", "and goes out with the next word or not at all (" + now + ")");
+            }
+
             // Fallback when model returns text without word timestamps.
             LocalAgreementCommitter noTs = new LocalAgreementCommitter();
             noTs.Update(null, "red blue green", 0, 3000, 10000);
