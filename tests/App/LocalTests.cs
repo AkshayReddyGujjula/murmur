@@ -2595,6 +2595,20 @@ namespace Murmur.Tests.App
             cancelSched.CancelLastTrigger();
             Check(cancelSched.SilenceCooldownUntilAudioMs == 1450, "no-arg cancel backoffs from the last trigger point");
 
+            // Windows without sound, or that the worker skipped: they continue a pause that was heard, they never begin one.
+            foreach (AsrPreviewResult unheard in new[] { null, new AsrPreviewResult { VadUsed = true } })
+                foreach (int silence in new[] { 300, 900 })
+                {
+                    LivePreviewScheduler quietSched = new LivePreviewScheduler(power, false);
+                    Check(quietSched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "quiet voice test start");
+                    quietSched.NoteSilence(3100, 3100 + silence, new AsrPreviewResult { VadUsed = true, VadHasSpeech = true });
+                    for (int end = 4000; end <= 6000; end += 500) quietSched.NoteSilence(end - 3500, end, unheard);
+                    int pauseStart, pauseEnd, soundStart;
+                    bool found = quietSched.LastPause(out pauseStart, out pauseEnd, out soundStart);
+                    Check(silence > 600 ? found && pauseStart == 3100 * 16 && pauseEnd == 6000 * 16 : !found,
+                        "a quiet voice is no pause (" + found + ", " + pauseStart / 16 + "-" + pauseEnd / 16 + ")");
+                }
+
             // Pause-triggered preview: a detected pause fires after 120 ms instead of the stride.
             LivePreviewScheduler pauseSched = new LivePreviewScheduler(power, false);
             Check(pauseSched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "pause test start");

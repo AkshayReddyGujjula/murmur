@@ -258,9 +258,12 @@ namespace Murmur.App.Local
 
         // What the voice detector heard at the end of a window: silence from fromMs on. A window without any sound counts too.
         // Where the model heard a word all the same, the silence begins behind it: the detector misses very quiet speech.
+        // A window nobody listened to only continues a pause, it begins none: there may be a quiet voice in it.
         public void NoteSilence(long fromMs, long toMs, AsrPreviewResult result)
         {
             if (result != null) HasDetector = true;
+            bool heard = result != null && (result.VadHasSpeech || (result.Words != null && result.Words.Length > 0));
+            if (!heard && silentToMs - silentFromMs <= 600) return;
             if (fromMs > silentToMs) silentFromMs = fromMs;
             silentToMs = Math.Max(silentToMs, toMs);
             if (result != null && result.Words != null)

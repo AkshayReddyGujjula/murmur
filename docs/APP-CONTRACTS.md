@@ -1737,7 +1737,9 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `MaxWindowMs` for the forced commit grows by the part left out (`LeftOutMs`).
   Where the pause is comes from the voice detector when it runs in this take (`HasDetector`): `NoteSilence` keeps the
   silence at the end of each window, `LastPause` gives the last one of more than 600 ms, up to the last moment known to
-  be silent, and a word that the model heard in it all the same ends it. During a pause nothing is added. Only a take
+  be silent, and a word that the model heard in it all the same ends it. A window nobody listened to (no sound, or
+  skipped by the worker) only continues a pause already heard, it never begins one: there may be a quiet voice in it.
+  During a pause nothing is added. Only a take
   without the detector uses the loudness rule, `TakeAudioBuffer.FindPause`: frames as quiet as the quietest tenth
   of the last 29 s and 20 dB below their loud part. With a noisy background it finds none, and the window stays as it is.
 - **Commit logic (`LocalAgreementCommitter`).** LocalAgreement-2 over word timestamps with seam
