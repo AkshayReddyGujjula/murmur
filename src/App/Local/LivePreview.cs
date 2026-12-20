@@ -795,7 +795,7 @@ namespace Murmur.App.Local
             if (pauseStopAt >= 0)
             {
                 // Settled without the words after it: until the next word is committed, the newest decode that has both decides.
-                if (next == null) pauseStopIsSure = stopIsSure;
+                if (next == null && boundary != null) pauseStopIsSure = stopIsSure;
                 if (next == null || boundary == null) return;
                 committedBuilder.Length = pauseStopAt;
                 committedBuilder.Append(StopAfterPause(boundary.Text, pauseStopIsSure, out startsSentence));

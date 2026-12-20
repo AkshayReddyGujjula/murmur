@@ -1872,6 +1872,18 @@ namespace Murmur.Tests.App
                 LiveAgreementUpdate two = open.Update(second, null, 0, 3800, 4500, false, true);
                 Check(two.CommittedText == c[4] && two.OpenFrom == -1, "the next one settles it (" + two.CommittedText + ")");
             }
+            // The window slides on until only a piece of the last word is left: that says nothing about its stop.
+            foreach (string stop in new[] { "...", "." })
+            {
+                LocalAgreementCommitter piece = new LocalAgreementCommitter();
+                AsrWord[] whole = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home" + stop) };
+                for (int at = 1200; at <= 2400; at += 400) piece.Update(whole, null, 0, at, 4500, true, true);
+                piece.Update(new[] { Word(600, 700, stop == "." ? "ome..." : "ome.") }, null, 600, 2800, 4500, true, true);
+                AsrWord[] later = { whole[0], whole[1], Word(510, 700, "home,"), Word(3100, 3400, "then"), Word(3450, 3800, "it") };
+                piece.Update(later, null, 0, 3900, 4500, false, true);
+                string after = piece.Update(later, null, 0, 4300, 4500, false, true).CommittedText;
+                Check(after.StartsWith(stop == "." ? "We went home. Then" : "We went home, then"), "a piece of the word changes nothing (" + after + ")");
+            }
             LocalAgreementCommitter sameWords = new LocalAgreementCommitter();
             AsrWord[] same = { Word(100, 300, "We"), Word(310, 500, "want"), Word(510, 700, "it."), Word(2600, 2800, "It"), Word(2850, 3050, "it") };
             AsrWord[] beforeIt = { same[0], same[1], same[2] };
