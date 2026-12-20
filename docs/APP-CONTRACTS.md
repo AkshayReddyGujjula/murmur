@@ -1715,7 +1715,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   frontier at the force-commit threshold), and a decode that starts > 2 strides late doubles the window so
   no uncommitted speech is skipped. `MaxDuty =
   0.45`: cooldown = ceil(runMs / 0.45), next trigger needs `max(stride, cooldown)`; pause detection triggers
-  at `max(120 ms, cooldown)`; the second decode gets a first-commit accelerator at `max(200 ms, cooldown)`.
+  at `max(120 ms, cooldown)`; the second decode gets a first-commit accelerator at `max(200 ms, cooldown)`. A refused or
+  aborted decode ends the wait of the one before it: the next attempt comes at the normal stride, so it is not late.
   Calibration uses the first two healthy updates (baseline = min, compared to
   `max(calibratedRtf, NominalRtf)`; audio denominator floored at 5000 ms); RTF drift > 1.5× (runMs > 180 ms)
   for 3 updates raises minimum stride ×1.5 (window shrinks ×0.75 down to 3500 ms when already at the 5000 ms

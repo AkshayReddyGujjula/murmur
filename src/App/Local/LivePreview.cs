@@ -397,7 +397,15 @@ namespace Murmur.App.Local
         // Records a completed preview timing and enforces the <= 45% duty and RTF drift guardrails.
         public void RecordObservation(double runMs, double audioMs, bool ok, bool aborted)
         {
-            if (disabledForTake || aborted || profile == null) return;
+            if (disabledForTake || profile == null) return;
+            if (aborted)
+            {
+                // Refused, or stopped for speech: the decode before it has been paid for by now. Otherwise one slow decode
+                // makes every attempt late while the engine is busy, and the first that gets through hears the longest window.
+                dutyCooldownMs = Math.Min(dutyCooldownMs, profile.StrideMs);
+                currentStrideMs = minimumStrideMs;
+                return;
+            }
             if (!ok)
             {
                 // A single failed decode is usually a transient RAM or worker hiccup: skip it

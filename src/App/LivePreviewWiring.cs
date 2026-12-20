@@ -1141,7 +1141,10 @@ namespace Murmur.App
                 return;
             }
             if (result.Aborted || result.Error == AsrError.Cancelled)
+            {
+                _liveScheduler.RecordObservation(0, 0, false, true);
                 return;
+            }
 
             _liveLastAppliedRevision = result.Revision;
             _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, result.Ok, result.Aborted);

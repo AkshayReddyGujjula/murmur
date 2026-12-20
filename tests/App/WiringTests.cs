@@ -138,6 +138,7 @@ namespace Murmur.Tests.App
                 SlowPauseDecodesDoNotCostLiveWords();
                 QuietWordsAreNotSilence();
                 BreathsInAPauseAreSilence();
+                RefusedDecodesAreNotLate();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7786,6 +7787,38 @@ namespace Murmur.Tests.App
                     Check(scheduler.HasDetector && scheduler.LastPause(out start, out end, out soundStart)
                         && start == (quietWord ? 4200 : 2000) * 16 && end == 6840 * 16, "the detector hears the pause, up to the last silent window, and never over a word (" + start / 16 + "-" + end / 16 + ")");
                 }
+        }
+
+        // A slow decode, then the engine is busy: the attempts go on at the normal pace, with a window of the normal length.
+        private static void RefusedDecodesAreNotLate()
+        {
+            using (AwayHarness take = VerifiedTake())
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeLocal", true);
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveCommitter", new LocalAgreementCommitter(scheduler.TailStabilityMarginMs));
+                ulong revision = 0;
+                long last = 0;
+                List<string> refused = new List<string>();
+                for (long at = 9000; at < 16000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, 4000, false, false);
+                    if (!plan.ShouldRun) continue;
+                    bool busy = ++revision > 4;
+                    if (busy) refused.Add((at - last) + " ms later, " + plan.SampleCount / 16 + " ms long");
+                    if (revision > 5) Check(at - last < 2 * scheduler.CurrentStrideMs && plan.SampleCount <= scheduler.MaxWindowMs * 16,
+                        "a refused decode makes the next one neither late nor long (" + String.Join("; ", refused.ToArray()) + ")");
+                    last = at;
+                    Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, new AsrPreviewResult { Id = revision, Revision = revision, WindowStartMs = plan.WindowStartMs,
+                        AudioMs = busy ? 0 : 3500, RunMs = busy ? 0 : revision == 4 ? 660 : 140, Text = "", Words = new AsrWord[0], Aborted = busy, Error = busy ? AsrError.Cancelled : AsrError.Ok });
+                }
+                Check(refused.Count > 8 && !scheduler.DisabledForTake, "the attempts go on (" + refused.Count + ")");
+            }
         }
 
         // The decode of the whole take that starts in a pause: the live decodes are refused while it holds the engine.
