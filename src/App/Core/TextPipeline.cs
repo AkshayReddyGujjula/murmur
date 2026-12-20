@@ -2431,9 +2431,9 @@ namespace Murmur.App.Core
             catch (RegexMatchTimeoutException) { return text; }
             if (protectedMatches == null) protectedMatches = new List<ProtectedMatch>();
 
-            HashSet<int> removeDots = new HashSet<int>();
-            HashSet<int> commaDots = new HashSet<int>();
-            HashSet<int> lowerPositions = new HashSet<int>();
+            HashSet<int> removeDots = null;
+            HashSet<int> commaDots = null;
+            HashSet<int> lowerPositions = null;
             int sentenceWords = 0;
             int lastStart = -1;
             int lastEnd = -1;
@@ -2488,8 +2488,8 @@ namespace Murmur.App.Core
                     if ((i < len && !char.IsWhiteSpace(text[i]) && ClosingPunctuation.IndexOf(text[i]) < 0)
                         || (dot > 0 && "([{".IndexOf(text[dot - 1]) >= 0)) continue;
                     bool stays = KeepsStop(text, dot, i);
-                    for (int k = stays ? dot + 1 : dot; k < i; k++) removeDots.Add(k);
-                    if (dot == 0) while (i < len && (text[i] == ' ' || text[i] == '\t')) removeDots.Add(i++);
+                    for (int k = stays ? dot + 1 : dot; k < i; k++) Mark(ref removeDots, k);
+                    if (dot == 0) while (i < len && (text[i] == ' ' || text[i] == '\t')) Mark(ref removeDots, i++);
                     if (!stays) continue;
                 }
                 // A dot right after a protected token, or the token's own last character ("3 p.m."), is
@@ -2570,9 +2570,9 @@ namespace Murmur.App.Core
 
                 if (softened)
                 {
-                    if (comma) commaDots.Add(dot);
-                    else removeDots.Add(dot);
-                    if (lowerNext) lowerPositions.Add(nextStart);
+                    if (comma) Mark(ref commaDots, dot);
+                    else Mark(ref removeDots, dot);
+                    if (lowerNext) Mark(ref lowerPositions, nextStart);
                 }
                 else
                 {
@@ -2581,21 +2581,27 @@ namespace Murmur.App.Core
                     lastEnd = -1;
                 }
             }
-            if (removeDots.Count + commaDots.Count == 0) return text;
+            if (removeDots == null && commaDots == null) return text;
             StringBuilder result = new StringBuilder(len);
             for (int pos = 0; pos < len; pos++)
             {
-                if (removeDots.Contains(pos)) continue;
-                if (commaDots.Contains(pos))
+                if (removeDots != null && removeDots.Contains(pos)) continue;
+                if (commaDots != null && commaDots.Contains(pos))
                 {
                     result.Append(',');
                     continue;
                 }
                 char ch = text[pos];
-                if (lowerPositions.Contains(pos)) ch = char.ToLowerInvariant(ch);
+                if (lowerPositions != null && lowerPositions.Contains(pos)) ch = char.ToLowerInvariant(ch);
                 result.Append(ch);
             }
             return result.ToString();
+        }
+
+        private static void Mark(ref HashSet<int> positions, int position)
+        {
+            if (positions == null) positions = new HashSet<int>();
+            positions.Add(position);
         }
 
         private const string ClosingPunctuation = ",;:?!)]}\"'”’";

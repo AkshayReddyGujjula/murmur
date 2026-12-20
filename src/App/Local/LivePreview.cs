@@ -480,7 +480,8 @@ namespace Murmur.App.Local
     }
 
     // LocalAgreement-2 over word timestamps (whisper_streaming style).
-    // Committed text is strictly append-only; tentative text is everything after the commit frontier.
+    // Committed text is append-only, except for a stop settled in a pause: until the next word is committed it may
+    // go again, without CommittedChanged. Tentative text is everything after the commit frontier.
     public sealed class LocalAgreementCommitter
     {
         public const int TailStabilityMarginMs = 300;

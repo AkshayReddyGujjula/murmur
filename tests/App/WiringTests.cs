@@ -71,6 +71,7 @@ namespace Murmur.Tests.App
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
                 ThinkingPauses();
+                StopGoesWithItsWord();
                 HeldStopAndTheUser();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
@@ -717,6 +718,43 @@ namespace Murmur.Tests.App
                         SpeakWords(take, "", c[0]);
                         string end = Final(take, c[2] + "...");
                         Check(end == c[2] + ".", name + "the last stop is typed at the end (" + end + ")");
+                    }
+                }
+            }
+        }
+
+        // The recognizer changes its mind about the word after the pause, and with it about the stop.
+        private static void StopGoesWithItsWord()
+        {
+            // the pause | a guess | the next decode | settled | final transcript | box after the guess | box at the end
+            string[][] changes = {
+                new[] { "We went to.", "We went to.|London", "We went to|London then", "We went to London then", "We went to. London", "We went to London then." },
+                new[] { "We went to.", "We went to|London", "We went to|London then", "We went to London then", "We went to London", "We went to London then." },
+                new[] { "We went home.", "We went home.|Then", "We went home.|then we", "We went home. then we", "We went home. Then", "We went home then we." },
+                new[] { "We went home.", "We went home|then", "We went home.|Then we", "We went home. Then we", "We went home then", "We went home. Then we." },
+            };
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string[] c in changes)
+                {
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        string name = tier + ", " + c[1] + ": ";
+                        Speak(take, c[0]);
+                        take.Quiet(2500);
+                        Check(take.Text == c[0].TrimEnd('.'), name + "no stop in the pause (" + take.Text + ")");
+                        for (int i = 1; i < 4; i++)
+                        {
+                            string[] said = c[i].Split('|');
+                            Speak(take, said[0], said.Length > 1 ? said[1] : "");
+                            Check(!take.Text.EndsWith(".", StringComparison.Ordinal), name + "never a stop without its word (" + take.Text + ")");
+                            // Only settled words are typed here, and a guess that is taken back never was.
+                            if (tier == LiveTargetTier.TierC_CommittedOnly) Check(take.Text == (i < 3 ? c[0].TrimEnd('.') : c[5].TrimEnd('.')), name + "settled words only (" + take.Text + ")");
+                            else if (i == 1) Check(take.Text == c[4], name + "the guess is shown (" + take.Text + ")");
+                        }
+                        // A box that gets no backspaces into settled words keeps the guess with its stop, as any reworded guess.
+                        string end = Final(take, c[5]);
+                        Check(end == c[5] || (tier == LiveTargetTier.TierB_Guarded && end == c[4] + c[5].Substring(c[4].Length - 1)), name + "the end (" + end + ")");
                     }
                 }
             }
