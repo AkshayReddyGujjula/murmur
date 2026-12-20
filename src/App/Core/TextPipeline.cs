@@ -2136,13 +2136,14 @@ namespace Murmur.App.Core
                 Match m = anchored.Match(text, i);
                 if (m.Success)
                 {
+                    int length = m.Groups["quoted"].Success ? m.Length : LengthWithoutEllipsis(text, m.Index, m.Length);
                     matches.Add(new ProtectedMatch {
                         Index = m.Index,
-                        Length = m.Length,
+                        Length = length,
                         IsQuoted = m.Groups["quoted"].Success,
                         IsInteger = m.Groups["integer"].Success
                     });
-                    i = m.Index + m.Length;
+                    i = m.Index + length;
                     if (m.Length == 0) i++;
                 }
                 else
@@ -2151,6 +2152,15 @@ namespace Murmur.App.Core
                 }
             }
             return matches;
+        }
+
+        // "24/7..." is a path to the pattern, but the dots are a pause. "src/..." is one.
+        private static int LengthWithoutEllipsis(string text, int start, int length)
+        {
+            int end = start + length;
+            while (end > start && (text[end - 1] == '.' || text[end - 1] == '\u2026')) end--;
+            bool ellipsis = start + length - end > 1 || (start + length > end && text[end] == '\u2026');
+            return ellipsis && end > start && char.IsLetterOrDigit(text[end - 1]) ? end - start : length;
         }
 
         private static int EndOfBacktickRun(string text, int start)
@@ -2960,6 +2970,12 @@ namespace Murmur.App.Core
             return (end - start == 1 && text[start] == 'I') || CorrectionLeadWords.Contains(text.Substring(start, end - start));
         }
 
+        private static bool FollowsEllipsis(string text, int index)
+        {
+            while (index > 0 && IsHorizontalSpace(text[index - 1])) index--;
+            return index > 1 && text[index - 1] == '.' && text[index - 2] == '.';
+        }
+
         private static bool IsSentenceStart(string text, int index)
         {
             while (index > 0 && IsHorizontalSpace(text[index - 1])) index--;
@@ -3147,7 +3163,8 @@ namespace Murmur.App.Core
 
                 bool consecutive = i == copied && result != null;
                 startedSentence = consecutive ? startedSentence : IsSentenceStart(text, i);
-                bool capitalize = startedSentence && (consecutive ? capitalizeAt == i : i != 0 || char.IsUpper(text[i]));
+                // At the beginning and after "..." the filler's own capital tells whether a sentence starts.
+                bool capitalize = startedSentence && (consecutive ? capitalizeAt == i : char.IsUpper(text[i]) || (i != 0 && !FollowsEllipsis(text, i)));
                 while (next < end && IsHorizontalSpace(text[next])) next++;
                 if (next < end && (text[next] == ',' || (startedSentence && IsSentencePunctuation(text[next])))) next++;
                 while (next < end && IsHorizontalSpace(text[next])) next++;
@@ -3369,7 +3386,7 @@ namespace Murmur.App.Core
                 {
                     WordToken next = tokens[j];
                     if (!next.ValidRight) break;
-                    if (!IsRepeatSeparator(text, tokens[j - 1].End, next.Start)) break;
+                    if (!IsRepeatSeparator(text, tokens[j - 1].End, next.Start) && !IsPauseBeforeRepeat(text, tokens[j - 1].End, next)) break;
                     if (next.End - next.Start != firstLen ||
                         string.Compare(text, first.Start, text, next.Start, firstLen, StringComparison.OrdinalIgnoreCase) != 0)
                         break;
@@ -3409,6 +3426,15 @@ namespace Murmur.App.Core
             for (int i = start; i < end; i++)
                 if (text[i] != ' ' && text[i] != '\t') return false;
             return true;
+        }
+
+        // "the... the shop", but not "John... John said": that may be a new sentence.
+        private static bool IsPauseBeforeRepeat(string text, int start, WordToken next)
+        {
+            string gap = text.Substring(start, next.Start - start).Replace("\u2026", "...");
+            int dots = gap.IndexOf("...", StringComparison.Ordinal);
+            return dots >= 0 && gap[gap.Length - 1] == ' ' && IsRepeatSeparator(gap.Remove(dots, 3), 0, gap.Length - 3)
+                && (char.IsLower(text[next.Start]) || IsPronounI(text.Substring(next.Start, next.End - next.Start)));
         }
 
         private static bool IsRepeatSeparator(string text, int start, int end)

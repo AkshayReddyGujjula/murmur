@@ -872,6 +872,29 @@ namespace Murmur.Tests.App
                     Speak(take, "I was at the. harbour... " + all + ". But");
                     Check(take.Text == "I was at the harbour. " + all + ", but", tier + ": and the next word (" + take.Text + ")");
                 }
+                // Many words at once, then a filler: the comma before it waits too, as a stop may take its place.
+                foreach (string[] c in new[] { new[] { "We went home. Then we slept", "We went home. Then we slept" },
+                    new[] { "We went home, um, and slept", "We went home, and slept" }, new[] { "We went home um and slept", "We went home and slept" } })
+                {
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        Speak(take, "We went home, um");
+                        Check(take.Text == "We went home", tier + ": a filler and its comma (" + take.Text + ")");
+                        Speak(take, c[0]);
+                        Check(take.Text == c[1] && take.Flag("_liveTypingEligible"), tier + ": after the filler (" + take.Text + ")");
+                    }
+                }
+                // A guess that is longer than what may be typed of it, and a word said twice around the pause.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    Speak(take, "We went", "home. Unfortunately the");
+                    Speak(take, "We went", "home. Unfortunately the bus");
+                    Speak(take, "We went home", "unfortunately the bus");
+                    Speak(take, "We went home unfortunately with the...", "");
+                    SpeakWords(take, "We went home unfortunately with the...", "We went home unfortunately with the... the bus");
+                    Check(take.Text == "We went home unfortunately with the bus", tier + ": a long guess and a word again (" + take.Text + ")");
+                    Check(tier == LiveTargetTier.TierA_Verified || take.Sent.TrueForAll(delegate(string sent) { return sent.StartsWith("0|", StringComparison.Ordinal); }), tier + ": nothing taken back");
+                }
                 // Native streaming: the engine takes its own stop back, or keeps it.
                 foreach (string next in new[] { " shop yesterday", ". Then we slept" })
                 {
@@ -960,15 +983,42 @@ namespace Murmur.Tests.App
                     Speak(take, "We went to our old harbor. Then we slept well today");
                     Check(take.Text == "We ran to the old harbour. Then we slept well today", tier + ": reworded before the cut (" + take.Text + ")");
                 }
-                // As heard: no clean-up, but the stop all the same.
+                // The other settings, and a take that is typed as heard.
+                foreach (string how in new[] { "Balanced", "Minimal", "verbatim", "no caret formatting" })
+                {
+                    foreach (string next in new[] { " Monday we slept", " then we slept" })
+                    {
+                        using (AwayHarness take = PauseTake(tier))
+                        {
+                            if (how == "no caret formatting") Get<AppSettings>(take.App, "_settings").CaretAwareInsertion = false;
+                            else if (how == "verbatim")
+                            {
+                                TextRules rules = new TextRules();
+                                rules.Verbatim = true;
+                                Set(take.App, "_textRules", rules);
+                                Set(take.App, "_textPipeline", new TextPipeline(rules));
+                            }
+                            else Get<TextPipeline>(take.App, "_textPipeline").SetPunctuationMode((PunctuationMode)Enum.Parse(typeof(PunctuationMode), how));
+                            SpeakWords(take, "", "We went home early that day.");
+                            take.Edit("We ran home early that day");
+                            PressAndWait(take, Back);
+                            SpeakWords(take, "We went home early that day.", "We went home early that day." + next);
+                            string stop = next[1] == 'M' || how == "verbatim" ? "." : how == "Minimal" ? "," : "";
+                            Check(take.Text == "We ran home early that day" + stop + next, tier + ", " + how + ": " + next + " (" + take.Text + ")");
+                        }
+                    }
+                }
+                // A guessed word takes its stop back with it.
                 using (AwayHarness take = PauseTake(tier))
                 {
-                    Get<AppSettings>(take.App, "_settings").CaretAwareInsertion = false;
                     SpeakWords(take, "", "We went home early that day.");
                     take.Edit("We ran home early that day");
                     PressAndWait(take, Back);
-                    SpeakWords(take, "We went home early that day.", "We went home early that day. Then we slept");
-                    Check(take.Text == "We ran home early that day. Then we slept", tier + ": without caret formatting (" + take.Text + ")");
+                    Speak(take, "We went home early that day.", "Then");
+                    Check(take.Text == "We ran home early that day" + (tier == LiveTargetTier.TierC_CommittedOnly ? "" : ". Then"), tier + ": a guess after the edit (" + take.Text + ")");
+                    Speak(take, "We went home early that day", "then we");
+                    SpeakWords(take, "We went home early that day", "We went home early that day then we slept");
+                    Check(take.Text == "We ran home early that day then we slept", tier + ": and the stop goes back with it (" + take.Text + ")");
                 }
             }
             // What was said after the edit is copied, not typed: it does not begin with the stop, and "Paste last" gives the same.
@@ -994,7 +1044,8 @@ namespace Murmur.Tests.App
                 "Um, I went. Um. to the the shop... er, and. Uh... I bought milk, etc. and 3... 4 eggs. At 3 p.m. we left. etc... Then home.",
                 "Is it late? So we go! and then... The end; Or not. Use Node.js. then 2.0. And README.md... and src/app. Which is fine.",
                 "One two three four five. While it rained we. Waited for a. Bus. So. The bus came. Although late... Which. was bad. No. it was good.",
-                "He said so\u2026 And she\u2026 agreed \u2026 it was. On Monday... Monday was fine. May I. go. A. B. test and I. Will go. Or... or not."
+                "He said so\u2026 And she\u2026 agreed \u2026 it was. On Monday... Monday was fine. May I. go. A. B. test and I. Will go. Or... or not.",
+                "So we went to the... the shop, um, and... and we\u2026 we can't go. Open 24/7... and free, um. Then ask him/her... Then I... I left."
             };
             LiveTypingCommandGuard guard = new LiveTypingCommandGuard(new TextRules());
             foreach (bool verbatim in new[] { false, true })

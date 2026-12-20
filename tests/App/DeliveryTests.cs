@@ -1468,6 +1468,19 @@ namespace Murmur.Tests.App
                     "Tier A allows trailing token " + trigger);
             }
 
+            // A guess cut short at a stop waits with it: the word that decides about the stop is not typed yet.
+            foreach (string[] c in new[] {
+                new[] { "We went", "home. Unfortunately", "We went home" }, new[] { "We went home.", "@x", "We went home" },
+                new[] { "We went", "home. But", "We went home. But" }, new[] { "", ". Unfortunately", "" } })
+            {
+                p = new LiveSpeculativePatcher();
+                plan = p.PlanUpdate(c[0], c[1], LiveTargetTier.TierB_Guarded, true, out diverged);
+                Check(!diverged && (plan.InsertText ?? "") == c[2], "Tier B, " + c[0] + "|" + c[1] + ": [" + plan.InsertText + "]");
+            }
+            p = new LiveSpeculativePatcher();
+            plan = p.PlanUpdate("We went", "to the old harbour with the boats. Unfortunately", LiveTargetTier.TierA_Verified, true, out diverged);
+            Check(!diverged && plan.InsertText == "We went to the old harbour with the boats", "Tier A, cut at a stop: [" + plan.InsertText + "]");
+
             p = new LiveSpeculativePatcher();
             plan = p.PlanUpdate("hello", " world", LiveTargetTier.TierC_CommittedOnly, true, out diverged);
             Check(!diverged && plan.Backspaces == 0 && plan.InsertText == "hello", "Tier C types committed text only");

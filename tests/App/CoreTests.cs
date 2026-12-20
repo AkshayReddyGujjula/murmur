@@ -913,6 +913,23 @@ namespace Murmur.Tests.App
                 new[] { "...args is right.", "...args is right.", null, null },
                 new[] { "Go to ..\\src or ../src now.", "Go to ..\\src or ../src now.", null, null },
                 new[] { "Run `a ... b` now.", "Run `a ... b` now.", null, null },
+                // The word before the pause is often said again after it.
+                new[] { "I went to the... the shop.", "I went to the shop.", null, null },
+                new[] { "We\u2026 we can, and... and... and then we go.", "We can, and then we go.", null, null },
+                new[] { "No ... no, wait.", "No, wait.", null, null },
+                new[] { "I went to the... um, the shop, and..., um and home.", "I went to the shop, and home.", null, null },
+                new[] { "We went to the... um shop, and uh... um, slept.", "We went to the shop, and slept.", null, null },
+                new[] { "We went home... Um, then we slept.", "We went home. Then we slept.", null, "We went home, then we slept." },
+                new[] { "I... I think I'm... I'm late.", "I think I'm late.", null, null },
+                new[] { "We met John... John said hello.", "We met John. John said hello.", null, null },
+                new[] { "I think... I think so.", "I think. I think so.", null, null },
+                new[] { "It is the...the place.", "It is the...the place.", null, null },
+                new[] { "He knew that... that was late.", "He knew that that was late.", null, null },
+                // After a word with a slash, too.
+                new[] { "It is open 24/7... and free.", "It is open 24/7 and free.", null, null },
+                new[] { "Ask him/her... Then go and/or\u2026", "Ask him/her. Then go and/or.", null, null },
+                new[] { "Open src/app/main.cs... and C:\\work\\notes\u2026 now.", "Open src/app/main.cs and C:\\work\\notes now.", null, null },
+                new[] { "Open src/... or \"src/app...\" now.", "Open src/... or \"src/app...\" now.", null, null },
             };
             foreach (string[] c in pauses)
             {

@@ -1140,8 +1140,10 @@ namespace Murmur.App.Core
             if (speculative)
             {
                 int maxTentative = tier == LiveTargetTier.TierA_Verified ? VerifiedMaxTentativeChars : GuardedMaxTentativeChars;
+                string guess = tentative;
                 tentative = TruncateTentativeAtWordBoundary(stableCommitted, tentative, maxTentative);
                 if (tier == LiveTargetTier.TierB_Guarded) tentative = HoldBackAntiTriggerTentative(tentative);
+                if (tentative.Length < guess.Length) HoldBackSentenceEnd(ref stableCommitted, ref tentative);
             }
             string desiredFull = JoinParts(stableCommitted, tentative);
             string committedState = _committedText ?? "";
@@ -1358,6 +1360,18 @@ namespace Murmur.App.Core
             if (t.Length == 0) return c;
             if (c.Length == 0) return t;
             return !Char.IsWhiteSpace(c[c.Length - 1]) && NeedsLeadingCaretSpace(t) ? c + " " + t : c + t;
+        }
+
+        // A stop at the end waits for the word after it, which decides about it.
+        internal static void HoldBackSentenceEnd(ref string committed, ref string tentative)
+        {
+            tentative = WithoutSentenceEnd(tentative);
+            if (tentative.Length == 0) committed = WithoutSentenceEnd(committed);
+        }
+
+        private static string WithoutSentenceEnd(string text)
+        {
+            return (text ?? "").TrimEnd('.', '!', '?', ';', '\u2026', ' ');
         }
 
         private static string HoldBackAntiTriggerTentative(string tentative)

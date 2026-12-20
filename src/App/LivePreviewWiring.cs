@@ -1514,32 +1514,32 @@ namespace Murmur.App
 
         // Holds back what the next word decides: trailing words that may still become a voice command, counted over
         // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, fillers the
-        // clean-up drops then, and the stop before them. In a pause to think nobody knows yet whether the sentence
-        // is over. At the end of the take the final pass adds it.
+        // clean-up drops then, and the stop or comma before them. In a pause to think nobody knows yet whether the
+        // sentence is over. At the end of the take the final pass adds it.
         internal static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
         {
             if (guard != null)
             {
                 string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
                     .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-                int hold = Math.Max(guard.TrailingCommandPrefixWordCount(words), guard.TrailingFillerWordCount(words));
+                int fillers = guard.TrailingFillerWordCount(words), hold = Math.Max(guard.TrailingCommandPrefixWordCount(words), fillers);
                 int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
                 tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
                 if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);
+                // Without the filler a stop may take the place of the comma before it.
+                if (fillers > 0)
+                {
+                    tentative = (tentative ?? "").TrimEnd(',');
+                    if (tentative.Length == 0) committed = (committed ?? "").TrimEnd(',');
+                }
             }
-            tentative = WithoutSentenceEnd(tentative);
-            if (tentative.Length == 0) committed = WithoutSentenceEnd(committed);
+            LiveSpeculativePatcher.HoldBackSentenceEnd(ref committed, ref tentative);
         }
 
         private static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed)
         {
             string none = "";
             HoldBackEnd(guard, ref committed, ref none);
-        }
-
-        private static string WithoutSentenceEnd(string text)
-        {
-            return (text ?? "").TrimEnd('.', '!', '?', ';', '\u2026', ' ');
         }
 
         // Reason-coded and at most once per reason and take; never contains text.
