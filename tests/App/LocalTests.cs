@@ -1849,18 +1849,20 @@ namespace Murmur.Tests.App
                 }
             }
             // The first decode with the word after the pause may be wrong: one more word decides about the stop and the capital.
-            // A comma then is a full stop when nothing else was heard in the whole pause. No stop at all is none.
+            // A comma then is a full stop when nothing else was heard in the whole pause, for 1.5 s at least. No stop at all is none.
             foreach (string[] c in new[] {
                 new[] { "home", "then", "home.", "Then", "We went home. Then it", "home." }, new[] { "home.", "Then", "home,", "then", "We went home. Then it", "home." },
                 new[] { "home,", "then", "home,", "then", "We went home. Then it", "home." }, new[] { "home.", "Then", "home", "then", "We went home then it", "home." },
-                new[] { "home.", "Then", "home,", "then", "We went home, then it", "home..." }, new[] { "home.", "Then", "home,", "then", "We went home, then it", "home," } })
+                new[] { "home.", "Then", "home,", "then", "We went home, then it", "home..." }, new[] { "home.", "Then", "home,", "then", "We went home, then it", "home," },
+                new[] { "home.", "Then", "home,", "then", "We went home, then it", "home.", "breath" },
+                new[] { "home.", "then", "home.", "then", "We went home. then it", "home." }, new[] { "home.", "iPhone", "home,", "iPhone", "We went home. iPhone it", "home." } })
             {
                 LocalAgreementCommitter open = new LocalAgreementCommitter();
                 AsrWord[] end = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
                 open.Update(end, null, 0, 1200, 4500, true, true);
                 open.Update(end, null, 0, 1300, 4500, true, true);
-                open.Update(new[] { end[0], end[1], Word(510, 700, c[5]) }, null, 0, 1700, 4500, true, true);
-                open.Update(end, null, 0, 2100, 4500, true, true);
+                open.Update(new[] { end[0], end[1], Word(510, 700, c[5]) }, null, 0, 1600, 4500, true, true);
+                if (c.Length == 6) open.Update(end, null, 0, 2200, 4500, true, true);
                 AsrWord[] first = { end[0], end[1], Word(510, 700, c[0]), Word(2600, 2900, c[1]), Word(2950, 3300, "it") };
                 open.Update(first, null, 0, 3100, 4500, false, true);
                 LiveAgreementUpdate one = open.Update(first, null, 0, 3300, 4500, false, true);
@@ -1870,6 +1872,15 @@ namespace Murmur.Tests.App
                 LiveAgreementUpdate two = open.Update(second, null, 0, 3800, 4500, false, true);
                 Check(two.CommittedText == c[4] && two.OpenFrom == -1, "the next one settles it (" + two.CommittedText + ")");
             }
+            LocalAgreementCommitter sameWords = new LocalAgreementCommitter();
+            AsrWord[] same = { Word(100, 300, "We"), Word(310, 500, "want"), Word(510, 700, "it."), Word(2600, 2800, "It"), Word(2850, 3050, "it") };
+            AsrWord[] beforeIt = { same[0], same[1], same[2] };
+            sameWords.Update(beforeIt, null, 0, 1200, 4500, true, true);
+            sameWords.Update(beforeIt, null, 0, 1300, 4500, true, true);
+            sameWords.Update(new[] { same[0], same[1], same[2], same[3] }, null, 0, 3200, 4500, false, true);
+            sameWords.Update(same, null, 0, 3500, 4500, false, true);
+            string said = sameWords.Update(same, null, 0, 3800, 4500, false, true).CommittedText;
+            Check(said == "We want it. It it", "the stop stands behind the first of the same words (" + said + ")");
             LocalAgreementCommitter longPause = new LocalAgreementCommitter();
             AsrWord[] home = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
             longPause.Update(home, null, 0, 1200, 4500, true, true);

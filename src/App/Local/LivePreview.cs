@@ -582,8 +582,10 @@ namespace Murmur.App.Local
         private AsrWord openWord;
         // In a pause every decode heard a full stop behind the last word, and nothing else: then a comma after the pause is
         // one too. At the end of a sentence the model hears that, in a pause to think often "..." or a comma in between.
+        // A breath at a comma is too short for that: the model hears a full stop there as well.
+        private const int SureStopMs = 1500;
         private string lastWordNorm = "";
-        private bool onlyStops;
+        private bool onlyStops, stopIsSure;
         private bool pauseStopIsSure, openStopIsSure;   // of the stops at pauseStopAt and openStopAt
         private bool startsSentence;                    // the word after the pause, whatever its case
 
@@ -615,7 +617,7 @@ namespace Murmur.App.Local
             committedBuilder.Length = 0;
             openStopAt = -1;
             lastWordNorm = "";
-            onlyStops = false;
+            onlyStops = stopIsSure = false;
             previousUncommitted = new List<AsrWord>();
             currentTentative = new List<AsrWord>();
             committedEndMs = 0;
@@ -674,7 +676,7 @@ namespace Murmur.App.Local
             }
 
             StringBuilder newlyCommitted = new StringBuilder();
-            if (realPause) NoteStopInPause(hypothesis);
+            if (realPause) NoteStopInPause(hypothesis, windowEndMs);
             DecideOpenStop(hypothesis);
             ConfirmPendingPunctuation(hypothesis, uncommitted, realPause, hasRealWordTimestamps, newlyCommitted);
             for (int i = 0; i < common; i++)
@@ -727,7 +729,7 @@ namespace Murmur.App.Local
                 if (lockInPause)
                 {
                     pauseStopAt = committedBuilder.Length;
-                    pauseStopIsSure = onlyStops;
+                    pauseStopIsSure = stopIsSure;
                     committedBuilder.Append(terminal);
                     newlyCommitted.Append(terminal);
                 }
@@ -790,7 +792,7 @@ namespace Murmur.App.Local
             if (pauseStopAt >= 0)
             {
                 // Settled without the words after it: until the next word is committed, the newest decode that has both decides.
-                if (next == null) pauseStopIsSure &= onlyStops;
+                if (next == null) pauseStopIsSure = stopIsSure;
                 if (next == null || boundary == null) return;
                 committedBuilder.Length = pauseStopAt;
                 committedBuilder.Append(StopAfterPause(boundary.Text, pauseStopIsSure, out startsSentence));
@@ -812,7 +814,7 @@ namespace Murmur.App.Local
                 if (next == null)
                 {
                     pauseStopAt = stopAt;
-                    pauseStopIsSure = onlyStops;
+                    pauseStopIsSure = stopIsSure;
                 }
                 else ClearPendingPunctuation();
             }
@@ -827,7 +829,7 @@ namespace Murmur.App.Local
         {
             if (openStopAt < 0) return;
             string next = NormalizeWord(openWord.Text);
-            for (int i = words.Count - 2; i >= 0; i--)
+            for (int i = 0; i < words.Count - 1; i++)
             {
                 AsrWord w = words[i + 1];
                 if (NormalizeWord(words[i].Text) != openBoundaryNorm || NormalizeWord(w.Text) != next
@@ -854,23 +856,26 @@ namespace Murmur.App.Local
             string ignored, stop;
             ExtractTrailingTerminalPunct(word, out ignored, out stop);
             if (stop.Length == 0 && word.EndsWith(",", StringComparison.Ordinal)) stop = ",";
-            startsSentence = isSure && (stop == "," || stop == ".");
+            startsSentence = isSure && stop == ",";
             return startsSentence ? "." : stop;
         }
 
-        private void NoteStopInPause(List<AsrWord> words)
+        private void NoteStopInPause(List<AsrWord> words, long windowEndMs)
         {
             if (words.Count == 0) return;
             string word, stop;
             ExtractTrailingTerminalPunct(words[words.Count - 1].Text, out word, out stop);
             word = NormalizeWord(word);
             onlyStops = stop == "." && (onlyStops || word != lastWordNorm);
+            stopIsSure = onlyStops && windowEndMs - words[words.Count - 1].EndMs >= SureStopMs;
             lastWordNorm = word;
         }
 
         private static string Capitalized(string word)
         {
             int at = FirstLetter(word);
+            for (int i = at + 1; i < word.Length; i++)
+                if (Char.IsUpper(word[i])) return word;   // iPhone
             return at < 0 ? word : word.Substring(0, at) + Char.ToUpperInvariant(word[at]) + word.Substring(at + 1);
         }
 
