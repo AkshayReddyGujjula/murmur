@@ -71,6 +71,7 @@ namespace Murmur.Tests.App
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
                 ThinkingPauses();
+                HeldStopAndTheUser();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
@@ -716,6 +717,83 @@ namespace Murmur.Tests.App
                         SpeakWords(take, "", c[0]);
                         string end = Final(take, c[2] + "...");
                         Check(end == c[2] + ".", name + "the last stop is typed at the end (" + end + ")");
+                    }
+                }
+            }
+        }
+
+        // The user does something in the pause while a stop is held back: it never turns up in a wrong place, or twice.
+        private static void HeldStopAndTheUser()
+        {
+            const string heard = "We went home early that day.", all = heard + " Then we slept";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                // what the user does | box after it | box when speech has gone on
+                string[][] cases = {
+                    new[] { "types the stop", "We went home early that day.", "We went home early that day. Then we slept" },
+                    new[] { "types a comma", "We went home early that day,", "We went home early that day, then we slept" },
+                    new[] { "changes a word", "We walked home early that day", "We walked home early that day then we slept" },
+                    new[] { "deletes the last word", "We went home early that ", "We went home early that then we slept" },
+                    new[] { "sends the message", "", "Then we slept" },
+                    new[] { "begins a new line", "We went home early that day\r\n", "We went home early that day\r\nThen we slept" },
+                };
+                foreach (string[] c in cases)
+                {
+                    foreach (bool finalOnly in new[] { false, true })
+                    {
+                        using (AwayHarness take = PauseTake(tier))
+                        {
+                            string name = tier + ", " + c[0] + (finalOnly ? ", then only the final text: " : ": ");
+                            SpeakWords(take, "", heard);
+                            take.Quiet(1300);
+                            take.Edit(c[1]);
+                            PressAndWait(take, c[0] == "sends the message" || c[0] == "begins a new line" ? Enter : Back);
+                            Check(take.Text == c[1], name + "nothing is typed behind the edit (" + take.Text + ")");
+                            if (!finalOnly)
+                            {
+                                SpeakWords(take, heard, all);
+                                Check(take.Text == c[2], name + "speech goes on (" + take.Text + ")");
+                            }
+                            string end = Final(take, all + ".");
+                            Check(end == c[2] + ".", name + "the end (" + end + ")");
+                        }
+                    }
+                    // Stopped in the pause after it: the box stays as the user left it.
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        SpeakWords(take, "", heard);
+                        take.Quiet(1300);
+                        take.Edit(c[1]);
+                        PressAndWait(take, c[0] == "sends the message" || c[0] == "begins a new line" ? Enter : Back);
+                        string end = Final(take, heard);
+                        Check(end == c[1], tier + ", " + c[0] + ": nothing more is said (" + end + ")");
+                    }
+                }
+                // A click elsewhere is no edit: the caret goes back, and the stop comes with the next word.
+                using (AwayHarness take = PauseTake(tier))
+                {
+                    SpeakWords(take, "", heard);
+                    take.Quiet(1300);
+                    take.Click(FakeTarget, true);
+                    take.PlaceCaret(3);
+                    SpeakAgain(take, all);
+                    for (int i = 0; i < 4 && take.Paused; i++) take.Poll(800);
+                    take.Drain();
+                    Check(take.Text == all, tier + ": after a click elsewhere (" + take.Text + "|" + take.After + ")");
+                }
+                // A box that cannot be read: what is offered after a key does not begin with the stop of a message that may be sent.
+                foreach (int key in new[] { Enter, LeftKey })
+                {
+                    if (tier == LiveTargetTier.TierA_Verified) continue;
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        Set(take.App, "_liveTarget", new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Custom", null));
+                        Set(take.App, "_liveTextAfterCaret", null);
+                        UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(false, false, "", false); };
+                        SpeakWords(take, "", heard);
+                        take.Key(key);
+                        string end = Final(take, all + ".");
+                        Check(end == "We went home early that day>>" + "Then we slept.", tier + ": unreadable box (" + end + ")");
                     }
                 }
             }
@@ -3447,6 +3525,8 @@ namespace Murmur.Tests.App
                 new[] { "long take", LongTake, LongTake.Replace("We begin with", "He begins by") + rest, rest },
                 new[] { "a word more", said, said.Replace("this morning", "early in the morning") + rest, rest },
                 new[] { "nothing missing", said, said + ".", "." },
+                new[] { "stop held back", said, said + ".", "." },
+                new[] { "stop held back, more said", said, said + "." + " Then we had breakfast.", ". Then we had breakfast." },
                 new[] { "nothing missing, early words differ", said, said.Replace("harbour", "harbor") + ".", "." },
             };
             string[] endings = { "clean", "caret moved", "away", "away and back elsewhere", "words lost while leaving", "another box", "click elsewhere after key-up", "arrow after key-up",
@@ -3471,7 +3551,7 @@ namespace Murmur.Tests.App
                                     Set(take.App, "_liveTextAfterCaret", null);
                                     UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(false, false, "", false); };
                                 }
-                                Speak(take, typed);
+                                Speak(take, typed + (text[0].StartsWith("stop held back", StringComparison.Ordinal) ? "." : ""));
                                 Check(take.Text == typed, name + "typed live (" + take.Text + ")");
                                 if (ending == "partial insert")
                                 {
@@ -3502,6 +3582,8 @@ namespace Murmur.Tests.App
                                 bool edited = ending == "arrow after key-up" || ending == "key in an unreadable box";
                                 // After an edit half a word is rather dropped than brought back.
                                 if (edited && text[0] == "the last word grows") missing = " near the market.";
+                                // And the stop before it belongs to the text the user has edited.
+                                if (edited && text[0] == "stop held back, more said") missing = " Then we had breakfast.";
                                 string box = take.Text + take.After;
 
                                 Deliver(take, overlay, mic, final, ending == "partial final patch" ? 5 : -1, ending == "key during the final patch");

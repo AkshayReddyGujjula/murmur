@@ -499,6 +499,7 @@ namespace Murmur.App.Local
         private bool pendingPunctWordHasRealTimestamps;
         private string pendingPunctWordNorm = "";
         private string pendingTerminalPunct = "";
+        private int pauseStopAt = -1;   // where the stop begins that was settled in a pause, before the next word
 
         public LocalAgreementCommitter(int tailStabilityMarginMs = TailStabilityMarginMs)
         {
@@ -604,7 +605,8 @@ namespace Murmur.App.Local
                 bool lockPunctuation = terminal.Length > 0 && terminal == previousTerminal
                     && (!firstSingleWord || realPause)
                     && CanAttachTerminalPunctuation(terminal, w.EndMs, next, realPause);
-                if (!lockPunctuation && (terminal.Length > 0 || previousTerminal.Length > 0))
+                bool lockInPause = lockPunctuation && next == null;
+                if (lockInPause || (!lockPunctuation && (terminal.Length > 0 || previousTerminal.Length > 0)))
                 {
                     w = new AsrWord { Text = baseWord, StartMs = w.StartMs, EndMs = w.EndMs };
                     pendingPunctWordStartMs = w.StartMs;
@@ -617,6 +619,12 @@ namespace Murmur.App.Local
                 committed.Add(w);
                 AppendWord(committedBuilder, w.Text);
                 AppendWord(newlyCommitted, w.Text);
+                if (lockInPause)
+                {
+                    pauseStopAt = committedBuilder.Length;
+                    committedBuilder.Append(terminal);
+                    newlyCommitted.Append(terminal);
+                }
                 if (w.EndMs > committedEndMs) committedEndMs = w.EndMs;
                 string norm = NormalizeWord(w.Text);
                 if (norm.Length > 0) lastCommittedNormalized = norm;
@@ -670,6 +678,14 @@ namespace Murmur.App.Local
                 string baseWord;
                 ExtractTrailingTerminalPunct(boundary.Text, out baseWord, out observed);
             }
+            if (pauseStopAt >= 0)
+            {
+                // Settled without the words after it: until the next word is committed, the newest decode that has both decides.
+                if (next == null || boundary == null) return;
+                committedBuilder.Length = pauseStopAt;
+                committedBuilder.Append(observed);
+                return;
+            }
             long boundaryEnd = boundary == null ? pendingPunctWordEndMs : boundary.EndMs;
             bool capitalizedAfterPause = hasRealWordTimestamps && (boundary != null || pendingPunctWordHasRealTimestamps)
                 && next != null
@@ -680,9 +696,11 @@ namespace Murmur.App.Local
                         && CanAttachTerminalPunctuation(terminal, boundaryEnd, next, realPause))
                     || capitalizedAfterPause))
             {
-                AppendWord(committedBuilder, terminal);
-                AppendWord(newlyCommitted, terminal);
-                ClearPendingPunctuation();
+                int stopAt = committedBuilder.Length;
+                committedBuilder.Append(terminal);
+                newlyCommitted.Append(terminal);
+                if (next == null) pauseStopAt = stopAt;
+                else ClearPendingPunctuation();
             }
             else if (boundary != null)
             {
@@ -697,12 +715,13 @@ namespace Murmur.App.Local
             pendingPunctWordHasRealTimestamps = false;
             pendingPunctWordNorm = "";
             pendingTerminalPunct = "";
+            pauseStopAt = -1;
         }
 
         private static bool CanAttachTerminalPunctuation(string terminal, long endMs, AsrWord next, bool realPause)
         {
             if (next == null) return realPause;
-            if (terminal[0] == '.' && Char.IsLower(next.Text[0])) return false;
+            if ((terminal[0] == '.' || terminal[0] == '\u2026') && Char.IsLower(next.Text[0])) return false;
             return realPause || (next.StartMs >= endMs && NormalizeWord(next.Text).Length > 0);
         }
 
@@ -711,9 +730,10 @@ namespace Murmur.App.Local
             baseWord = text;
             terminal = "";
             int end = text.Length;
-            while (end > 0 && "!?;".IndexOf(text[end - 1]) >= 0) end--;
-            if (end > 0 && text[end - 1] == '.' && (end < 2 || text[end - 2] != '.')
-                && !TextJoin.IsAbbreviation(text.Substring(0, end))) end--;
+            while (end > 0 && "!?;\u2026".IndexOf(text[end - 1]) >= 0) end--;
+            int word = end;
+            while (word > 0 && text[word - 1] == '.') word--;
+            if (word < end && !TextJoin.IsAbbreviation(text.Substring(0, word + 1))) end = word;
             if (end == text.Length) return;
             baseWord = text.Substring(0, end);
             terminal = text.Substring(end);
@@ -883,7 +903,7 @@ namespace Murmur.App.Local
 
         private static bool IsStandaloneLeftAttachingPunctuation(string text)
         {
-            if (String.IsNullOrEmpty(text) || !AttachesLeft(text[0])) return false;
+            if (String.IsNullOrEmpty(text) || !(AttachesLeft(text[0]) || text[0] == '\u2026')) return false;
             return NormalizeWord(text).Length == 0;
         }
 

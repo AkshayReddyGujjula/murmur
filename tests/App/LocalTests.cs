@@ -1814,8 +1814,34 @@ namespace Murmur.Tests.App
             AsrWord[] dottedWords = { Word(100, 300, "Use"), Word(310, 560, "Node.js"), Word(570, 790, "2.0"),
                 Word(800, 950, "e.g."), Word(960, 1120, "U.S."), Word(1130, 1300, "docs...") };
             dotted.Update(dottedWords, null, 0, 1600, 4500);
-            Check(dotted.Update(dottedWords, null, 0, 1700, 4500).CommittedText == "Use Node.js 2.0 e.g. U.S. docs...",
-                "internal dots, abbreviations and ellipses are lexical text");
+            Check(dotted.Update(dottedWords, null, 0, 1700, 4500).CommittedText == "Use Node.js 2.0 e.g. U.S. docs",
+                "internal dots and abbreviations are lexical text, and an ellipsis waits for the next word like a full stop");
+
+            // A stop settled in a pause was heard without the words after it: until the next word is settled, the newest decode decides.
+            foreach (string stop in new[] { ".", "...", "\u2026" })
+            {
+                foreach (bool ends in new[] { false, true })
+                {
+                    LocalAgreementCommitter thinking = new LocalAgreementCommitter();
+                    AsrWord[] before = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "to" + stop) };
+                    thinking.Update(before, null, 0, 1200, 4500, true, true);
+                    Check(thinking.Update(before, null, 0, 1300, 4500, true, true).CommittedText == "We went to" + stop, "the pause settles " + stop);
+                    Check(thinking.Update(before, null, 0, 2400, 4500, true, true).CommittedText == "We went to" + stop, "and keeps it");
+                    AsrWord[] after = { before[0], before[1], Word(510, 700, ends ? "to" + stop : "to"), Word(2600, 2900, "London"), Word(2950, 3300, "then") };
+                    string expected = ends ? "We went to" + stop : "We went to";
+                    string now = thinking.Update(after, null, 0, 3100, 4500, false, true).CommittedText;
+                    Check(now == expected, stop + " the next word decides (" + now + ")");
+                    now = thinking.Update(after, null, 0, 3700, 4500, false, true).CommittedText;
+                    Check(now == expected + " London then", stop + " and then it stays (" + now + ")");
+                }
+            }
+            LocalAgreementCommitter longPause = new LocalAgreementCommitter();
+            AsrWord[] home = { Word(100, 300, "We"), Word(310, 500, "went"), Word(510, 700, "home.") };
+            longPause.Update(home, null, 0, 1200, 4500, true, true);
+            longPause.Update(home, null, 0, 1300, 4500, true, true);
+            AsrWord[] late2 = { Word(9000, 9300, "Then"), Word(9350, 9600, "we") };
+            longPause.Update(late2, null, 5500, 10000, 4500, false, true);
+            Check(longPause.Update(late2, null, 5600, 10100, 4500, false, true).CommittedText == "We went home. Then we", "a window that has lost the words before the pause keeps their stop");
 
             // Word times as Cohere 2B gives them next to a pause (invented sentences, real decodes).
             LocalAgreementCommitter late = new LocalAgreementCommitter(320);
