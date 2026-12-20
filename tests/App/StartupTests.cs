@@ -231,7 +231,6 @@ namespace Murmur.Tests.App
                     Set(app, "_localLock", new object());
                     Set(app, "_cachedChunkLock", new object());
                     Set(app, "_liveTypeQueue", new Queue<string>());
-                    Set(app, "_liveHeldPrefixWords", new List<string>());
                     Set(app, "_liveTypedBuilder", new StringBuilder());
                     Set(app, "_ui", ui);
                     Set(app, "_settings", settings);

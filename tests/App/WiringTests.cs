@@ -69,6 +69,8 @@ namespace Murmur.Tests.App
                 CommandWordsInSpeechKeepTyping();
                 SpokenCorrectionsTypeCorrected();
                 VoiceCommandsOffTypeEverything();
+                TypedTextOnlyGrows();
+                ThinkingPauses();
                 EditingKeepsLiveTyping();
                 KeysThatAreNoEdit();
                 EditedBoxThatCannotBeConfirmed();
@@ -212,11 +214,13 @@ namespace Murmur.Tests.App
                     Call(committed, "ApplyLivePreviewUpdate", LiveUpdate("Hello world", "", "Hello world", true));
                     TrayApp.LiveInputSender sender = Get<TrayApp.LiveInputSender>(committed, "_liveSenderOverride");
                     for (int i = 0; i < 20 && Get<Queue<string>>(committed, "_liveTypeQueue").Count > 0; i++) committed.SendNextLiveTypeRun(sender);
-                    // Punctuation confirmed one preview later attaches to the word that is typed already.
+                    // Punctuation confirmed one preview later waits for the next word and attaches to the one that is typed already.
                     Call(committed, "ApplyLivePreviewUpdate", LiveUpdate("Hello world.", "", ".", true));
+                    Check(words.Count == 2, "a full stop alone is not typed");
+                    Call(committed, "ApplyLivePreviewUpdate", LiveUpdate("Hello world. Yes", "", "Yes", true));
                     for (int i = 0; i < 20 && Get<Queue<string>>(committed, "_liveTypeQueue").Count > 0; i++) committed.SendNextLiveTypeRun(sender);
                 }
-                Check(Get<StringBuilder>(committed, "_liveTypedBuilder").ToString() == " hello world.",
+                Check(Get<StringBuilder>(committed, "_liveTypedBuilder").ToString() == " hello world. Yes",
                     "committed-only typing keeps the leading caret space and attaches late punctuation (got \"" + Get<StringBuilder>(committed, "_liveTypedBuilder") + "\")");
 
                 // A context probe that lands after live typing began is ignored completely.
@@ -658,6 +662,119 @@ namespace Murmur.Tests.App
                 ui.Dispose();
                 ResetLiveSeams();
                 try { File.Delete(logPath); } catch (IOException) { }
+            }
+        }
+
+        // A pause to think in the middle of a sentence or after one: no stop while it lasts, the right text with the
+        // next word, never a stop that is typed and taken back, and the last one at the end of the take.
+        private static void ThinkingPauses()
+        {
+            // heard before the pause | heard after it | typed in the pause | typed after it | final transcript | box at the end
+            string[][] cases = {
+                new[] { "I went to the.", "I went to the. shop yesterday", "I went to the", "I went to the shop yesterday", "I went to the shop yesterday.", "I went to the shop yesterday." },
+                new[] { "this is slow.", "this is slow. because it waits", "this is slow", "this is slow because it waits", "this is slow because it waits.", "this is slow because it waits." },
+                new[] { "We went home.", "We went home. Then we slept", "We went home", "We went home. Then we slept", "We went home. Then we slept.", "We went home. Then we slept." },
+                new[] { "Is it late?", "Is it late? We can go", "Is it late", "Is it late? We can go", "Is it late? We can go.", "Is it late? We can go." },
+                new[] { "but...", "but... It is late", "but", "but it is late", "but it is late.", "but it is late." },
+                new[] { "we can...", "we can... do it tomorrow", "we can", "we can do it tomorrow", "we can... do it tomorrow.", "we can do it tomorrow." },
+                new[] { "we can\u2026", "we can\u2026 do it tomorrow", "we can", "we can do it tomorrow", "we can do it tomorrow.", "we can do it tomorrow." },
+                new[] { "We went home...", "We went home... Then we slept", "We went home", "We went home. Then we slept", "We went home... Then we slept...", "We went home. Then we slept." },
+                new[] { "I like it but.", "I like it but. Sometimes it waits", "I like it but", "I like it but sometimes it waits", "I like it but. Sometimes it waits.", "I like it but sometimes it waits." },
+                new[] { "We had tea, milk, etc.", "We had tea, milk, etc. and cake", "We had tea, milk, etc", "We had tea, milk, etc. and cake", "We had tea, milk, etc. and cake.", "We had tea, milk, etc. and cake." },
+                new[] { "We went home. Um.", "We went home. Um. then we slept", "We went home", "We went home. Then we slept", "We went home. Um. then we slept.", "We went home. Then we slept." },
+            };
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (string[] c in cases)
+                {
+                    string name = tier + ", " + c[0] + ": ";
+                    foreach (bool away in new[] { false, true })
+                    {
+                        using (AwayHarness take = PauseTake(tier))
+                        {
+                            SpeakWords(take, "", c[0]);
+                            take.Quiet(2500);
+                            take.TypeQueued();
+                            Check(take.Text == c[2], name + "no stop in the pause (" + take.Text + ")");
+                            Check(take.Sent.TrueForAll(delegate(string sent) { return sent.StartsWith("0|", StringComparison.Ordinal); }), name + "and none taken back");
+                            int sends = take.Sent.Count;
+                            if (away) take.Leave();
+                            SpeakWords(take, c[0], c[1]);
+                            if (away) { take.Return(); take.Drain(); }
+                            Check(take.Text == c[3], name + "the next word decides (" + take.Text + ")" + (away ? " after being away" : ""));
+                            for (int i = sends; i < take.Sent.Count; i++)
+                                Check(take.Sent[i].StartsWith("0|", StringComparison.Ordinal), name + "nothing is taken back (" + take.Sent[i] + ")");
+                            if (!away) Check(take.Sent[sends].IndexOfAny("abcdefghijklmnopqrstuvwxyz".ToCharArray()) > 0, name + "the stop comes with its word (" + take.Sent[sends] + ")");
+                            Check(take.Flag("_liveTypingEligible") && !take.Flag("_liveTypingDiverged"), name + "live typing goes on");
+                            string end = Final(take, c[4]);
+                            Check(end == c[5], name + "the end of the take (" + end + ")");
+                        }
+                    }
+                    // Stopped in the pause.
+                    using (AwayHarness take = PauseTake(tier))
+                    {
+                        SpeakWords(take, "", c[0]);
+                        string end = Final(take, c[2] + "...");
+                        Check(end == c[2] + ".", name + "the last stop is typed at the end (" + end + ")");
+                    }
+                }
+            }
+        }
+
+        // What was typed stays the beginning of what comes later, word by word, in every punctuation mode.
+        private static void TypedTextOnlyGrows()
+        {
+            string[] takes = {
+                "So we went to the. shop yesterday. And it was. Closed, which is. fine. But... It is late. I think... we can do it.",
+                "We can... Because I said so. Because of that we left. Then. It rained, however. the sun came. Sometimes... I wonder.",
+                "Um, I went. Um. to the the shop... er, and. Uh... I bought milk, etc. and 3... 4 eggs. At 3 p.m. we left. etc... Then home.",
+                "Is it late? So we go! and then... The end; Or not. Use Node.js. then 2.0. And README.md... and src/app. Which is fine.",
+                "One two three four five. While it rained we. Waited for a. Bus. So. The bus came. Although late... Which. was bad. No. it was good.",
+                "He said so\u2026 And she\u2026 agreed \u2026 it was. On Monday... Monday was fine. May I. go. A. B. test and I. Will go. Or... or not."
+            };
+            LiveTypingCommandGuard guard = new LiveTypingCommandGuard(new TextRules());
+            foreach (bool verbatim in new[] { false, true })
+            {
+                foreach (PunctuationMode mode in Enum.GetValues(typeof(PunctuationMode)))
+                {
+                    TextPipeline pipeline = new TextPipeline(new TextRules { PunctuationMode = mode, Verbatim = verbatim });
+                    foreach (string said in takes)
+                    {
+                        string[] words = said.Split(' ');
+                        string typed = "";
+                        for (int i = 0; i < words.Length; i++)
+                        {
+                            string before = String.Join(" ", words, 0, i) + (i > 0 ? " " : "");
+                            // A stop may be settled only after its word.
+                            foreach (string word in new[] { words[i].TrimEnd('.', '\u2026', '?', '!', ';'), words[i] })
+                            {
+                                string now = pipeline.ApplyLiveSafe(before + word), none = "";
+                                TrayApp.HoldBackEnd(verbatim ? null : guard, ref now, ref none);
+                                Check(now.StartsWith(typed, StringComparison.Ordinal), mode + ": [" + typed + "] became [" + now + "]");
+                                typed = now;
+                            }
+                        }
+                        Check(verbatim || pipeline.Apply(said).StartsWith(typed, StringComparison.Ordinal), mode + ": the final text goes on from [" + typed + "]: [" + pipeline.Apply(said) + "]");
+                    }
+                }
+            }
+        }
+
+        private static AwayHarness PauseTake(LiveTargetTier tier)
+        {
+            AwayHarness take = EditTake(tier);
+            Get<TextPipeline>(take.App, "_textPipeline").SetPunctuationMode(PunctuationMode.FewerBreaks);
+            return take;
+        }
+
+        // Each new word is first a guess and then settled, as the recognizer brings them.
+        private static void SpeakWords(AwayHarness take, string heard, string all)
+        {
+            string[] words = all.Split(' ');
+            for (int i = LiveSeal.Words(heard).Length; i < words.Length; i++)
+            {
+                Speak(take, String.Join(" ", words, 0, i), words[i]);
+                Speak(take, String.Join(" ", words, 0, i + 1));
             }
         }
 
@@ -3426,7 +3543,7 @@ namespace Murmur.Tests.App
                         UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(false, false, "", false); };
                         Speak(take, typed);
                         Deliver(take, overlay, mic, said + " our walk.", -1, false);
-                        Check(take.Text == typed + (typed.EndsWith("hour", StringComparison.Ordinal) ? " walk." : " our walk.") && Copied.Count == 0, "the rest is added without a backspace (" + take.Text + ">>" + String.Join("|", Copied.ToArray()) + ")");
+                        Check(take.Text == typed.TrimEnd('.') + (typed.EndsWith("hour", StringComparison.Ordinal) ? " walk." : " our walk.") && Copied.Count == 0, "the rest is added without a backspace (" + take.Text + ">>" + String.Join("|", Copied.ToArray()) + ")");
                     }
                 }
                 // Only when the words cannot be found: everything, and the message says so.
@@ -3506,7 +3623,7 @@ namespace Murmur.Tests.App
                     take.Say("Buy milk. New", "");
                     take.Say("Buy milk. New", "line.");
                     take.TypeQueued();
-                    Check(take.Text == "Buy milk." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a possible command is held back (" + take.Text + ")");
+                    Check(take.Text == "Buy milk" && !take.Flag("_liveTypingPausedForCommand"), tier + ": a possible command is held back (" + take.Text + ")");
                     take.Say("Buy milk. New line", "");
                     take.Say("Buy milk. New line", "of");
                     take.Say("Buy milk. New line of shoes", "");
@@ -3522,7 +3639,7 @@ namespace Murmur.Tests.App
                     take.TypeQueued();
                     take.Say("It is ready. Send.", "");
                     take.TypeQueued();
-                    Check(take.Text == "It is ready." && !take.Flag("_liveTypingPausedForCommand"), tier + ": a closing Send is held back");
+                    Check(take.Text == "It is ready" && !take.Flag("_liveTypingPausedForCommand"), tier + ": a closing Send is held back");
                     take.Say("It is ready. Send. Then we go", "");
                     take.TypeQueued();
                     Check(take.Text.StartsWith("It is ready. Send", StringComparison.Ordinal) && take.Text.EndsWith("we go", StringComparison.Ordinal), tier + ": and typed when more follows (" + take.Text + ")");
@@ -3586,12 +3703,12 @@ namespace Murmur.Tests.App
                             take.TypeQueued();
                             // Nothing is held back either: a tentative word shows at once.
                             if (tier != LiveTargetTier.TierC_CommittedOnly && i < words.Length)
-                                Check(take.Text.TrimEnd(',') == String.Join(" ", words, 0, i + 1).TrimEnd(','), tier + ": no word waits (" + take.Text + ")");
+                                Check(take.Text.TrimEnd(',') == String.Join(" ", words, 0, i + 1).TrimEnd(',', '.'), tier + ": no word waits (" + take.Text + ")");
                         }
-                        Check(take.Text == said && !take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible"), tier + ": typed as spoken (" + take.Text + ")");
+                        Check(take.Text + "." == said && !take.Flag("_liveTypingPausedForCommand") && take.Flag("_liveTypingEligible"), tier + ": typed as spoken (" + take.Text + ")");
                         bool enter, lineBreak;
                         string final = Get<TextPipeline>(take.App, "_textPipeline").Apply(said, out enter, out lineBreak);
-                        Check(final == said && !enter && !lineBreak && take.Finish(final).Action == ReconcileAction.ExactMatch, tier + ": and the final text is the same (" + final + ")");
+                        Check(final == said && !enter && !lineBreak && take.Finish(final).TypeText == ".", tier + ": and the final text is the same (" + final + ")");
                     }
                 }
             }
@@ -4434,7 +4551,6 @@ namespace Murmur.Tests.App
                     type.GetField("_liveScheduler", fields).SetValue(app, new Murmur.App.Local.LivePreviewScheduler(null, false));
                     Queue<string> queue = new Queue<string>();
                     type.GetField("_liveTypeQueue", fields).SetValue(app, queue);
-                    type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
                     type.GetField("_liveTypeTimer", fields).SetValue(app, typeTimer);
                     Murmur.App.Local.LiveAgreementUpdate update = new Murmur.App.Local.LiveAgreementUpdate();
                     update.CommittedText = "hello world";
@@ -4653,7 +4769,6 @@ namespace Murmur.Tests.App
             type.GetField("_liveUseSpeculative", fields).SetValue(app, true);
             type.GetField("_liveCommandGuard", fields).SetValue(app, new LiveTypingCommandGuard(new Murmur.App.Core.TextRules()));
             type.GetField("_liveTypeQueue", fields).SetValue(app, new Queue<string>());
-            type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
             type.GetField("_liveTypedBuilder", fields).SetValue(app, new StringBuilder());
             type.GetField("_liveScheduler", fields).SetValue(app, new Murmur.App.Local.LivePreviewScheduler(null, false));
             TrayApp.LiveInputSender fake = delegate(LiveTypingTarget target, int backspaces, string text,
@@ -4712,8 +4827,6 @@ namespace Murmur.Tests.App
 
                     Queue<string> queue = (Queue<string>)type.GetField("_liveTypeQueue", fields).GetValue(app);
                     queue.Enqueue("pending");
-                    List<string> held = (List<string>)type.GetField("_liveHeldPrefixWords", fields).GetValue(app);
-                    held.Add("held");
                     typeTimer.Interval = 60000;
                     typeTimer.Start();
                     type.GetMethod("HandleForeignInputDuringTakeOnUi", fields).Invoke(app, new object[] { "Key", false });
@@ -4779,7 +4892,6 @@ namespace Murmur.Tests.App
             type.GetField("_liveActiveMode", fields).SetValue(app, LivePreviewMode.TypeLive);
             type.GetField("_liveTypeWordDelayMs", fields).SetValue(app, 100);
             type.GetField("_liveScheduler", fields).SetValue(app, new Murmur.App.Local.LivePreviewScheduler(null, false));
-            type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
             type.GetField("_liveTypedBuilder", fields).SetValue(app, new StringBuilder());
             Queue<string> words = new Queue<string>(new[] { "one", "two" });
             type.GetField("_liveTypeQueue", fields).SetValue(app, words);
@@ -4811,7 +4923,6 @@ namespace Murmur.Tests.App
             committer.Update(null, "hello world", 0, 4000, 10000);
             type.GetField("_liveCommitter", fields).SetValue(frozen, committer);
             type.GetField("_liveShownCaption", fields).SetValue(frozen, true);
-            type.GetField("_liveHeldPrefixWords", fields).SetValue(frozen, new List<string>());
             Queue<string> leftover = new Queue<string>(new[] { "left" });
             type.GetField("_liveTypeQueue", fields).SetValue(frozen, leftover);
             using (Timer typeTimer = new Timer())
@@ -4974,9 +5085,7 @@ namespace Murmur.Tests.App
             type.GetField("_liveTypedBuilder", fields).SetValue(app, new StringBuilder());
             type.GetField("_livePatcher", fields).SetValue(app, new LiveSpeculativePatcher());
             Queue<string> queue = new Queue<string>(new[] { "pending" });
-            List<string> held = new List<string>(new[] { "held" });
             type.GetField("_liveTypeQueue", fields).SetValue(app, queue);
-            type.GetField("_liveHeldPrefixWords", fields).SetValue(app, held);
             using (Timer typeTimer = new Timer())
             {
                 type.GetField("_liveTypeTimer", fields).SetValue(app, typeTimer);
@@ -4987,7 +5096,7 @@ namespace Murmur.Tests.App
                     throw new Exception("early foreign input must disable live typing");
                 if ((bool)type.GetField("_liveTypingDiverged", fields).GetValue(app))
                     throw new Exception("early foreign input must not mark divergence (AutoPaste preserved)");
-                if (queue.Count != 0 || held.Count != 0 || typeTimer.Enabled)
+                if (queue.Count != 0 || typeTimer.Enabled)
                     throw new Exception("early foreign input stops queued live typing");
                 MethodInfo deliver = type.GetMethod("TryDeliverLiveTypedTake", fields);
                 object handled = deliver.Invoke(app, new object[] { 5, "final words", null, false, false, false });
@@ -5872,7 +5981,6 @@ namespace Murmur.Tests.App
             type.GetField("_liveTypingEligible", fields).SetValue(app, true);
             type.GetField("_liveQueuedCommittedText", fields).SetValue(app, "send the file");
             type.GetField("_liveTypeQueue", fields).SetValue(app, queue);
-            type.GetField("_liveHeldPrefixWords", fields).SetValue(app, new List<string>());
             type.GetField("_liveTypedBuilder", fields).SetValue(app, new StringBuilder());
             return app;
         }

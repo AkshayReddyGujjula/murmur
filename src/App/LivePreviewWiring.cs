@@ -35,7 +35,6 @@ namespace Murmur.App
         private int _liveTypeOffset;
         private int _liveTypeWordDelayMs;
         private readonly StringBuilder _liveTypedBuilder = new StringBuilder();
-        private readonly List<string> _liveHeldPrefixWords = new List<string>();
         private Stopwatch _liveModifierWaitWatch;
         private volatile int _livePreviewTakeId;
         private LivePreviewMode _liveActiveMode;
@@ -1398,6 +1397,7 @@ namespace Murmur.App
             if (!_liveHasLatestUpdate) return false;
             bool resolved = typingMode && ResolveSpokenEdits(ref committed, ref tentative, out commandSpoken);
             CleanLiveHypothesis(committed, tentative, out _liveLastStableCommitted, out _liveLastCleanCommitted, out _liveLastCleanTentative);
+            HoldBackEnd(_liveCommandGuard, ref _liveLastStableCommitted);
             return !resolved && !LiveTakeSealed;
         }
 
@@ -1410,9 +1410,16 @@ namespace Murmur.App
             string[] contextTerms = _takeContextTerms;
             stableCommitted = ApplyLiveSafeText(rawCommitted, contextTerms);
             string cleanedCombined = ApplyLiveSafeText(LiveSpeculativePatcher.JoinParts(rawCommitted, rawTentative), contextTerms);
-            string cleanedTentative = cleanedCombined.StartsWith(stableCommitted, StringComparison.Ordinal)
+            string prefix = stableCommitted;
+            if (!cleanedCombined.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                // The next word has decided about the stop or the filler the committed words ended with.
+                HoldBackEnd(_liveCommandGuard, ref prefix);
+                if (!cleanedCombined.StartsWith(prefix, StringComparison.Ordinal)) prefix = stableCommitted;
+            }
+            string cleanedTentative = cleanedCombined.StartsWith(prefix, StringComparison.Ordinal)
                 ? "" : ApplyLiveSafeText(rawTentative, contextTerms);
-            SplitCleanHypothesis(stableCommitted, cleanedCombined, cleanedTentative, out committed, out tentative);
+            SplitCleanHypothesis(prefix, cleanedCombined, cleanedTentative, out committed, out tentative);
         }
 
         // Commands and spoken corrections, found in the raw text by the rules of the final pass, so
@@ -1487,7 +1494,6 @@ namespace Murmur.App
         {
             StopLiveCatchUpTimer();
             if (_liveTypeQueue != null) _liveTypeQueue.Clear();
-            if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
             _liveModifierWaitWatch = null;
             StopLiveTypeTimer();
         }
@@ -1506,18 +1512,34 @@ namespace Murmur.App
             return text.Substring(0, end);
         }
 
-        // Holds back trailing words that may still become a voice command, counted over the
-        // combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too.
-        internal static void HoldTrailingCommandPrefix(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
+        // Holds back what the next word decides: trailing words that may still become a voice command, counted over
+        // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, fillers the
+        // clean-up drops then, and the stop before them. In a pause to think nobody knows yet whether the sentence
+        // is over. At the end of the take the final pass adds it.
+        internal static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
         {
-            if (guard == null) return;
-            string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
-                .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-            int hold = guard.TrailingCommandPrefixWordCount(words);
-            if (hold <= 0) return;
-            int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
-            tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
-            if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);
+            if (guard != null)
+            {
+                string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
+                    .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                int hold = Math.Max(guard.TrailingCommandPrefixWordCount(words), guard.TrailingFillerWordCount(words));
+                int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
+                tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
+                if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);
+            }
+            tentative = WithoutSentenceEnd(tentative);
+            if (tentative.Length == 0) committed = WithoutSentenceEnd(committed);
+        }
+
+        private static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed)
+        {
+            string none = "";
+            HoldBackEnd(guard, ref committed, ref none);
+        }
+
+        private static string WithoutSentenceEnd(string text)
+        {
+            return (text ?? "").TrimEnd('.', '!', '?', ';', '\u2026', ' ');
         }
 
         // Reason-coded and at most once per reason and take; never contains text.
@@ -1537,7 +1559,7 @@ namespace Murmur.App
             // separates the dictation from the text before the caret can never be stripped.
             string plannedCommitted = cleanCommitted ?? "";
             string plannedTentative = cleanTentative ?? "";
-            HoldTrailingCommandPrefix(_liveCommandGuard, ref plannedCommitted, ref plannedTentative);
+            HoldBackEnd(_liveCommandGuard, ref plannedCommitted, ref plannedTentative);
             plannedCommitted = plannedCommitted.TrimEnd();
             plannedTentative = plannedTentative.TrimStart();
             FormatLivePartsForCaret(ref plannedCommitted, ref plannedTentative);
@@ -1672,33 +1694,6 @@ namespace Murmur.App
             return Char.IsWhiteSpace(next) || Char.IsWhiteSpace(last) || UnicodeTextInjector.AttachesLeftForTyping(next);
         }
 
-        private static bool TryGetCommittedTextDelta(string queued, string cleanCommitted, out string delta)
-        {
-            delta = null;
-            if (queued == null || cleanCommitted == null) return false;
-            if (IsCommittedTextExtension(queued, cleanCommitted))
-            {
-                delta = cleanCommitted.Substring(queued.Length);
-                return true;
-            }
-            // If committed-only queued text ended with a trailing '.' (e.g. "I went there.")
-            // and live-safe seam repair later stripped that '.' once lowercase continuation
-            // arrived ("I went there and then left"), keep typing the new words cleanly
-            // instead of disabling live typing for the rest of the take.
-            if (queued.Length >= 2 && queued[queued.Length - 1] == '.' && queued[queued.Length - 2] != '.')
-            {
-                string withoutDot = queued.Substring(0, queued.Length - 1);
-                if (cleanCommitted.StartsWith(withoutDot, StringComparison.Ordinal)
-                    && cleanCommitted.Length > withoutDot.Length
-                    && Char.IsWhiteSpace(cleanCommitted[withoutDot.Length]))
-                {
-                    delta = cleanCommitted.Substring(withoutDot.Length);
-                    return true;
-                }
-            }
-            return false;
-        }
-
         // Queues the newest committed text. Caret formatting applies to typing only; the caption
         // shows the cleaned text. Until something has reached the editor the caret context may
         // still arrive or change, so an unsent queue is rebuilt with it instead of extended.
@@ -1711,7 +1706,6 @@ namespace Murmur.App
             {
                 _liveQueuedCommittedText = "";
                 _liveTypeQueue.Clear();
-                _liveHeldPrefixWords.Clear();
                 _liveTypeWord = null;
                 _liveTypeOffset = 0;
                 _liveCaretLeadingSpacePending = false;
@@ -1735,10 +1729,7 @@ namespace Murmur.App
                 delta = cleanCommitted;
                 _liveCaretLeadingSpacePending = !String.IsNullOrEmpty(cleanCommitted) && cleanCommitted[0] == ' ';
             }
-            else if (TryGetCommittedTextDelta(queued, cleanCommitted, out delta))
-            {
-                // Delta derived from committed prefix (or trailing seam-period repair).
-            }
+            else if (IsCommittedTextExtension(queued, cleanCommitted)) delta = cleanCommitted.Substring(queued.Length);
             else
             {
                 // Prefix break (stream snapshot rewrote already-queued committed
@@ -1747,7 +1738,6 @@ namespace Murmur.App
                 // whole replacement string after text that is already typed.
                 _liveTypingEligible = false;
                 if (_liveTypeQueue != null) _liveTypeQueue.Clear();
-                if (_liveHeldPrefixWords != null) _liveHeldPrefixWords.Clear();
                 _liveModifierWaitWatch = null;
                 StopLiveTypeTimer();
                 _liveQueuedCommittedText = cleanCommitted ?? "";
@@ -1763,38 +1753,14 @@ namespace Murmur.App
             string[] words = newlyCommitted.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
             if (words.Length == 0) return;
 
-            List<string> ready = new List<string>(_liveHeldPrefixWords.Count + words.Length);
-            if (_liveHeldPrefixWords.Count > 0)
-            {
-                ready.AddRange(_liveHeldPrefixWords);
-                _liveHeldPrefixWords.Clear();
-            }
+            bool wasIdle = _liveTypeQueue.Count == 0 && _liveTypeWord == null && _liveTypeOffset == 0;
+            string stop = "";
             for (int i = 0; i < words.Length; i++)
             {
-                // Punctuation confirmed after its word was held back still belongs to that word.
-                if (i == 0 && ready.Count > 0 && UnicodeTextInjector.AttachesLeftForTyping(words[0][0]))
-                    ready[ready.Count - 1] += words[0];
-                else ready.Add(words[i]);
-            }
-
-            // Hold back trailing tokens matching ANY proper prefix of a multi-word trigger
-            // (e.g. "scratch" before "that", or "my sign" before "my sign off") and trailing
-            // filler words ("um"/"uh") the final TextPipeline would drop after they were typed.
-            int holdCount = _liveCommandGuard != null ? _liveCommandGuard.TrailingCommandPrefixWordCount(ready) : 0;
-            int fillerHoldCount = _liveCommandGuard != null ? _liveCommandGuard.TrailingFillerWordCount(ready) : 0;
-            if (fillerHoldCount > holdCount) holdCount = fillerHoldCount;
-            if (holdCount > 0 && holdCount <= ready.Count)
-            {
-                int start = ready.Count - holdCount;
-                for (int i = start; i < ready.Count; i++) _liveHeldPrefixWords.Add(ready[i]);
-                ready.RemoveRange(start, holdCount);
-            }
-
-            bool wasIdle = _liveTypeQueue.Count == 0 && _liveTypeWord == null && _liveTypeOffset == 0;
-            for (int i = 0; i < ready.Count; i++)
-            {
-                string sanitized = UnicodeTextInjector.SanitizeForTyping(ready[i]);
-                if (sanitized.Length > 0) _liveTypeQueue.Enqueue(sanitized);
+                string sanitized = stop + UnicodeTextInjector.SanitizeForTyping(words[i]);
+                // The stop that was held back goes out in one piece with the word after it.
+                stop = i == 0 && words.Length > 1 && WithoutSentenceEnd(sanitized).Length == 0 ? sanitized + " " : "";
+                if (stop.Length == 0 && sanitized.Length > 0) _liveTypeQueue.Enqueue(sanitized);
             }
             if (_liveTypeQueue.Count > 0)
             {
@@ -3189,7 +3155,7 @@ namespace Murmur.App
 
             string plannedCommitted = FlattenForTyping(_liveLastCleanCommitted);
             string plannedTentative = FlattenForTyping(_liveLastCleanTentative);
-            HoldTrailingCommandPrefix(_liveCommandGuard, ref plannedCommitted, ref plannedTentative);
+            HoldBackEnd(_liveCommandGuard, ref plannedCommitted, ref plannedTentative);
             plannedCommitted = plannedCommitted.TrimEnd();
             plannedTentative = plannedTentative.TrimStart();
             FormatLivePartsForCaret(ref plannedCommitted, ref plannedTentative);
@@ -3927,7 +3893,6 @@ namespace Murmur.App
             }
             _liveTypeQueue.Clear();
             _liveTypedBuilder.Length = 0;
-            _liveHeldPrefixWords.Clear();
             _liveModifierWaitWatch = null;
             _livePreviewTakeId = 0;
             _liveActiveMode = LivePreviewMode.Off;

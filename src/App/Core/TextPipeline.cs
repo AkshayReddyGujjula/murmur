@@ -1584,7 +1584,7 @@ namespace Murmur.App.Core
                 try { text = FormatTechnical(text, literalSpans); }
                 catch (RegexMatchTimeoutException) { }
             }
-            return ApplyPunctuationInternal(text, PunctuationMode.Balanced, false, literalSpans);
+            return ApplyPunctuationCore(text, punctuationMode, vocabularyWords, literalSpans);
         }
 
         // The spoken corrections of the final pass ("Tuesday, sorry, Wednesday") on raw text, for live typing.
@@ -1935,7 +1935,7 @@ namespace Murmur.App.Core
                 try { text = FormatTechnical(text, literalSpans); }
                 catch (RegexMatchTimeoutException) { }
             }
-            return ApplyPunctuationInternal(text, punctuationMode, true, literalSpans);
+            return ApplyPunctuationCore(text, punctuationMode, vocabularyWords, literalSpans);
         }
 
         private sealed class FuzzyWorkspace
@@ -2262,12 +2262,20 @@ namespace Murmur.App.Core
             while (i < end)
             {
                 char c = text[i];
+                if (c == '…' && (i + 1 == text.Length || !char.IsDigit(text[i + 1])))
+                {
+                    if (i > copied) result.Append(text, copied, i - copied);
+                    copied = ++i;
+                    result.Append("...");
+                    if (i < end && char.IsLetter(text[i])) result.Append(' ');
+                    continue;
+                }
                 if (c == ',')
                 {
                     int next = i + 1;
                     while (next < end && IsHorizontalSpace(text[next])) next++;
                     if ((next == end && isLast) ||
-                        (next < end && (text[next] == ',' || IsSentencePunctuation(text[next]))))
+                        (next < end && (text[next] == ',' || text[next] == '…' || IsSentencePunctuation(text[next]))))
                     {
                         if (i > copied) result.Append(text, copied, i - copied);
                         copied = i = next;
@@ -2299,7 +2307,7 @@ namespace Murmur.App.Core
 
         private static bool IsTidyPunct(char c)
         {
-            return c == ',' || c == '.' || c == '?' || c == '!' || c == ':' || c == ';';
+            return c == ',' || c == '.' || c == '?' || c == '!' || c == ':' || c == ';' || c == '…';
         }
 
         private static string FormatTechnical(string text, List<Span> literalSpans)
@@ -2372,12 +2380,7 @@ namespace Murmur.App.Core
 
         public static string ApplyPunctuation(string text, PunctuationMode mode)
         {
-            return ApplyPunctuationCore(text, mode, true, null, null);
-        }
-
-        private string ApplyPunctuationInternal(string text, PunctuationMode mode, bool finalPass, List<Span> literalSpans)
-        {
-            return ApplyPunctuationCore(text, mode, finalPass, vocabularyWords, literalSpans);
+            return ApplyPunctuationCore(text, mode, null, null);
         }
 
         // Only words that cannot naturally finish an English sentence (excluding prepositions like
@@ -2415,9 +2418,10 @@ namespace Murmur.App.Core
         // Protected-span-aware punctuation stage over the finished text. Protected matches are
         // recomputed on the final string and merged with literalSpans (e.g. replacement targets),
         // so dots inside or directly after code, paths, domains, versions and replacement text
-        // are never touched. Balanced only repairs seam periods before a lowercase word (safe and
-        // idempotent for live typing); FewerBreaks and Minimal run only on the final pass.
-        private static string ApplyPunctuationCore(string text, PunctuationMode mode, bool finalPass,
+        // are never touched. Balanced only repairs seam periods before a lowercase word. An ellipsis is a
+        // pause: it goes where the sentence goes on, and is a normal full stop everywhere else. The same
+        // for live typing: what is decided here depends on nothing behind the next word.
+        private static string ApplyPunctuationCore(string text, PunctuationMode mode,
             HashSet<string> vocabularyWords, List<Span> literalSpans)
         {
             if (string.IsNullOrEmpty(text)) return text;
@@ -2427,9 +2431,9 @@ namespace Murmur.App.Core
             catch (RegexMatchTimeoutException) { return text; }
             if (protectedMatches == null) protectedMatches = new List<ProtectedMatch>();
 
-            HashSet<int> removeDots = null;
-            HashSet<int> commaDots = null;
-            HashSet<int> lowerPositions = null;
+            HashSet<int> removeDots = new HashSet<int>();
+            HashSet<int> commaDots = new HashSet<int>();
+            HashSet<int> lowerPositions = new HashSet<int>();
             int sentenceWords = 0;
             int lastStart = -1;
             int lastEnd = -1;
@@ -2474,9 +2478,20 @@ namespace Murmur.App.Core
 
                 int dot = i;
                 i++;
-                bool clusterDot = (dot + 1 < len && text[dot + 1] == '.') || (dot > 0 && text[dot - 1] == '.');
-                if (clusterDot) continue;
                 bool insideProtected = IsProtectedPosition(protectedMatches, dot);
+                while (i < len && text[i] == '.' && IsProtectedPosition(protectedMatches, i) == insideProtected) i++;
+                bool ellipsis = i - dot > 1;
+                if (ellipsis && (insideProtected || IsInsideLiteralSpan(literalSpans, dot))) continue;
+                if (!insideProtected && (ellipsis || dot == 0))
+                {
+                    // Not "1...10", "...args" or "f(...)".
+                    if ((i < len && !char.IsWhiteSpace(text[i]) && ClosingPunctuation.IndexOf(text[i]) < 0)
+                        || (dot > 0 && "([{".IndexOf(text[dot - 1]) >= 0)) continue;
+                    bool stays = KeepsStop(text, dot, i);
+                    for (int k = stays ? dot + 1 : dot; k < i; k++) removeDots.Add(k);
+                    if (dot == 0) while (i < len && (text[i] == ' ' || text[i] == '\t')) removeDots.Add(i++);
+                    if (!stays) continue;
+                }
                 // A dot right after a protected token, or the token's own last character ("3 p.m."), is
                 // never changed but still ends the sentence.
                 bool protectedEnd = IsProtectedEndPosition(protectedMatches, insideProtected ? dot + 1 : dot);
@@ -2498,7 +2513,7 @@ namespace Murmur.App.Core
 
                 int nextStart = -1;
                 int nextEnd = -1;
-                int j = dot + 1;
+                int j = i;
                 if (j < len && (text[j] == ' ' || text[j] == '\t'))
                 {
                     while (j < len && (text[j] == ' ' || text[j] == '\t')) j++;
@@ -2520,15 +2535,12 @@ namespace Murmur.App.Core
                         softened = true;
                         comma = mode == PunctuationMode.Minimal;
                     }
-                    else if (finalPass && mode == PunctuationMode.FewerBreaks)
+                    else if (mode == PunctuationMode.FewerBreaks)
                     {
                         if (prevIncomplete)
                         {
-                            if (CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
-                            {
-                                softened = true;
-                                lowerNext = true;
-                            }
+                            lowerNext = CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords);
+                            softened = lowerNext || (ellipsis && IsPronounI(nextWord));
                         }
                         else if (sentenceWords >= 3 && sentenceWords < 28
                             && IsNormalCapitalizedWord(nextWord)
@@ -2539,15 +2551,12 @@ namespace Murmur.App.Core
                             lowerNext = true;
                         }
                     }
-                    else if (finalPass && mode == PunctuationMode.Minimal)
+                    else if (mode == PunctuationMode.Minimal)
                     {
                         if (prevIncomplete)
                         {
-                            if (CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
-                            {
-                                softened = true;
-                                lowerNext = true;
-                            }
+                            lowerNext = CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords);
+                            softened = lowerNext || (ellipsis && IsPronounI(nextWord));
                         }
                         else if (sentenceWords >= 3 && sentenceWords < 28
                             && CanLowercasePunctuationNextWord(text, nextStart, nextEnd, vocabularyWords))
@@ -2561,12 +2570,6 @@ namespace Murmur.App.Core
 
                 if (softened)
                 {
-                    if (removeDots == null)
-                    {
-                        removeDots = new HashSet<int>();
-                        commaDots = new HashSet<int>();
-                        lowerPositions = new HashSet<int>();
-                    }
                     if (comma) commaDots.Add(dot);
                     else removeDots.Add(dot);
                     if (lowerNext) lowerPositions.Add(nextStart);
@@ -2578,7 +2581,7 @@ namespace Murmur.App.Core
                     lastEnd = -1;
                 }
             }
-            if (removeDots == null) return text;
+            if (removeDots.Count + commaDots.Count == 0) return text;
             StringBuilder result = new StringBuilder(len);
             for (int pos = 0; pos < len; pos++)
             {
@@ -2593,6 +2596,24 @@ namespace Murmur.App.Core
                 result.Append(ch);
             }
             return result.ToString();
+        }
+
+        private const string ClosingPunctuation = ",;:?!)]}\"'”’";
+
+        // Whether one full stop stays of the ellipsis in text[start, end): not at the beginning, not beside other
+        // punctuation, and not before a word that goes on in lower case or a number.
+        private static bool KeepsStop(string text, int start, int end)
+        {
+            if (start == 0 || text[start - 1] == '\n' || ".,;:?!".IndexOf(text[start - 1]) >= 0) return false;
+            if (end < text.Length && ClosingPunctuation.IndexOf(text[end]) >= 0) return false;
+            while (end < text.Length && text[end] != '\n' && !char.IsLetterOrDigit(text[end])) end++;
+            return end == text.Length || text[end] == '\n' || char.IsUpper(text[end])
+                || (start >= 3 && EqualsAsciiIgnoreCase(text, start - 3, "etc") && (start == 3 || !char.IsLetter(text[start - 4])));
+        }
+
+        private static bool IsPronounI(string word)
+        {
+            return word[0] == 'I' && (word.Length == 1 || word[1] == '\'' || word[1] == '’');
         }
 
         private static int SkipPunctuationWord(string text, int start)

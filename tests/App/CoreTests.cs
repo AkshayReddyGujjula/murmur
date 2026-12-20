@@ -881,8 +881,56 @@ namespace Murmur.Tests.App
                 "live safe applies balanced seam repair");
             Check(balanced.ApplyLiveSafe(balanced.ApplyLiveSafe("between dictation. and okay")) == "between dictation and okay",
                 "live safe punctuation is idempotent");
-            Check(fewer.ApplyLiveSafe("I think it's working. And sometimes it pauses.") == "I think it's working. And sometimes it pauses.",
-                "live safe does not merge conjunction sentences");
+            Check(fewer.ApplyLiveSafe("I think it's working. And sometimes it pauses.") == "I think it's working, and sometimes it pauses.",
+                "live safe merges sentences like the final pass");
+
+            // A pause is no "...": gone where the sentence goes on, else a full stop that the mode may soften.
+            // heard | Balanced | FewerBreaks | Minimal (null: the same)
+            string[][] pauses = {
+                new[] { "We can... do it tomorrow.", "We can do it tomorrow.", null, null },
+                new[] { "We can\u2026 do it tomorrow\u2026", "We can do it tomorrow.", null, null },
+                new[] { "We can \u2026 do it \u2026and go.", "We can do it and go.", null, null },
+                new[] { "It is late, \u2026 and dark.", "It is late and dark.", null, null },
+                new[] { "Fine but... It is late.", "Fine but. It is late.", "Fine but it is late.", "Fine but it is late." },
+                new[] { "Fine but... I am late.", "Fine but. I am late.", "Fine but I am late.", "Fine but I am late." },
+                new[] { "We went home... Then we slept...", "We went home. Then we slept.", null, "We went home, then we slept." },
+                new[] { "We went home... London was cold.", "We went home. London was cold.", null, null },
+                new[] { "No... it is fine.", "No it is fine.", null, null },
+                new[] { "A... thing like that.", "A thing like that.", null, null },
+                new[] { "Is it?... It is.", "Is it? It is.", null, null },
+                new[] { "Is it...? It is...!", "Is it? It is!", null, null },
+                new[] { "We stopped. .. The rain came.", "We stopped. The rain came.", null, "We stopped. The rain came." },
+                new[] { "Tea, milk, etc... and cake.", "Tea, milk, etc. and cake.", null, null },
+                new[] { "Tea, milk, etc... Then cake.", "Tea, milk, etc. Then cake.", null, null },
+                new[] { "We went home..., and slept.", "We went home, and slept.", null, null },
+                new[] { "... and then we left.", "and then we left.", null, null },
+                new[] { ". Then we left.", "Then we left.", null, null },
+                new[] { "...", "", null, null },
+                new[] { "We paid... 20 pounds.", "We paid 20 pounds.", null, null },
+                new[] { "We need Node.js... and npm.", "We need Node.js and npm.", null, null },
+                new[] { "It is from 1...10 and 1\u202610.", "It is from 1...10 and 1\u202610.", null, null },
+                new[] { "Call f(...args) or f(...) there.", "Call f(...args) or f(...) there.", null, null },
+                new[] { "...args is right.", "...args is right.", null, null },
+                new[] { "Go to ..\\src or ../src now.", "Go to ..\\src or ../src now.", null, null },
+                new[] { "Run `a ... b` now.", "Run `a ... b` now.", null, null },
+            };
+            foreach (string[] c in pauses)
+            {
+                for (int mode = 0; mode < 3; mode++)
+                {
+                    TextPipeline pipeline = new[] { balanced, fewer, minimal }[mode];
+                    string expected = c[mode + 1] ?? c[1], applied = pipeline.Apply(c[0]), live = pipeline.ApplyLiveSafe(c[0]);
+                    Check(applied == expected, "ellipsis: [" + c[0] + "] gave [" + applied + "] in mode " + mode);
+                    Check(live == expected, "ellipsis while typing live: [" + c[0] + "] gave [" + live + "] in mode " + mode);
+                    Check(pipeline.Apply(applied) == applied, "ellipsis: done once [" + applied + "]");
+                }
+            }
+            Check(verbatimPipeline.Apply("We can... do it\u2026") == "We can... do it\u2026" && verbatimPipeline.ApplyLiveSafe("We can...") == "We can...",
+                "verbatim keeps every ellipsis");
+            TextRules dotRules = new TextRules();
+            dotRules.Replacements.Add(new ReplacementRule { From = "three dots", To = "... yes" });
+            string dots = new TextPipeline(dotRules).Apply("Type three dots now.");
+            Check(dots == "Type... yes now.", "an ellipsis from a replacement stays [" + dots + "]");
             Check(TextPipeline.ApplyPunctuation("between dictation. and okay", PunctuationMode.Balanced) == "between dictation and okay",
                 "static punctuation stage repairs seam");
 
