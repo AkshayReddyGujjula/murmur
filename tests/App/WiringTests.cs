@@ -74,6 +74,7 @@ namespace Murmur.Tests.App
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
                 HeldStopAfterAnEdit();
+                OpenStopAndTheUser();
                 HeldStopOnlyBehindItsSentence();
                 HeldStopInOtherWays();
                 EditingKeepsLiveTyping();
@@ -398,6 +399,7 @@ namespace Murmur.Tests.App
             public IntPtr Foreground = FakeTarget, Focus = FakeFocus;
             public bool Modifier, MouseHeld, Selection, PasswordTail, TailTimesOut;
             public string EditorId = "421.7";
+            public int OpenFrom = -1;      // where the committed text of the updates may still change
             public string After;            // what follows the caret; null: an editor that does not tell
             public long Now = 1000;
             public int TailReads;
@@ -569,7 +571,9 @@ namespace Murmur.Tests.App
             {
                 lastCommitted = committed;
                 lastTentative = tentative;
-                Call(App, "ApplyLivePreviewUpdate", LiveUpdate(committed, tentative, committed, committed.Length > 0));
+                LiveAgreementUpdate update = LiveUpdate(committed, tentative, committed, committed.Length > 0);
+                update.OpenFrom = OpenFrom;
+                Call(App, "ApplyLivePreviewUpdate", update);
             }
 
             public void Poll(int advanceMs)
@@ -918,6 +922,64 @@ namespace Murmur.Tests.App
                         Check(end == typed + ".", tier + ": native streaming, the end (" + end + ")");
                     }
                 }
+            }
+        }
+
+        // The user does something while the word after the pause is settled but the stop and the capital are still open,
+        // and then they change: what stood in the box stays as the user left it, and no word is lost or typed twice.
+        private static void OpenStopAndTheUser()
+        {
+            const string home = "We went home early that day", later = home + ", then we slept well";
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                bool waits = tier == LiveTargetTier.TierC_CommittedOnly;   // there the open word is not typed yet
+                string open = waits ? home : home + ". Then we", rest = waits ? " then we slept well" : " slept well";
+                // what the user does | box after it | box at the end
+                string[][] cases = {
+                    new[] { "types a letter", open + "x", open + "x" + rest },
+                    new[] { "changes a word", open.Replace("went", "ran"), open.Replace("went", "ran") + rest },
+                    new[] { "sends the message", "", rest.TrimStart() },
+                    new[] { "clicks elsewhere", null, tier == LiveTargetTier.TierB_Guarded ? home + ". Then we slept well" : later },
+                };
+                foreach (string[] c in cases)
+                    foreach (bool finalOnly in new[] { false, true })
+                    {
+                        if (finalOnly && c[1] == null) continue;
+                        using (AwayHarness take = PauseTake(tier))
+                        {
+                            string name = tier + ", open stop, " + c[0] + (finalOnly ? ", then only the final text: " : ": ");
+                            SpeakWords(take, "", home + ".");
+                            take.Quiet(1300);
+                            take.OpenFrom = home.Length;
+                            Speak(take, home + ". Then", "we");
+                            Check(take.Text == open, name + "before it (" + take.Text + ")");
+                            if (c[1] != null)
+                            {
+                                take.Edit(c[1]);
+                                PressAndWait(take, c[1].Length == 0 ? Enter : Back);
+                                Check(take.Text == c[1], name + "nothing is typed behind it (" + take.Text + ")");
+                            }
+                            else
+                            {
+                                take.Click(FakeTarget, true);
+                                take.PlaceCaret(3);
+                            }
+                            take.OpenFrom = -1;
+                            if (c[1] == null)
+                            {
+                                SpeakAgain(take, home + ", then we slept");
+                                for (int i = 0; i < 4 && take.Paused; i++) take.Poll(800);
+                                take.Drain();
+                            }
+                            if (!finalOnly)
+                            {
+                                SpeakWords(take, home + ", then we", later);
+                                Check(take.Text == c[2], name + "speech goes on (" + take.Text + ")");
+                            }
+                            string end = Final(take, later + "."), expected = c[1] == null ? later : c[2];
+                            Check(end == expected + ".", name + "the end (" + end + ")");
+                        }
+                    }
             }
         }
 
