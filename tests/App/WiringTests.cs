@@ -72,6 +72,7 @@ namespace Murmur.Tests.App
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
                 SlowBoxKeepsTyping();
+                SlowPasswordAnswersKeepTyping();
                 ThinkingPauses();
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
@@ -584,17 +585,31 @@ namespace Murmur.Tests.App
                 LiveAgreementUpdate update = LiveUpdate(committed, tentative, committed, committed.Length > 0);
                 update.OpenFrom = OpenFrom;
                 Call(App, "ApplyLivePreviewUpdate", update);
+                LateAnswer();
             }
 
             public void Poll(int advanceMs)
             {
                 Now += advanceMs;
-                Call(App, "PollLiveTypingPauseResume");
-                while (Flag("_liveCaretMoving"))
+                do
                 {
-                    System.Threading.Thread.Sleep(1);
-                    Application.DoEvents();
+                    Call(App, "PollLiveTypingPauseResume");
+                    while (Flag("_liveCaretMoving"))
+                    {
+                        System.Threading.Thread.Sleep(1);
+                        Application.DoEvents();
+                    }
                 }
+                while (LateAnswer());
+            }
+
+            // On a busy PC even this box may need too long for a read: its answer comes through the message loop.
+            private bool LateAnswer()
+            {
+                object read = ReadMs > 0 ? null : typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(App);
+                if (read == null) return false;
+                Settle(this);
+                return true;
             }
 
             public void Leave()
@@ -618,6 +633,7 @@ namespace Murmur.Tests.App
                 {
                     if (Flag("_liveUseSpeculative")) Call(App, "RunLiveCatchUpStep");
                     else App.SendNextLiveTypeRun(Send);
+                    LateAnswer();
                 }
                 Check(!Flag("_liveCatchUpFlushing"), "a catch-up always ends");
                 Check(Recorded.Length == 0 || Text.EndsWith(Recorded, StringComparison.Ordinal), "the typed record matches the document");
@@ -782,10 +798,80 @@ namespace Murmur.Tests.App
             }
         }
 
+        // An app that needs answerMs to say that the focus is in no password box. The clock of the kept answer runs
+        // five times as fast, so its five seconds end several times in this take.
+        private static void SlowPasswordAnswersKeepTyping()
+        {
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded })
+                foreach (int answerMs in new[] { 20, 300 })
+                    using (AwayHarness take = new AwayHarness(tier, true))
+                    {
+                        Stopwatch time = Stopwatch.StartNew();
+                        long waited = 0, longest = 0, still = 0, lastSent = 0;
+                        int refused = 0, probes = 0;
+                        UiaPasswordCheck.ResetCacheForTests();
+                        UiaPasswordCheck.ClockOverride = delegate { return 1000 + time.ElapsedMilliseconds * 5; };
+                        UiaPasswordCheck.ProbeOverride = delegate { probes++; Thread.Sleep(answerMs); return PasswordCheckResult.NotPassword; };
+                        Set(take.App, "_liveSenderOverride", new TrayApp.LiveInputSender(
+                            delegate(LiveTypingTarget target, int backspaces, string text, bool cache, out bool partial, out string error)
+                            {
+                                Stopwatch wait = Stopwatch.StartNew();
+                                PasswordCheckResult answer = UiaPasswordCheck.CheckForeground(FakeTarget, FakeFocus, cache,
+                                    UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds);
+                                waited += wait.ElapsedMilliseconds;
+                                longest = Math.Max(longest, wait.ElapsedMilliseconds);
+                                if (answer == PasswordCheckResult.NotPassword)
+                                {
+                                    still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                                    lastSent = time.ElapsedMilliseconds;
+                                    return take.Send(target, backspaces, text, cache, out partial, out error);
+                                }
+                                refused++;
+                                partial = false;
+                                error = "slow";
+                                return LiveSendResult.UiaTimeout;
+                            }));
+                        try
+                        {
+                            string[] words = SlowWords.Split(' ');
+                            UiaPasswordCheck.CheckForeground(FakeTarget, FakeFocus, false); // at take start, as InspectTarget does
+                            for (int i = 1; i <= words.Length; i++)
+                            {
+                                take.Now = 1000 + time.ElapsedMilliseconds;
+                                take.Say(String.Join(" ", words, 0, i), "");
+                                for (int j = 0; j < 4; j++)
+                                {
+                                    Pump(20);
+                                    take.Now = 1000 + time.ElapsedMilliseconds;
+                                    Call(take.App, "PollLiveTypingPauseResume");
+                                }
+                            }
+                            still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                            int missing = words.Length - take.Text.Split(' ').Length;
+                            if (Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS") != null)
+                                Console.WriteLine("  {0}, password answer in {1} ms: UI waited {2} ms (longest {3}), {4} sends refused, nothing typed for {5} ms, {6} words missing, {7} questions{8}",
+                                    tier, answerMs, waited, longest, refused, still, missing, probes, take.Flag("_liveTypingUiaTimedOut") ? ", STOPPED" : take.Paused ? ", paused" : "");
+                            else Check(missing <= 1 && !take.Flag("_liveTypingUiaTimedOut"), tier + ", " + answerMs + " ms: slow answers stop nothing (" + take.Text + ")");
+                        }
+                        finally
+                        {
+                            Pump(answerMs + 50); // the last question has its answer
+                            UiaPasswordCheck.ProbeOverride = null;
+                            UiaPasswordCheck.ClockOverride = null;
+                            UiaPasswordCheck.ResetCacheForTests();
+                        }
+                    }
+        }
+
         // A busy PC may need more than the 40 ms for a read.
         private static void Settle(AwayHarness take)
         {
-            for (int i = 0; i < 200 && typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(take.App) != null; i++) Pump(10);
+            for (int i = 0; i < 300; i++)
+            {
+                object read = typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(take.App);
+                if (read == null || (bool)read.GetType().GetField("Answered").GetValue(read)) return;
+                Pump(10);
+            }
         }
 
         private static void Pump(int ms)
@@ -1543,14 +1629,24 @@ namespace Murmur.Tests.App
                 int checks = 0;
                 Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
                     delegate { checks++; return LiveSendResult.UiaTimeout; }));
+                take.TailTimesOut = true;
                 take.Leave();
                 take.Foreground = FakeTarget;
                 for (int i = 0; i < 60; i++) take.Poll(120);
                 Check(checks >= LivePauseResumeGate.DefaultMaxVerifyAttempts && checks <= 13 && take.Paused && !take.Flag("_liveTypingUiaTimedOut"),
                     "slow password checks are retried, then only now and then (got " + checks + ")");
-                Set(take.App, "_liveCheckTargetOverride", null);
+                take.TailTimesOut = false;
                 take.Poll((int)LivePauseResumeGate.SlowVerifyRetryMs);
-                Check(!take.Paused, "a check that answers again resumes without leaving once more");
+                Check(!take.Paused && take.Text == "hello", "the box itself says that it takes no password: typing resumes without leaving once more");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello", "");
+                Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(delegate { return LiveSendResult.UiaTimeout; }));
+                take.PasswordTail = true;
+                take.Leave();
+                take.Return();
+                Check(take.Flag("_liveTypingPasswordDetected"), "a password box is refused also when only the box itself says so");
             }
             // A password check that answers too late during a send says nothing about the target.
             using (AwayHarness take = VerifiedTake())

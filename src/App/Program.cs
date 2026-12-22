@@ -2909,7 +2909,8 @@ namespace Murmur.App
                     PasswordCheckResult passwordCheck = PasswordCheckResult.Unknown;
                     try
                     {
-                        passwordCheck = AutoPaste.CheckFocusPassword(window, focus, false, 60,
+                        // Nothing waits for this thread, and without an answer the space before the first word is lost.
+                        passwordCheck = AutoPaste.CheckFocusPassword(window, focus, false, 1000,
                             UiaPasswordCheck.LiveBurstCacheMilliseconds);
                     }
                     catch (Exception) { passwordCheck = PasswordCheckResult.Unknown; }
@@ -2927,7 +2928,7 @@ namespace Murmur.App
                         return;
                     }
                     UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        window, focus, UiaPasswordCheck.MaxTailChars, 180, false, true);
+                        window, focus, UiaPasswordCheck.MaxTailChars, 1000, false, true);
                     // A heavy Chromium app takes up to half a second to build its text after the first look.
                     if ((tail.TimedOut || IsBarePane(tail)) && IsChromium(AutoPaste.Inspect(window).ClassName))
                     {

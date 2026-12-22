@@ -277,6 +277,7 @@ namespace Murmur.App.Core
             public readonly IntPtr Window;
             public readonly IntPtr Focus;
             public readonly Func<IntPtr, IntPtr, PasswordCheckResult> CustomProbe;
+            public readonly long AskedAtMs = NowMs();
             public bool Completed;
             public PasswordCheckResult Result = PasswordCheckResult.Unknown;
 
@@ -385,6 +386,31 @@ namespace Murmur.App.Core
             }
         }
 
+        // While typing: asks again in the background when the answer is half as old as it may get, so that the next words
+        // do not have to wait for a slow app. Only for the control the last answer was about.
+        internal static void RenewTakeCache(IntPtr window)
+        {
+            lock (Sync)
+            {
+                if (!hasCache || workerBusy || cachedWindow != window || NowMs() - cachedAtMs < TakeBurstCacheMilliseconds / 2) return;
+                StartProbeLocked(new ProbeRequest(cachedWindow, cachedFocus, ProbeOverride));
+            }
+        }
+
+        // Whether the app has said lately that no password box has the focus.
+        internal static bool HasTakeAnswer(IntPtr window)
+        {
+            lock (Sync) { return hasCache && cachedWindow == window && NowMs() - cachedAtMs < TakeBurstCacheMilliseconds; }
+        }
+
+        private static void StartProbeLocked(ProbeRequest request)
+        {
+            EnsureWorkerLocked();
+            activeRequest = request;
+            workerBusy = true;
+            WakeWorker.Set();
+        }
+
         internal static PasswordCheckResult CheckForeground(IntPtr window, IntPtr focus, bool allowCache)
         {
             return CheckForeground(window, focus, allowCache, DefaultTimeoutMilliseconds);
@@ -430,12 +456,9 @@ namespace Murmur.App.Core
                 }
                 else
                 {
-                    EnsureWorkerLocked();
                     request = new ProbeRequest(window, focus, ProbeOverride);
-                    activeRequest = request;
-                    workerBusy = true;
+                    StartProbeLocked(request);
                     started = true;
-                    WakeWorker.Set();
                 }
             }
 
@@ -451,8 +474,9 @@ namespace Murmur.App.Core
 
             if (!started)
             {
-                // We waited for an earlier hung call to finish; retry at most once for our own target.
-                return allowRetryAfterBusy ? CheckForegroundCore(window, focus, false, wait, false, cacheWindowMs) : PasswordCheckResult.Unknown;
+                // We waited for an earlier hung call to finish; retry at most once for our own target. Its answer counts
+                // where a kept one does.
+                return allowRetryAfterBusy ? CheckForegroundCore(window, focus, allowCache, wait, false, cacheWindowMs) : PasswordCheckResult.Unknown;
             }
 
             PasswordCheckResult result = request.Result;
@@ -522,6 +546,16 @@ namespace Murmur.App.Core
                     {
                         if (activeRequest == req) activeRequest = null;
                         workerBusy = false;
+                        // Kept also when nobody waits for it any more; it is as old as its question.
+                        if (req.Result == PasswordCheckResult.IsPassword) hasCache = false;
+                        else if (req.Result == PasswordCheckResult.NotPassword)
+                        {
+                            cachedWindow = req.Window;
+                            cachedFocus = req.Focus;
+                            cachedAtMs = req.AskedAtMs;
+                            cachedResult = req.Result;
+                            hasCache = true;
+                        }
                         Monitor.PulseAll(Sync);
                     }
                     req.Signal();

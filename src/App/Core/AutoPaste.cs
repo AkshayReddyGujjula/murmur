@@ -559,7 +559,7 @@ namespace Murmur.App.Core
         private static int ownIntegrity = -2;
         private static readonly uint CurrentProcessId = GetCurrentProcessId();
 
-        public static PasteTargetInfo Inspect(IntPtr window)
+        public static PasteTargetInfo Inspect(IntPtr window, bool allowPasswordCache = false)
         {
             PasteTargetInfo info = new PasteTargetInfo();
             info.OwnIntegrity = CurrentIntegrity();
@@ -595,7 +595,8 @@ namespace Murmur.App.Core
                     }
                     else if (window == GetForegroundWindow() && processId != 0 && processId != CurrentProcessId)
                     {
-                        PasswordCheckResult uia = UiaPasswordCheck.CheckForeground(window, focus, false);
+                        PasswordCheckResult uia = UiaPasswordCheck.CheckForeground(window, focus, allowPasswordCache,
+                            UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds);
                         if (uia == PasswordCheckResult.IsPassword) info.PasswordField = true;
                         else if (uia == PasswordCheckResult.Unknown) info.PasswordCheckUnknown = true;
                     }

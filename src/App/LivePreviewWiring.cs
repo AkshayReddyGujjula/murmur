@@ -128,6 +128,7 @@ namespace Murmur.App
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
         private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
+        private long _livePasswordWaitSinceMs;    // since when no words went out as the password check gives no answer; 0: they do
         private LateTailRead _liveLateRead;       // a read of the box that is still waiting for its answer, or has one to use
         private long _liveTailWrongSinceMs;       // since when the box has not ended with the typed text; 0: it does
         // Test seams; null in production.
@@ -269,6 +270,7 @@ namespace Murmur.App
         }
         private bool _liveTypingEligible;
         private bool _liveTargetAsleep;           // not eligible only because a Chromium app has not built its text yet
+        private bool _liveTargetUnchecked;        // no target only because the password check was too slow
         private bool _liveTypingFocusLost;
         private bool _liveTypingPausedForCommand;
         private bool _liveTypingDiverged;
@@ -362,6 +364,7 @@ namespace Murmur.App
                     ? UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out targetReason)
                     : UnicodeTextInjector.CaptureAndCheck(out targetReason);
                 _liveTypingEligible = _liveTarget != null;
+                _liveTargetUnchecked = _takeTarget != null && targetReason == LiveTypingGuard.PasswordCheckTooSlow;
                 if (_takeTarget != null && _takeTarget.EditUnfinished)
                 {
                     _liveTypingEligible = false;
@@ -406,6 +409,24 @@ namespace Murmur.App
             // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
             // committed-only typing, zero mid-speech backspaces.
             _liveUseSpeculative = speculativeSetting && _liveTargetTier != LiveTargetTier.TierC_CommittedOnly && _input != null;
+        }
+
+        // The app was too slow to say at take start whether its box is a password box. Its answer is kept when it comes
+        // (see UiaPasswordCheck), so this asks for it again until then, unless the user has left or touched anything.
+        private void CheckLiveTargetAgain()
+        {
+            if (_stopping || CurrentForeignGeneration() != _liveTakeStartForeignGeneration || QueryLiveForeground() != _takeTarget.Window)
+            {
+                _liveTargetUnchecked = false;
+                return;
+            }
+            if (!UiaPasswordCheck.HasTakeAnswer(_takeTarget.Window)) return;
+            _liveTargetUnchecked = false;
+            string reason;
+            _liveTarget = UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out reason, true);
+            _liveTypingEligible = _liveTarget != null && !_takeTarget.EditUnfinished;
+            ReadLiveTarget(_takeId);
+            if (_liveTypingEligible) _log.Info("Live typing starts after all in take " + _takeId + ": the app has answered.");
         }
 
         // The app has built its text only after live typing looked: look once more, unless the user has left or
@@ -1669,6 +1690,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true; // only now does the document depend on it
                 _liveModifierWaitWatch = null;
+                _livePasswordWaitSinceMs = 0;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
                 _liveTypedBuilder.Append(_livePatcher.TypedText);
@@ -1923,6 +1945,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true;
                 _liveModifierWaitWatch = null;
+                _livePasswordWaitSinceMs = 0;
                 _liveTypedBuilder.Append(chunk);
                 _liveCaretLeadingSpacePending = false;
                 _liveTypeOffset += runLength;
@@ -2367,13 +2390,27 @@ namespace Murmur.App
                 DeferLiveSendForForeignInput();
                 return true;
             }
-            // A slow answer says nothing about the target: look again, as after a click.
+            // A slow answer says nothing about the target: look again, as after a click. In a box that cannot be read the
+            // words wait for the answer, which is kept when it comes.
             if (result == LiveSendResult.UiaTimeout && CanVerifyLiveCaret && !_stopping)
             {
                 EnterLiveTypingPendingClickVerify("PasswordCheckTimeout");
                 return true;
             }
+            if (result == LiveSendResult.UiaTimeout && !_stopping && _input != null && PasswordAnswerMayStillCome())
+            {
+                if (_liveTypeTimer != null) _liveTypeTimer.Interval = 100;
+                return true;
+            }
             return (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged) && PauseForLostTarget();
+        }
+
+        private const int LivePasswordWaitMs = 5000;
+
+        private bool PasswordAnswerMayStillCome()
+        {
+            if (_livePasswordWaitSinceMs == 0) _livePasswordWaitSinceMs = PauseClockMs();
+            return PauseClockMs() - _livePasswordWaitSinceMs < LivePasswordWaitMs;
         }
 
         // Foreign input the pause gate has not accounted for: either still to be classified or,
@@ -2412,11 +2449,13 @@ namespace Murmur.App
         private void PollLiveTypingPauseResume()
         {
             if (_liveActiveMode != LivePreviewMode.TypeLive && _liveActiveMode != LivePreviewMode.Both) return;
+            if (_liveTargetUnchecked) CheckLiveTargetAgain();
             if (_liveTarget == null || _liveCatchUpFlushing || !IsLiveTypingUsable()) return;
 
             IntPtr currentFocus;
             bool inFront = IsLiveTargetInFront(_liveTarget, out currentFocus);
             LivePauseResumeGate gate = PauseGate;
+            if (inFront && !gate.IsPaused) UiaPasswordCheck.RenewTakeCache(_liveTarget.WindowHandle);
             if (_liveTextAfterReadsLeft > 0 && inFront && !gate.IsPaused) ReadTextAfterFirstWords();
             bool wasPaused = gate.IsPaused;
             LiveResumeAction action = gate.EvaluateTick(PauseClockMs(), inFront, UnicodeTextInjector.IsModifierHeld(),
@@ -2456,7 +2495,7 @@ namespace Murmur.App
             ThreadPool.QueueUserWorkItem(delegate
             {
                 UiaTextTailResult tail;
-                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, UiaPasswordCheck.MaxTailChars, 500, true, true); }
+                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, UiaPasswordCheck.MaxTailChars, 1500, true, true); }
                 catch (Exception) { return; }
                 Post(delegate { if (takeId == _takeId) OnTextAfterFirstWords(tail, typed, generation); });
             });
@@ -2549,13 +2588,9 @@ namespace Murmur.App
                 return;
             }
             if (check == LiveSendResult.ModifierHeld) return;
-            if (check == LiveSendResult.UiaTimeout)
-            {
-                NoteCaretProblem("PasswordCheckTimeout");
-                gate.OnVerifyTimedOutOrUnsupported();
-                return;
-            }
-            if (check != LiveSendResult.Sent)
+            // The read of the box below asks that same box whether it takes a password, before it reads any text.
+            if (check == LiveSendResult.UiaTimeout) NoteCaretProblem("PasswordCheckTimeout");
+            else if (check != LiveSendResult.Sent)
             {
                 gate.NoteFocusLeft();
                 return;
@@ -3972,7 +4007,7 @@ namespace Murmur.App
             _liveTargetInputAtMs = 0;
             _liveEditGapMs = -1;
             _liveWordsAtRest = 0;
-            _liveMenuOpen = _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
+            _liveMenuOpen = _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveTargetUnchecked = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             _livePauseHeardMs = _liveEditAudioMs = 0;
@@ -4006,7 +4041,7 @@ namespace Murmur.App
             _liveStopReasonsLogged = 0;
             _liveTailUnverifiedLogged = false;
             _liveLateRead = null;
-            _liveTailWrongSinceMs = 0;
+            _liveTailWrongSinceMs = _livePasswordWaitSinceMs = 0;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
             _liveStreamingWanted = false;
