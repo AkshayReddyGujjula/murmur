@@ -214,12 +214,8 @@ namespace Murmur.App.Audio
                 long defaultPeriod = 0;
                 long minPeriod = 0;
                 audioClient.GetDevicePeriod(out defaultPeriod, out minPeriod);
-                long bufferDuration = loopback ? 1000000L : WasapiNative.TargetBufferDurationHns;
-                if (defaultPeriod > 0)
-                {
-                    long minSuggested = loopback ? defaultPeriod * 4L : defaultPeriod;
-                    if (minSuggested > bufferDuration) bufferDuration = minSuggested;
-                }
+                // 1 s: the thread that reads this buffer also writes the WAV, and a flush to a busy disk must not lose sound.
+                long bufferDuration = Math.Max(10000000L, defaultPeriod);
 
                 uint streamFlags = loopback
                     ? WasapiNative.AudclntStreamFlagsLoopback

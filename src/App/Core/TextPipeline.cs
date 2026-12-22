@@ -1178,7 +1178,9 @@ namespace Murmur.App.Core
                 letters.Append(char.ToLowerInvariant(c));
             }
             if (letters == null || letters.Length == 0) return false;
-            return GetCommonWords().Contains(letters.ToString());
+            string plain = letters.ToString();
+            // A word to warn about, but not one of the list: there it would change what fuzzy matching finds.
+            return plain == "cloud" || GetCommonWords().Contains(plain);
         }
 
         private sealed class Phrase
@@ -1401,10 +1403,12 @@ namespace Murmur.App.Core
         private Dictionary<string, List<FuzzyTerm>> fuzzyBySkeleton;
         private readonly int maxFuzzyWords;
         private readonly VoiceCommandSet commands;
+        private readonly MisheardName misheardName;
 
         public TextPipeline(TextRules rules)
         {
             rules = rules.Bounded();
+            misheardName = MisheardName.Create(rules);
             commands = VoiceCommandSet.Build(rules);
             verbatim = rules.Verbatim;
             removeFillers = rules.RemoveFillers;
@@ -1545,6 +1549,7 @@ namespace Murmur.App.Core
             List<ProtectedMatch> protectedMatches;
             try { protectedMatches = FindProtectedMatches(text); }
             catch (RegexMatchTimeoutException) { return text; }
+            text = CorrectName(text, protectedMatches, true);
 
             StringBuilder result = new StringBuilder(text.Length);
             List<Span> literalSpans = new List<Span>(protectedMatches.Count);
@@ -1885,6 +1890,7 @@ namespace Murmur.App.Core
 
             if (wholeTake && snippets.Count != 0 && !object.ReferenceEquals(text, transcript) &&
                 snippets.TryGetValue(TrimTrigger(text), out snippet)) return snippet;
+            text = CorrectName(text, protectedMatches, false);
 
             StringBuilder result = new StringBuilder(text.Length);
             bool checkCleanedSnippet = wholeTake && removeFillers && snippets.Count != 0;
@@ -1936,6 +1942,26 @@ namespace Murmur.App.Core
                 catch (RegexMatchTimeoutException) { }
             }
             return ApplyPunctuationCore(text, punctuationMode, vocabularyWords, literalSpans);
+        }
+
+        // Quoted text, paths, addresses and so on keep what they say; their places move with the text.
+        private string CorrectName(string text, List<ProtectedMatch> protectedMatches, bool live)
+        {
+            List<int> found = misheardName == null ? null : misheardName.Find(text, live);
+            for (int i = found == null ? -1 : found.Count - 1; i >= 0; i--)
+            {
+                int at = found[i], m = protectedMatches.Count;
+                while (m > 0 && protectedMatches[m - 1].Index > at) m--;
+                if (m > 0 && protectedMatches[m - 1].Index + protectedMatches[m - 1].Length > at) continue;
+                text = text.Substring(0, at) + MisheardName.Name + text.Substring(at + 5);
+                for (; m < protectedMatches.Count; m++)
+                {
+                    ProtectedMatch moved = protectedMatches[m];
+                    moved.Index++;
+                    protectedMatches[m] = moved;
+                }
+            }
+            return text;
         }
 
         private sealed class FuzzyWorkspace
@@ -3763,7 +3789,7 @@ namespace Murmur.App.Core
                     wEnd = next;
                 }
 
-                if (best == null) continue;
+                if (best == null || misheardName != null && MisheardName.IsOrdinary(text, firstStart)) continue;
                 if (result == null) result = new StringBuilder(len);
                 result.Append(text, copied, firstStart - copied).Append(best.Term);
                 copied = bestEnd;

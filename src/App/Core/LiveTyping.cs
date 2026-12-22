@@ -750,10 +750,12 @@ namespace Murmur.App.Core
         private readonly List<string[]> phrases = new List<string[]>();
         private readonly VoiceCommandSet commands = VoiceCommandSet.Empty;
         private readonly bool holdTrailingFillers;
+        private readonly bool holdMisheardName;
         private int maxPhraseWords;
 
         public LiveTypingCommandGuard(TextRules rules)
         {
+            holdMisheardName = MisheardName.Create(rules) != null;
             holdTrailingFillers = rules != null && !rules.Verbatim && rules.RemoveFillers;
             if (rules == null || rules.Verbatim) return;
             commands = VoiceCommandSet.Build(rules.Bounded());
@@ -821,6 +823,12 @@ namespace Murmur.App.Core
         public int TrailingFillerWordCount(IList<string> rawWords)
         {
             return holdTrailingFillers ? LiveTypingReconciler.TrailingFillerWordCount(rawWords) : 0;
+        }
+
+        // True when the last item of rawWords before the held ones may still turn out to be a misheard name.
+        internal bool EndsWithOpenName(IList<string> rawWords, int held)
+        {
+            return holdMisheardName && rawWords.Count > held && MisheardName.IsOpen(rawWords[rawWords.Count - 1 - held]);
         }
 
         // Returns how many trailing items of rawWords form a proper prefix of any multi-word phrase,

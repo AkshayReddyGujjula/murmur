@@ -33,6 +33,7 @@ namespace Murmur.Tests.App
                 CheckPromotedWavWriterAndBackup();
                 CheckManifestRoundTrip();
                 CheckChunkerBoundaries();
+                CheckTranscriptLines();
                 CheckChunkerResumeSeam();
                 CheckTransientRetry();
                 CheckJsonlAndExportRendering();
@@ -43,6 +44,7 @@ namespace Murmur.Tests.App
                 CheckSettingsDefaultsAndMeetingTextRules();
                 CheckClaudeSkill();
                 CheckBacklogQueueAndSlowTranscriberSession();
+                CheckFailedPieces();
                 Console.WriteLine("PASS: Meetings timeline alignment, WAV rewrite/repair, manifest, chunker, export, echo dedup, recovery, retention, settings and backlog queue (" + checks + " checks).");
                 return 0;
             }
@@ -515,7 +517,7 @@ namespace Murmur.Tests.App
             short[] silence1s = new short[16000];
             short[] speech1s = MakeTone(16000, 300.0, 0.2);
 
-            // 1) Silence skipped, then 7 s speech + 1 s silence -> cuts around 7-8 s.
+            // 1) Silence skipped, then 7 s of speech. A short pause stays inside the piece, a long one ends it.
             MeetingChunker chunker = new MeetingChunker("You");
             Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "leading silence emits nothing");
             Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "more silence emits nothing");
@@ -526,8 +528,10 @@ namespace Murmur.Tests.App
                 if (res != null) emitted.AddRange(res);
             }
             Check(emitted.Count == 0, "continuous 7s speech hasn't cut yet");
+            for (int i = 0; i < 5; i++)
+                Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "a pause of " + (i + 1) + " s does not cut");
             List<MeetingChunkSpec> afterPause = chunker.Feed(silence1s, 0, silence1s.Length);
-            Check(afterPause != null && afterPause.Count == 1, "1s pause after 7s speech cuts chunk");
+            Check(afterPause != null && afterPause.Count == 1, "a 6 s pause cuts");
             double chunkSec = (afterPause[0].CoreEndSample - afterPause[0].CoreStartSample) / 16000.0;
             Check(chunkSec >= 6.5 && chunkSec <= 8.5, "natural chunk duration in range (" + chunkSec + "s)");
             Check(afterPause[0].ReadStartSample <= afterPause[0].CoreStartSample, "read window includes lead padding");
@@ -559,6 +563,53 @@ namespace Murmur.Tests.App
             Check(capEndSec >= 27.4 && capEndSec <= 27.8, "hard cap cut at lowest-energy point at 27.5s (got " + capEndSec + "s)");
             MeetingChunkSpec flushed = capChunker.Flush();
             Check(flushed != null && flushed.ContiguousWithPrevious, "flush emits remaining tail marked contiguous");
+
+            // 3) At the cap the longest pause of the last 15 s wins over a shorter, later one.
+            MeetingChunker pauses = new MeetingChunker("You");
+            List<MeetingChunkSpec> cut = new List<MeetingChunkSpec>();
+            for (int tenth = 0; tenth < 310; tenth++)
+            {
+                bool quiet = (tenth >= 200 && tenth < 210) || (tenth >= 280 && tenth < 284);
+                List<MeetingChunkSpec> r = pauses.Feed(quiet ? silence1s : speech1s, 0, 1600);
+                if (r != null) cut.AddRange(r);
+            }
+            Check(cut.Count == 1 && cut[0].CoreEndSample == 205 * 1600, "cut in the middle of the longest pause (" + (cut.Count == 0 ? -1 : cut[0].CoreEndSample / 1600) + ")");
+
+            // 4) Quiet speech is heard over a quiet room, a steady fan just as loud is not.
+            MeetingChunker far = new MeetingChunker("You"), fan = new MeetingChunker("You");
+            List<MeetingChunkSpec> heard = new List<MeetingChunkSpec>();
+            short[] room = MakeTone(16000, 300.0, 0.0003), quietTone = MakeTone(16000, 300.0, 0.0012);
+            for (int i = 0; i < 20; i++)
+            {
+                heard.AddRange(far.Feed(i < 10 || i > 12 ? room : quietTone, 0, 16000) ?? new List<MeetingChunkSpec>());
+                Check(fan.Feed(quietTone, 0, 16000) == null, "a steady fan is not speech");
+            }
+            Check(heard.Count == 1 && heard[0].CoreStartSample <= 160000 && heard[0].CoreEndSample >= 208000, "quiet speech is transcribed whole");
+            Check(fan.Flush() == null, "a steady fan leaves nothing to transcribe");
+        }
+
+        private static void CheckTranscriptLines()
+        {
+            // "One two. Three four? five six" at one word a second, with a 2 s gap before "five".
+            var piece = new TranscriptSegment("Them", 10000, 24000, "One, two. Three four? \u201cfive 6\u201d");
+            long[] starts = { 300, 1300, 2300, 7000, 10000, 11000 };
+            string[] heard = { "One", "two.", "Three", "four?", "five", "six" };
+            TranscriptWord[] words = heard.Select((w, i) => new TranscriptWord { Text = w, StartMs = starts[i], EndMs = starts[i] + 600 }).ToArray();
+            List<TranscriptSegment> lines = TranscriptLines.Split(piece, words, 10000, true);
+            Check(String.Join("|", lines.Select(l => l.Text)) == "One, two. Three|four?|\u201cfive 6\u201d",
+                "new lines at pauses and after sentences (" + String.Join("|", lines.Select(l => l.Text)) + ")");
+            Check(lines[0].StartMs == 10000 && lines[0].EndMs == 12900 && lines[1].StartMs == 17000 && lines[2].StartMs == 20000 && lines[2].EndMs == 24000,
+                "each line has its own times");
+            Check(lines[1].Words.Length == 1 && lines[1].Words[0].TextOffset == 0 && lines[1].Words[0].StartMs == 17000, "word times move with their line");
+
+            // A sentence end starts a new line only once the line is long enough.
+            for (int i = 0; i < 6; i++) starts[i] = 300 + i * 1000;
+            for (int i = 0; i < 6; i++) words[i] = new TranscriptWord { Text = heard[i], StartMs = starts[i], EndMs = starts[i] + 900 };
+            Check(TranscriptLines.Split(piece, words, 10000, false).Count == 1, "short sentences stay together");
+            for (int i = 0; i < 6; i++) words[i] = new TranscriptWord { Text = heard[i], StartMs = i * 1900, EndMs = i * 1900 + 1800 };
+            lines = TranscriptLines.Split(piece, words, 10000, false);
+            Check(lines.Count == 2 && lines[0].Text == "One, two. Three four?" && lines[0].Words == null, "a long line ends with its sentence");
+            Check(TranscriptLines.Split(piece, null, 10000, true).Single().Text == piece.Text, "without word times the piece is one line");
         }
 
         // Feeds silence, 2 s of speech, then silence from a resume offset and returns the
@@ -569,7 +620,7 @@ namespace Murmur.Tests.App
             int quietSamples = quietFrames * MeetingChunker.FrameSamples;
             chunker.Feed(new short[quietSamples], 0, quietSamples);
             chunker.Feed(MakeTone(32000, 300.0, 0.2), 0, 32000);
-            List<MeetingChunkSpec> chunks = chunker.Feed(new short[32000], 0, 32000);
+            List<MeetingChunkSpec> chunks = chunker.Feed(new short[96000], 0, 96000);
             Check(chunks != null && chunks.Count == 1, "resumed chunker emits one chunk");
             return chunks[0];
         }
@@ -719,7 +770,7 @@ namespace Murmur.Tests.App
             public bool IsReady(out string reason) { reason = null; return true; }
             public void Prewarm() { }
 
-            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 int cur = Interlocked.Increment(ref inFlight);
                 if (cur > MaxConcurrent) MaxConcurrent = cur;
@@ -1091,7 +1142,7 @@ namespace Murmur.Tests.App
                 {
                     FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
                     for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320); // 2 s speech
-                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320); // 2 s silence
                     Interlocked.Decrement(ref micPacketsLeft);
                     return b;
                 };
@@ -1099,7 +1150,7 @@ namespace Murmur.Tests.App
                 {
                     FakeStreamBackend b = new FakeStreamBackend("Fake Speakers", false);
                     for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 10000 : -10000), 320); // 2 s speech
-                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320); // 2 s silence
                     return b;
                 };
 
@@ -1121,7 +1172,8 @@ namespace Murmur.Tests.App
                         finishedEvent.Set();
                     };
                     session.Start();
-                    Thread.Sleep(400);
+                    WaitForAudio(session, "micChunker", 64000);
+                    WaitForAudio(session, "systemChunker", 64000);
                     Check(session.StopAndWait(10000), "StopAndWait finishes slow transcriber backlog");
                 }
                 Check(finishedEvent.WaitOne(2000), "Finished event fired");
@@ -1262,6 +1314,146 @@ namespace Murmur.Tests.App
                 Check(twoRejected, "strict read rejects two invalid trailing lines");
             }
             finally { DeleteDirSafe(dir); }
+        }
+
+        private sealed class ScriptedTranscriber : IMeetingTranscriber
+        {
+            public Func<int, string> Reply;        // call number from 1; null = fails
+            public bool MayWorkLater = true;
+            public bool Ready = true;
+            public int Calls;
+            public bool IsReady(out string reason) { reason = Ready ? null : "none"; return Ready; }
+            public void Prewarm() { }
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
+            {
+                string text = Reply(Interlocked.Increment(ref Calls));
+                return new MeetingTranscribeOutcome { Ok = text != null, Text = text ?? "", MayWorkLater = MayWorkLater, ErrorMessage = "scripted" };
+            }
+        }
+
+        // Three spoken parts on the microphone, nothing on the other side.
+        private static string RunScripted(string root, IMeetingTranscriber engine, Action<MeetingSession> prepare, out MeetingSession session)
+        {
+            MeetingOptions options = new MeetingOptions();
+            options.MeetingsDirectory = root;
+            options.MicBackendFactory = delegate
+            {
+                FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
+                for (int part = 0; part < 3; part++)
+                {
+                    for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320);
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320);
+                }
+                return b;
+            };
+            options.LoopbackBackendFactory = delegate { return new FakeStreamBackend("Fake Speakers", false); };
+            session = new MeetingSession(options, engine);
+            session.FinalRetryDelaysMs = new[] { 0, 1, 1, 1 };
+            if (prepare != null) prepare(session);
+            session.Start();
+            WaitForAudio(session, "micChunker", 3 * 144000);
+            Check(session.StopAndWait(20000), "scripted meeting finishes");
+            return session.FolderPath;
+        }
+
+        // Until the fake device's packets are through, however busy this PC is.
+        private static void WaitForAudio(MeetingSession session, string chunker, long samples)
+        {
+            FieldInfo field = typeof(MeetingSession).GetField(chunker, BindingFlags.Instance | BindingFlags.NonPublic);
+            for (int i = 0; i < 1000 && ((MeetingChunker)field.GetValue(session)).TotalSamplesSeen < samples; i++) Thread.Sleep(10);
+        }
+
+        private static int CountOf(string text, string part)
+        {
+            return text.Split(new[] { part }, StringSplitOptions.None).Length - 1;
+        }
+
+        private static void CheckFailedPieces()
+        {
+            string root = NewTempDir("failed");
+            try
+            {
+                MeetingSession session;
+                // The first piece fails; it is tried again once the engine works and stands in its place.
+                var flaky = new ScriptedTranscriber { Reply = delegate(int n) { return n == 1 ? null : n == 2 ? "beta" : n == 3 ? "gamma" : "alpha"; } };
+                string folder = RunScripted(root, flaky, null, out session);
+                string md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                int spoken = CountOf(md, "**You**");
+                Check(spoken == 3 && flaky.Calls == 4 && session.NotTranscribedMs == 0 && md.IndexOf(MeetingExporter.EscapeMarkdown(MeetingExporter.NotTranscribedText)) < 0,
+                    "a failed piece is tried again (" + spoken + " pieces, " + flaky.Calls + " calls)");
+                List<TranscriptSegment> ordered = MeetingExporter.PrepareSegments(MeetingTranscriptStore.ReadSegments(Path.Combine(folder, MeetingPaths.TranscriptJsonlName)), true);
+                Check(ordered[0].StartMs < 1000 && ordered[0].Text != "beta" && md.IndexOf(ordered[0].Text) < md.IndexOf("beta"), "the late piece stands first, where it was spoken");
+                Check(MeetingManifest.Load(Path.Combine(folder, MeetingPaths.ManifestName)).Gaps.TrueForAll(delegate(MeetingGap g) { return !g.IsNotTranscribed; }), "no missing part is left in the manifest");
+
+                // An engine that never works: bounded tries, one visible line, and the time that is missing.
+                var dead = new ScriptedTranscriber { Reply = delegate { return null; } };
+                folder = RunScripted(root, dead, null, out session);
+                md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                string srt = File.ReadAllText(Path.Combine(folder, MeetingPaths.SrtName));
+                Check(dead.Calls > 3 && dead.Calls <= 3 * MeetingSession.MaxTriesPerPiece, "tries are bounded (" + dead.Calls + ")");
+                Check(CountOf(srt, MeetingExporter.NotTranscribedText) == 1 && CountOf(md, "could not be transcribed") == 1 && session.NotTranscribedMs > 5000,
+                    "the missing parts are shown once (" + session.NotTranscribedMs + " ms)");
+                Check(session.Manifest.Status == MeetingManifest.StatusFinished && !session.ExportFailed, "the meeting itself is finished");
+
+                // A piece the engine cannot take is tried once more only.
+                var poison = new ScriptedTranscriber { MayWorkLater = false, Reply = delegate { return null; } };
+                RunScripted(root, poison, null, out session);
+                Check(poison.Calls == 6, "a piece the engine cannot take gets one more try (" + poison.Calls + ")");
+
+                // The transcript file cannot be written for a while: nothing is lost.
+                FileStream held = null;
+                var fine = new ScriptedTranscriber();
+                fine.Reply = delegate(int n)
+                {
+                    if (n == 1) held = new FileStream(Path.Combine(fineFolder(root), MeetingPaths.TranscriptJsonlName), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                    if (n == 3) held.Dispose();
+                    return "piece " + n;
+                };
+                folder = RunScripted(root, fine, null, out session);
+                List<TranscriptSegment> saved = MeetingTranscriptStore.ReadSegments(Path.Combine(folder, MeetingPaths.TranscriptJsonlName));
+                Check(saved.Count == 3 && saved[0].Text == "piece 1", "pieces wait in memory until the file can be written (" + saved.Count + ")");
+
+                // The transcript can never be read back: reported, and left for the next start.
+                FileStream locked = null;
+                var ok = new ScriptedTranscriber();
+                ok.Reply = delegate(int n)
+                {
+                    if (n == 3) locked = new FileStream(Path.Combine(fineFolder(root), MeetingPaths.TranscriptJsonlName), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    return "part " + n;
+                };
+                folder = RunScripted(root, ok, null, out session);
+                locked.Dispose();
+                Check(session.ExportFailed && !File.Exists(Path.Combine(folder, MeetingPaths.MarkdownName)), "failed exports are reported");
+                Check(MeetingRecovery.ScanInterrupted(root).Contains(folder), "a meeting without exports is finished at the next start");
+                var later = new ScriptedTranscriber { Reply = delegate { return "part 3"; } };
+                Check(MeetingRecovery.RecoverMeeting(folder, later, null, null, true, null) != null, "it is recovered");
+                md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                Check(md.Contains("part 1") && md.Contains("part 2") && md.Contains("part 3") && later.Calls == 1, "with every piece (" + later.Calls + ")");
+
+                // Recovery: a part marked as missing in the middle is transcribed, and an engine that is not there costs nothing.
+                string manifestPath = Path.Combine(folder, MeetingPaths.ManifestName);
+                MeetingManifest crashed = MeetingManifest.Load(manifestPath);
+                crashed.Status = MeetingManifest.StatusRecording;
+                crashed.Gaps.Add(new MeetingGap { Track = "You", StartMs = 500, EndMs = 1500, Reason = MeetingGap.NotTranscribed });
+                crashed.Save(manifestPath);
+                Check(MeetingRecovery.RecoverMeeting(folder, new ScriptedTranscriber { Ready = false }, null, null, true, null) == null
+                    && MeetingRecovery.ScanInterrupted(root).Contains(folder), "without an engine the meeting waits for the next start");
+                Check(File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName)).Contains("could not be transcribed"), "and shows what is missing");
+                var again = new ScriptedTranscriber { Reply = delegate(int n) { return n == 1 ? null : "found again"; } };
+                MeetingRecovery.RetryDelaysMs = new[] { 1, 1, 1 };
+                MeetingManifest done = MeetingRecovery.RecoverMeeting(folder, again, null, null, true, null);
+                Check(done != null && again.Calls == 2 && File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName)).Contains("found again")
+                    && !done.Gaps.Exists(delegate(MeetingGap g) { return g.IsNotTranscribed; }), "the missing part is recovered (" + again.Calls + ")");
+            }
+            finally { DeleteDirSafe(root); }
+        }
+
+        private static string fineFolder(string root)
+        {
+            string newest = null;
+            foreach (string dir in Directory.GetDirectories(root))
+                if (newest == null || Directory.GetCreationTimeUtc(dir) > Directory.GetCreationTimeUtc(newest)) newest = dir;
+            return newest;
         }
 
         private static MeetingChunkJob Job(string dir, int i)

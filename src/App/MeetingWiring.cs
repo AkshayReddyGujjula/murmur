@@ -12,14 +12,12 @@ namespace Murmur.App
     {
         private readonly LocalTranscriber local;
         private readonly Action ensureConfigured;
-        private readonly AsrTimestamps timestamps;
 
-        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured, bool wordTimestamps = false)
+        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured)
         {
             if (local == null) throw new ArgumentNullException("local");
             this.local = local;
             this.ensureConfigured = ensureConfigured;
-            timestamps = wordTimestamps ? AsrTimestamps.Word : AsrTimestamps.None;
         }
 
         public bool IsReady(out string reason)
@@ -31,30 +29,41 @@ namespace Murmur.App
         public void Prewarm()
         {
             if (ensureConfigured != null) ensureConfigured();
-            local.Prewarm(timestamps);
+            local.Prewarm(AsrTimestamps.Word);
         }
 
-        public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
         {
             if (ensureConfigured != null) ensureConfigured();
             LocalOutcome result = MeetingRetry.Once<LocalOutcome>(
-                delegate { return local.Transcribe(pcm16k, vocabulary, timestamps); },
+                delegate { return local.TranscribeInt16(pcm16k, 0, pcm16k.Length, vocabulary, null, AsrTimestamps.Word); },
                 IsTransientFailure);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;
             outcome.Text = result == null ? "" : (result.Text ?? "");
             outcome.ModelId = result == null ? "" : (result.ModelId ?? "");
+            outcome.MayWorkLater = MayWorkLater(result);
             outcome.ErrorMessage = result == null ? "Local transcription returned no result." : (result.Message ?? "");
-            if (result != null && result.Words.Length > 0)
-            {
-                outcome.Words = new TranscriptWord[result.Words.Length];
-                for (int i = 0; i < outcome.Words.Length; i++)
-                {
-                    AsrWord word = result.Words[i];
-                    outcome.Words[i] = new TranscriptWord { StartMs = word.StartMs, EndMs = word.EndMs, Text = word.Text };
-                }
-            }
+            outcome.Words = Words(result);
             return outcome;
+        }
+
+        internal static TranscriptWord[] Words(LocalOutcome result)
+        {
+            if (result == null) return null;
+            return Array.ConvertAll(result.Words, delegate(AsrWord word)
+            {
+                return new TranscriptWord { StartMs = word.StartMs, EndMs = word.EndMs, Text = word.Text };
+            });
+        }
+
+        // Worth another try after a wait. Short memory never counts against the GPU, so those tries are free;
+        // after any other failure that the CPU could not fix either, a repeat could mark the GPU as bad.
+        internal static bool MayWorkLater(LocalOutcome result)
+        {
+            if (result == null || result.Ok) return false;
+            return result.Error == AsrError.MemoryLimit || result.Error == AsrError.InsufficientMemory
+                || result.Error == AsrError.NotLoaded || IsTransientFailure(result);
         }
 
         // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
@@ -107,9 +116,12 @@ namespace Murmur.App
             return safe;
         }
 
-        public static TextPipeline CreateSafePipeline(TextRules source)
+        // The punctuation setting lives in the app settings, not in the rules.
+        public static TextPipeline CreateSafePipeline(TextRules source, PunctuationMode punctuation)
         {
-            return new TextPipeline(CreateSafeRules(source));
+            TextPipeline pipeline = new TextPipeline(CreateSafeRules(source));
+            pipeline.SetPunctuationMode(punctuation);
+            return pipeline;
         }
     }
 

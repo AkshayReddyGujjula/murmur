@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using CrashSafeWavWriter = Murmur.App.Audio.CrashSafeWavWriter;
 
@@ -33,21 +34,21 @@ namespace Murmur.App.Meetings
 
     // Streaming energy/VAD chunker for a single 16 kHz mono s16 track.
     // Buffers zero PCM samples in RAM — only 100 ms frame RMS energies (<= 300 floats).
-    // Target chunk size ~6-12 s, hard cap 30 s, cutting at low-energy points with 0.25 s read padding.
+    // Pieces are as long as the engine takes in one go (30 s), because it punctuates better with more context. They end
+    // at long silences, or in the middle of the longest quiet stretch near the cap, with 0.25 s read padding.
     public sealed class MeetingChunker
     {
         public const int SampleRate = CrashSafeWavWriter.SampleRate;
         public const int FrameSamples = 1600;       // 100 ms
-        public const float DefaultSpeechRms = 0.008f; // ~-42 dBFS
+        public const float DefaultSpeechRms = 0.008f; // ~-42 dBFS; this loud is speech over any background
         public const int PaddingFrames = 3;         // 0.3 s lead-in / padding
         public const int MinUtteranceFrames = 4;    // 0.4 s minimum speech segment
-        public const int ShortPauseFrames = 8;      // 0.8 s silence cuts once >= TargetMinFrames
-        public const int LongPauseFrames = 15;      // 1.5 s silence cuts shorter utterances (>= 1.0 s)
-        public const int SoftDipFrames = 3;         // 0.3 s low energy cuts once >= TargetMaxFrames
-        public const int TargetMinFrames = 60;      // 6.0 s
-        public const int TargetMaxFrames = 120;     // 12.0 s
-        public const int HardMaxFrames = 300;       // 30.0 s
-        public const int SearchBackFrames = 50;     // 5.0 s low-energy search window at hard cap
+        public const int LongPauseFrames = 60;      // 6 s of silence ends a piece
+        public const int HardMaxFrames = 300;       // 30 s
+        public const int SearchBackFrames = 150;    // 15 s before the cap in which the cut is looked for
+        public const float MinSpeechRms = 0.0006f;  // ~-64 dBFS
+        public const float FloorFactor = 3f;        // speech is this much louder than the background
+        internal const int ReadPaddingSamples = 4000; // 0.25 s read padding
 
         private readonly string track;
         private readonly float speechThreshold;
@@ -57,6 +58,7 @@ namespace Murmur.App.Meetings
         private long currentFrameSumSq;
         private int currentFrameCount;
 
+        private float noiseFloor = DefaultSpeechRms;
         private bool inSpeech;
         private long chunkStartFrame;
         private int trailingSilentFrames;
@@ -139,7 +141,7 @@ namespace Murmur.App.Meetings
                 {
                     chunkEnergies.Add(rms);
                 }
-                else if (rms >= speechThreshold)
+                else if (rms >= Threshold())
                 {
                     inSpeech = true;
                     chunkStartFrame = Math.Max(0, frameIndex - PaddingFrames);
@@ -165,10 +167,16 @@ namespace Murmur.App.Meetings
             return spec;
         }
 
+        private float Threshold()
+        {
+            return Math.Max(MinSpeechRms, Math.Min(speechThreshold, noiseFloor * FloorFactor));
+        }
+
         private MeetingChunkSpec ProcessFrame(long frameIndex, float rms)
         {
-            bool isSpeech = rms >= speechThreshold;
-            if (isSpeech) speechFramesTotal++;
+            noiseFloor = Math.Max(MinSpeechRms / FloorFactor, Math.Min(rms, noiseFloor * 1.01f));
+            bool isSpeech = rms >= Threshold();
+            if (rms >= speechThreshold) speechFramesTotal++;
 
             if (!inSpeech)
             {
@@ -197,37 +205,15 @@ namespace Murmur.App.Meetings
 
             int durationFrames = chunkEnergies.Count;
 
-            // Natural pause cut: shorter pause after target min, longer pause for brief utterances.
-            if (durationFrames >= TargetMinFrames && trailingSilentFrames >= ShortPauseFrames)
+            if (trailingSilentFrames >= LongPauseFrames)
             {
-                return EmitAndReset(durationFrames - trailingSilentFrames / 2);
-            }
-            if (durationFrames >= 10 && trailingSilentFrames >= LongPauseFrames)
-            {
-                return EmitAndReset(durationFrames - trailingSilentFrames / 2);
+                return EmitAndReset(durationFrames - trailingSilentFrames + 5);
             }
 
-            // Soft cut after target max (12 s) at any brief low-energy dip.
-            if (durationFrames >= TargetMaxFrames && trailingSilentFrames >= SoftDipFrames)
-            {
-                return EmitAndReset(durationFrames - trailingSilentFrames / 2);
-            }
-
-            // Hard cap (30 s): find lowest-energy 100 ms frame in the last 5 s and split there.
+            // Hard cap (30 s): split in the last 15 s.
             if (durationFrames >= HardMaxFrames)
             {
-                int searchStart = Math.Max(TargetMinFrames, durationFrames - SearchBackFrames);
-                int bestIdx = durationFrames - 1;
-                float bestRms = float.MaxValue;
-                for (int i = searchStart; i < durationFrames; i++)
-                {
-                    if (chunkEnergies[i] < bestRms)
-                    {
-                        bestRms = chunkEnergies[i];
-                        bestIdx = i;
-                    }
-                }
-                int cutCount = bestIdx + 1;
+                int cutCount = FindCut(durationFrames - SearchBackFrames);
                 long cutEndFrame = chunkStartFrame + cutCount;
                 MeetingChunkSpec spec = BuildChunk(chunkStartFrame, cutEndFrame, totalSamplesSeen);
 
@@ -240,7 +226,7 @@ namespace Murmur.App.Meetings
                     for (int i = cutCount; i < durationFrames; i++)
                     {
                         float e = chunkEnergies[i];
-                        if (e >= speechThreshold)
+                        if (e >= Threshold())
                         {
                             anySpeechRemaining = true;
                             tailSilent = 0;
@@ -279,6 +265,24 @@ namespace Murmur.App.Meetings
             return null;
         }
 
+        // Frames before the middle of the longest quiet stretch from the given frame on, or before the end of the
+        // quietest frame when there is none of 0.2 s.
+        private int FindCut(int from)
+        {
+            List<float> sorted = chunkEnergies.GetRange(from, chunkEnergies.Count - from);
+            sorted.Sort();
+            float quiet = Math.Max(Threshold(), sorted[sorted.Count * 3 / 4] * 0.22f);
+            int best = -1, bestLength = 2, start = -1, lowest = from;
+            for (int i = from; i <= chunkEnergies.Count; i++)
+            {
+                if (i < chunkEnergies.Count && chunkEnergies[i] < chunkEnergies[lowest]) lowest = i;
+                if (i < chunkEnergies.Count && chunkEnergies[i] < quiet) { if (start < 0) start = i; continue; }
+                if (start >= 0 && i - start >= bestLength) { bestLength = i - start; best = start + bestLength / 2; }
+                start = -1;
+            }
+            return best > 0 ? best : lowest + 1;
+        }
+
         private MeetingChunkSpec EmitAndReset(int frameCount)
         {
             if (frameCount < MinUtteranceFrames) frameCount = chunkEnergies.Count;
@@ -295,9 +299,8 @@ namespace Murmur.App.Meetings
             long coreStart = startFrame * FrameSamples + originSamples;
             long coreEnd = Math.Min(availableSamples, endFrame * FrameSamples + originSamples);
             if (coreEnd <= coreStart) coreEnd = Math.Min(availableSamples, coreStart + FrameSamples);
-            long padSamples = 4000; // 0.25 s read padding
-            long readStart = Math.Max(0, coreStart - padSamples);
-            long readEnd = Math.Min(availableSamples, coreEnd + padSamples);
+            long readStart = Math.Max(0, coreStart - ReadPaddingSamples);
+            long readEnd = Math.Min(availableSamples, coreEnd + ReadPaddingSamples);
             int readCount = (int)Math.Min(int.MaxValue, Math.Max(0, readEnd - readStart));
 
             bool contiguous = lastEmittedEndFrame >= 0 && Math.Abs(startFrame - lastEmittedEndFrame) <= PaddingFrames;
@@ -311,6 +314,54 @@ namespace Murmur.App.Meetings
             spec.ReadSampleCount = readCount;
             spec.ContiguousWithPrevious = contiguous;
             return spec;
+        }
+    }
+
+    // Pieces are long, because the engine punctuates better with more context. The transcript shows them as shorter
+    // lines: a new one after a pause, and after a sentence once the line is long enough.
+    internal static class TranscriptLines
+    {
+        internal const int PauseMs = 1500;
+        internal const int LongLineMs = 6000;
+
+        internal static List<TranscriptSegment> Split(TranscriptSegment piece, TranscriptWord[] spoken, long offsetMs, bool keepWords)
+        {
+            var lines = new List<TranscriptSegment>();
+            TranscriptWord[] words = DiarizationAssignment.AlignWords(piece, spoken, offsetMs);
+            int first = 0, textStart = 0;
+            long startMs = piece.StartMs;
+            for (int i = 1; words != null && i < words.Length; i++)
+            {
+                TranscriptWord before = words[i - 1], next = words[i];
+                int wordEnd = before.TextOffset + before.Text.Length;
+                string between = piece.Text.Substring(wordEnd, next.TextOffset - wordEnd);
+                int space = between.LastIndexOf(' ');
+                if (space < 0 || next.StartMs <= startMs || between.Any(char.IsLetterOrDigit)) continue;
+                bool sentenceEnd = between.IndexOfAny(SentenceEnds) >= 0;
+                if (next.StartMs - before.EndMs < PauseMs && !(sentenceEnd && before.EndMs - startMs >= LongLineMs)) continue;
+                int cut = wordEnd + space + 1;
+                Add(lines, piece, words, first, i, textStart, cut, startMs, Math.Min(before.EndMs, next.StartMs), keepWords);
+                first = i;
+                textStart = cut;
+                startMs = next.StartMs;
+            }
+            Add(lines, piece, words, first, words == null ? 0 : words.Length, textStart, piece.Text.Length, startMs, piece.EndMs, keepWords);
+            return lines;
+        }
+
+        private static readonly char[] SentenceEnds = { '.', '?', '!' };
+
+        private static void Add(List<TranscriptSegment> lines, TranscriptSegment piece, TranscriptWord[] words, int first, int end,
+            int textStart, int textEnd, long startMs, long endMs, bool keepWords)
+        {
+            var line = new TranscriptSegment(piece.Track, startMs, endMs, piece.Text.Substring(textStart, textEnd - textStart).TrimEnd());
+            if (keepWords && words != null)
+            {
+                line.Words = new TranscriptWord[end - first];
+                for (int i = first; i < end; i++)
+                    line.Words[i - first] = new TranscriptWord { StartMs = words[i].StartMs, EndMs = Math.Min(words[i].EndMs, endMs), TextOffset = words[i].TextOffset - textStart };
+            }
+            lines.Add(line);
         }
     }
 
@@ -616,9 +667,38 @@ namespace Murmur.App.Meetings
             return EchoDeduplicator.Filter(sorted, echoDedup);
         }
 
+        internal const string NotTranscribedText = "[Part of the recording could not be transcribed]";
+
+        // Shows each part that could not be transcribed at its place in the exports. Parts of one track
+        // with nothing transcribed between them share one line.
+        internal static List<TranscriptSegment> WithNotTranscribed(MeetingManifest manifest, List<TranscriptSegment> segments)
+        {
+            if (manifest == null || manifest.Gaps == null) return segments;
+            List<TranscriptSegment> all = new List<TranscriptSegment>(segments);
+            foreach (MeetingGap gap in manifest.Gaps)
+                if (gap.IsNotTranscribed) all.Add(new TranscriptSegment(gap.Track, gap.StartMs, gap.EndMs, NotTranscribedText));
+            if (all.Count == segments.Count) return segments;
+            all = PrepareSegments(all, false);
+            Dictionary<string, TranscriptSegment> last = new Dictionary<string, TranscriptSegment>(StringComparer.OrdinalIgnoreCase);
+            List<TranscriptSegment> output = new List<TranscriptSegment>(all.Count);
+            foreach (TranscriptSegment segment in all)
+            {
+                TranscriptSegment before;
+                string track = segment.Track ?? "";
+                if (segment.Text == NotTranscribedText && last.TryGetValue(track, out before) && before.Text == NotTranscribedText)
+                {
+                    before.EndMs = Math.Max(before.EndMs, segment.EndMs);
+                    continue;
+                }
+                last[track] = segment;
+                output.Add(segment);
+            }
+            return output;
+        }
+
         public static void WriteAll(string folder, MeetingManifest manifest, IList<TranscriptSegment> rawSegments, bool echoDedup)
         {
-            List<TranscriptSegment> finalSegments = PrepareSegments(rawSegments, echoDedup);
+            List<TranscriptSegment> finalSegments = WithNotTranscribed(manifest, PrepareSegments(rawSegments, echoDedup));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.MarkdownName), RenderMarkdown(manifest, finalSegments));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.SrtName), RenderSrt(finalSegments));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.VttName), RenderVtt(finalSegments));
