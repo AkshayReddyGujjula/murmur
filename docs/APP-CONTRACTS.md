@@ -2220,8 +2220,8 @@ hours, only to look. Offline is skipped until the next tick; other failures are 
 **`<data>\app\update.ini`**: `AutoCheck` (default 1; Settings > About > "Check for a new version once a day") and
 `AvailableVersion` (the newer version the user was already told about). Keys of older versions are dropped at the next save.
 
-**Publishing.** Push a tag `v<VERSION>`: `.github/workflows/release.yml` tests, runs `scripts/package.mjs` and
-creates the GitHub release with `Murmur-Setup.exe`, the ZIP and their SHA-256 files.
+**Publishing.** By hand from our own PC, see `docs/RELEASING.md`: the release holds `Murmur-Setup.exe`, the ZIP and
+their SHA-256 files.
 
 ### Claude Code skill (`src/App/Meetings/ClaudeSkill.cs`)
 

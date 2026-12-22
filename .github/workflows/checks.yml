@@ -1,9 +1,7 @@
 name: Build and checks
 
+# Only by hand: checks run on our own PCs.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
