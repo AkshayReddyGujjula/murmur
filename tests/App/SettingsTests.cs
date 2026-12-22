@@ -58,6 +58,7 @@ namespace Murmur.Tests.App
                 CheckPaneHelpers();
                 CheckTextPaneUnsavedRows();
                 CheckTextPaneVoiceCommandSwitch();
+                CheckTextPaneSavesOnlyChanges();
                 CheckRecentProblems();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
@@ -142,6 +143,39 @@ namespace Murmur.Tests.App
             host.Loading = true; // nothing is saved and no running app is notified
             host.Current = new AppSettings { CaretAwareInsertion = false };
             return host;
+        }
+
+        // Going into the empty last row of a table sets its tick. That is no change yet.
+        private static void CheckTextPaneSavesOnlyChanges()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "murmur-rules-" + Guid.NewGuid().ToString("N") + ".json");
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            try
+            {
+                SettingsForm host = NewPaneHost(path);
+                using (TextPane pane = new TextPane(host))
+                {
+                    pane.Build();
+                    pane.Reload();
+                    DataGridView grid = (DataGridView)typeof(TextPane).GetField("_vocabulary", flags).GetValue(pane);
+                    // Unreadable rules: Save stops before it writes or tells the running app, but drops the old test pipeline.
+                    typeof(TextPane).GetField("_readable", flags).SetValue(pane, false);
+                    FieldInfo pipeline = typeof(TextPane).GetField("_pipeline", flags);
+                    TextPipeline before = new TextPipeline(new TextRules());
+                    pipeline.SetValue(pane, before);
+                    host.Loading = false;
+                    grid.Rows[grid.NewRowIndex].Cells[2].Value = true;
+                    Check(pipeline.GetValue(pane) == before, "an untouched new row saves nothing");
+                    host.Loading = true;
+                    grid.Rows.Add("Kubernetes", "", true);
+                    host.Loading = false;
+                    grid.Rows[0].Cells[0].Value = "Kubectl";
+                    Check(pipeline.GetValue(pane) != before, "a changed row is saved");
+                    host.Loading = true;
+                    Check(!File.Exists(path), "this test writes nothing");
+                }
+            }
+            finally { File.Delete(path); }
         }
 
         private static void CheckTextPaneVoiceCommandSwitch()
