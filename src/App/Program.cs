@@ -3657,8 +3657,14 @@ namespace Murmur.App
                         EngineState st = CurrentEngineState();
                         _tray.SetState(st == EngineState.Recording, "Murmur - " + StatusText(st));
                     }
-                    if (_tray != null)
-                        _tray.Notify("Meeting saved", "Saved transcript to " + Path.GetFileName(folder) + ".");
+                    if (_tray == null) return;
+                    string name = Path.GetFileName(folder);
+                    if (session.ExportFailed)
+                        _tray.Notify("Meeting transcript not finished", "The recording is in " + name + ". Murmur tries to finish the transcript when it next starts.");
+                    else if (session.NotTranscribedMs > 0)
+                        _tray.Notify("Meeting saved, parts are missing", "About " + (session.NotTranscribedMs + 999) / 1000 + " s could not be transcribed. The transcript in " + name + " shows where.");
+                    else
+                        _tray.Notify("Meeting saved", "Saved transcript to " + name + ".");
                 });
             };
 

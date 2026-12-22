@@ -43,6 +43,7 @@ namespace Murmur.Tests.App
                 CheckSettingsDefaultsAndMeetingTextRules();
                 CheckClaudeSkill();
                 CheckBacklogQueueAndSlowTranscriberSession();
+                CheckFailedPieces();
                 Console.WriteLine("PASS: Meetings timeline alignment, WAV rewrite/repair, manifest, chunker, export, echo dedup, recovery, retention, settings and backlog queue (" + checks + " checks).");
                 return 0;
             }
@@ -1262,6 +1263,139 @@ namespace Murmur.Tests.App
                 Check(twoRejected, "strict read rejects two invalid trailing lines");
             }
             finally { DeleteDirSafe(dir); }
+        }
+
+        private sealed class ScriptedTranscriber : IMeetingTranscriber
+        {
+            public Func<int, string> Reply;        // call number from 1; null = fails
+            public bool MayWorkLater = true;
+            public bool Ready = true;
+            public int Calls;
+            public bool IsReady(out string reason) { reason = Ready ? null : "none"; return Ready; }
+            public void Prewarm() { }
+            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            {
+                string text = Reply(Interlocked.Increment(ref Calls));
+                return new MeetingTranscribeOutcome { Ok = text != null, Text = text ?? "", MayWorkLater = MayWorkLater, ErrorMessage = "scripted" };
+            }
+        }
+
+        // Three spoken parts on the microphone, nothing on the other side.
+        private static string RunScripted(string root, IMeetingTranscriber engine, Action<MeetingSession> prepare, out MeetingSession session)
+        {
+            MeetingOptions options = new MeetingOptions();
+            options.MeetingsDirectory = root;
+            options.MicBackendFactory = delegate
+            {
+                FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
+                for (int part = 0; part < 3; part++)
+                {
+                    for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320);
+                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320);
+                }
+                return b;
+            };
+            options.LoopbackBackendFactory = delegate { return new FakeStreamBackend("Fake Speakers", false); };
+            session = new MeetingSession(options, engine);
+            session.FinalRetryDelaysMs = new[] { 0, 1, 1, 1 };
+            if (prepare != null) prepare(session);
+            session.Start();
+            Thread.Sleep(500);
+            Check(session.StopAndWait(20000), "scripted meeting finishes");
+            return session.FolderPath;
+        }
+
+        private static int CountOf(string text, string part)
+        {
+            return text.Split(new[] { part }, StringSplitOptions.None).Length - 1;
+        }
+
+        private static void CheckFailedPieces()
+        {
+            string root = NewTempDir("failed");
+            try
+            {
+                MeetingSession session;
+                // The first piece fails; it is tried again once the engine works and stands in its place.
+                var flaky = new ScriptedTranscriber { Reply = delegate(int n) { return n == 1 ? null : n == 2 ? "beta" : n == 3 ? "gamma" : "alpha"; } };
+                string folder = RunScripted(root, flaky, null, out session);
+                string md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                int spoken = CountOf(md, "**You**");
+                Check(spoken == 3 && flaky.Calls == 4 && session.NotTranscribedMs == 0 && md.IndexOf(MeetingExporter.EscapeMarkdown(MeetingExporter.NotTranscribedText)) < 0,
+                    "a failed piece is tried again (" + spoken + " pieces, " + flaky.Calls + " calls)");
+                List<TranscriptSegment> ordered = MeetingExporter.PrepareSegments(MeetingTranscriptStore.ReadSegments(Path.Combine(folder, MeetingPaths.TranscriptJsonlName)), true);
+                Check(ordered[0].StartMs < 1000 && ordered[0].Text != "beta" && md.IndexOf(ordered[0].Text) < md.IndexOf("beta"), "the late piece stands first, where it was spoken");
+                Check(MeetingManifest.Load(Path.Combine(folder, MeetingPaths.ManifestName)).Gaps.TrueForAll(delegate(MeetingGap g) { return !g.IsNotTranscribed; }), "no missing part is left in the manifest");
+
+                // An engine that never works: bounded tries, one visible line, and the time that is missing.
+                var dead = new ScriptedTranscriber { Reply = delegate { return null; } };
+                folder = RunScripted(root, dead, null, out session);
+                md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                string srt = File.ReadAllText(Path.Combine(folder, MeetingPaths.SrtName));
+                Check(dead.Calls > 3 && dead.Calls <= 3 * MeetingSession.MaxTriesPerPiece, "tries are bounded (" + dead.Calls + ")");
+                Check(CountOf(srt, MeetingExporter.NotTranscribedText) == 1 && CountOf(md, "could not be transcribed") == 1 && session.NotTranscribedMs > 5000,
+                    "the missing parts are shown once (" + session.NotTranscribedMs + " ms)");
+                Check(session.Manifest.Status == MeetingManifest.StatusFinished && !session.ExportFailed, "the meeting itself is finished");
+
+                // A piece the engine cannot take is tried once more only.
+                var poison = new ScriptedTranscriber { MayWorkLater = false, Reply = delegate { return null; } };
+                RunScripted(root, poison, null, out session);
+                Check(poison.Calls == 6, "a piece the engine cannot take gets one more try (" + poison.Calls + ")");
+
+                // The transcript file cannot be written for a while: nothing is lost.
+                FileStream held = null;
+                var fine = new ScriptedTranscriber();
+                fine.Reply = delegate(int n)
+                {
+                    if (n == 1) held = new FileStream(Path.Combine(fineFolder(root), MeetingPaths.TranscriptJsonlName), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                    if (n == 3) held.Dispose();
+                    return "piece " + n;
+                };
+                folder = RunScripted(root, fine, null, out session);
+                List<TranscriptSegment> saved = MeetingTranscriptStore.ReadSegments(Path.Combine(folder, MeetingPaths.TranscriptJsonlName));
+                Check(saved.Count == 3 && saved[0].Text == "piece 1", "pieces wait in memory until the file can be written (" + saved.Count + ")");
+
+                // The transcript can never be read back: reported, and left for the next start.
+                FileStream locked = null;
+                var ok = new ScriptedTranscriber();
+                ok.Reply = delegate(int n)
+                {
+                    if (n == 3) locked = new FileStream(Path.Combine(fineFolder(root), MeetingPaths.TranscriptJsonlName), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    return "part " + n;
+                };
+                folder = RunScripted(root, ok, null, out session);
+                locked.Dispose();
+                Check(session.ExportFailed && !File.Exists(Path.Combine(folder, MeetingPaths.MarkdownName)), "failed exports are reported");
+                Check(MeetingRecovery.ScanInterrupted(root).Contains(folder), "a meeting without exports is finished at the next start");
+                var later = new ScriptedTranscriber { Reply = delegate { return "part 3"; } };
+                Check(MeetingRecovery.RecoverMeeting(folder, later, null, null, true, null) != null, "it is recovered");
+                md = File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName));
+                Check(md.Contains("part 1") && md.Contains("part 2") && md.Contains("part 3") && later.Calls == 1, "with every piece (" + later.Calls + ")");
+
+                // Recovery: a part marked as missing in the middle is transcribed, and an engine that is not there costs nothing.
+                string manifestPath = Path.Combine(folder, MeetingPaths.ManifestName);
+                MeetingManifest crashed = MeetingManifest.Load(manifestPath);
+                crashed.Status = MeetingManifest.StatusRecording;
+                crashed.Gaps.Add(new MeetingGap { Track = "You", StartMs = 500, EndMs = 1500, Reason = MeetingGap.NotTranscribed });
+                crashed.Save(manifestPath);
+                Check(MeetingRecovery.RecoverMeeting(folder, new ScriptedTranscriber { Ready = false }, null, null, true, null) == null
+                    && MeetingRecovery.ScanInterrupted(root).Contains(folder), "without an engine the meeting waits for the next start");
+                Check(File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName)).Contains("could not be transcribed"), "and shows what is missing");
+                var again = new ScriptedTranscriber { Reply = delegate(int n) { return n == 1 ? null : "found again"; } };
+                MeetingRecovery.RetryDelaysMs = new[] { 1, 1, 1 };
+                MeetingManifest done = MeetingRecovery.RecoverMeeting(folder, again, null, null, true, null);
+                Check(done != null && again.Calls == 2 && File.ReadAllText(Path.Combine(folder, MeetingPaths.MarkdownName)).Contains("found again")
+                    && !done.Gaps.Exists(delegate(MeetingGap g) { return g.IsNotTranscribed; }), "the missing part is recovered (" + again.Calls + ")");
+            }
+            finally { DeleteDirSafe(root); }
+        }
+
+        private static string fineFolder(string root)
+        {
+            string newest = null;
+            foreach (string dir in Directory.GetDirectories(root))
+                if (newest == null || Directory.GetCreationTimeUtc(dir) > Directory.GetCreationTimeUtc(newest)) newest = dir;
+            return newest;
         }
 
         private static MeetingChunkJob Job(string dir, int i)

@@ -41,12 +41,12 @@ namespace Murmur.App.Meetings
                     if (preserveExistingEchoPolicy && File.Exists(srt))
                     {
                         string original = File.ReadAllText(srt);
-                        if (original == MeetingExporter.RenderSrt(exported)) echoDedup = false;
-                        else if (original == MeetingExporter.RenderSrt(EchoDeduplicator.Filter(exported, true))) echoDedup = true;
+                        if (original == MeetingExporter.RenderSrt(MeetingExporter.WithNotTranscribed(manifest, exported))) echoDedup = false;
+                        else if (original == MeetingExporter.RenderSrt(MeetingExporter.WithNotTranscribed(manifest, EchoDeduplicator.Filter(exported, true)))) echoDedup = true;
                     }
                     if (echoDedup) exported = EchoDeduplicator.Filter(exported, true);
                 }
-                exported = MeetingExporter.PrepareSegments(assignment.Apply(exported), false);
+                exported = MeetingExporter.WithNotTranscribed(manifest, MeetingExporter.PrepareSegments(assignment.Apply(exported), false));
                 var jsonl = new StringBuilder();
                 foreach (TranscriptSegment segment in labeled) jsonl.Append(MeetingTranscriptStore.FormatLine(segment)).Append('\n');
                 Publish(folder, stage, new[]

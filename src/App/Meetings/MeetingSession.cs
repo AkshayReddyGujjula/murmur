@@ -15,6 +15,7 @@ namespace Murmur.App.Meetings
         public string Text = "";
         public string ModelId = "";
         public string ErrorMessage = "";
+        public bool MayWorkLater;      // failed for want of memory or because it was cancelled, not because of this audio
         public TranscriptWord[] Words;
     }
 
@@ -50,6 +51,8 @@ namespace Murmur.App.Meetings
         public long ReadStartSample;
         public int ReadSampleCount;
         public bool Contiguous;
+        internal int FailedTries;      // only of a job waiting to be tried again; never spilled
+        internal string PreviousText;
 
         public long StartMs { get { return CoreStartSample * 1000L / CrashSafeWavWriter.SampleRate; } }
         public long EndMs { get { return CoreEndSample * 1000L / CrashSafeWavWriter.SampleRate; } }
@@ -395,6 +398,16 @@ namespace Murmur.App.Meetings
         private string lastThemText = "";
         private bool disposed;
 
+        // Pieces whose transcription failed. Their audio is safe in the WAV, so they are tried again when
+        // the engine works again, and at the end of the meeting. Until then each has a gap in the manifest,
+        // which is also how the recovery after a crash finds them. Transcriber thread only.
+        internal const int MaxTriesPerPiece = 6;
+        internal const int FailuresPerRound = 3;    // a round gives up after this many failures in a row
+        internal int[] FinalRetryDelaysMs = { 0, 5000, 15000, 40000 };
+        private readonly List<MeetingChunkJob> failedJobs = new List<MeetingChunkJob>();
+        private readonly List<TranscriptSegment> unsaved = new List<TranscriptSegment>(); // could not be written to the JSONL yet
+        private readonly ManualResetEvent closing = new ManualResetEvent(false);
+
         public event Action<float, float> LevelsUpdated;
         public event Action<string> Warning;
         public event Action OtherSideSilent; // once per meeting: the microphone heard speech, the call was silent for a minute
@@ -416,6 +429,8 @@ namespace Murmur.App.Meetings
         }
 
         public string FolderPath { get { return folderPath; } }
+        public long NotTranscribedMs { get; private set; }  // set when Finished is raised
+        public bool ExportFailed { get; private set; }      // the exports are missing; the next start of Murmur writes them
         public MeetingManifest Manifest { get { return manifest; } }
 
         public TimeSpan Elapsed
@@ -550,6 +565,7 @@ namespace Murmur.App.Meetings
         {
             if (disposed) return;
             disposed = true;
+            closing.Set();
             if (State == MeetingSessionState.Recording)
             {
                 StopAndWait(15000);
@@ -660,12 +676,18 @@ namespace Murmur.App.Meetings
                 // drained the queue (a timed wait would end the meeting during any quiet stretch).
                 while (queue.TryDequeue(out job, Timeout.Infinite))
                 {
-                    ProcessChunkJob(job);
+                    if (ProcessChunkJob(job) && failedJobs.Count > 0 && queue.Count == 0) RetryFailedJobs(MaxTriesPerPiece - 1);
+                }
+                for (int i = 0; i < FinalRetryDelaysMs.Length && failedJobs.Count > 0; i++)
+                {
+                    if (closing.WaitOne(FinalRetryDelaysMs[i])) break;
+                    RetryFailedJobs(MaxTriesPerPiece);
                 }
                 FinalizeOutputs();
             }
             catch (Exception ex)
             {
+                ExportFailed = true;
                 Log("Meeting transcription worker failed: " + ex.GetType().Name + ": " + ex.Message);
             }
             finally
@@ -679,11 +701,80 @@ namespace Murmur.App.Meetings
             }
         }
 
-        private void ProcessChunkJob(MeetingChunkJob job)
+        // One round over the failed pieces, oldest first. While the engine is down it ends after a few failures.
+        private void RetryFailedJobs(int maxTries)
         {
-            if (job == null || job.ReadSampleCount <= 0) return;
+            int failuresInARow = 0;
+            foreach (MeetingChunkJob job in failedJobs.ToArray())
+            {
+                if (failuresInARow >= FailuresPerRound || closing.WaitOne(0)) return;
+                if (job.FailedTries >= maxTries) continue;
+                failuresInARow = ProcessChunkJob(job) ? 0 : failuresInARow + 1;
+            }
+        }
+
+        // False when the piece failed and waits in failedJobs.
+        private bool ProcessChunkJob(MeetingChunkJob job)
+        {
+            if (job == null || job.ReadSampleCount <= 0) return true;
+            bool mayWorkLater = true;
+            try
+            {
+                if (TranscribeJob(job, out mayWorkLater))
+                {
+                    if (failedJobs.Remove(job)) SetNotTranscribed(job, false);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("Meeting chunk transcription threw " + ex.GetType().Name + ".");
+            }
+            // A piece the engine itself cannot take gets one more try at the end: more could mark a
+            // working GPU as bad.
+            job.FailedTries = mayWorkLater ? job.FailedTries + 1 : Math.Max(job.FailedTries + 1, MaxTriesPerPiece - 1);
+            if (!failedJobs.Contains(job))
+            {
+                failedJobs.Add(job);
+                SetNotTranscribed(job, true);
+            }
+            return false;
+        }
+
+        private void SetNotTranscribed(MeetingChunkJob job, bool missing)
+        {
+            lock (manifestLock)
+            {
+                manifest.Gaps.RemoveAll(delegate(MeetingGap g)
+                {
+                    return g.IsNotTranscribed && g.Track == job.Track && g.StartMs == job.StartMs;
+                });
+                if (missing)
+                    manifest.Gaps.Add(new MeetingGap { Track = job.Track, StartMs = job.StartMs, EndMs = job.EndMs, Reason = MeetingGap.NotTranscribed });
+            }
+            SaveManifestSafe();
+        }
+
+        private bool TranscribeJob(MeetingChunkJob job, out bool mayWorkLater)
+        {
+            mayWorkLater = true;
+            bool isYou = string.Equals(job.Track, "You", StringComparison.OrdinalIgnoreCase);
+            // The words before this piece, kept for a later try. The next piece must not be compared with them.
+            bool late = job.PreviousText != null;
+            if (!late)
+            {
+                job.PreviousText = isYou ? lastYouText : lastThemText;
+                if (isYou) lastYouText = "";
+                else lastThemText = "";
+            }
+
             float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(job.WavPath, job.ReadStartSample, job.ReadSampleCount);
-            if (pcm.Length == 0 || !HasSound(pcm)) return;
+            if (pcm.Length == 0)
+            {
+                Log("Meeting chunk could not be read (" + job.Track + " " + job.StartMs + " ms).");
+                return false;
+            }
+            if (!HasSound(pcm)) return true;
 
             string[] vocab = null;
             if (options.VocabularyProvider != null)
@@ -692,24 +783,15 @@ namespace Murmur.App.Meetings
                 catch (Exception) { vocab = null; }
             }
 
-            MeetingTranscribeOutcome outcome;
-            try
-            {
-                outcome = transcriber.Transcribe(pcm, vocab);
-            }
-            catch (Exception ex)
-            {
-                Log("Meeting chunk transcription threw " + ex.GetType().Name + ".");
-                return;
-            }
-
+            MeetingTranscribeOutcome outcome = transcriber.Transcribe(pcm, vocab);
             if (outcome == null || !outcome.Ok)
             {
+                mayWorkLater = outcome != null && outcome.MayWorkLater;
                 if (outcome != null && !string.IsNullOrEmpty(outcome.ErrorMessage))
                 {
                     Log("Meeting chunk transcription failed (" + job.Track + " " + job.StartMs + " ms): " + outcome.ErrorMessage);
                 }
-                return;
+                return false;
             }
 
             if (!string.IsNullOrEmpty(outcome.ModelId))
@@ -721,32 +803,40 @@ namespace Murmur.App.Meetings
             }
 
             string text = (outcome.Text ?? "").Trim();
-            if (text.Length == 0) return;
+            if (text.Length == 0) return true;
 
             if (options.PostProcessText != null)
             {
                 try { text = (options.PostProcessText(text) ?? "").Trim(); }
                 catch (Exception) { }
             }
-            if (text.Length == 0) return;
+            if (job.Contiguous) text = MeetingExporter.TrimOverlapPrefix(job.PreviousText, text);
+            if (text.Length == 0) return true;
 
-            bool isYou = string.Equals(job.Track, "You", StringComparison.OrdinalIgnoreCase);
-            if (job.Contiguous)
+            if (!late)
             {
-                string prev = isYou ? lastYouText : lastThemText;
-                text = MeetingExporter.TrimOverlapPrefix(prev, text);
+                if (isYou) lastYouText = text;
+                else lastThemText = text;
             }
-            if (text.Length == 0) return;
-
-            if (isYou) lastYouText = text;
-            else lastThemText = text;
 
             TranscriptSegment seg = new TranscriptSegment(job.Track, job.StartMs, job.EndMs, text);
             if (!isYou && options.LabelSpeakers != null)
                 seg.Words = DiarizationAssignment.AlignWords(seg, outcome.Words, job.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate);
+            unsaved.Add(seg);
+            SaveSegments();
+            return true;
+        }
+
+        // What cannot be written now (disk full, file held by a scanner) is written with the next piece.
+        private void SaveSegments()
+        {
             try
             {
-                MeetingTranscriptStore.AppendSegment(jsonlPath, seg);
+                while (unsaved.Count > 0)
+                {
+                    MeetingTranscriptStore.AppendSegment(jsonlPath, unsaved[0]);
+                    unsaved.RemoveAt(0);
+                }
             }
             catch (Exception ex)
             {
@@ -769,15 +859,30 @@ namespace Murmur.App.Meetings
                 manifest.Status = MeetingManifest.StatusFinished;
             }
 
-            List<TranscriptSegment> segments = MeetingTranscriptStore.ReadSegments(jsonlPath);
-            try
+            foreach (MeetingGap gap in manifest.Gaps)
+                if (gap.IsNotTranscribed) NotTranscribedMs += gap.EndMs - gap.StartMs;
+            SaveSegments();
+            List<TranscriptSegment> segments = null;
+            for (int attempt = 1; segments == null; attempt++)
             {
-                MeetingExporter.WriteAll(folderPath, manifest, segments, options.EchoDedup);
+                try
+                {
+                    List<TranscriptSegment> read = MeetingTranscriptStore.ReadSegments(jsonlPath);
+                    read.AddRange(unsaved);
+                    MeetingExporter.WriteAll(folderPath, manifest, read, options.EchoDedup);
+                    segments = read;
+                }
+                catch (Exception ex)
+                {
+                    Log("Could not write meeting output files: " + ex.GetType().Name + ": " + ex.Message);
+                    if (attempt < 3 && !closing.WaitOne(1000)) continue;
+                    // The manifest on disk still says "recording", so the next start of Murmur finishes this meeting.
+                    ExportFailed = true;
+                    return;
+                }
             }
-            catch (Exception ex)
-            {
-                Log("Could not write meeting output files: " + ex.GetType().Name + ": " + ex.Message);
-            }
+            // Murmur is closing with pieces left to try: the next start tries them once more.
+            if (NotTranscribedMs > 0 && disposed) return;
 
             if (options.LabelSpeakers != null && systemWav != null) systemWav.Dispose();
             SaveManifestSafe();

@@ -195,6 +195,10 @@ namespace Murmur.App.Meetings
             return folders;
         }
 
+        internal static int[] RetryDelaysMs = { 5000, 15000, 40000 };
+
+        // Returns null when nothing more could be done now: the meeting stays marked as recording, and the
+        // next start of Murmur tries again.
         public static MeetingManifest RecoverMeeting(
             string folder,
             IMeetingTranscriber transcriber,
@@ -242,7 +246,8 @@ namespace Murmur.App.Meetings
             }
 
             string whyNotReady;
-            if (transcriber != null && transcriber.IsReady(out whyNotReady))
+            bool ready = transcriber != null && transcriber.IsReady(out whyNotReady);
+            if (ready)
             {
                 string[] vocab = null;
                 if (vocabularyProvider != null)
@@ -252,13 +257,32 @@ namespace Murmur.App.Meetings
                 }
                 TranscribeTrackTail("You", micPath, micSamples, maxYouEndMs, lastYouText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
                 TranscribeTrackTail("Them", sysPath, sysSamples, maxThemEndMs, lastThemText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
+
+                // Parts that failed during the meeting or just now. Right after Windows starts memory is often short.
+                for (int round = 0; ; round++)
+                {
+                    foreach (MeetingGap gap in manifest.Gaps.FindAll(delegate(MeetingGap g) { return g.IsNotTranscribed; }))
+                    {
+                        MeetingChunkSpec spec = new MeetingChunkSpec();
+                        spec.Track = gap.Track;
+                        spec.CoreStartSample = gap.StartMs * CrashSafeWavWriter.SampleRate / 1000L;
+                        spec.CoreEndSample = gap.EndMs * CrashSafeWavWriter.SampleRate / 1000L;
+                        spec.ReadStartSample = Math.Max(0, spec.CoreStartSample - MeetingChunker.ReadPaddingSamples);
+                        spec.ReadSampleCount = (int)(spec.CoreEndSample + MeetingChunker.ReadPaddingSamples - spec.ReadStartSample);
+                        string noText = "";
+                        manifest.Gaps.Remove(gap);     // added again if it fails again
+                        if (!TranscribeRecoveredChunk(spec, gap.Track == "Them" ? sysPath : micPath, jsonlPath, manifest, transcriber, postProcessText, vocab, ref noText, log)) break;
+                    }
+                    if (round >= RetryDelaysMs.Length || !manifest.Gaps.Exists(delegate(MeetingGap g) { return g.IsNotTranscribed; })) break;
+                    Thread.Sleep(RetryDelaysMs[round]);
+                }
             }
             else if (log != null)
             {
                 log("Interrupted meeting WAV headers repaired, but local engine is not ready to transcribe remaining audio.");
             }
 
-            manifest.Status = MeetingManifest.StatusInterrupted;
+            if (ready) manifest.Status = MeetingManifest.StatusInterrupted;
             manifest.DurationMs = durationMs;
             if (!manifest.EndUtc.HasValue)
             {
@@ -270,6 +294,7 @@ namespace Murmur.App.Meetings
             List<TranscriptSegment> allSegments = MeetingTranscriptStore.ReadSegments(jsonlPath);
             MeetingExporter.WriteAll(folder, manifest, allSegments, echoDedup);
             manifest.Save(manifestPath);
+            if (!ready) return null;
 
             // Clean up any leftover spill queue file from the crashed session.
             string spill = Path.Combine(folder, MeetingPaths.PendingQueueName);
@@ -366,7 +391,8 @@ namespace Murmur.App.Meetings
             }
         }
 
-        private static void TranscribeRecoveredChunk(
+        // False when the piece failed; it is then listed in the manifest as not transcribed.
+        private static bool TranscribeRecoveredChunk(
             MeetingChunkSpec spec,
             string wavPath,
             string jsonlPath,
@@ -377,9 +403,9 @@ namespace Murmur.App.Meetings
             ref string lastText,
             Action<string> log)
         {
-            if (spec == null || spec.ReadSampleCount <= 0) return;
+            if (spec == null || spec.ReadSampleCount <= 0) return true;
             float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, spec.ReadStartSample, spec.ReadSampleCount);
-            if (pcm.Length == 0 || !MeetingSession.HasSound(pcm)) return;
+            if (pcm.Length == 0 || !MeetingSession.HasSound(pcm)) return true;
 
             MeetingTranscribeOutcome outcome = transcriber.Transcribe(pcm, vocab);
             if (outcome == null || !outcome.Ok)
@@ -388,14 +414,16 @@ namespace Murmur.App.Meetings
                 {
                     log("Recovery chunk failed (" + spec.Track + "): " + outcome.ErrorMessage);
                 }
-                return;
+                manifest.Gaps.Add(new MeetingGap { Track = spec.Track, StartMs = spec.StartMs, EndMs = spec.EndMs, Reason = MeetingGap.NotTranscribed });
+                lastText = "";
+                return false;
             }
             if (!string.IsNullOrEmpty(outcome.ModelId) && string.IsNullOrEmpty(manifest.Model))
             {
                 manifest.Model = outcome.ModelId;
             }
             string text = (outcome.Text ?? "").Trim();
-            if (text.Length == 0) return;
+            if (text.Length == 0) return true;
             if (postProcessText != null)
             {
                 try { text = (postProcessText(text) ?? "").Trim(); }
@@ -405,9 +433,10 @@ namespace Murmur.App.Meetings
             {
                 text = MeetingExporter.TrimOverlapPrefix(lastText, text);
             }
-            if (text.Length == 0) return;
+            if (text.Length == 0) return true;
             lastText = text;
             MeetingTranscriptStore.AppendSegment(jsonlPath, new TranscriptSegment(spec.Track, spec.StartMs, spec.EndMs, text));
+            return true;
         }
     }
 }

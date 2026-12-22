@@ -2173,7 +2173,15 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   failure (`MeetingRetry.Once` in the adapter): always after `Cancelled` (a dictation cancel is
   transcriber-wide), and after `MemoryLimit`/`NotLoaded`/`InsufficientMemory`/`WorkerCrashed`/`Timeout`
   only when `LocalTranscriber` has not already retried that chunk on CPU (`RetriedOnCpu`), so one chunk
-  cannot earn two Vulkan strikes. Text post-processing applies a faithful `TextPipeline`
+  cannot earn two Vulkan strikes. A chunk that still failed is kept and tried again (`RetryFailedJobs`) once
+  another chunk succeeds with no backlog, and at the end of the meeting at once and after 5, 15 and 40 s, at
+  most 6 tries (`MaxTriesPerPiece`; one extra try only when `MayWorkLater` is false, i.e. not short memory or a
+  cancel). Until it succeeds it is a `gaps` entry in `manifest.json` with the reason `not transcribed`; the
+  exports show what is left as "[Part of the recording could not be transcribed]" at its place, and the tray
+  says that parts are missing. A segment that cannot be appended to `transcript.jsonl` waits in memory for the
+  next append and is still exported. When the exports cannot be written (3 tries) `ExportFailed` is set, the
+  tray says so instead of "Meeting saved", and the manifest stays `recording` for the next startup recovery.
+  Text post-processing applies a faithful `TextPipeline`
   copy (replacements + vocabulary enabled; snippets, filler removal, and self-corrections disabled).
 - **Echo/bleed dedup.** Before rendering outputs, `EchoDeduplicator` (when `MeetingEchoDedup` is on)
   drops any `You` segment with ≥ 3 normalized words whose ordered LCS containment in overlapping `Them`
@@ -2224,7 +2232,9 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   is disabled with a note.
 - **Crash recovery & retention.** On startup, `MeetingRecovery` scans for `status="recording"` manifests,
   repairs WAV headers from file length (`CrashSafeWavWriter.RepairHeader`), transcribes any remaining tail
-  in 1 s streaming reads, renders md/srt/vtt, and marks `status="interrupted"`. `MeetingRetention` deletes
+  in 1 s streaming reads, then the `not transcribed` gaps (again after 5, 15 and 40 s), renders md/srt/vtt, and
+  marks `status="interrupted"`. Without a ready engine it only renders and leaves `recording` for the next
+  startup. `MeetingRetention` deletes
   only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting

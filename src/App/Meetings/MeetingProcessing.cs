@@ -48,6 +48,7 @@ namespace Murmur.App.Meetings
         public const int TargetMaxFrames = 120;     // 12.0 s
         public const int HardMaxFrames = 300;       // 30.0 s
         public const int SearchBackFrames = 50;     // 5.0 s low-energy search window at hard cap
+        internal const int ReadPaddingSamples = 4000; // 0.25 s read padding
 
         private readonly string track;
         private readonly float speechThreshold;
@@ -295,9 +296,8 @@ namespace Murmur.App.Meetings
             long coreStart = startFrame * FrameSamples + originSamples;
             long coreEnd = Math.Min(availableSamples, endFrame * FrameSamples + originSamples);
             if (coreEnd <= coreStart) coreEnd = Math.Min(availableSamples, coreStart + FrameSamples);
-            long padSamples = 4000; // 0.25 s read padding
-            long readStart = Math.Max(0, coreStart - padSamples);
-            long readEnd = Math.Min(availableSamples, coreEnd + padSamples);
+            long readStart = Math.Max(0, coreStart - ReadPaddingSamples);
+            long readEnd = Math.Min(availableSamples, coreEnd + ReadPaddingSamples);
             int readCount = (int)Math.Min(int.MaxValue, Math.Max(0, readEnd - readStart));
 
             bool contiguous = lastEmittedEndFrame >= 0 && Math.Abs(startFrame - lastEmittedEndFrame) <= PaddingFrames;
@@ -616,9 +616,38 @@ namespace Murmur.App.Meetings
             return EchoDeduplicator.Filter(sorted, echoDedup);
         }
 
+        internal const string NotTranscribedText = "[Part of the recording could not be transcribed]";
+
+        // Shows each part that could not be transcribed at its place in the exports. Parts of one track
+        // with nothing transcribed between them share one line.
+        internal static List<TranscriptSegment> WithNotTranscribed(MeetingManifest manifest, List<TranscriptSegment> segments)
+        {
+            if (manifest == null || manifest.Gaps == null) return segments;
+            List<TranscriptSegment> all = new List<TranscriptSegment>(segments);
+            foreach (MeetingGap gap in manifest.Gaps)
+                if (gap.IsNotTranscribed) all.Add(new TranscriptSegment(gap.Track, gap.StartMs, gap.EndMs, NotTranscribedText));
+            if (all.Count == segments.Count) return segments;
+            all = PrepareSegments(all, false);
+            Dictionary<string, TranscriptSegment> last = new Dictionary<string, TranscriptSegment>(StringComparer.OrdinalIgnoreCase);
+            List<TranscriptSegment> output = new List<TranscriptSegment>(all.Count);
+            foreach (TranscriptSegment segment in all)
+            {
+                TranscriptSegment before;
+                string track = segment.Track ?? "";
+                if (segment.Text == NotTranscribedText && last.TryGetValue(track, out before) && before.Text == NotTranscribedText)
+                {
+                    before.EndMs = Math.Max(before.EndMs, segment.EndMs);
+                    continue;
+                }
+                last[track] = segment;
+                output.Add(segment);
+            }
+            return output;
+        }
+
         public static void WriteAll(string folder, MeetingManifest manifest, IList<TranscriptSegment> rawSegments, bool echoDedup)
         {
-            List<TranscriptSegment> finalSegments = PrepareSegments(rawSegments, echoDedup);
+            List<TranscriptSegment> finalSegments = WithNotTranscribed(manifest, PrepareSegments(rawSegments, echoDedup));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.MarkdownName), RenderMarkdown(manifest, finalSegments));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.SrtName), RenderSrt(finalSegments));
             JsonUtil.WriteAtomicUtf8(Path.Combine(folder, MeetingPaths.VttName), RenderVtt(finalSegments));

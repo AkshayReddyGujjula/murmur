@@ -44,6 +44,7 @@ namespace Murmur.App
             outcome.Ok = result != null && result.Ok;
             outcome.Text = result == null ? "" : (result.Text ?? "");
             outcome.ModelId = result == null ? "" : (result.ModelId ?? "");
+            outcome.MayWorkLater = MayWorkLater(result);
             outcome.ErrorMessage = result == null ? "Local transcription returned no result." : (result.Message ?? "");
             if (result != null && result.Words.Length > 0)
             {
@@ -55,6 +56,15 @@ namespace Murmur.App
                 }
             }
             return outcome;
+        }
+
+        // Worth another try after a wait. Short memory never counts against the GPU, so those tries are free;
+        // after any other failure that the CPU could not fix either, a repeat could mark the GPU as bad.
+        internal static bool MayWorkLater(LocalOutcome result)
+        {
+            if (result == null || result.Ok) return false;
+            return result.Error == AsrError.MemoryLimit || result.Error == AsrError.InsufficientMemory
+                || result.Error == AsrError.NotLoaded || IsTransientFailure(result);
         }
 
         // Cancel() is transcriber-wide: cancelling a dictation take also cancels a meeting chunk
