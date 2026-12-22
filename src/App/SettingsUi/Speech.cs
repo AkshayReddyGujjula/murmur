@@ -184,10 +184,10 @@ namespace Murmur.App.SettingsUi
             AppSettings s = store.Current;
             LocalEngineConfig config = new LocalEngineConfig();
             config.WorkerPath = store.ExecutablePath;
-            config.ModelsRoot = ModelsPane.StoreRoot(s);
+            config.ModelsRoot = ModelInstall.StoreRoot(s);
             config.RuntimeDirectory = s.RuntimeDirectory;
             config.ModelId = s.LocalModelId;
-            config.Preset = EnginePane.ToLocalModelPreset(s.LocalModelMode);
+            config.Preset = EngineSetup.ToLocalModelPreset(s.LocalModelMode);
             config.Backend = s.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan : s.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
             TextRules rules;
             bool verbatim = TextRules.TryLoad(store.TextRulesPath, null, out rules) && rules.Verbatim;   // wins, as dictation writes it

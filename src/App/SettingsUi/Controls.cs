@@ -54,6 +54,13 @@ namespace Murmur.App.SettingsUi
             return button;
         }
 
+        // Also when a screen reader switches it, which is no click.
+        internal static void OnSwitched(CheckBox box, Action act)
+        {
+            box.Checked += delegate { act(); };
+            box.Unchecked += delegate { act(); };
+        }
+
         internal static T At<T>(this T element, double left, double top, double right, double bottom) where T : FrameworkElement
         {
             element.Margin = new Thickness(left, top, right, bottom);

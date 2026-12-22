@@ -60,7 +60,7 @@ namespace Murmur.Tests.App
                 CorrectionAlignmentFindsOnlyTheDelivery();
                 CorrectionQueueSurvivesNewTakes();
                 PunctuationSettingReachesThePipeline();
-                TrayDialogsOpenOnceAndPauseShortcuts();
+                TrayDialogsOpenOnce();
                 AwayPausesAndReturnCatchesUp();
                 RepeatedLeavingKeepsExactProgress();
                 ElevatedWindowPausesWithoutInputEvents();
@@ -141,7 +141,7 @@ namespace Murmur.Tests.App
                 OnlyEditableElementsGetLiveTyping();
                 TakeStartChecksTheFocusedElement();
                 SleepingChromiumAppIsAskedAgain();
-                PowerAndTeachMessagesReachTheTray();
+                PowerMessagesReachTheTray();
                 PreviewSurvivesWorkerHiccups();
                 SlowPauseDecodesDoNotCostLiveWords();
                 QuietWordsAreNotSilence();
@@ -5384,9 +5384,8 @@ namespace Murmur.Tests.App
             }
         }
 
-        // One tray dialog at a time; teaching pauses the shortcuts, and closing it must not end a
-        // pause that the settings window asked for.
-        private static void TrayDialogsOpenOnceAndPauseShortcuts()
+        // One tray dialog at a time, and closing it must not end a pause that the settings window asked for.
+        private static void TrayDialogsOpenOnce()
         {
             TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
             Set(app, "_settings", new AppSettings());
@@ -5398,16 +5397,14 @@ namespace Murmur.Tests.App
             form.ShowInTaskbar = false;
             try
             {
-                Call(app, "ShowTrayDialog", "Test", true, (Func<Form>)delegate { return form; });
+                Call(app, "ShowTrayDialog", "Test", (Func<Form>)delegate { return form; });
                 Check(Get<Form>(app, "_trayDialog") == form && form.Visible && !form.Modal, "the dialog is open and not modal");
-                Check(Get<bool>(app, "_dialogPausesShortcuts"), "teaching pauses the shortcuts");
-                Call(app, "ShowTeachWordDialog", (object)null);
                 Call(app, "ShowBackupRecoveryDialog");
                 Check(Get<Form>(app, "_trayDialog") == form, "a second request brings the open dialog to the front");
                 form.Close();
-                Check(Get<Form>(app, "_trayDialog") == null && !Get<bool>(app, "_dialogPausesShortcuts"), "closing ends the dialog's own pause");
+                Check(Get<Form>(app, "_trayDialog") == null, "closing it lets the next one open");
                 Check(Get<bool>(app, "_shortcutsSuspended"), "the settings window's pause outlives the dialog");
-                Call(app, "ShowTrayDialog", "Test", false, (Func<Form>)delegate { throw new InvalidOperationException(); });
+                Call(app, "ShowTrayDialog", "Test", (Func<Form>)delegate { throw new InvalidOperationException(); });
                 Check(Get<Form>(app, "_trayDialog") == null, "a dialog that cannot be created leaves nothing open");
             }
             finally { form.Dispose(); }
@@ -6187,8 +6184,8 @@ namespace Murmur.Tests.App
                 object preset = config.GetType().GetField("Preset").GetValue(config);
                 if (!preset.Equals(presets[i]))
                     throw new Exception("BuildLocalConfig must map " + modes[i] + " to " + presets[i] + " (got " + preset + ")");
-                if (!Murmur.App.Settings.EnginePane.ToLocalModelPreset(modes[i]).Equals(presets[i]))
-                    throw new Exception("EnginePane preset mapping for " + modes[i]);
+                if (!Murmur.App.Settings.EngineSetup.ToLocalModelPreset(modes[i]).Equals(presets[i]))
+                    throw new Exception("preset mapping for " + modes[i]);
             }
         }
 
@@ -7285,7 +7282,7 @@ namespace Murmur.Tests.App
                 Check(!take.Flag("_queuedStart"), "locking drops it");
                 Call(take.App, "EndSessionLock");
 
-                Set(take.App, "_dialogPausesShortcuts", true);
+                Set(take.App, "_overlayFailed", true);
                 take.Shortcut(ShortcutAction.Start);
                 Check(!take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "a refused press leaves the pending paste alone");
             }
@@ -8099,7 +8096,7 @@ namespace Murmur.Tests.App
             }
         }
 
-        private static void PowerAndTeachMessagesReachTheTray()
+        private static void PowerMessagesReachTheTray()
         {
             using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
             {
@@ -8112,7 +8109,6 @@ namespace Murmur.Tests.App
                     Check(take.Flag("_sessionLocked"), "sleep reaches the tray before the broadcast returns");
                     messages.PowerResumed();
                     Check(!take.Flag("_sessionLocked") && take.Flag("_recycleLocalAfterTake"), "waking up does too");
-                    Check(messages.OpenTeachWordPrefill != null && messages.OpenTeachWord != null, "both ways to teach a word are handled");
                 }
                 finally { messages.Dispose(); }
             }

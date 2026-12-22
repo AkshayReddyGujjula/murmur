@@ -82,6 +82,8 @@ namespace Murmur.UiShots
             yield return Part("teach", Teach);
             yield return Part("fix", Fix);
             yield return Part("try", TryIt);
+            yield return Part("dictation", Dictation);
+            yield return Part("words", Words);
         }
 
         private static KeyValuePair<string, Action> Part(string name, Action run) { return new KeyValuePair<string, Action>(name, run); }
@@ -167,6 +169,53 @@ namespace Murmur.UiShots
             Go("Home");
             SpeakPanel panel = TryItView.Open(window); Shot("try-start");
             speech.Answer = "This is a short test and it works fine."; panel.Press(); speech.Take.Flow(); Shot("try-listening"); panel.Press(); Pump(400); Shot("try-result"); window.CloseOverlay();
+        }
+
+        private static void Dictation()
+        {
+            Go("Dictation"); Scroll("dictation");
+            store.Update(delegate(AppSettings s) { s.AutoPaste = true; s.LivePreview = LivePreviewMode.TypeLive; s.ShortcutMode = ShortcutMode.Toggle; s.DictationShortcut = ShortcutBinding.Parse("Ctrl+Shift+D"); s.MeetingShortcut = ShortcutBinding.None; });
+            window.CurrentPage.Reload(); Scroll("dictation-other");
+            Press(All<ShortcutBox>(window)[1]); All<ShortcutBox>(window)[1].Key(0x11, false, 0, true); All<ShortcutBox>(window)[1].Key(0x10, false, 0, true); All<ShortcutBox>(window)[1].Key(0x44, false, 0, true); Top(); Pump(50); Shot("dictation-clash");
+            Size(700, 460); Top(); Shot("dictation-smallest"); Shot("dictation-smallest", 1.5);
+        }
+
+        private static void Words()
+        {
+            Go("MyWords"); Scroll("words-empty");
+            TextRules rules = new TextRules { UseVoiceCommands = true };
+            foreach (string word in "Claude;Kubernetes;Murmur;PyTorch;Anneliese Brandt;Vercel;GitHub;Tailwind;Postgres;Supabase;Figma".Split(';')) rules.Vocabulary.Add(new VocabularyRule { Term = word, SoundsLike = word == "Claude" ? new string[] { "cloud", "clawed", "clod" } : word == "Murmur" ? new string[0] : new string[] { word.ToLower() + "e" }, Enabled = word != "Vercel" });
+            rules.Replacements.Add(new ReplacementRule { From = "murmur app", To = "Murmur", Enabled = true });
+            rules.Replacements.Add(new ReplacementRule { From = "best wishes line", To = "Best wishes,\nAlex Example, Example Company, 12 Example Street, a rather long line that does not fit into the row", Enabled = true });
+            rules.Snippets.Add(new SnippetRule { Trigger = "my signature", Text = "Thanks,\nAlex" });
+            rules.Snippets.Add(new SnippetRule { Trigger = "my address", Text = "12 Example Street", Anywhere = true });
+            rules.Save(store.TextRulesPath); window.WordsChanged(); Scroll("words"); Shot("words", 1.5);
+            WordsPage page = (WordsPage)window.CurrentPage;
+            page.Said.Text = "I asked cloud about the murmur app. New line. My signature."; Go("Text"); window.Go(SettingsPages.Words, "commands"); Shot("words-test");
+            window.Go(SettingsPages.Words, "lists"); page.Of(WordKind.Vocabulary).List.SelectedIndex = 0; Shot("words-chosen");
+            WordEntryView view = WordEntryView.Open(window, WordKind.Vocabulary, window.Rules.Current.Vocabulary[0]); view.Second.Text = "cloud; more"; Shot("words-edit-warning"); window.CloseOverlay();
+            view = WordEntryView.Open(window, WordKind.Vocabulary, null); Shot("words-add");
+            Press(All<Button>(window).FindLast(delegate(Button b) { return (b.Content as string) == UiText.Say("words.addButton"); })); Shot("words-add-error"); window.CloseOverlay();
+            WordEntryView.Open(window, WordKind.Snippet, window.Rules.Current.Snippets[1]); Shot("words-snippet"); window.CloseOverlay();
+            WordEntryView.Open(window, WordKind.Command, window.Rules.Current.VoiceCommands[3]); Shot("words-command"); window.CloseOverlay();
+            File.WriteAllText(store.TextRulesPath, "{ broken"); window.WordsChanged(); Top(); Shot("words-unreadable");
+        }
+
+        private static ScrollViewer View() { return (ScrollViewer)window.CurrentPage.Parent; }
+
+        private static void Top() { View().ScrollToTop(); Pump(60); }
+
+        // The whole page, one picture for each window height.
+        private static void Scroll(string name)
+        {
+            Size(980, 1000); Top();
+            for (int i = 1; ; i++)
+            {
+                Shot(name + "-" + i);
+                if (View().VerticalOffset >= View().ScrollableHeight - 1) break;
+                View().ScrollToVerticalOffset(View().VerticalOffset + View().ViewportHeight - 40); Pump(60);
+            }
+            Size(980, 690); Top();
         }
 
         // The window and its data.

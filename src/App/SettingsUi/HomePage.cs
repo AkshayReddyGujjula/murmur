@@ -16,9 +16,8 @@ namespace Murmur.App.SettingsUi
         private readonly Grid mark = new Grid { Width = 26, VerticalAlignment = VerticalAlignment.Center };
         private readonly TextBlock heading = Make.Live("Ink"), detail = Make.Text("", "Mut", 13);
         private readonly Button act = Make.Button("", delegate { });
-        private readonly ShortcutBox shortcut;
-        private readonly TextBlock shortcutError = Make.Live("Err");
         private Action onAct;
+        private readonly FrameworkElement working;   // a download that goes on
         private int check;
 
         internal static void FakeAutostart(bool on) { autostart = on; }
@@ -43,23 +42,12 @@ namespace Murmur.App.SettingsUi
             hero.Children.Add(act.At(16, 0, 0, 0));
             hero.Children.Add(words);
             Put(hero);
+            working = Put(new WorkView(Host.Work, null));
+            Host.Work.Changed += ShowWork;
+            ShowWork();
 
             Group(null);
-            shortcut = new ShortcutBox(UiText.Of("home-shortcut").Label, false);
-            shortcut.Recorded += delegate(ShortcutBinding keys)
-            {
-                AppSettings s = Store.Current;
-                string error = ShortcutValidation.Check(keys, s.PasteLastShortcut, s.MeetingShortcut);
-                Make.Say(shortcutError, error ?? "", "Err");
-                Make.Visible(shortcutError, error != null);
-                if (error == null) Host.Save(delegate(AppSettings fresh) { fresh.DictationShortcut = keys; });
-                Reload();
-            };
-            OnLoad(delegate { if (!shortcut.IsRecording) shortcut.Binding = Store.Current.DictationShortcut; });
-            Row("home-shortcut", shortcut);
-            StackPanel left = (StackPanel)((Grid)((Border)((StackPanel)((Border)Children[1]).Child).Children[0]).Child).Children[0];
-            left.Children.Add(shortcutError.At(0, 4, 0, 0));
-            Make.Visible(shortcutError, false);
+            Shortcut("home-shortcut", false, delegate(AppSettings s) { return s.DictationShortcut; }, delegate(AppSettings s, ShortcutBinding keys) { s.DictationShortcut = keys; });
             // Only the typing half is switched here; whether the pill shows words stays as it was.
             Switch("home-type-while-speaking",
                 delegate(AppSettings s) { return s.LivePreview == LivePreviewMode.TypeLive || s.LivePreview == LivePreviewMode.Both; },
@@ -87,6 +75,15 @@ namespace Murmur.App.SettingsUi
         {
             base.Reload();
             CheckReady();
+        }
+
+        internal override void Closed() { Host.Work.Changed -= ShowWork; ((WorkView)((Border)working).Child).Leave(); }
+
+        private void ShowWork()
+        {
+            bool before = working.Visibility == Visibility.Visible;
+            Make.Visible(working, Host.Work.Busy);
+            if (before && !Host.Work.Busy) CheckReady();
         }
 
         // Looks for a microphone, a model and a running Murmur on another thread.

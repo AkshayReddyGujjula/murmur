@@ -39,7 +39,6 @@ namespace Murmur.Tests.App
                 CheckBackupLifecycle();
                 CheckCancelledDeliveryKeepsBackup();
                 CheckMicFailure();
-                CheckTeachTerm();
                 Console.WriteLine("PASS: Startup argument boundaries, duplicate signaling, error reporting, honest mic readiness and failure, and the take backup lifecycle (" + checks + " checks).");
                 return 0;
             }
@@ -304,17 +303,6 @@ namespace Murmur.Tests.App
         private static object Value(TrayApp app, string field)
         {
             return typeof(TrayApp).GetField(field, Private).GetValue(app);
-        }
-
-        // The starting word for Teach a word comes from another process's message.
-        private static void CheckTeachTerm()
-        {
-            Check(TrayApp.SanitizeTeachTerm(null) == "" && TrayApp.SanitizeTeachTerm(" \r\n\t ") == "", "nothing to teach is an empty field");
-            Check(TrayApp.SanitizeTeachTerm("  Kuber\r\nnetes\0 ") == "Kuber  netes", "control characters become spaces");
-            string longest = new string('a', TextRules.MaxPhraseLength);
-            Check(TrayApp.SanitizeTeachTerm(longest + "bc") == longest, "the term is capped");
-            string cut = new string('a', TextRules.MaxPhraseLength - 1);
-            Check(TrayApp.SanitizeTeachTerm(cut + "\U0001F600") == cut, "the cap never leaves half a character");
         }
 
         private static void CheckSelfInstall()

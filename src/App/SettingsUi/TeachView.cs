@@ -22,12 +22,13 @@ namespace Murmur.App.SettingsUi
         private int step;
         private bool more, changed;
 
-        internal static TeachView Open(SettingsWindow host, string word)
+        // change: the word is only a start, so it is shown for editing first.
+        internal static TeachView Open(SettingsWindow host, string word, bool change = false)
         {
             TeachView view = new TeachView(host);
             if (!String.IsNullOrEmpty(word)) view.model.SetWord(word);
             view.Named(UiText.Say("teach.windowTitle"));
-            FrameworkElement focus = view.Draw(String.IsNullOrEmpty(word) ? 0 : 1);
+            FrameworkElement focus = view.Draw(change || String.IsNullOrEmpty(word) ? 0 : 1);
             host.Show(view, focus, view.Closed, view.foot, 560);
             return view;
         }
@@ -185,7 +186,7 @@ namespace Murmur.App.SettingsUi
             TextBox phrase = new TextBox { Text = model.Phrase, Width = 300, Margin = new Thickness(0, 10, 0, 0), MaxLength = 200 };
             phrase.Named(UiText.Say("teach.step2.phraseLabel"));
             Make.Visible(phrase, model.Phrase != null);
-            inPhrase.Click += delegate { model.Phrase = inPhrase.IsChecked == true ? "open " + model.Word : null; Draw(1); };
+            Make.OnSwitched(inPhrase, delegate { model.Phrase = inPhrase.IsChecked == true ? "open " + model.Word : null; Draw(1); });
             phrase.LostKeyboardFocus += delegate { if (phrase.Text.Trim().Length > 0 && phrase.Text.Trim() != model.Phrase) { model.Phrase = phrase.Text.Trim(); Draw(1); } };
             panel.Children.Add(inPhrase);
             panel.Children.Add(phrase);
@@ -251,7 +252,7 @@ namespace Murmur.App.SettingsUi
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             StackPanel left = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
             CheckBox on = new CheckBox { IsChecked = spelling.On, Content = UiText.Say("teach.step3.replaceSwitch", "heard", spelling.Text, "word", model.Word), HorizontalAlignment = HorizontalAlignment.Left };
-            on.Click += delegate { spelling.On = on.IsChecked == true; refresh(); };
+            Make.OnSwitched(on, delegate { spelling.On = on.IsChecked == true; refresh(); });
             left.Children.Add(on);
             if (spelling.Common) left.Children.Add(Make.Text(UiText.Say("teach.step3.commonWordInlineWarning", "heard", spelling.Text), "Warn", 13).At(54, 3, 0, 0));
             row.Children.Add(left);

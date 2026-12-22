@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using Murmur.App.Core;
+using Murmur.App.Settings;
 
 namespace Murmur.App.SettingsUi
 {
@@ -14,6 +15,7 @@ namespace Murmur.App.SettingsUi
         protected readonly SettingsWindow Host;
         protected bool Loading;
         private readonly List<Action> loaders = new List<Action>();
+        private readonly Dictionary<FrameworkElement, StackPanel> labels = new Dictionary<FrameworkElement, StackPanel>();
         private readonly Dictionary<string, FrameworkElement> groups = new Dictionary<string, FrameworkElement>(StringComparer.Ordinal);
         private StackPanel rows;
 
@@ -45,6 +47,9 @@ namespace Murmur.App.SettingsUi
             FrameworkElement group;
             return name != null && groups.TryGetValue(name, out group) ? group : null;
         }
+
+        // A row that Go finds by this name.
+        protected void Mark(string name, FrameworkElement row) { groups[name] = row; }
 
         protected StackPanel Group(string title, string name = null)
         {
@@ -84,8 +89,34 @@ namespace Murmur.App.SettingsUi
                 if (control != null) { Grid.SetColumn(control, 1); control.Margin = new Thickness(18, 0, 0, 0); }
             }
             row.Children.Add(left);
-            if (control != null) row.Children.Add(control);
+            if (control != null) { row.Children.Add(control); labels[control] = left; }
             return Put(row);
+        }
+
+        // A message below the label and hint of this control's row.
+        protected TextBlock Below(FrameworkElement control, string colour)
+        {
+            TextBlock message = Make.Live(colour).At(0, 4, 0, 0);
+            message.FontSize = 13;
+            Make.Visible(message, false);
+            labels[control].Children.Add(message);
+            return message;
+        }
+
+        protected static void Tell(TextBlock message, string text, string colour)
+        {
+            Make.Visible(message, !String.IsNullOrEmpty(text));
+            Make.Say(message, text ?? "", colour);
+        }
+
+        // A control that has no effect right now, with its label. The info icon keeps working.
+        protected void Enable(FrameworkElement control, bool on)
+        {
+            control.IsEnabled = on;
+            StackPanel left;
+            if (!labels.TryGetValue(control, out left)) return;
+            ((WrapLabel)left.Children[0]).Dim(!on);
+            for (int i = 1; i < left.Children.Count; i++) left.Children[i].Opacity = on ? 1 : 0.65;
         }
 
         // Anything as a row of the current group, with the line above it.
@@ -104,31 +135,50 @@ namespace Murmur.App.SettingsUi
 
         protected CheckBox Switch(string id, Func<bool> get, Action<bool> set)
         {
-            CheckBox box = new CheckBox();
-            RoutedEventHandler changed = delegate { if (!Loading) set(box.IsChecked == true); };
-            box.Checked += changed;
-            box.Unchecked += changed;
-            OnLoad(delegate { box.IsChecked = get(); });
+            CheckBox box = SmallSwitch(null, get, set);
             Row(id, box);
             return box;
         }
 
-        // The values are the option.<value> lines of Texts.txt.
+        // A switch with its own words, for a row that holds several.
+        protected CheckBox SmallSwitch(string words, Func<bool> get, Action<bool> set)
+        {
+            CheckBox box = new CheckBox { Content = words };
+            RoutedEventHandler changed = delegate { if (!Loading) set(box.IsChecked == true); };
+            box.Checked += changed;
+            box.Unchecked += changed;
+            OnLoad(delegate { box.IsChecked = get(); });
+            return box;
+        }
+
+        // A switch that is kept in the word rules file.
+        protected CheckBox RuleSwitch(string id, Func<TextRules, bool> get, Action<TextRules, bool> set)
+        {
+            return Switch(id, delegate { return get(Host.Rules.Current); }, delegate(bool on) { Host.SaveRules(delegate(TextRules rules) { set(rules, on); return null; }); });
+        }
+
         protected ComboBox Choice(string id, Func<AppSettings, string> get, Action<AppSettings, string> set, double width = 250)
+        {
+            return Choice(id, delegate { return get(Store.Current); }, delegate(string value) { Host.Save(delegate(AppSettings s) { set(s, value); }); }, width);
+        }
+
+        protected static T Read<T>(string value) { return (T)Enum.Parse(typeof(T), value); }
+
+        // The values are the option.<value> lines of Texts.txt.
+        protected ComboBox Choice(string id, Func<string> get, Action<string> set, double width = 250)
         {
             ComboBox box = new ComboBox { Width = width };
             List<KeyValuePair<string, string>> options = UiText.Of(id).Options;
             foreach (KeyValuePair<string, string> option in options) box.Items.Add(option.Value);
             OnLoad(delegate
             {
-                string value = get(Store.Current);
+                string value = get();
                 box.SelectedIndex = options.FindIndex(delegate(KeyValuePair<string, string> o) { return o.Key == value; });
             });
             box.SelectionChanged += delegate
             {
                 if (Loading || box.SelectedIndex < 0) return;
-                string value = options[box.SelectedIndex].Key;
-                Host.Save(delegate(AppSettings s) { set(s, value); });
+                set(options[box.SelectedIndex].Key);
             };
             Row(id, box);
             return box;
@@ -143,6 +193,67 @@ namespace Murmur.App.SettingsUi
             return box;
         }
 
+        protected ShortcutBox Shortcut(string id, bool allowNone, Func<AppSettings, ShortcutBinding> get, Action<AppSettings, ShortcutBinding> set)
+        {
+            ShortcutBox box = new ShortcutBox(UiText.Of(id).Label, allowNone);
+            Row(id, box);
+            TextBlock problem = Below(box, "Err");
+            box.Recorded += delegate(ShortcutBinding keys) { SaveShortcut(delegate(AppSettings s) { set(s, keys); }, problem); };
+            OnLoad(delegate { if (!box.IsRecording) box.Binding = get(Store.Current); });
+            return box;
+        }
+
+        // Saved only when no other shortcut uses the same keys.
+        protected void SaveShortcut(Action<AppSettings> set, TextBlock problem)
+        {
+            AppSettings trial = AppSettings.Load(Store.SettingsPath);
+            set(trial);
+            string error = ShortcutValidation.Check(trial.DictationShortcut, trial.PasteLastShortcut, trial.MeetingShortcut);
+            Tell(problem, error, "Err");
+            if (error == null) Host.Save(set);
+            Reload();
+        }
+
+        // A path with its buttons. standard null: there is no other folder to go back to.
+        protected WrapPanel Folder(string id, Func<string> path, Action change, Action standard)
+        {
+            StackPanel box = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+            TextBlock text = Make.Text("");
+            WrapPanel buttons = new WrapPanel { Margin = new Thickness(0, 10, 0, -8) };
+            buttons.Children.Add(Make.Button(UiText.Say("folder.change"), change).At(0, 0, 8, 8));
+            if (standard != null) buttons.Children.Add(Make.Button(UiText.Say("folder.standard"), delegate { standard(); Reload(); }).At(0, 0, 8, 8));
+            buttons.Children.Add(Make.Button(UiText.Say("folder.open"), delegate { Host.OpenFolder(path()); }).At(0, 0, 8, 8));
+            foreach (Button button in buttons.Children) button.Named((string)button.Content, UiText.Of(id).Label);
+            box.Children.Add(text);
+            box.Children.Add(buttons);
+            OnLoad(delegate { text.Text = path(); });
+            Row(id, box, true);
+            return buttons;
+        }
+
+        // Something more in the row that was made last, over its whole width.
+        protected void Inside(FrameworkElement content)
+        {
+            Border row = (Border)rows.Children[rows.Children.Count - 1];
+            StackPanel both = new StackPanel();
+            UIElement first = row.Child;
+            row.Child = both;
+            both.Children.Add(first);
+            content.Margin = new Thickness(0, 10, 0, 0);
+            both.Children.Add(content);
+        }
+
+        // Work on another thread, then its end here. Nothing happens any more once the window is closed.
+        protected void Later(Action work, Action<Exception> done)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception failure = null;
+                try { work(); } catch (Exception error) { failure = error; }
+                Dispatcher.BeginInvoke(new Action(delegate { if (Host.IsOpen) done(failure); }));
+            });
+        }
+
         protected Button Action(string id, string text, Action click)
         {
             Button button = Make.Button(text, click);
@@ -155,6 +266,14 @@ namespace Murmur.App.SettingsUi
     // A label that wraps, with the info icon right after its last word.
     internal sealed class WrapLabel : TextBlock
     {
+        private readonly TextBlock word;
+
+        internal void Dim(bool on)
+        {
+            this.Colour(ForegroundProperty, on ? "Mut" : "Ink");
+            word.Colour(ForegroundProperty, on ? "Mut" : "Ink");
+        }
+
         internal WrapLabel(string text, InfoIcon icon)
         {
             TextWrapping = TextWrapping.Wrap;
@@ -163,7 +282,7 @@ namespace Murmur.App.SettingsUi
             Inlines.Add(new System.Windows.Documents.Run(text.Substring(0, last)));
             // The last word and the icon stay together, so the icon never starts a line alone.
             StackPanel end = new StackPanel { Orientation = Orientation.Horizontal };
-            TextBlock word = new TextBlock { Text = text.Substring(last), VerticalAlignment = VerticalAlignment.Top }.Colour(ForegroundProperty, "Ink");
+            word = new TextBlock { Text = text.Substring(last), VerticalAlignment = VerticalAlignment.Top }.Colour(ForegroundProperty, "Ink");
             end.Children.Add(word);
             end.Children.Add(icon);
             Inlines.Add(new System.Windows.Documents.InlineUIContainer(end));

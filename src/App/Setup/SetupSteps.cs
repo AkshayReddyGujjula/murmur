@@ -27,10 +27,10 @@ namespace Murmur.App.Setup
         {
             Host = host;
             AutoScroll = true;
-            BackColor = SettingsForm.Surface;
-            ForeColor = SettingsForm.Ink;
+            BackColor = FormStyle.Surface;
+            ForeColor = FormStyle.Ink;
             Padding = new Padding(0, 0, host.Px(8), host.Px(12));
-            Stack = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top, BackColor = SettingsForm.Surface };
+            Stack = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top, BackColor = FormStyle.Surface };
             Stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             Controls.Add(Stack);
         }
@@ -56,30 +56,30 @@ namespace Murmur.App.Setup
 
         protected Label Section(string text)
         {
-            Label label = MakeLabel(text, SettingsForm.Ink);
+            Label label = MakeLabel(text, FormStyle.Ink);
             label.Font = Host.SectionFont;
             label.Margin = new Padding(0, Stack.Controls.Count == 0 ? Host.Px(4) : Host.Px(20), 0, Host.Px(6));
             return Add(label);
         }
 
-        protected Label Body(string text) { return Add(MakeLabel(text, SettingsForm.Ink)); }
+        protected Label Body(string text) { return Add(MakeLabel(text, FormStyle.Ink)); }
 
         protected Label Note(string text)
         {
-            Label label = MakeLabel(text, SettingsForm.Muted);
+            Label label = MakeLabel(text, FormStyle.Muted);
             label.Margin = new Padding(Host.Px(2), 0, 0, Host.Px(6));
             return Add(label);
         }
 
         protected Label MakeLabel(string text, Color color)
         {
-            return new Label { Text = text, AutoSize = true, ForeColor = color, BackColor = SettingsForm.Surface, MaximumSize = new Size(Wrap, 0), Font = Host.BodyFont };
+            return new Label { Text = text, AutoSize = true, ForeColor = color, BackColor = FormStyle.Surface, MaximumSize = new Size(Wrap, 0), Font = Host.BodyFont };
         }
 
         // A ✓ / ✗ / • line. Empty text hides it.
         protected Label Status()
         {
-            Label label = MakeLabel("", SettingsForm.Muted);
+            Label label = MakeLabel("", FormStyle.Muted);
             label.AccessibleRole = AccessibleRole.StaticText;
             return Add(label);
         }
@@ -88,7 +88,7 @@ namespace Murmur.App.Setup
         {
             label.Visible = !String.IsNullOrEmpty(text);
             label.Text = (result == StepResult.Ok ? Tick : result == StepResult.Problem ? Cross : Dot) + text;
-            label.ForeColor = result == StepResult.Ok ? SettingsForm.SavedGreen : result == StepResult.Problem ? SettingsForm.ErrorRed : SettingsForm.Muted;
+            label.ForeColor = result == StepResult.Ok ? FormStyle.SavedGreen : result == StepResult.Problem ? FormStyle.ErrorRed : FormStyle.Muted;
             label.AccessibleName = (result == StepResult.Ok ? "Done: " : result == StepResult.Problem ? "Problem: " : "") + text;
         }
 
@@ -96,7 +96,7 @@ namespace Murmur.App.Setup
         {
             label.Visible = !String.IsNullOrEmpty(text);
             label.Text = text ?? "";
-            label.ForeColor = SettingsForm.Warning;
+            label.ForeColor = FormStyle.Warning;
         }
 
         // primary=true (Ink-white fill) is reserved for the footer Next/Done/Get started button;
@@ -105,11 +105,11 @@ namespace Murmur.App.Setup
         internal static Button FlatButton(string text, bool primary)
         {
             Button button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
-            button.BackColor = primary ? SettingsForm.Ink : Theme.Card;
-            button.ForeColor = primary ? SettingsForm.OnInk : SettingsForm.Ink;
-            button.FlatAppearance.BorderColor = primary ? SettingsForm.Ink : Theme.LineStrong;
-            button.FlatAppearance.MouseOverBackColor = primary ? SettingsForm.Muted : SettingsForm.SurfaceAlt;
-            button.FlatAppearance.MouseDownBackColor = primary ? SettingsForm.Muted : SettingsForm.Line;
+            button.BackColor = primary ? FormStyle.Ink : Theme.Card;
+            button.ForeColor = primary ? FormStyle.OnInk : FormStyle.Ink;
+            button.FlatAppearance.BorderColor = primary ? FormStyle.Ink : Theme.LineStrong;
+            button.FlatAppearance.MouseOverBackColor = primary ? FormStyle.Muted : FormStyle.SurfaceAlt;
+            button.FlatAppearance.MouseDownBackColor = primary ? FormStyle.Muted : FormStyle.Line;
             button.Cursor = Cursors.Hand;
             return button;
         }
@@ -125,7 +125,7 @@ namespace Murmur.App.Setup
 
         protected CheckBox Check(string text, Action<bool> changed)
         {
-            CheckBox box = new CheckBox { Text = text, AutoSize = true, ForeColor = SettingsForm.Ink, BackColor = SettingsForm.Surface, FlatStyle = FlatStyle.Flat, Font = Host.BodyFont };
+            CheckBox box = new CheckBox { Text = text, AutoSize = true, ForeColor = FormStyle.Ink, BackColor = FormStyle.Surface, FlatStyle = FlatStyle.Flat, Font = Host.BodyFont };
             box.MaximumSize = new Size(Wrap, 0);
             box.CheckedChanged += delegate { if (!_loading) changed(box.Checked); };
             return Add(box);
@@ -133,7 +133,7 @@ namespace Murmur.App.Setup
 
         protected RadioButton Radio(string text, Action changed)
         {
-            RadioButton radio = new RadioButton { Text = text, AutoSize = true, ForeColor = SettingsForm.Ink, BackColor = SettingsForm.Surface, FlatStyle = FlatStyle.Flat, Font = Host.BodyFont };
+            RadioButton radio = new RadioButton { Text = text, AutoSize = true, ForeColor = FormStyle.Ink, BackColor = FormStyle.Surface, FlatStyle = FlatStyle.Flat, Font = Host.BodyFont };
             radio.MaximumSize = new Size(Wrap, 0);
             radio.CheckedChanged += delegate { if (!_loading && radio.Checked) changed(); };
             return Add(radio);
@@ -141,7 +141,7 @@ namespace Murmur.App.Setup
 
         protected ComboBox Combo(string name, string[] items, Action<int> changed)
         {
-            ComboBox combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, AccessibleName = name, Width = Host.Px(320), BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, Font = Host.BodyFont };
+            ComboBox combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, AccessibleName = name, Width = Host.Px(320), BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink, Font = Host.BodyFont };
             combo.Items.AddRange(items);
             combo.SelectedIndexChanged += delegate { if (!_loading && combo.SelectedIndex >= 0) changed(combo.SelectedIndex); };
             return combo;
@@ -149,14 +149,14 @@ namespace Murmur.App.Setup
 
         protected LinkLabel Link(string text, Action click)
         {
-            LinkLabel link = new LinkLabel { Text = text, AutoSize = true, LinkColor = SettingsForm.Link, ActiveLinkColor = SettingsForm.Ink, VisitedLinkColor = SettingsForm.Link, BackColor = SettingsForm.Surface, Font = Host.BodyFont, AccessibleName = text };
+            LinkLabel link = new LinkLabel { Text = text, AutoSize = true, LinkColor = FormStyle.Link, ActiveLinkColor = FormStyle.Ink, VisitedLinkColor = FormStyle.Link, BackColor = FormStyle.Surface, Font = Host.BodyFont, AccessibleName = text };
             link.LinkClicked += delegate { click(); };
             return link;
         }
 
         protected FlowLayoutPanel Flow()
         {
-            return new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0), BackColor = SettingsForm.Surface, MaximumSize = new Size(Wrap, 0) };
+            return new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0), BackColor = FormStyle.Surface, MaximumSize = new Size(Wrap, 0) };
         }
 
         // A caption column, then the controls side by side.
@@ -174,7 +174,7 @@ namespace Murmur.App.Setup
             FlowLayoutPanel row = Flow();
             if (caption != null)
             {
-                Label label = MakeLabel(caption, SettingsForm.Ink);
+                Label label = MakeLabel(caption, FormStyle.Ink);
                 captionLabel = label;
                 label.AutoSize = false;
                 label.Size = new Size(Host.Px(150), Host.BodyFont.Height + Host.Px(12));
@@ -208,7 +208,7 @@ namespace Murmur.App.Setup
 
         protected RecorderBox Recorder(string name, bool allowNone)
         {
-            RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, Font = Host.BodyFont };
+            RecorderBox box = new RecorderBox { AllowNone = allowNone, AccessibleName = name, BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink, Font = Host.BodyFont };
             box.Height = Host.BodyFont.Height + Host.Px(8);
             return box;
         }
@@ -218,7 +218,7 @@ namespace Murmur.App.Setup
             if (bytes < 0) return "Free space unknown";
             string drive = "";
             try { drive = Path.GetPathRoot(path).TrimEnd('\\'); } catch (Exception) { }
-            return ModelsPane.FormatSize(bytes) + " free on " + (String.IsNullOrEmpty(drive) ? "this drive" : drive);
+            return ModelInstall.FormatSize(bytes) + " free on " + (String.IsNullOrEmpty(drive) ? "this drive" : drive);
         }
     }
 
@@ -230,7 +230,7 @@ namespace Murmur.App.Setup
 
         public override void Build()
         {
-            PictureBox logo = new PictureBox { Size = new Size(Host.Px(56), Host.Px(56)), BackColor = SettingsForm.Surface, AccessibleName = "Murmur logo", AccessibleRole = AccessibleRole.Graphic };
+            PictureBox logo = new PictureBox { Size = new Size(Host.Px(56), Host.Px(56)), BackColor = FormStyle.Surface, AccessibleName = "Murmur logo", AccessibleRole = AccessibleRole.Graphic };
             logo.Paint += delegate(object sender, PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -259,14 +259,14 @@ namespace Murmur.App.Setup
 
         public override void Build()
         {
-            _name = MakeLabel("Finding your microphone…", SettingsForm.Ink);
+            _name = MakeLabel("Finding your microphone…", FormStyle.Ink);
             _name.Font = Host.SectionFont;
             Row("Microphone", _name);
             _name.Padding = new Padding(0, Host.Px(5), 0, 0);   // level with the caption
-            _bluetooth = MakeLabel("", SettingsForm.Warning);
+            _bluetooth = MakeLabel("", FormStyle.Warning);
             Add(_bluetooth);
             Section("Say something…");
-            _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(16)), Mark = SpeechDetector.Threshold, AccessibleName = "Microphone level", BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink };
+            _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(16)), Mark = SpeechDetector.Threshold, AccessibleName = "Microphone level", BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink };
             _bar.Margin = new Padding(0, Host.Px(4), 0, Host.Px(6));
             Add(_bar);
             _status = Status();
@@ -319,7 +319,7 @@ namespace Murmur.App.Setup
             _space = Note("");
             _change = MakeButton("Change…", false, delegate { ChangeFolder(); });
             Buttons(_change);
-            _suggest = MakeLabel("", SettingsForm.Warning);
+            _suggest = MakeLabel("", FormStyle.Warning);
             Add(_suggest);
             _useSuggest = MakeButton("Use the suggested folder", false, delegate { UseFolder(Host.Model.Suggestion); });
             Buttons(_useSuggest);
@@ -327,7 +327,7 @@ namespace Murmur.App.Setup
             _download = MakeButton("Download now", false, delegate { Download(); });
             _cancel = MakeButton("Cancel", false, delegate { if (Host.Model.Cancel != null) Host.Model.Cancel.Cancel(); _cancel.Enabled = false; });
             Buttons(_download, _cancel);
-            _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(12)), AccessibleName = "Download progress", BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink };
+            _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(12)), AccessibleName = "Download progress", BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink };
             Add(_bar);
             _status = Status();
             Note("Prefer to wait? Click Next: you can download a model any time in Settings > Models.");
@@ -357,7 +357,7 @@ namespace Murmur.App.Setup
                     suggestion = DriveAdvice.SuggestModelsRoot(root, DriveAdvice.Read());
                     InstalledModel model = new ModelStore(root).ListInstalled().FirstOrDefault(item => item.Kind == "model");
                     string runtime = LocalRuntime.Resolve(runtimeSetting, root);
-                    string runtimeProblem = runtime == null ? "No speech runtime yet." : ModelsPane.RuntimeFailure(runtime);
+                    string runtimeProblem = runtime == null ? "No speech runtime yet." : ModelInstall.RuntimeFailure(runtime);
                     if (model == null) problem = "No offline model installed yet.";
                     else if (runtimeProblem != null) problem = "The model is installed, but the speech runtime isn't ready: " + runtimeProblem;
                     else { ready = true; name = model.DisplayName ?? model.Id; }
@@ -396,14 +396,14 @@ namespace Murmur.App.Setup
                 {
                     catalog = new ModelStore(root).LoadCatalog();
                     string reason;
-                    entry = ModelsPane.Recommend(catalog, HardwareFactsMapping.ProbeChild(exe, data), WindowsHardware.Memory(), out reason);
+                    entry = ModelInstall.Recommend(catalog, HardwareFactsMapping.ProbeChild(exe, data), WindowsHardware.Memory(), out reason);
                     if (entry == null) text = reason;
                     else
                     {
                         bytes = entry.SizeBytes;
-                        if (!ModelsPane.HasVerifiedRuntime(LocalRuntime.Resolve(runtimeSetting, root)))
+                        if (!ModelInstall.HasVerifiedRuntime(LocalRuntime.Resolve(runtimeSetting, root)))
                             bytes += EmbeddedModelCatalog.Create().Entries.First(item => item.Id == EmbeddedModelCatalog.RuntimeId).SizeBytes;
-                        text = entry.DisplayName + " · " + ModelsPane.FormatSize(bytes) + " to download" + Environment.NewLine + reason;
+                        text = entry.DisplayName + " · " + ModelInstall.FormatSize(bytes) + " to download" + Environment.NewLine + reason;
                     }
                 }
                 catch (Exception error) { text = "Couldn't check this PC: " + error.Message; }
@@ -460,19 +460,19 @@ namespace Murmur.App.Setup
             Host.RefreshCurrent();
             ThreadPool.QueueUserWorkItem(delegate
             {
-                ModelsPane.ModelActivation activation = null;
+                ModelInstall.ModelActivation activation = null;
                 string failure = null;
                 bool cancelled = false;
                 try
                 {
                     if (catalog == null) catalog = new ModelStore(root).LoadCatalog();
-                    activation = ModelsPane.InstallModel(catalog, entry, root, modelsDirectory, runtimeSetting, exe, data,
+                    activation = ModelInstall.InstallModel(catalog, entry, root, modelsDirectory, runtimeSetting, exe, data,
                         delegate(string text) { Host.PostUi(delegate { m.Permille = 0; SetStatus(text, false); }); },
                         delegate(string text) { Host.PostUi(delegate { m.Recommendation = text; Host.RefreshCurrent(); }); },
                         delegate(ModelDownloadProgress progress)
                         {
-                            int permille = ModelsPane.Permille(progress.Bytes, progress.TotalBytes);
-                            string text = ModelsPane.DescribeProgress(progress);
+                            int permille = ModelInstall.Permille(progress.Bytes, progress.TotalBytes);
+                            string text = ModelInstall.DescribeProgress(progress);
                             Host.PostUi(delegate { m.Permille = permille; SetStatus(text, false); });
                         }, token);
                 }
@@ -539,6 +539,10 @@ namespace Murmur.App.Setup
 
     internal sealed class ShortcutsStep : SetupStep
     {
+        private static readonly string[] ModeNotes = {
+            "Tap to start and tap again to stop, or hold while you speak and let go to finish.",
+            "Hold the shortcut while you speak. Letting go finishes.",
+            "Press once to start and again to stop." };
         private RecorderBox _dictation, _pasteLast;
         private ComboBox _mode;
         private Label _modeNote, _error, _dictationTest, _pasteTest;
@@ -566,12 +570,12 @@ namespace Murmur.App.Setup
             _pasteLast.Recorded += delegate(ShortcutBinding b) { Apply(Host.Choices.Dictation, b); };
             Row("Paste last dictation", _pasteLast);
             Note("Click a box and press the keys you want. A modifier on its own works for dictation, for example Right Ctrl. Backspace sets None for paste last.");
-            _error = MakeLabel("", SettingsForm.ErrorRed);
+            _error = MakeLabel("", FormStyle.ErrorRed);
             _error.AccessibleRole = AccessibleRole.Alert;
             Add(_error);
 
             Section("Press it now to test");
-            _probe = new ShortcutProbe { Size = new Size(Host.Px(460), Host.BodyFont.Height + Host.Px(22)), Font = Host.BodyFont, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, AccessibleName = "Shortcut test area" };
+            _probe = new ShortcutProbe { Size = new Size(Host.Px(460), Host.BodyFont.Height + Host.Px(22)), Font = Host.BodyFont, BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink, AccessibleName = "Shortcut test area" };
             _probe.Detected += delegate(ShortcutAction action)
             {
                 if (action == ShortcutAction.Start) Host.DictationTested = true;
@@ -620,7 +624,7 @@ namespace Murmur.App.Setup
                 int mode = c.Mode == ShortcutMode.Hybrid ? 0 : c.Mode == ShortcutMode.Hold ? 1 : 2;
                 if (_mode.SelectedIndex != mode) _mode.SelectedIndex = mode;
             });
-            _modeNote.Text = ShortcutsPane.ModeNotes[_mode.SelectedIndex];
+            _modeNote.Text = ModeNotes[_mode.SelectedIndex];
             ShortcutConfig config = new ShortcutConfig();
             config.Dictation = c.Dictation;
             config.PasteLast = c.PasteLast;
@@ -673,7 +677,7 @@ namespace Murmur.App.Setup
             _details.Add(_space);
             _writable = Status();
             _details.Add(_writable);
-            _sync = MakeLabel("", SettingsForm.Warning);
+            _sync = MakeLabel("", FormStyle.Warning);
             Add(_sync);
             _details.Add(_sync);
 
@@ -687,7 +691,7 @@ namespace Murmur.App.Setup
                 Host.RefreshCurrent();
             });
             _details.Add(_consent);
-            _error = MakeLabel("", SettingsForm.ErrorRed);
+            _error = MakeLabel("", FormStyle.ErrorRed);
             Add(_error);
             _details.Add(_error);
 
@@ -703,7 +707,7 @@ namespace Murmur.App.Setup
             };
             _shortcutRow = Row("Start or stop", _shortcut);
             _details.Add(_shortcutRow);
-            _shortcutError = MakeLabel("", SettingsForm.ErrorRed);
+            _shortcutError = MakeLabel("", FormStyle.ErrorRed);
             Add(_shortcutError);
             _details.Add(_shortcutError);
             _details.Add(Note("Meetings use the offline model from the Offline model step."));
@@ -820,7 +824,7 @@ namespace Murmur.App.Setup
             _box = new TextBox
             {
                 Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, Font = Host.BodyFont,
-                BackColor = Theme.Card, ForeColor = SettingsForm.Ink, AccessibleName = "Test box"
+                BackColor = Theme.Card, ForeColor = FormStyle.Ink, AccessibleName = "Test box"
             };
             _box.TextChanged += delegate
             {
@@ -848,7 +852,7 @@ namespace Murmur.App.Setup
             boxFrame.Controls.Add(_box);
             Add(boxFrame);
             _status = Status();
-            _nothing = MakeLabel("", SettingsForm.Warning);
+            _nothing = MakeLabel("", FormStyle.Warning);
             Add(_nothing);
             _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RefreshCurrent(); });
             Buttons(_startTray);
@@ -898,7 +902,7 @@ namespace Murmur.App.Setup
             });
             _into.Enabled = c.AutoPaste;
             // The caption belongs to the combo, so it dims with it (D-03).
-            if (_intoCaption != null) _intoCaption.ForeColor = c.AutoPaste ? SettingsForm.Ink : Theme.DisabledText;
+            if (_intoCaption != null) _intoCaption.ForeColor = c.AutoPaste ? FormStyle.Ink : Theme.DisabledText;
             _pasteNote.Text = c.AutoPaste ? "The text appears in the box by itself."
                 : "Auto paste is off, so Murmur copies the text: click the box and press Ctrl+V.";
             if (Host.NoTray) Show(_status, StepResult.Problem, "Murmur isn't running, so nothing can be transcribed. Start it, then try again.");
@@ -921,7 +925,7 @@ namespace Murmur.App.Setup
 
         public override void Build()
         {
-            _summary = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = SettingsForm.Surface };
+            _summary = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = FormStyle.Surface };
             _summary.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             _summary.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             Add(_summary);
@@ -976,7 +980,7 @@ namespace Murmur.App.Setup
             for (int i = 0; i < lines.Count; i++)
             {
                 Line line = lines[i];
-                Label text = MakeLabel("", SettingsForm.Muted);
+                Label text = MakeLabel("", FormStyle.Muted);
                 text.MaximumSize = new Size(Host.Px(480), 0);
                 Show(text, line.Result, line.Text);
                 text.Margin = new Padding(0, Host.Px(3), Host.Px(12), Host.Px(3));

@@ -30,9 +30,6 @@ namespace Murmur.App.SettingsUi
         // -1 when there is no such name.
         internal static int Find(string name) { return Array.IndexOf(names, name); }
 
-        // Until the other pages are here, only these open the new window.
-        internal static bool IsNew(string name) { return name == "Home" || name == TeachWord || name == FixWord; }
-
         internal static Place Get(int index) { return index >= 0 && index < places.Length ? places[index] : null; }
 
         internal static IEnumerable<string> Names { get { return names; } }

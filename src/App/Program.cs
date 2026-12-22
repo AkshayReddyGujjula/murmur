@@ -793,7 +793,6 @@ namespace Murmur.App
         private bool _backupWarningShown, _saveWarningShown, _retryRunning;
         private int _extraTranscriptions;     // Teach a word / backup recovery runs on _local
         private Form _trayDialog;
-        private bool _dialogPausesShortcuts;  // a word is being taught
         private MeetingSession _meeting;
         private bool _meetingLabelsSpeakers;            // this meeting runs a speaker-labelling pass while Finishing
         private System.Windows.Forms.Timer _meetingUiTimer;
@@ -1249,7 +1248,7 @@ namespace Murmur.App
         private void ApplyShortcutSettings()
         {
             _settings.NormalizeShortcuts();
-            if (_input != null && !_shortcutsSuspended && !_dialogPausesShortcuts)
+            if (_input != null && !_shortcutsSuspended)
             {
                 _input.Configure(ShortcutConfig.From(_settings));
                 RegisterHotKeysBesideHook();
@@ -1286,8 +1285,6 @@ namespace Murmur.App
                     return true;
                 };
                 // Posted: the Settings process is waiting for this message to return.
-                _messages.OpenTeachWord = delegate { Post(delegate { OpenSettings(Murmur.App.SettingsUi.SettingsPages.TeachWord); }); };
-                _messages.OpenTeachWordPrefill = delegate(string term) { Post(delegate { ShowTeachWordDialog(term); }); };
                 _messages.OpenCorrectionReview = delegate { Post(ShowCorrectionReviewDialog); };
                 _messages.OpenBackupRecovery = delegate { Post(ShowBackupRecoveryDialog); };
                 _messages.PrepareSpeech = PrepareSpeechForSettings;
@@ -1397,7 +1394,7 @@ namespace Murmur.App
 
         private void ReapplyShortcuts()
         {
-            if (_shortcutsSuspended || _dialogPausesShortcuts) return; // resuming applies the newest settings
+            if (_shortcutsSuspended) return; // resuming applies the newest settings
             if (_input != null) ApplyShortcutSettings();
             else
             {
@@ -1446,7 +1443,7 @@ namespace Murmur.App
             timeout.Start();
             if (_shortcutsSuspended) return;
             _shortcutsSuspended = true;
-            if (!_dialogPausesShortcuts) PauseShortcutInput();
+            PauseShortcutInput();
             _log.Info("Shortcuts paused while Settings records a shortcut.");
         }
 
@@ -1509,11 +1506,6 @@ namespace Murmur.App
             if (_overlayFailed)
             {
                 if (_tray != null) _tray.Notify("Recording pill unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
-                return;
-            }
-            if (_dialogPausesShortcuts && _takeId == 0)
-            {
-                if (_tray != null) _tray.Notify("Teach a word is open", "Close it before dictating.");
                 return;
             }
             if (IsMeetingRecording)
@@ -2373,7 +2365,7 @@ namespace Murmur.App
                 ? Murmur.App.Models.ModelPaths.DefaultRoot(AppDataLocation.Root) : settings.ModelsDirectory;
             config.RuntimeDirectory = settings.RuntimeDirectory;
             config.ModelId = settings.LocalModelId;
-            config.Preset = Murmur.App.Settings.EnginePane.ToLocalModelPreset(settings.LocalModelMode);
+            config.Preset = Murmur.App.Settings.EngineSetup.ToLocalModelPreset(settings.LocalModelMode);
             config.Backend = settings.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan
                 : settings.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
             config.Style = settings.LocalStyle == LocalStyleMode.Verbatim || (rules != null && rules.Verbatim) ? AsrStyle.Verbatim : AsrStyle.Clean;
@@ -3140,11 +3132,6 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
                 return;
             }
-            if (_dialogPausesShortcuts)
-            {
-                if (_tray != null) _tray.Notify("Teach a word is open", "Close it before starting a meeting recording.");
-                return;
-            }
             ClearQueuedStart();
             LocalTranscriber local = EnsureLocal();
             ConfigureLocal();
@@ -3524,13 +3511,6 @@ namespace Murmur.App
             return NewTextPipeline(safe).Apply(raw);
         }
 
-        private string PreviewDictatedText(string raw)
-        {
-            TextRules rules;
-            if (TextRulesReader.Read(_textRulesPath, _log, out rules) == TextRulesReadStatus.Busy || rules == null) return raw;
-            return NewTextPipeline(rules).Apply(raw);
-        }
-
         private bool PrepareLocalForExtraWork(out LocalTranscriber local)
         {
             local = EnsureLocal();
@@ -3541,20 +3521,6 @@ namespace Murmur.App
 
         // ---- Tray-hosted dialogs: one at a time, reusing the tray's warm engine ----
 
-        // One line, at most as long as a rule allows, never ending in half a surrogate pair.
-        internal static string SanitizeTeachTerm(string term)
-        {
-            if (String.IsNullOrEmpty(term)) return "";
-            StringBuilder text = new StringBuilder(term.Length);
-            foreach (char c in term) text.Append(Char.IsControl(c) ? ' ' : c);
-            string clean = text.ToString().Trim();
-            if (clean.Length <= TextRules.MaxPhraseLength) return clean;
-            int length = TextRules.MaxPhraseLength;
-            if (Char.IsHighSurrogate(clean[length - 1])) length--;
-            return clean.Substring(0, length).TrimEnd();
-        }
-
-        // initialTerm is the user's text: never logged.
         // The Settings window teaches words and tests the microphone with the model that is already loaded
         // here, so there is never a second one in memory.
         private bool PrepareSpeechForSettings()
@@ -3584,35 +3550,10 @@ namespace Murmur.App
             });
         }
 
-        private void ShowTeachWordDialog(string initialTerm = null)
-        {
-            if (_disposed || ActivateTrayDialog()) return;
-            if (DictationOrMeetingActive())
-            {
-                if (_tray != null) _tray.Notify("Teach a word", "Finish the current dictation or meeting first.");
-                return;
-            }
-            ShowTrayDialog("Teach a word", true, delegate
-            {
-                LocalTranscriber local;
-                Func<float[], LocalOutcome> transcribe = null;
-                if (PrepareLocalForExtraWork(out local))
-                {
-                    transcribe = delegate(float[] pcm)
-                    {
-                        return RunExtraTranscription(local, delegate(long epoch) { return local.Transcribe(pcm, null, epoch); });
-                    };
-                    ThreadPool.QueueUserWorkItem(delegate { try { local.Prewarm(); } catch (Exception) { } });
-                }
-                return new Murmur.App.Settings.TeachWordDialog(_settings, _textRulesPath, transcribe, PreviewDictatedText,
-                    delegate(string notice) { OnWordRulesSavedByDialog(); }, SanitizeTeachTerm(initialTerm));
-            });
-        }
-
         private void ShowCorrectionReviewDialog()
         {
             if (_disposed || ActivateTrayDialog()) return;
-            ShowTrayDialog("Suggested words", false, delegate
+            ShowTrayDialog("Suggested words", delegate
             {
                 return new Murmur.App.Settings.CorrectionReviewDialog(_correctionLearner, _textRulesPath, OnWordRulesSavedByDialog);
             });
@@ -3621,7 +3562,7 @@ namespace Murmur.App
         private void ShowBackupRecoveryDialog()
         {
             if (_disposed || ActivateTrayDialog()) return;
-            ShowTrayDialog("Recover backups", false, delegate
+            ShowTrayDialog("Recover backups", delegate
             {
                 LocalTranscriber local;
                 Func<TakeBackupRecord, LocalOutcome> transcribe = null;
@@ -3656,14 +3597,13 @@ namespace Murmur.App
         }
 
         // Not modal: a modal loop would disable Murmur's own indicator and meeting prompt.
-        private void ShowTrayDialog(string name, bool pauseShortcuts, Func<Form> create)
+        private void ShowTrayDialog(string name, Func<Form> create)
         {
             Form dialog = null;
             try
             {
                 dialog = create();
                 _trayDialog = dialog;
-                if (pauseShortcuts) PauseShortcutsForDialog();
                 Form shown = dialog;
                 dialog.FormClosed += delegate { OnTrayDialogClosed(shown); };
                 dialog.Show();
@@ -3684,17 +3624,6 @@ namespace Murmur.App
             _trayDialog = null;
             if (_disposed) return;
             RefreshReadyCorrections(false);
-            if (!_dialogPausesShortcuts) return;
-            _dialogPausesShortcuts = false;
-            ReapplyShortcuts(); // stays paused while Settings is recording a shortcut
-            _log.Info("Shortcuts resumed.");
-        }
-
-        private void PauseShortcutsForDialog()
-        {
-            _dialogPausesShortcuts = true;
-            if (!_shortcutsSuspended) PauseShortcutInput();
-            _log.Info("Shortcuts paused while a word is being taught.");
         }
 
         private void OnWordRulesSavedByDialog()

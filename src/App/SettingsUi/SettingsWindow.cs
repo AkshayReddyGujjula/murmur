@@ -21,6 +21,9 @@ namespace Murmur.App.SettingsUi
     {
         private static readonly string[] Glyphs = { "\uE80F", "\uE720", "\uE82D", "\uE716", "\uE8A5", "\uE81C", "\uE713" };
         internal readonly SettingsStore Store;
+        internal readonly WordRules Rules;
+        internal readonly ModelWork Work = new ModelWork();
+        internal bool IsOpen { get; private set; }
         internal readonly InfoBubble Bubble;
         internal readonly SpeechSource Speech;
         private readonly ListBox nav = new ListBox();
@@ -43,6 +46,8 @@ namespace Murmur.App.SettingsUi
         internal SettingsWindow(SettingsStore store, SpeechSource speech)
         {
             Store = store;
+            Rules = new WordRules(store);
+            IsOpen = true;
             Speech = speech;
             Resources = Look.Load();
             SetResourceReference(StyleProperty, typeof(Window));
@@ -151,6 +156,7 @@ namespace Murmur.App.SettingsUi
                 views[index] = new ScrollViewer { Content = page, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Visibility = Visibility.Collapsed };
                 body.Children.Add(views[index]);
             }
+            else ((Page)views[index].Content).Returned();   // another page may have changed the same setting
             for (int i = 0; i < views.Length; i++) if (views[i] != null) Make.Visible(views[i], i == index);
             title.Text = SettingsPages.Titles[index];
             Look.Enter(views[index], 10);
@@ -161,19 +167,26 @@ namespace Murmur.App.SettingsUi
             switch (index)
             {
                 case SettingsPages.Home: return new HomePage(this);
-                default: return new HomePage(this);
+                case SettingsPages.Dictation: return new DictationPage(this);
+                case SettingsPages.Words: return new WordsPage(this);
+                case SettingsPages.Meetings: return new MeetingsPage(this);
+                case SettingsPages.Files: return new FilesPage(this);
+                case SettingsPages.History: return new HistoryPage(this);
+                default: return new AdvancedPage(this);
             }
         }
 
         private void OnReturned()
         {
             Store.ReloadIfChanged();
+            Rules.ReadIfChanged();
             foreach (ScrollViewer view in views) if (view != null) ((Page)view.Content).Returned();
         }
 
         // Teach a word or Fix a word wrote the rules file.
         internal void WordsChanged()
         {
+            Rules.ReadIfChanged();
             foreach (ScrollViewer view in views) if (view != null) ((Page)view.Content).Returned();
         }
 
@@ -186,6 +199,23 @@ namespace Murmur.App.SettingsUi
             if (error != null) { Alert("That was not saved", error); if (CurrentPage != null) CurrentPage.Reload(); return false; }
             Saved();
             return true;
+        }
+
+        // One change to the word rules, saved at once.
+        internal bool SaveRules(Func<TextRules, string> edit, bool row = false)
+        {
+            string error = Rules.Change(edit, row);
+            if (error == null) Saved(); else Alert("That was not saved", error);
+            if (CurrentPage != null) CurrentPage.Returned();
+            return error == null;
+        }
+
+        internal static Func<string, bool, string> Clipboard = delegate(string text, bool secret) { string error; return ClipboardWriter.TrySetText(text, secret, out error) ? null : error ?? ""; };   // tests: never the real one
+
+        internal void Copy(string text)
+        {
+            string error = Clipboard(text, Store.Current.PrivateClipboard);
+            if (error == null) Saved(UiText.Say("copied")); else Alert(UiText.Say("notCopied"), error);
         }
 
         internal void Saved(string what = "Saved")
@@ -375,6 +405,8 @@ namespace Murmur.App.SettingsUi
 
         protected override void OnClosed(EventArgs e)
         {
+            IsOpen = false;
+            Work.Cancel();
             SystemParameters.StaticPropertyChanged -= OnSystemChanged;
             while (open.Count > 0) CloseOverlay();
             foreach (ScrollViewer view in views) if (view != null) ((Page)view.Content).Closed();
@@ -383,7 +415,44 @@ namespace Murmur.App.SettingsUi
             base.OnClosed(e);
         }
 
-        // Other programs.
+        // Files and other programs. The dialogs of Windows. Null when cancelled.
+
+        internal string PickFile(string title, string filter)
+        {
+            Microsoft.Win32.OpenFileDialog dialog = new Microsoft.Win32.OpenFileDialog { Title = title, Filter = filter };
+            return dialog.ShowDialog(this) == true ? dialog.FileName : null;
+        }
+
+        internal string[] PickFiles(string title, string filter)
+        {
+            Microsoft.Win32.OpenFileDialog dialog = new Microsoft.Win32.OpenFileDialog { Title = title, Filter = filter, Multiselect = true };
+            return dialog.ShowDialog(this) == true ? dialog.FileNames : null;
+        }
+
+        internal string PickNewFile(string title, string filter, string name)
+        {
+            Microsoft.Win32.SaveFileDialog dialog = new Microsoft.Win32.SaveFileDialog { Title = title, Filter = filter, FileName = name };
+            return dialog.ShowDialog(this) == true ? dialog.FileName : null;
+        }
+
+        internal string PickFolder(string description, string start, bool mayCreate)
+        {
+            using (System.Windows.Forms.FolderBrowserDialog dialog = new System.Windows.Forms.FolderBrowserDialog { Description = description, ShowNewFolderButton = mayCreate })
+            {
+                if (!String.IsNullOrEmpty(start) && Directory.Exists(start)) dialog.SelectedPath = start;
+                System.Windows.Forms.NativeWindow owner = new System.Windows.Forms.NativeWindow();
+                owner.AssignHandle(handle);
+                try { return dialog.ShowDialog(owner) == System.Windows.Forms.DialogResult.OK && !String.IsNullOrWhiteSpace(dialog.SelectedPath) ? dialog.SelectedPath.Trim() : null; }
+                finally { owner.ReleaseHandle(); }
+            }
+        }
+
+        // With the program Windows opens such a file with.
+        internal void OpenFile(string file)
+        {
+            try { using (Process.Start(new ProcessStartInfo(file) { UseShellExecute = true })) { } }
+            catch (Exception error) { Alert(UiText.Say("meetings.notOpened"), error.Message); }
+        }
 
         internal void OpenFolder(string folder)
         {

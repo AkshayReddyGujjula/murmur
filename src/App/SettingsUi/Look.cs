@@ -95,9 +95,9 @@ namespace Murmur.App.SettingsUi
         }
 
         // A bar that glides to its new value instead of jumping there.
-        internal static void Glide(ProgressBar bar, double value)
+        internal static void Glide(ProgressBar bar, double value, bool atOnce = false)
         {
-            if (!Animate || value < bar.Value) { bar.BeginAnimation(ProgressBar.ValueProperty, null); bar.Value = value; return; }
+            if (!Animate || atOnce || value < bar.Value) { bar.BeginAnimation(ProgressBar.ValueProperty, null); bar.Value = value; return; }
             bar.BeginAnimation(ProgressBar.ValueProperty, new DoubleAnimation(value, new Duration(TimeSpan.FromMilliseconds(220))));
         }
 

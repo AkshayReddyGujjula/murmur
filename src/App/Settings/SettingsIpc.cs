@@ -20,7 +20,6 @@ namespace Murmur.App.Settings
         internal const string HistoryDelete = "Murmur.HistoryDelete";         // lParam = entry time in UTC ticks
         internal const string HistoryClear = "Murmur.HistoryClear";
         internal const string StatsReset = "Murmur.StatsReset";
-        internal const string OpenTeachWord = "Murmur.OpenTeachWord";
         internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
         internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
         internal const string UpdateNow = "Murmur.UpdateNow";                 // the same as clicking Update Murmur in the tray menu
@@ -32,8 +31,6 @@ namespace Murmur.App.Settings
         private const int SendTimeoutMs = 3000;
         private const uint SMTO_ABORTIFHUNG = 0x0002;
         private const int WM_COPYDATA = 0x004A;
-        private const int MaxTeachPrefillBytes = TextRules.MaxPhraseLength * 2; // UTF-16
-        private static readonly UIntPtr TeachPrefillMagic = new UIntPtr(0x4D525731u); // "MRW1"
         private static readonly UIntPtr SpeechMagic = new UIntPtr(0x4D525732u);      // "MRW2": number, then 16 kHz 16-bit audio
         private static readonly UIntPtr SpeechReplyMagic = new UIntPtr(0x4D525733u); // "MRW3": number, 1 = text or 0 = problem, then UTF-16
         internal const int MaxSpeechBytes = 4 + 2 * 16000 * 30;
@@ -102,19 +99,6 @@ namespace Murmur.App.Settings
             if (SendMessageTimeout(tray, id, IntPtr.Zero, lParam, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero)
                 return null;
             return result != IntPtr.Zero;
-        }
-
-        // Asks the tray to open Teach a Word with this starting word. False when no tray took it
-        // (none running, an older one, or not answering); the caller then opens it another way.
-        public static bool SendTeachPrefill(string term)
-        {
-            return SendTeachPrefillTo(FindTray(), term);
-        }
-
-        internal static bool SendTeachPrefillTo(IntPtr targetHwnd, string term)
-        {
-            string clean = CleanTeachTerm(term);
-            return clean.Length > 0 && SendCopyData(targetHwnd, TeachPrefillMagic, Encoding.Unicode.GetBytes(clean));
         }
 
         // Test seam: the raw send, so malformed payloads can take the real message path.
@@ -205,30 +189,6 @@ namespace Murmur.App.Settings
             }
         }
 
-        // The cleaned starting word in a WM_COPYDATA message, or null when the message isn't one of
-        // ours or is malformed. The text is copied, so it outlives the message.
-        internal static string ReadTeachPrefill(ref Message m)
-        {
-            if (m.Msg != WM_COPYDATA || m.LParam == IntPtr.Zero) return null;
-            COPYDATASTRUCT cds = (COPYDATASTRUCT)Marshal.PtrToStructure(m.LParam, typeof(COPYDATASTRUCT));
-            if (cds.dwData != TeachPrefillMagic || cds.lpData == IntPtr.Zero) return null;
-            if (cds.cbData <= 0 || cds.cbData % 2 != 0 || cds.cbData > MaxTeachPrefillBytes) return null;
-            string term = CleanTeachTerm(Marshal.PtrToStringUni(cds.lpData, cds.cbData / 2));
-            return term.Length == 0 ? null : term;
-        }
-
-        // One line, trimmed, at most MaxPhraseLength characters, never ending in half a surrogate pair.
-        private static string CleanTeachTerm(string term)
-        {
-            if (String.IsNullOrEmpty(term)) return "";
-            StringBuilder text = new StringBuilder(term.Length);
-            foreach (char c in term) text.Append(Char.IsControl(c) ? ' ' : c);
-            string clean = text.ToString().Trim();
-            if (clean.Length <= TextRules.MaxPhraseLength) return clean;
-            int length = TextRules.MaxPhraseLength;
-            if (Char.IsHighSurrogate(clean[length - 1])) length--;
-            return clean.Substring(0, length).TrimEnd();
-        }
     }
 
     // Owned by the tray, on its UI thread. Handlers run synchronously inside WndProc.
@@ -247,22 +207,18 @@ namespace Murmur.App.Settings
 
         private IntPtr _powerRegistration;
         private readonly uint _changed, _suspend, _resume, _delete, _clear, _statsReset;
-        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery, _updateNow, _prepareSpeech;
+        private readonly uint _openCorrectionReview, _openBackupRecovery, _updateNow, _prepareSpeech;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
         public Func<bool> ResetStats;
-        public Action OpenTeachWord;
         public Action OpenCorrectionReview;
         public Action OpenBackupRecovery;
         public Action UpdateNow;
         public Func<bool> PrepareSpeech;                  // false when no speech model is installed
         public Action<IntPtr, int, short[]> Transcribe;   // window to answer, number, audio; answers later
-        // Starting word for Teach a Word. The sender waits for the reply, so a handler that shows
-        // a dialog must post it instead of opening it here.
-        public Action<string> OpenTeachWordPrefill = null;
         public Action PowerSuspended = null;
         public Action PowerResumed = null;   // runs twice when the user wakes the PC (automatic, then user resume)
 
@@ -274,7 +230,6 @@ namespace Murmur.App.Settings
             _delete = SettingsIpc.Id(SettingsIpc.HistoryDelete);
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
             _statsReset = SettingsIpc.Id(SettingsIpc.StatsReset);
-            _openTeachWord = SettingsIpc.Id(SettingsIpc.OpenTeachWord);
             _openCorrectionReview = SettingsIpc.Id(SettingsIpc.OpenCorrectionReview);
             _openBackupRecovery = SettingsIpc.Id(SettingsIpc.OpenBackupRecovery);
             _updateNow = SettingsIpc.Id(SettingsIpc.UpdateNow);
@@ -310,7 +265,6 @@ namespace Murmur.App.Settings
             }
             if (m.Msg == WM_COPYDATA)
             {
-                // Zero tells the sender nothing was opened, so it falls back to the plain dialog.
                 m.Result = IntPtr.Zero;
                 int number;
                 short[] pcm;
@@ -321,10 +275,6 @@ namespace Murmur.App.Settings
                     m.Result = new IntPtr(1);
                     return;
                 }
-                string term = OpenTeachWordPrefill == null ? null : SettingsIpc.ReadTeachPrefill(ref m);
-                if (term == null) return;
-                OpenTeachWordPrefill(term);
-                m.Result = new IntPtr(1);
                 return;
             }
             uint msg = (uint)m.Msg;
@@ -336,7 +286,6 @@ namespace Murmur.App.Settings
                 if (msg == _delete) { m.Result = new IntPtr(DeleteHistory != null && DeleteHistory(m.LParam.ToInt64()) ? 1 : 0); return; }
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
                 if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
-                if (msg == _openTeachWord) { if (OpenTeachWord != null) OpenTeachWord(); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
                 if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
                 if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech != null && PrepareSpeech() ? 1 : 2); return; }

@@ -81,7 +81,7 @@ namespace Murmur.App
             string executable = Assembly.GetExecutingAssembly().Location;
             _updates = new UpdateService(new UpdateService.Host
             {
-                CurrentVersion = AboutPane.Version(),
+                CurrentVersion = AppInfo.Version(),
                 Installed = String.Equals(executable, Path.Combine(SelfInstall.InstallDirectory, "Murmur.exe"), StringComparison.OrdinalIgnoreCase),
                 InstallFolder = SelfInstall.InstallDirectory,
                 StatePath = Path.Combine(_dataDir, "update.ini"),
@@ -117,15 +117,15 @@ namespace Murmur.App
                 try { using (EventWaitHandle ready = EventWaitHandle.OpenExisting(UpdateRestart.ReadyEvent)) ready.Set(); }
                 catch (Exception error) { _log.Info("No update is waiting for this start (" + error.GetType().Name + ")."); }
             }
-            _log.Info(updated ? "Updated to Murmur " + AboutPane.Version() + "." : "The update did not start, so Murmur " + AboutPane.Version() + " is running again.");
+            _log.Info(updated ? "Updated to Murmur " + AppInfo.Version() + "." : "The update did not start, so Murmur " + AppInfo.Version() + " is running again.");
             // After Start's icon refresh, which would take the notice away with the old icon.
             System.Windows.Forms.Timer later = new System.Windows.Forms.Timer { Interval = 3000 };
             later.Tick += delegate
             {
                 later.Dispose();
                 if (_disposed) return;
-                if (updated) _tray.Notify("Updated to Murmur " + AboutPane.Version(), "Murmur is ready.");
-                else _tray.Notify("Murmur wasn't updated", "The new version didn't start, so Murmur " + AboutPane.Version() + " is running again.");
+                if (updated) _tray.Notify("Updated to Murmur " + AppInfo.Version(), "Murmur is ready.");
+                else _tray.Notify("Murmur wasn't updated", "The new version didn't start, so Murmur " + AppInfo.Version() + " is running again.");
             };
             later.Start();
         }
@@ -157,7 +157,7 @@ namespace Murmur.App
         {
             try
             {
-                using (Process.Start(new ProcessStartInfo(AboutPane.LatestReleaseUrl) { UseShellExecute = true })) { }
+                using (Process.Start(new ProcessStartInfo(AppInfo.LatestReleaseUrl) { UseShellExecute = true })) { }
             }
             catch (Exception error)
             {

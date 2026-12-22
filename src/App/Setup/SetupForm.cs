@@ -114,8 +114,8 @@ namespace Murmur.App.Setup
 
             Text = SetupProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);
-            BackColor = SettingsForm.Surface;
-            ForeColor = SettingsForm.Ink;
+            BackColor = FormStyle.Surface;
+            ForeColor = FormStyle.Ink;
             Theme.StyleForm(this);
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -123,19 +123,19 @@ namespace Murmur.App.Setup
             MaximizeBox = false;
             ShowInTaskbar = true;
 
-            _header = new Panel { Dock = DockStyle.Top, BackColor = SettingsForm.Surface };
-            _strip = new StepStrip { Count = StepNames.Length, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink, TabStop = false };
-            _title = new Label { AutoSize = true, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Ink };
-            _subtitle = new Label { AutoSize = true, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Muted };
+            _header = new Panel { Dock = DockStyle.Top, BackColor = FormStyle.Surface };
+            _strip = new StepStrip { Count = StepNames.Length, BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink, TabStop = false };
+            _title = new Label { AutoSize = true, BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink };
+            _subtitle = new Label { AutoSize = true, BackColor = FormStyle.Surface, ForeColor = FormStyle.Muted };
             _header.Controls.AddRange(new Control[] { _strip, _title, _subtitle });
             _header.Resize += delegate { PlaceHeader(); };
 
-            _footer = new Panel { Dock = DockStyle.Bottom, BackColor = SettingsForm.Surface };
+            _footer = new Panel { Dock = DockStyle.Bottom, BackColor = FormStyle.Surface };
             _footer.Paint += delegate(object sender, PaintEventArgs e)
             {
-                using (Pen pen = new Pen(SettingsForm.Line)) e.Graphics.DrawLine(pen, 0, 0, _footer.Width, 0);
+                using (Pen pen = new Pen(FormStyle.Line)) e.Graphics.DrawLine(pen, 0, 0, _footer.Width, 0);
             };
-            _hint = new Label { AutoSize = true, BackColor = SettingsForm.Surface, ForeColor = SettingsForm.Muted, Text = "You can skip any step and change it later in Settings." };
+            _hint = new Label { AutoSize = true, BackColor = FormStyle.Surface, ForeColor = FormStyle.Muted, Text = "You can skip any step and change it later in Settings." };
             _back = SetupStep.FlatButton("Back", false);
             _next = SetupStep.FlatButton("Next", true);
             _back.Click += delegate { Go(_current - 1); };
@@ -143,7 +143,7 @@ namespace Murmur.App.Setup
             _footer.Controls.AddRange(new Control[] { _hint, _back, _next });
             _footer.Resize += delegate { PlaceFooter(); };
 
-            _content = new Panel { Dock = DockStyle.Fill, BackColor = SettingsForm.Surface };
+            _content = new Panel { Dock = DockStyle.Fill, BackColor = FormStyle.Surface };
             Controls.Add(_content);
             Controls.Add(_header);
             Controls.Add(_footer);
@@ -168,9 +168,9 @@ namespace Murmur.App.Setup
             float scale = (float)dpi / _systemDpi;
             List<IDisposable> retired = new List<IDisposable>(_fonts);
             _fonts.Clear();
-            BodyFont = Track(SettingsForm.CreateFont(scale, 1f, FontStyle.Regular));
-            HeadingFont = Track(SettingsForm.CreateFont(scale, SettingsForm.HeadingScale, FontStyle.Bold));
-            SectionFont = Track(SettingsForm.CreateFont(scale, SettingsForm.SectionScale, FontStyle.Bold));
+            BodyFont = Track(Theme.CreateFont(scale, 1f, FontStyle.Regular));
+            HeadingFont = Track(Theme.CreateFont(scale, FormStyle.HeadingScale, FontStyle.Bold));
+            SectionFont = Track(Theme.CreateFont(scale, FormStyle.SectionScale, FontStyle.Bold));
             SuspendLayout();
             Font = BodyFont;
             _title.Font = HeadingFont;
@@ -565,14 +565,14 @@ namespace Murmur.App.Setup
             if (Count <= 0) return;
             string caption = "Step " + (_current + 1) + " of " + Count;
             Size text = TextRenderer.MeasureText(e.Graphics, caption, Font);
-            TextRenderer.DrawText(e.Graphics, caption, Font, new Point(0, (Height - text.Height) / 2), SettingsForm.Muted);
+            TextRenderer.DrawText(e.Graphics, caption, Font, new Point(0, (Height - text.Height) / 2), FormStyle.Muted);
             int left = text.Width + 12;
             int gap = Math.Max(3, Height / 8);
             int width = Math.Max(Count, Width - left);
             int segment = Math.Max(4, (width - gap * (Count - 1)) / Count);
             int bar = Math.Max(3, Height / 6);
             int top = (Height - bar) / 2;
-            using (SolidBrush done = new SolidBrush(SettingsForm.Ink))
+            using (SolidBrush done = new SolidBrush(FormStyle.Ink))
             using (SolidBrush todo = new SolidBrush(Theme.LineStrong))
                 for (int i = 0; i < Count; i++)
                     e.Graphics.FillRectangle(i <= _current ? done : todo, left + i * (segment + gap), top, segment, bar);
@@ -608,10 +608,10 @@ namespace Murmur.App.Setup
         protected override void OnPaint(PaintEventArgs e)
         {
             using (SolidBrush track = new SolidBrush(Theme.Selection)) e.Graphics.FillRectangle(track, ClientRectangle);
-            using (SolidBrush fill = new SolidBrush(SettingsForm.Ink)) e.Graphics.FillRectangle(fill, 0, 0, (int)(Width * _value), Height);
+            using (SolidBrush fill = new SolidBrush(FormStyle.Ink)) e.Graphics.FillRectangle(fill, 0, 0, (int)(Width * _value), Height);
             using (Pen border = new Pen(Theme.LineStrong)) e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
             if (Mark > 0 && Mark < 1)
-                using (Pen mark = new Pen(SettingsForm.Muted)) e.Graphics.DrawLine(mark, (int)(Width * Mark), 0, (int)(Width * Mark), Height);
+                using (Pen mark = new Pen(FormStyle.Muted)) e.Graphics.DrawLine(mark, (int)(Width * Mark), 0, (int)(Width * Mark), Height);
         }
     }
 
@@ -680,12 +680,12 @@ namespace Murmur.App.Setup
         protected override void OnPaint(PaintEventArgs e)
         {
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (SolidBrush back = new SolidBrush(Focused ? SettingsForm.SurfaceAlt : Theme.Card)) e.Graphics.FillRectangle(back, box);
-            using (Pen pen = new Pen(Focused ? Theme.LineStrong : SettingsForm.Line, Focused ? 2f : 1f))
+            using (SolidBrush back = new SolidBrush(Focused ? FormStyle.SurfaceAlt : Theme.Card)) e.Graphics.FillRectangle(back, box);
+            using (Pen pen = new Pen(Focused ? Theme.LineStrong : FormStyle.Line, Focused ? 2f : 1f))
                 e.Graphics.DrawRectangle(pen, Focused ? new Rectangle(1, 1, Width - 2, Height - 2) : box);
             string text = Focused ? "Listening for your shortcut…" : Prompt;
             TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(10, 0, Width - 20, Height),
-                Focused ? SettingsForm.Ink : SettingsForm.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+                Focused ? FormStyle.Ink : FormStyle.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
         }
     }
 }

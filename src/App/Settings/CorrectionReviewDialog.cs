@@ -49,7 +49,7 @@ namespace Murmur.App.Settings
             MaximizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ForeColor = SettingsForm.Ink;
+            ForeColor = FormStyle.Ink;
             BackColor = Theme.Window;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -62,7 +62,7 @@ namespace Murmur.App.Settings
                     "Tick the spellings to save as \"sounds like\" rules. Nothing is saved until you choose Save selected.",
                 AutoSize = true,
                 MaximumSize = new Size(width, 0),
-                ForeColor = SettingsForm.Muted,
+                ForeColor = FormStyle.Muted,
                 Margin = new Padding(0, 0, 0, Px(8))
             });
 
@@ -76,12 +76,12 @@ namespace Murmur.App.Settings
                 Text = "For example, \"mama\" → Murmur means Murmur would write Murmur whenever it hears mama.",
                 AutoSize = true,
                 MaximumSize = new Size(width, 0),
-                ForeColor = SettingsForm.Muted,
+                ForeColor = FormStyle.Muted,
                 Margin = new Padding(0, Px(4), 0, Px(2))
             };
             layout.Controls.Add(example);
 
-            status = new Label { AutoSize = true, MaximumSize = new Size(width, 0), ForeColor = SettingsForm.Muted, Margin = new Padding(0, Px(4), 0, Px(6)) };
+            status = new Label { AutoSize = true, MaximumSize = new Size(width, 0), ForeColor = FormStyle.Muted, Margin = new Padding(0, Px(4), 0, Px(6)) };
             status.AccessibleRole = AccessibleRole.StatusBar;
             layout.Controls.Add(status);
 
@@ -111,7 +111,7 @@ namespace Murmur.App.Settings
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * SettingsForm.SystemDpi() / 96.0);
+            return (int)Math.Round(value * ScaledForm.SystemDpi() / 96.0);
         }
 
         private Button MakeButton(string text, EventHandler click)
@@ -276,7 +276,7 @@ namespace Murmur.App.Settings
 
         private void SetStatus(string text, bool error)
         {
-            status.ForeColor = error ? SettingsForm.ErrorRed : SettingsForm.Muted;
+            status.ForeColor = error ? FormStyle.ErrorRed : FormStyle.Muted;
             status.Text = text;
         }
 

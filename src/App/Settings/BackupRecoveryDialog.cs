@@ -49,7 +49,7 @@ namespace Murmur.App.Settings
             MaximizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ForeColor = SettingsForm.Ink;
+            ForeColor = FormStyle.Ink;
             BackColor = Theme.Window;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -62,7 +62,7 @@ namespace Murmur.App.Settings
                     "Murmur never pastes it into another app or runs it as a voice command.",
                 AutoSize = true,
                 MaximumSize = new Size(width, 0),
-                ForeColor = SettingsForm.Muted,
+                ForeColor = FormStyle.Muted,
                 Margin = new Padding(0, 0, 0, Px(8))
             });
 
@@ -79,7 +79,7 @@ namespace Murmur.App.Settings
             transcript.TextChanged += delegate { UpdateButtons(); };
             layout.Controls.Add(transcript);
 
-            status = new Label { AutoSize = true, MaximumSize = new Size(width, 0), ForeColor = SettingsForm.Muted, Margin = new Padding(0, Px(6), 0, Px(6)) };
+            status = new Label { AutoSize = true, MaximumSize = new Size(width, 0), ForeColor = FormStyle.Muted, Margin = new Padding(0, Px(6), 0, Px(6)) };
             status.AccessibleRole = AccessibleRole.StatusBar;
             layout.Controls.Add(status);
 
@@ -119,7 +119,7 @@ namespace Murmur.App.Settings
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * SettingsForm.SystemDpi() / 96.0);
+            return (int)Math.Round(value * ScaledForm.SystemDpi() / 96.0);
         }
 
         private Button MakeButton(string text, EventHandler click)
@@ -259,7 +259,7 @@ namespace Murmur.App.Settings
 
         private void SetStatus(string text, bool error)
         {
-            status.ForeColor = error ? SettingsForm.ErrorRed : SettingsForm.Muted;
+            status.ForeColor = error ? FormStyle.ErrorRed : FormStyle.Muted;
             status.Text = text;
         }
 

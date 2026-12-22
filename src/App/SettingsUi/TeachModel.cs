@@ -43,12 +43,12 @@ namespace Murmur.App.SettingsUi
         internal Try AddHeard(string heard)
         {
             bool phrase = !String.IsNullOrEmpty(Phrase);
-            string variant = TeachWordDialog.VariantForHeard(phrase, Phrase, Word, heard);
+            string variant = WordTeacher.VariantForHeard(phrase, Phrase, Word, heard);
             Try result = new Try { Heard = heard, Right = variant == null, Spelling = variant };
             Tries.Add(result);
             // A phrase that does not line up is kept whole and off, never saved blindly.
             bool clear = !phrase || VocabularyTeaching.ExtractMisheardVariantFromPhrase(Phrase, Word, heard) != null;
-            if (variant != null && Find(variant) == null) Spellings.Add(new Spelling { Text = variant, On = clear && TeachWordDialog.CheckedByDefault(variant) });
+            if (variant != null && Find(variant) == null) Spellings.Add(new Spelling { Text = variant, On = clear && WordTeacher.CheckedByDefault(variant) });
             return result;
         }
 
@@ -59,7 +59,7 @@ namespace Murmur.App.SettingsUi
             if (spelling.Length == 0) return "teach.errors.emptyVariant";
             if (VocabularyTeaching.SameAsTerm(Word, spelling)) return "teach.errors.sameAsWord";
             if (Find(spelling) != null) return "teach.errors.duplicateVariant";
-            Spellings.Add(new Spelling { Text = spelling, On = TeachWordDialog.CheckedByDefault(spelling) });
+            Spellings.Add(new Spelling { Text = spelling, On = WordTeacher.CheckedByDefault(spelling) });
             return null;
         }
 

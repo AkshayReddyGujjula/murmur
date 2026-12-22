@@ -59,19 +59,7 @@ namespace Murmur.App.Settings
                     System.Runtime.ProfileOptimization.SetProfileRoot(dataDirectory);
                     System.Runtime.ProfileOptimization.StartProfile("settings.jit");
                     EnableDpiAwareness();
-                    if (SettingsPages.IsNew(paneName)) { RunNew(dataDirectory, paneName); return 0; }
-                    Theme.EnableProcessDarkMode();
-                    Application.EnableVisualStyles();
-                    Application.SetCompatibleTextRenderingDefault(false);
-                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-                    string reportDirectory = dataDirectory;
-                    Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
-                    {
-                        string report = StartupFailure.WriteReport(reportDirectory, StartupFailure.FallbackDirectory(), e.Exception, "settings window", DateTime.UtcNow);
-                        StartupFailure.ShowMessage(StartupFailure.FormatMessage(e.Exception, report, "Murmur Settings closed unexpectedly."));
-                        Application.ExitThread();
-                    };
-                    using (SettingsForm form = new SettingsForm(dataDirectory, paneName)) Application.Run(form);
+                    OpenWindow(dataDirectory, paneName);
                     return 0;
                 }
             }
@@ -85,7 +73,7 @@ namespace Murmur.App.Settings
 
         // Not inlined: the tray uses this class too and must not load WPF.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static void RunNew(string dataDirectory, string place)
+        private static void OpenWindow(string dataDirectory, string place)
         {
             SettingsUiProgram.Run(dataDirectory, SettingsPages.Find(place), delegate(Exception error)
             {
@@ -94,12 +82,12 @@ namespace Murmur.App.Settings
             });
         }
 
-        // Murmur.exe --hardware-summary: one short child process per Models pane visit.
+        // Murmur.exe --hardware-summary: one short child process per look at the Advanced page.
         public static int HardwareSummary()
         {
             try
             {
-                string summary = ModelsPane.Describe(Murmur.App.Hardware.HardwareProbe.Run());
+                string summary = ModelInstall.Describe(Murmur.App.Hardware.HardwareProbe.Run());
                 using (Stream output = Console.OpenStandardOutput())
                 {
                     byte[] bytes = new UTF8Encoding(false).GetBytes(summary);
@@ -110,9 +98,8 @@ namespace Murmur.App.Settings
             catch (Exception) { return 1; }
         }
 
-        // Per-monitor v2 for this process only; the tray keeps its system-aware setup. WinForms
-        // does not rescale on its own without an app.config switch, so SettingsForm handles
-        // WM_DPICHANGED itself.
+        // Per-monitor v2 for this process only; the tray keeps its system-aware setup. The setup
+        // wizard uses this too and handles WM_DPICHANGED itself (ScaledForm).
         internal static void EnableDpiAwareness()
         {
             try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; }
