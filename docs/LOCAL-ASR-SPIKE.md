@@ -16,7 +16,7 @@ Date: 2026-12-10. Branch `murmur-0.2`. The code is throwaway, under `tools/spike
 - RAM: 16 GB, about 63 to 75% used by other software during the runs.
 - OS: Windows 11 Home 10.0.26300.
 
-Other load (the running Murmur.exe, claude.exe and the IDE) was not controlled, so timing noise between runs is about ±15%.
+Other load (the running Murmur.exe and other apps) was not controlled, so timing noise between runs is about ±15%.
 
 ## What was downloaded
 

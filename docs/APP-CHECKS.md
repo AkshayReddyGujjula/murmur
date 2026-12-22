@@ -1,10 +1,6 @@
 # Tray app acceptance checks (user-run)
 
-Windows checks come first. The [macOS checks](#macos) follow the same steps with Mac controls.
-
-## Windows
-
-Build first: `node scripts/build.mjs build`. Close any running `Murmur.Probe.exe`. Then run
+Build first: `node scripts/build.mjs build`. Then run
 `build\Murmur.exe`. It should briefly show a shortcut hint pill and a black waveform
 icon in the tray (^ hidden icons). Reopening should reveal status without a second
 engine. A startup failure should show an actionable dialog with a details-file path.
@@ -17,18 +13,16 @@ engine. A startup failure should show an actionable dialog with a details-file p
 3. **Second take straight after**: same again. The text must be only the new sentence
    (no leftovers from take 1).
 4. **Cancel**: Ctrl+Space, speak, press Esc. The pill disappears and the clipboard is unchanged.
-5. **Early second press**: set the engine to *Start on demand*, press Ctrl+Space and then press it
-   again while the dots still show. The pill disappears and nothing is copied. With the engine
-   already ready, an early second press finalizes whatever was heard. A silent take shows
-   *No speech detected*, and no words are lost if you started talking early.
-6. **No speech**: Ctrl+Space, stay silent 3 s, Ctrl+Space. You should see *No speech detected*.
+5. **Early second press**: press Ctrl+Space and then press it again at once. Whatever was heard is
+   finished. A silent take shows *No speech heard*, and no words are lost if you started talking early.
+6. **No speech**: Ctrl+Space, stay silent 3 s, Ctrl+Space. You should see *No speech heard*.
 7. **Recent**: tray menu → Recent lists the takes; clicking one copies it again.
 8. **Long take**: 2–7 minutes; opening and closing sentences both present.
 9. **Options**: switch the overlay to top, toggle auto-paste, and change the shortcut. Each takes
    effect immediately and survives a restart.
-10. **Resources**: Task Manager while idle. Murmur.exe should be ~0% CPU. Note its memory and
-    the claude.exe child's memory.
-11. **Quit**: tray → Quit. Murmur.exe and its claude.exe child both disappear.
+10. **Resources**: Task Manager while idle. Murmur.exe should be ~0% CPU. Note its memory. The
+    speech worker (a second Murmur.exe) goes away after the idle minutes set in Settings → Engine.
+11. **Quit**: tray → Quit. Murmur.exe and its speech worker both disappear.
 
 Report anything odd with the last lines of `build\data\app\murmur.log` (tray → Open logs folder).
 

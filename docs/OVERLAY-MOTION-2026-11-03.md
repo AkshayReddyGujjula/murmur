@@ -31,26 +31,6 @@ Changes:
 - The Windows client-area animation preference disables geometry animation and
   decorative loading-dot motion. Functional microphone levels continue to update.
 
-Validation:
-
-- Full offline suite passed: 415 engine assertions, 372 UI checks, 61 startup checks,
-  plus Core, Audio, Wiring and harness groups. One existing handoff reparse test skipped.
-- UI and Wiring groups rerun after final refinements: pass, with 375 UI checks.
-  Transition-opacity regressions ensure an already-visible pill never flashes
-  transparent when changing state.
-- Build and diff whitespace checks: pass.
-- Native renderer captured 250 frames using simulated audio, with no visible window,
-  microphone or provider. Recording, loading and result PNGs inspected directly.
-- The spring and waveform tests cover bounded overshoot, preserved dimensions,
-  bar spacing, circular completion, reduced motion and stability after delayed frames.
-- Independent read-only review informed the physical-pixel alignment, shared drawing
-  objects, timer interval and persistent error feedback. A proposal to restore error
-  text inside the circle was rejected because it conflicts with the requested design.
-
-Live microphone responsiveness and actual on-screen frame pacing still require user
-acceptance. The desktop inspection helper was unavailable in the preceding session;
-renderer capture does not establish live window appearance or timing.
-
 ## Alerts, breathing dot and paused sign (2026-12-19)
 
 The owner asked for the reasons of warnings and failures on the pill itself. This replaces the decision

@@ -1,14 +1,8 @@
 # Murmur tray app: module contracts
 
-The live gate proved the backend: an owned Claude Code CLI child in a ConPTY, hold
-mode driven by repeated spaces every 50 ms, `listening…` on screen while recording,
-finalized text left unsent in the composer, and Ctrl+G (`\x07`) handing the composer
-to `VISUAL` = `Murmur.exe --export-prompt <file>`, which copies it to `handoff.txt`.
-
-The tray app (`build\Murmur.exe`, WinForms `winexe`) wires four modules. Each module is
+The tray app (`build\Murmur.exe`, WinForms `winexe`) wires its modules. Each module is
 owned by one worker and lives in its own folder. **No module may reference another
 App module's types** (Program.cs, written by the orchestrator, wires them together).
-They may use the existing backend files listed per module.
 
 All code: C# 5 (no `?.`, no `$""`, no `nameof`, no expression-bodied members, no
 `out var`), .NET Framework 4.8, x64, no packages, compiled with `/warnaserror+`.
@@ -16,109 +10,11 @@ References available: System.Windows.Forms, System.Drawing, System.Security.
 Tests are console programs `namespace Murmur.Tests.App`, `static class <Group>Tests`,
 `public static int Main()` returning 0 on pass and 1 on fail, printing `PASS:`/`FAIL:`
 like `tests/ControlTests.cs`. Run one group with `node scripts/build.mjs test-group <Group>`.
-Tests must be offline: no Claude process, no microphone, no clipboard, no registry
+Tests must be offline: no microphone, no clipboard, no registry
 writes, no global hotkey registration, no visible windows. Tests run with cwd = repo
 root, and TEMP points to `.test-output/tmp`.
 
 Never log or persist transcript text except in `TranscriptHistory` (encrypted).
-
-## Engine (`src/App/Engine/`, namespace `Murmur.App.Engine`)
-
-May use: `Murmur.Transport.OwnedTerminal`, `Murmur.Probe.TerminalScreen`,
-`Murmur.Probe.IsolatedProfile`, `Murmur.Handoff.PromptHandoff` (all already exist; do
-not modify them). Test file: `tests/App/EngineTests.cs`. Fixtures in `tests/App/fixtures/`
-(`ready.txt`, `ready-plain.txt`, `listening.txt`, `finalized.txt`, real snapshots; blank
-lines may appear anywhere, and lines may have trailing spaces).
-
-```csharp
-public enum ScreenKind { Unknown, Ready, Listening, NeedsSignIn, NeedsSetup }
-public sealed class ScreenReading {
-    public ScreenKind Kind;      // Listening if any line contains "listening…" (U+2026) or "listening...";
-                                 // NeedsSignIn if text mentions "/login", "Not logged in", "Invalid API key" or "Please run";
-                                 // NeedsSetup if a trust/theme/security choice prompt is shown (e.g. "Do you trust",
-                                 //   "Yes, proceed", "Choose the text style", "Press Enter to continue");
-                                 // Ready if a composer (line starting with U+276F "❯") sits between two rule lines
-                                 //   made of U+2500 "─"; otherwise Unknown.
-    public bool HasComposer;
-    public string ComposerText;  // composer content: text after "❯" on the prompt line plus following
-                                 // continuation lines up to the next rule line, each trimmed, joined by
-                                 // single spaces, then trimmed. The recording cursor glyph "▁" (U+2581)
-                                 // alone counts as empty. Never null ("" when empty).
-}
-public static class ScreenParser { public static ScreenReading Read(string snapshot); }
-
-public interface ITerminalHost : IDisposable {   // adapter over OwnedTerminal; fakes in tests
-    event Action<string> Output; event Action<string> Closed;
-    void Start(string executable, string[] arguments, string workingDirectory, IDictionary<string,string> environment);
-    bool TryWrite(string text);
-}
-public sealed class OwnedTerminalHost : ITerminalHost { /* wraps OwnedTerminal */ }
-
-public interface IEngineSession : IDisposable {  // one owned profile session; fake in tests
-    string Workspace { get; }  string ExportPath { get; }  string[] Arguments { get; }
-    IDictionary<string,string> Environment { get; }  // must include MURMUR_CLEAR_PROMPT=1
-}
-public sealed class ProfileSession : IEngineSession { /* wraps new IsolatedProfile(); Dispose -> CleanupKnownFiles */ }
-
-public enum EngineState { Stopped, Starting, Ready, Recording, Finalizing, Faulted }
-public sealed class EngineOptions {
-    public string ClaudePath;                         // absolute claude.exe
-    public int ReadyTimeoutMs = 45000, ListenTimeoutMs = 8000, FinalizeTimeoutMs = 90000,
-               ExportTimeoutMs = 15000, StableMs = 700, NoSpeechMs = 5000,
-               PollMs = 100, CompletionPollMs = 50, HoldRepeatMs = 50;
-}
-public sealed class DictationEngine : IDisposable {
-    public DictationEngine(EngineOptions options, Func<ITerminalHost> terminals, Func<IEngineSession> sessions);
-    public EngineState State { get; }
-    public event Action<EngineState> StateChanged;    // raised on the engine thread; UI marshals
-    public event Action<string> TranscriptReady;      // final exported text, Trim()'d, non-empty
-    public event Action<string> Failed;               // short user-facing message, never transcript text
-    public event Action<string> Diagnostic;           // log lines, never transcript text
-    public void Warm();         // start the child in the background if Stopped/Faulted
-    public void BeginTake();    // start child if needed; once Ready begin hold -> Recording when "listening" seen
-    public void EndTake();      // release hold, finalize, export, raise TranscriptReady, return to Ready
-    public void CancelTake();   // stop hold, discard any finalized text (export + ignore), return to Ready
-    public void Unload();       // dispose child/session, State = Stopped
-    public void Dispose();
-}
-```
-
-Behaviour (single engine thread + message inbox; public methods only post messages and
-never block; all timers post into the inbox):
-
-1. **Start:** create session and terminal, feed `Output` into a `TerminalScreen(OwnedTerminal.TerminalColumns, OwnedTerminal.TerminalRows)`
-   (reply callback writes back to the terminal), poll `ScreenParser.Read(screen.Snapshot())`
-   every `PollMs`. Ready when Kind==Ready. NeedsSignIn -> Failed("Sign in needed — open the
-   tray menu and choose Account, then Sign in to Claude"), Faulted. NeedsSetup -> Failed("Claude needs one-time setup —
-   choose Sign in from the tray menu"), Faulted. Timeout -> Failed("Claude did not start"), Faulted.
-   Never send Enter or any other key during startup.
-2. **BeginTake** while Ready: if ComposerText is non-empty, first discard it (export, ignore).
-   Then write `" "` every `HoldRepeatMs` and wait for Kind==Listening -> Recording. If not seen
-   in `ListenTimeoutMs`: stop spaces, Failed("Microphone did not start"), discard, back to Ready.
-   BeginTake during Starting: remember the request and begin when Ready (raise Starting state).
-3. **EndTake** while Recording: stop spaces -> Finalizing. Poll at `min(PollMs, CompletionPollMs)`: finalized when not Listening
-   and ComposerText non-empty and unchanged for `StableMs`. A positively identified empty
-   composer and not Listening for `NoSpeechMs` -> Failed("No speech detected"), Ready.
-   Missing-composer redraws preserve text stability; continuous absence is bounded by
-   `ScreenUnavailableTimeoutMs` (10 s), with a distinct failure and owned-session recycle.
-   Overall `FinalizeTimeoutMs` remains the bound while the provider is still Listening.
-   EndTake while Starting (take requested but not yet recording) == CancelTake.
-4. **Export:** delete a stale `ExportPath`, write `"\x07"`, wait for `ExportPath` (poll every
-   `min(PollMs, CompletionPollMs)` for transcripts, `PollMs` for discards, bounded by
-   `ExportTimeoutMs`), read it strictly as UTF-8 (strip BOM, max 1 MiB, retry briefly
-   if the file is still being written), delete it. Non-empty after Trim -> TranscriptReady.
-   Then the composer should read empty (the export command clears the prompt file); if it is
-   still non-empty after 3 s, recycle the child (dispose, restart via Warm) so the next take is clean.
-5. **Closed** from the terminal at any time: dispose, State Faulted (or Stopped when Unload
-   requested); an active take raises Failed("Claude closed unexpectedly"). Next Warm/BeginTake restarts.
-6. Dispose/Unload: stop timers, dispose terminal then session. Never kill processes other than
-   via disposing the owned terminal.
-
-Tests must cover ScreenParser on all fixtures plus synthetic variants (sign-in, setup,
-multiline composer, cursor glyph, blank lines), and the full state machine with fake
-terminal/session using small timeouts (ready, listen confirm, finalize, export via a fake
-that writes the export file when it receives `\x07`, no-speech, listen timeout, cancel, closed
-mid-take, begin during Starting, recycle when composer not cleared).
 
 ## Core (`src/App/Core/`, namespace `Murmur.App.Core`)
 
@@ -127,7 +23,6 @@ tests use `.test-output/tmp`.
 
 ```csharp
 public enum HotkeyChoice { CtrlSpace, CtrlShiftSpace, CtrlAltSpace, AltShiftSpace }
-public enum EngineMode { AlwaysReady, UnloadWhenIdle, OnDemand }
 public enum OverlayPlacement { BottomCenter, TopCenter }
 public sealed class AppSettings {
     public ShortcutBinding DictationShortcut = Ctrl+Space;   // INI: DictationShortcut=RCtrl
@@ -138,8 +33,6 @@ public sealed class AppSettings {
     public ShortcutBinding MeetingShortcut = Ctrl+Alt+M;    // Phase 7: starts/stops local meeting recording
     public MouseTrigger MouseTrigger = MouseTrigger.None;   // None | XButton1 | XButton2
     public void NormalizeShortcuts();           // invalid/duplicate bindings -> defaults (see Input)
-    public EngineMode Engine = EngineMode.UnloadWhenIdle;
-    public int IdleUnloadMinutes = 60;          // clamp 1..240
     public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
     public bool PillAlerts = true;              // Settings > General > Show alerts on the recording pill (read live)
     public bool KeepHistory = true;
@@ -152,9 +45,6 @@ public sealed class AppSettings {
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
     public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
     public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Models)
-    public TranscriberMode Transcriber = Local; // Local | Claude | Auto; Claude and Auto take effect only with ClaudeOptIn (Load moves them to Local otherwise)
-    public bool ClaudeOptIn = false;            // the user accepted the Claude terms warning (Settings > Engine or setup); never set by default
-    public bool LocalSwitchNotice = false;      // a pre-0.3 file on Claude/Auto (incl. the old Auto default) was moved to Local; the tray shows a one-time notice and clears it
     public string LocalModelId = null;          // .gguf file name without extension; Specific preset only (pre-preset files with an id load as Specific)
     public LocalModelMode LocalModelMode = Auto; // Auto | Fastest | BestQuality | Specific
     public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
@@ -420,7 +310,7 @@ replace that session's clipboard. Neither test mode sends input.
   after the paste (an unknown focus gets no Enter), a focus that is not a password field, and no held
   modifier. Terminals never get Enter: it would run the pasted text as a command.
 - **Empty result.** A transcript that text rules reduce to nothing or whitespace (only fillers, an empty
-  snippet) ends the take quietly with "No text": nothing is copied, no tray alert, no rescue. A take
+  snippet) ends the take quietly with "No text": nothing is copied, no tray alert. A take
   that is only a new-line/new-paragraph command is not empty: the bare break is delivered through the
   normal paste path outside terminals. Terminals flatten newlines, so there the same take is "No text"
   and never an Enter.
@@ -429,7 +319,6 @@ replace that session's clipboard. Neither test mode sends input.
   pre-copy password refusal also raises a tray notification when the overlay is unavailable. With
   `PillAlerts` on, the pill says it instead and no tray notice is raised (see "Pill alerts").
 
-Existing INI files use Always ready and 15 minutes when those engine settings are absent or invalid.
 Murmur reloads `text-rules.json` by modification time (through `TextRulesReader`) and processes completed
 takes before clipboard delivery and history. A busy file keeps the last good rules and the modification
 time is not cached, so the next take retries. The installed default is `%LOCALAPPDATA%\Murmur\text-rules.json`.
@@ -787,7 +676,7 @@ public sealed class MicLevelMeter : IDisposable {
     public void Dispose();                // idempotent; non-blocking Start/Stop; suppresses callbacks & appends after Stop
 }
 ```
-The capture stream feeds the on-screen waveform meter, the in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, warning at 14 min, hard-capped at 15 min / 28.8 MB), and an optional `BackupSink`. Capture runs only during active takes. The in-memory `TakeAudioBuffer` itself still never writes to disk and overwrites segments with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel and retains the last failed take in memory for up to 10 minutes or until the next take starts (for Phase 5 local rescue via `TryGetRescueAudio`). The first packet must arrive within `FirstPacketDeadlineMs` (3000 ms) and packets must keep flowing (`PacketFlowWatchdogMs`, 3000 ms stall watchdog, checked after each drain); either fault flushes the resampler tail, raises `Error` and fails the capture session without wiping audio already buffered. `CaptureStarted` fires on the first published packet/buffer, not at device open. If WASAPI init fails, the `waveIn` fallback records the same 16 kHz mono s16 take audio into the buffer and backup sink (with `MicAudioProcessor` DSP when enabled), so the buffer stays usable; it is marked unavailable only when no backend can start or a start fails before any audio. A mic `Error` for the current take notifies the tray, then finishes the take when audio exists (backup marked uncertain, "· microphone stopped" note) or, for a local take with no audio, aborts it with the error shown; a Claude take with no Murmur-mic audio is left running (Claude uses its own microphone).
+The capture stream feeds the on-screen waveform meter, the in-memory `TakeAudioBuffer` (16 kHz mono s16 PCM, 64 KB segments, warning at 14 min, hard-capped at 15 min / 28.8 MB), and an optional `BackupSink`. Capture runs only during active takes. The in-memory `TakeAudioBuffer` itself still never writes to disk and overwrites segments with zeros on `Discard()`. `Program.cs` discards the buffer immediately on successful transcript delivery or cancel and retains the last failed take in memory for up to 10 minutes or until the next take starts. The first packet must arrive within `FirstPacketDeadlineMs` (3000 ms) and packets must keep flowing (`PacketFlowWatchdogMs`, 3000 ms stall watchdog, checked after each drain); either fault flushes the resampler tail, raises `Error` and fails the capture session without wiping audio already buffered. `CaptureStarted` fires on the first published packet/buffer, not at device open. If WASAPI init fails, the `waveIn` fallback records the same 16 kHz mono s16 take audio into the buffer and backup sink (with `MicAudioProcessor` DSP when enabled), so the buffer stays usable; it is marked unavailable only when no backend can start or a start fails before any audio. A mic `Error` for the current take notifies the tray, then finishes the take when audio exists (backup marked uncertain, "· microphone stopped" note) or, for a take with no audio, aborts it with the error shown.
 
 **Dictation audio backups (`TakeBackupRecorder`, controlled by `TakeBackupPolicy`).** Local dictation backups are governed by `TakeBackupPolicy`: `ArchiveAll` (default, 3-day rolling archive), `FailuresOnly`, or `Off` (in-memory only). When enabled, `TakeBackupRecorder` streams 16 kHz mono s16 WAVs asynchronously (via a bounded queue with no disk I/O on the capture thread, `FileMode.CreateNew`, 5 s header rewrite / 15 s durable flush) into a private-DACL folder (`<AppData>\backups`, restricted to the current user, SYSTEM, and Administrators; reparse points are refused). Sidecar `.meta` files store metadata only (zero transcript text). Pressing Esc/Cancel and retention expiry permanently delete backups via `File.Delete` (bypassing the Recycle Bin). Crash recovery (`RecoverInterrupted`) repairs headers from validated file lengths, and recovery works only via manual review and copy in `BackupRecoveryDialog` (never auto-paste or voice commands).
 
@@ -1048,7 +937,7 @@ composes other modules (Core, Models, Hardware, Ui); no other module references 
 **Processes.** `Murmur.exe --settings` (exact, case-sensitive, alone) opens the window in its
 own process, which exits when the window closes, so the resident tray never loads the
 settings UI. Main branches to it before the tray's argument check: no tray mutex, no
-self-install, no desktop-integrity gate, no Claude. It is single-instance per session through
+self-install, no desktop-integrity gate. It is single-instance per session through
 `Local\Murmur.Settings.<user SID>`; a second launch finds the visible "Murmur Settings" window
 owned by a process with the same image name, restores and focuses it, and exits. Only this
 process opts into per-monitor v2 DPI (`SetProcessDpiAwarenessContext(-4)`, falling back to
@@ -1097,12 +986,10 @@ the plain `Murmur.OpenTeachWord` dialog, then the settings-process dialog. The t
 written to disk by the IPC code.
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
-Esc) → hook `Configure` or fallback re-registration; `Engine` (mode only) → warm or unload as the
-old menu did; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
+Esc) → hook `Configure` or fallback re-registration; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
 `HistoryLimit` → `TranscriptHistory.Limit`; `Paste` (auto paste, destination) → cancel a pending
-paste; `Models` and `Local` (transcriber, local model mode/id, backend, style, local idle minutes, runtime
-folder, live preview mode, speculative typing) → reconfigure the local engine; a transcriber change also unloads
-Claude (Local only) or warms it as at startup (Auto/Claude only), and Claude only stops the local worker.
+paste; `Models` and `Local` (local model mode/id, backend, style, local idle minutes, runtime
+folder, live preview mode, speculative typing) → reconfigure the local engine.
 `Backups` (512) flags changes to `TakeBackupPolicy` or `TakeBackupRetentionDays`.
 Idle minutes, private clipboard, Enter-after-paste, adaptive mic DSP, caret/context/learn toggles,
 punctuation mode and live-preview settings are read live.
@@ -1115,9 +1002,7 @@ the tray to delete or clear. Only when no tray window exists does it edit the fi
 **Panes.** General (autostart, Run setup again…, recording pill position, alerts on the pill, keep history +
 limit, clear history, recent problems with Copy and Clear, logs folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
 100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
-error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (Transcriber
-Auto / Claude only / Local only with a one-line explanation; Claude lifetime with idle minutes 1–240;
-local engine: model preset Auto / Fastest / Best quality / Specific model (with resolved-model note), backend Auto / GPU
+error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (model preset Auto / Fastest / Best quality / Specific model (with resolved-model note), backend Auto / GPU
 (Vulkan) / CPU, style Clean / Verbatim, adaptive microphone cleanup toggle, live preview Off / Caption pill / Type
 live into the app / Both, speculative typing toggle, keep loaded 1–240 minutes, runtime folder with Change… and Use
 default, and "Test local engine", which probes the GPU in a child, then loads the model in a worker child of the
@@ -1134,7 +1019,7 @@ Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, in
 with size and delete, .gguf import with progress and cancel, disabled download button,
 hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
 right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
-average speaking speed, time saved at an editable typing WPM, dictation count, Claude/Local share, 30-day GDI bar chart, reset) · About (version
+average speaking speed, time saved at an editable typing WPM, dictation count, 30-day GDI bar chart, reset) · About (version
 from the embedded `VERSION` resource, links, licenses note). Ctrl+Tab cycles sections. A row caption, inline
 suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
 is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
@@ -1191,8 +1076,7 @@ load as the default.
 
 The tray menu keeps only: status headers (one names the microphone Murmur records from, read in the
 background and shown from the last answer), Start/Stop/Cancel dictation, Auto paste, Recent, Paste last dictation,
-Settings…, Update Murmur (Update to X once a check found X), Run setup…, Install Claude Code
-(when missing), Account (sign in, first-time setup, restart Claude engine), Quit.
+Settings…, Update Murmur (Update to X once a check found X), Run setup…, Quit.
 
 ## First-run setup (`src/App/Setup/`, namespace `Murmur.App.Setup`)
 
@@ -1201,7 +1085,7 @@ Test file: `tests/App/SetupTests.cs` (group `Setup`). Like Settings, this folder
 whose setup half lives in `Setup/TraySetup.cs` (`partial class TrayApp`).
 
 **Process.** `Murmur.exe --setup` (exact, case-sensitive, alone) opens the "Murmur Setup" window in its
-own short-lived process, branched in Main beside `--settings`: no tray mutex, self-install or Claude.
+own short-lived process, branched in Main beside `--settings`: no tray mutex or self-install.
 Single instance per session (`Local\Murmur.Setup.<user SID>`; a second launch focuses the window).
 Per-monitor v2 DPI and `WM_DPICHANGED` handling as in Settings; every page rebuilds from the form's
 state. The window is clamped to the monitor's work area and pages scroll. Colours and fonts come only
@@ -1218,25 +1102,18 @@ settings.ini existed and whether `murmur.log` existed in the data folder. `First
 - otherwise, while `SetupPrompts < 2` → `Offer`: the tray increments and saves `SetupPrompts`, then starts
   `--setup`. A new install therefore gets setup on its first start and, if closed early, once more on the
   next start; after that only the tray menu ("Run setup…") and Settings > General ("Run setup again…").
-- While an offered wizard is open the tray skips its own first-run dialogs (Install Claude Code
-  question, sign-in welcome, launch balloon and pill); `GuideAccountStep` only notifies.
+- While an offered wizard is open the tray skips its own launch balloon and pill.
 Background (autostart) starts follow the same rule. Closing the wizard early leaves the tray on defaults.
 
 **Pages** (Back/Next; every page can be skipped; Next is disabled only on Meetings while recording is
 switched on without the consent tick):
-1. Welcome: what Murmur does, and privacy (audio goes to Claude only when Claude transcribes; local mode
-   and meetings stay on the PC).
-2. Transcriber: Auto (default) / Claude only / Local only, with the Engine pane's notes. Claude Code
-   installed (✓ when `%USERPROFILE%\.local\bin\claude.exe` exists) and signed in (✓ only when the tray's
-   `claude auth status` reports `"loggedIn": true` with exit 0). Install, Sign in, first-time setup and
-   Check again ask the tray. When Claude is not ready, Auto/Claude only show advice and "Use Local only".
-   Without a running tray the page says so and offers "Start Murmur" (it starts the tray exe).
-3. Microphone: the Windows default capture endpoint's name (read on an MTA thread, no stream). A
+1. Welcome: what Murmur does, and privacy (dictation and meetings stay on the PC).
+2. Microphone: the Windows default capture endpoint's name (read on an MTA thread, no stream). A
    Bluetooth hands-free endpoint (enumerator `BTHHFENUM`, or a Hands-Free/HFP/AG Audio name) gets a
    quality warning. A `MicLevelMeter` runs only while this page is shown; nothing is recorded or kept.
    ✓ when `SpeechDetector` sees meter level ≥ 0.35 (about -39 dBFS) for 300 ms in total (ticks count at
    most 100 ms). Links to `ms-settings:sound` and `ms-settings:privacy-microphone`.
-4. Offline model: `ModelsPane.Recommend` with the `--hardware-facts` child, plus the download size
+3. Offline model: `ModelsPane.Recommend` with the `--hardware-facts` child, plus the download size
    (model, and the runtime when no verified private runtime exists). Models folder with Change… and free
    space; when its drive has < 10 GB free, `DriveAdvice` suggests `<roomiest fixed drive>\Murmur\models`
    if that drive has ≥ 10 GB and more room. "Download now" runs `ModelsPane.InstallModel` (the same
@@ -1244,22 +1121,22 @@ switched on without the consent tick):
    Cancel (resumable). Success selects the model like **Use this model** and saves at once. ✓ when the
    store lists an installed model (marker and sizes) and `ModelsPane.RuntimeFailure` passes for the
    resolved runtime.
-5. Shortcuts: dictation (`RecorderBox`), mode (Hybrid default), paste last; `ShortcutValidation.Check`
+4. Shortcuts: dictation (`RecorderBox`), mode (Hybrid default), paste last; `ShortcutValidation.Check`
    against the meeting shortcut. "Press it now": a focusable box feeds its key messages (sided with
    `KeyTranslate`) to a `ShortcutMachine` with the chosen config; ✓ on `Start` (dictation) and
    `PasteLast`. While this page is shown and the window has focus the wizard posts `SuspendShortcuts`
    (renewed every 30 s and right after a recorder box resumes them) and `ResumeShortcuts` otherwise.
-6. Meetings (optional): switch, folder (default `Documents\Murmur Meetings`) with Change… and Use
+5. Meetings (optional): switch, folder (default `Documents\Murmur Meetings`) with Change… and Use
    default, free space, `SyncFolders.Detect` warning (env `OneDrive`, `OneDriveConsumer`,
    `OneDriveCommercial`; `%USERPROFILE%\OneDrive*`, `\Dropbox`, `\Google Drive`, `\iCloudDrive`; Dropbox
    `info.json` paths; a drive whose top folder is `My Drive` or `Shared drives`). `FolderCheck.TryWritable`
    creates and deletes a test file, and removes folders it created. The tray's consent text with a
    required tick (sets `MeetingConsentAcknowledged`), and the meeting shortcut.
-7. Try it: saves the choices first so the tray uses them; a multi-line box; ✓ when text arrives in one
+6. Try it: saves the choices first so the tray uses them; a multi-line box; ✓ when text arrives in one
    change of at least two characters (auto paste or Ctrl+V; typing adds one at a time) or is typed live
    (`Keys.Packet`). Auto paste and Paste into are saved as they change, and so is "Show my words" while
-   you speak (`LivePreview`; hidden for Claude only, which sends no words before the end).
-8. Finish: Start with Windows (default on for a first run, else the current state), a ✓/✗ summary with
+   you speak (`LivePreview`).
+7. Finish: Start with Windows (default on for a first run, else the current state), a ✓/✗ summary with
    Fix links to the page, Open Settings, Done.
 
 **Saving.** `SetupChoices` holds the wizard's fields and a baseline; `ApplyTo` writes only fields that
@@ -1269,20 +1146,7 @@ is posted. Saves happen on entering Try it, for its options, after a model downl
 (which also sets `SetupCompleted=True` and calls `Autostart.Set`). Skipping meetings never withdraws an
 earlier consent. `SetupCompleted`/`SetupPrompts` need no tray action (`SettingsDiff` ignores them).
 
-**Tray requests.** `Murmur.SetupRequest` (wParam: 1 check Claude, 2 install Claude Code, 3 sign in,
-4 first-time setup; lParam: the wizard's top-level window). The tray answers checks by posting
-`Murmur.SetupClaudeStatus` (wParam `ClaudeStatus`: 0 Unknown, 1 NotInstalled, 2 SignedOut, 3 SignedIn,
-4 Busy (account window open), 5 Installing) to that window after `claude auth status` on a pool thread
-(the same `QueryClaudeAuth` that `CheckSignIn` uses; signed out also blocks Claude in `ClaudeHealth`).
-Install starts the existing installer without the tray's question (the click is the consent); sign-in
-and first-time setup use `RequestAccount` (`SetupIpc.Route`): install, sign-in and first-time setup are
-refused while settings say Local only (reply Unknown), and sign-in/first-time setup reply Busy instead of
-cancelling a take in progress or opening a second account window. Because of that, before asking for
-install, sign-in or first-time setup the wizard saves a Claude-capable Transcriber choice over a saved
-Local only (`SaveClaudeChoice`, then `SettingsChanged`, posted before the request so the tray reloads
-first); its other choices still wait for Finish. The wizard re-checks when it is activated again (at most every
-5 s) and polls for `claude.exe` while the installer runs. `MURMUR_SETUP_ISOLATED=1` makes the wizard act
-as if no tray runs (layout checks beside a real tray).
+`MURMUR_SETUP_ISOLATED=1` makes the wizard act as if no tray runs (layout checks beside a real tray).
 
 ## Usage stats (`src/App/Core/UsageStats.cs`, `src/App/Settings/StatsPane.cs`)
 
@@ -1297,7 +1161,7 @@ buckets are trimmed on load/record, while all-time totals survive.
 clamp 10..200) drives the estimate. Settings > Stats is placed after History and reads the file
 read-only, tolerating a missing, busy or corrupt file. It shows words today/this week/all time,
 average words per minute, time saved versus typing (`words ÷ WPM − speaking time`), take count,
-Claude/Local share and a GDI 30-day bar chart using the shared colours and fonts. Reset asks the
+and a GDI 30-day bar chart using the shared colours and fonts. Reset asks the
 tray (`Murmur.StatsReset`) to clear and delete the file; without a tray it deletes the file
 itself. Turning the toggle off stops recording and offers to delete the saved stats.
 
@@ -1395,7 +1259,7 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   and `transcribe_abi_struct_size` checks. The worker records the runtime as loaded only after
   every check passes. On a failure it frees the handles it loaded, so a later Hello runs every
   check again. Any verification mismatch returns `RuntimeVerificationFailed` ("Local engine
-  runtime failed verification"), and Auto mode treats local as unavailable.
+  runtime failed verification"), and the engine counts as not ready.
 - **Runtime ACL (fails closed):** after the hashes match and before any DLL loads, the worker
   checks the owner and DACL of the runtime folder and of every pinned file. It refuses the runtime
   with `RuntimeVerificationFailed` when any principal other than the current user, SYSTEM,
@@ -1590,27 +1454,18 @@ controller; Program wires them.
   model already resident in the worker to zero. Backend per chosen model: forced backend wins
   (even over a bad mark), else Vulkan when usable, not bad, and (2B or free VRAM unknown or ≥
   1536 MiB), else CPU. Within a tier the largest file wins (Q8_0 before Q4_K_M).
-- **Policy** (`TranscriberPolicy`). Auto = Claude allowed + local allowed; Claude only = Claude;
-  Local only = local. `RouteAtStart`: Claude when allowed and usable; else local when allowed and ready;
-  else Claude if allowed (it reports its own problem); else None ("No local model installed"). Local only
-  never starts Claude. `ShouldRescue` needs local allowed and ready, no user cancel, ≥ 0.3 s of audio and
-  sound (some 100 ms window above about -45 dBFS), so silence never reaches a model.
-- **Claude usable at take start** (Program): `claude.exe` exists, no account window open,
-  `NetworkInterface.GetIsNetworkAvailable()`, and `ClaudeHealth`: sign-in/setup needed (from the
-  `auth status` check or an engine failure) blocks Claude until the account window closes, Claude is
-  installed, or a Claude take returns text; a Claude take failure while the local engine is ready, or a start that never
-  reached listening while the engine was Stopped/Faulted, blocks it for a 3-minute cooldown.
-- **Capture from the press.** Murmur's mic capture now starts when the take starts, in every mode, so the
-  rescue copy holds the whole take; it stops at stop/cancel/end, not when Claude leaves Recording.
-- **Local take.** Overlay shows Recording at once; ids start at 1,000,000,000 so they never match an
-  engine id; `LocalTranscriber.Prewarm` loads the model + VAD in the background and warms Vulkan
+- **Policy** (`TranscriberPolicy`). A press starts a take only when the engine is ready; otherwise the pill says
+  what is missing. A take without sound (no 100 ms window above about -45 dBFS) never reaches a model.
+- **Capture from the press.** Murmur's mic capture starts when the take starts and stops at
+  stop/cancel/end.
+- **Local take.** Overlay shows Recording at once; ids start at 1,000,000,000; `LocalTranscriber.Prewarm` loads the model + VAD in the background and warms Vulkan
   shaders once per model/backend/worker generation with a silent preview (`bypassVad=true`; only
   `!vadUsed` counts as warmed). Stop → one isolated `TakeAudioBuffer.SnapshotInt16()` (no float32 copy
   in the tray) → `TranscribeInt16` (direct Int16 wire, no float[] on either hop) on a pool thread →
-  posted back → the same `DeliverTake` path as Claude (text rules, clipboard, auto paste, history,
+  posted back → `DeliverTake` (text rules, clipboard, auto paste, history,
   buffer discard). Long takes can reuse the background chunk cache or a speculative pause decode (see
   Offline live preview). Takes over 2 minutes set the tray tooltip to "Transcribing locally..." while
-  the overlay shows Working. Failures keep the audio for rescue (10 min) and show "Local transcription
+  the overlay shows Working. Failures keep the audio for 10 min and show "Local transcription
   failed: …" or "No speech heard". Cancel cancels the run in flight (cancel epoch; Esc never cancels a
   diarizing pass).
 - **15-minute cap.** At 14 min the recording pill shows the alert `OneMinuteLeft`. With pill alerts off it shows
@@ -1626,14 +1481,6 @@ controller; Program wires them.
   stays off; no silence auto-stop). A shortcut/tray stop press while a cap continuation is queued clears
   it instead of starting another take; in Hold/Hybrid the still-held trigger's release ends the
   continuation (or clears it if it has not started yet).
-- **Auto fallback.** At the press, if Claude is not usable and local is ready, the whole take runs locally.
-  A Claude take that fails while the user is still speaking continues on the local engine (mic keeps
-  running). After the stop, a failed, discarded ("no speech") or empty Claude take is rescued: 
-  `KeepForRescue` + `TryGetRescueAudio` → local transcription. Stopping while Claude never started
-  listening also transcribes Murmur's copy. A transcript that only text rules emptied is not rescued.
-  Rescued results show "Copied · transcribed locally" / "Pasted · transcribed locally"; the first rescue in
-  a session also shows a tray note with Claude's reason. Auto never keeps a model loaded "just in case":
-  the worker starts only for a take that runs locally.
 - **Lifetime.** The worker exits after `LocalIdleMinutes` (AsrClient idle policy) or on quit; changing the
   runtime folder or idle minutes replaces the client.
 - **Threading.** `LocalTranscriber.Configure` publishes the new config without
@@ -1645,8 +1492,7 @@ controller; Program wires them.
   overrides and never reload. `EnsureLoaded` passes `IntegratedGpu` and the optional `VadModelPath`.
   `Cancel()` increments the cancel epoch and cancels every call that started before it, whether running or
   waiting (except a `Diarize` pass); a call that starts later never clears that cancel. `CancelPreview()`
-  aborts an in-flight preview. `Stop()` disposes the client and drops load state. Local only unloads Claude and
-  never warms it. `RecycleAfterResume()` (single-flight, on the thread pool) replaces a running worker
+  aborts an in-flight preview. `Stop()` disposes the client and drops load state. `RecycleAfterResume()` (single-flight, on the thread pool) replaces a running worker
   after sleep/resume, clears load/warmed state, sets the one-take Vulkan strike exemption below, disposes
   the stale worker outside the gate and prewarms a fresh one; a stopped or idle-unloaded engine is left
   alone. `NoteWorkerModelUnloaded()` drops cached load/warmed state without blocking (no-op while a load
@@ -1672,8 +1518,7 @@ controller; Program wires them.
 
 ### Offline live preview (`LivePreview.cs`, `LiveTyping.cs`, `OverlayLivePreview.cs`, `LivePreviewWiring.cs`)
 
-Offline mode only (Claude mode has no interim text; Settings > Engine states this explicitly under
-**Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`;
+Settings > Engine has **Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`;
 `LiveSpeculativeTyping` defaults on and applies only to typing modes with the hook present).
 
 - **Rolling-window preview (`0x09 Preview` / `0x89 PreviewReply`).** Reuses the loaded model and its main
@@ -1803,7 +1648,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   the caption with committed + tentative text, and lets queued type words keep draining until final
   reconciliation stops the type timer.
 - **Voice pill.** In every live-preview mode (caption only, type live only, both) the pill is exactly
-  the Claude-mode recording pill: same `OverlayVisual` / `OverlayWindow` / `OverlayFramePresenter` /
+  the plain recording pill: same `OverlayVisual` / `OverlayWindow` / `OverlayFramePresenter` /
   `WaveHistory` code, same 132x~42 rect and pixels. Type live only never shows a caption.
 - **Caption card (`OverlayLivePreview.cs`, setting `Caption pill` or `Both`).** A separate rounded
   dark card (pill colours, 12 px radius, 13/9 px padding, Segoe UI 14 px on 21 px lines) centred 8 px
@@ -1820,7 +1665,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   (`LiveCaptionLayout.StackSize`) and keeps it until the overlay hides, so the pill never drops back
   mid-take. Pill position "top": the pill stays put and the card hangs below. "Bottom": the surface
   grows upward so the card stays inside the work area, and the pill glides up (220 ms) instead of
-  jumping. Horizontal position matches the Claude-mode pill pixel-for-pixel on any monitor (negative
+  jumping. Horizontal position matches the plain pill pixel-for-pixel on any monitor (negative
   coordinates included). Click-through, no-activate and topmost styles are unchanged.
 - **Key-up and result.** At key-up `FreezeLiveCaptionForFinal(committed, tentative)` shows Working dots and
   freezes both committed and tentative text in the card (tentative stays muted) so it does not vanish during
@@ -2168,8 +2013,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   last 5 s with 0.25 s read padding; a chunker resumed at a sample offset keeps its frame boundaries
   aligned to the original track by the sub-frame remainder. `DiskBackedChunkQueue` keeps at most 128
   lightweight offset descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
-  worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`
-  (never Claude, regardless of `Transcriber`). A chunk transcription repeats once in place on a transient
+  worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`.
+  A chunk transcription repeats once in place on a transient
   failure (`MeetingRetry.Once` in the adapter): always after `Cancelled` (a dictation cancel is
   transcriber-wide), and after `MemoryLimit`/`NotLoaded`/`InsufficientMemory`/`WorkerCrashed`/`Timeout`
   only when `LocalTranscriber` has not already retried that chunk on CPU (`RetriedOnCpu`), so one chunk
@@ -2259,7 +2104,7 @@ Test file: `tests/App/DetectionTests.cs` (group `Detection`; `MURMUR_LIVE_DETECT
   `teams.exe`; Webex exes; `slack.exe`; `discord.exe`; browsers `chrome.exe`, `msedge.exe`, `firefox.exe`. The
   owner PID's ancestry (Toolhelp snapshot taken only on a candidate, cycle- and PID-reuse-guarded by creation
   time) resolves helpers (e.g. `msedgewebview2.exe` under `ms-teams.exe`). Ignored: Murmur's own PID and all
-  descendants (ASR worker, `claude.exe` child), `claude.exe` anywhere, `svchost.exe`, `audiodg.exe`, exited
+  descendants (ASR worker), `claude.exe` anywhere, `svchost.exe`, `audiodg.exe`, exited
   processes. Browsers count only when one of the browser's visible top-level window titles shows a call
   (`Meet - …`, `… Meeting … | Microsoft Teams`, `Zoom Meeting`, `Webex Meeting`, Slack `Huddle`); landing pages
   and chats do not. Titles are matched in memory only: never logged, stored or shown.
@@ -2305,7 +2150,7 @@ no access also opens the releases page. A second click while one runs starts not
 `%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself; other copies open the releases page.
 
 **Busy.** Checked at the click, after the download and right before the swap: a dictation or its delivery, a
-re-transcription, a meeting or its transcript, Claude install or sign-in, an open tray dialog, and work in
+re-transcription, a meeting or its transcript, an open tray dialog, and work in
 Murmur's other processes. Those hold a named object (`Local\Murmur.Busy.Models|Files|Labels.<user SID>`,
 `UpdateBusy.Hold`) while they run; setup is recognised by its own mutex. New long-running work must do the same.
 From that last check until the tray has quit (`UpdateService.Installing`) the tray refuses new dictations and
@@ -2394,7 +2239,7 @@ frontmatter, path handling, write/sync/remove, foreign-file protection, and the
 ## File transcription (`src/App/Files/`, namespace `Murmur.App.Files`)
 
 Test file: `tests/App/FilesTests.cs` (group `Files`). Offline only: the configured local model
-through `LocalTranscriber`/`AsrClient`; this feature never uses Claude. No ffmpeg is bundled -
+through `LocalTranscriber`/`AsrClient`. No ffmpeg is bundled -
 decoding is Windows Media Foundation, built into Windows 10/11.
 
 - **Decoder (`MediaFoundationDecoder`).** `IMFSourceReader` via manual COM vtable calls on a
