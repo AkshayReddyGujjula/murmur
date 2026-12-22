@@ -3887,8 +3887,8 @@ namespace Murmur.Tests.App
             Check(!AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan }), "a model on a graphics card with its own memory stays loaded");
             const AsrWorker.SystemPressureAction none = AsrWorker.SystemPressureAction.None, unload = AsrWorker.SystemPressureAction.UnloadIdle;
             Check(AsrWorker.EvaluateSystemPressure(96, true, true, 0, 0) == none, "a run goes on while RAM is nearly full");
-            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 59999, 0) == none, "a model used in the last minute stays loaded");
-            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 60000, 0) == unload, "an unused model is unloaded at 93%");
+            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 299999, 0) == none, "a model used in the last five minutes stays loaded");
+            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 300000, 0) == unload, "an unused model is unloaded at 93%");
             Check(AsrWorker.EvaluateSystemPressure(92, false, true, 600000, 0) == none, "92% is no pressure");
             Check(AsrWorker.EvaluateSystemPressure(100, true, true, 0, 4999) == none, "a spike to 100% stops nothing");
             Check(AsrWorker.EvaluateSystemPressure(97, false, true, 0, 5000) == unload, "RAM running out unloads the model at once");

@@ -44,7 +44,7 @@ namespace Murmur.App.Local
         private const double MaxChunkSeconds = AudioChunker.DefaultMaxSeconds;
         private const uint DefaultIdleExitSeconds = 1800;
         private const int GuardGraceMs = 5000;
-        private const int PressureIdleMs = 60000;
+        private const int PressureIdleMs = 5 * 60000;   // like the default idle stop
         private const double VadNoSpeechPeakDbfs = -44.0;   // aligned with HasSound so quiet one-word takes survive
         // Silero VAD pin, local to this module (the Local module must not reference VadModelPin.cs).
         internal const long VadModelSizeBytes = 1241056;
@@ -1214,8 +1214,8 @@ namespace Murmur.App.Local
 
         // Pure policy, split out so tests can drive every branch without filling the machine's RAM.
         // Other programs cause most of the pressure, and stopping a run gives little back, so work goes on:
-        // - RAM is nearly full (>= 93%): only a model nobody has used for a minute is unloaded, which no
-        //   take or meeting in progress reaches.
+        // - RAM is nearly full (>= 93%): only a model nobody has used for five minutes is unloaded. A
+        //   shorter limit would hit a quiet stretch of a meeting, and the reload may then be refused.
         // - RAM is running out (>= 97% for 5 s, exhaustedMs): the model goes, used or not. A run is asked
         //   to stop, and the worker exits if it has not after 5 more seconds.
         internal static SystemPressureAction EvaluateSystemPressure(int systemPercent, bool isBusy, bool holdsRam, long idleMs, long exhaustedMs)
