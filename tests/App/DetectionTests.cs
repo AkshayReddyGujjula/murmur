@@ -194,7 +194,7 @@ namespace Murmur.Tests.App
             Check(classifier.Classify(view, 9999, null, out match) == DetectVerdict.ProcessGone, "an exited process is ignored");
             Check(classifier.Classify(view, own, null, out match) == DetectVerdict.OwnProcess, "Murmur itself is ignored");
             Check(classifier.Classify(view, 501, null, out match) == DetectVerdict.OwnProcess, "Murmur's ASR worker is ignored");
-            Check(classifier.Classify(view, 600, null, out match) == DetectVerdict.OwnProcess, "Murmur's claude.exe child is ignored");
+            Check(classifier.Classify(view, 600, null, out match) == DetectVerdict.OwnProcess, "claude.exe is ignored inside Murmur's tree");
             Check(classifier.Classify(view, 601, null, out match) == DetectVerdict.OwnProcess, "a meeting app launched under Murmur's tree is ignored");
             Check(classifier.Classify(view, 700, null, out match) == DetectVerdict.OwnProcess, "claude.exe is ignored even outside Murmur's tree");
             Check(classifier.Classify(view, 800, null, out match) == DetectVerdict.Meeting, "a reused parent PID is not treated as Murmur");

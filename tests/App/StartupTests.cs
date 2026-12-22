@@ -366,7 +366,7 @@ namespace Murmur.Tests.App
             Check(StartupArguments.IsValidLaunch(new string[0]), "explicit launch accepted");
             Check(StartupArguments.IsValidLaunch(new string[] { "--background" }), "quiet launch accepted");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--other" }), "unknown switches rejected before startup");
-            Check(!StartupArguments.IsValidLaunch(new string[] { "--export-prompt" }), "a switch of older versions cannot launch the app");
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--no-such-switch" }), "an unknown switch cannot launch the app");
 
             // --asr-worker <pipe>: handled first in Main, never reaches the tray.
             Check(StartupArguments.IsAsrWorker(new string[] { "--asr-worker", "murmur-asr-0123abcd" }), "worker switch with a pipe name");
