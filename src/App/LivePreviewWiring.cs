@@ -56,6 +56,7 @@ namespace Murmur.App
         private string _liveQueuedCommittedText;
         private LiveInputSender _liveSenderOverride;
         private const int ReloadKickIntervalMs = 5000;
+        private const int PreviewTimeoutMs = 8000;
         private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
@@ -644,7 +645,7 @@ namespace Murmur.App
                     writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.CutStart - plan.StartSample);
                     writer += TakeAudioSegmentWriter(takeId, rest, totalSamplesAtPlan - rest);
                 }
-                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
+                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, PreviewTimeoutMs, cancellation, false, styleOverride);
             }
             catch (Exception error)
             {
@@ -1133,11 +1134,7 @@ namespace Murmur.App
                 // take longer than three previews.
                 if (result.Error == AsrError.NotLoaded && _liveRunCount == 0) return;
                 _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, false, false);
-                if (_liveScheduler.DisabledForTake)
-                {
-                    _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                    StopLocalLivePreviewTimers();
-                }
+                _liveVadUsed = false;
                 return;
             }
             if (result.Aborted || result.Error == AsrError.Cancelled)
@@ -1147,13 +1144,7 @@ namespace Murmur.App
             }
 
             _liveLastAppliedRevision = result.Revision;
-            _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, result.Ok, result.Aborted);
-            if (_liveScheduler.DisabledForTake)
-            {
-                _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                StopLocalLivePreviewTimers();
-                return;
-            }
+            _liveScheduler.RecordObservation(result.Error == AsrError.Timeout ? PreviewTimeoutMs : result.RunMs, result.AudioMs, result.Ok, result.Aborted);
             if (result.RunMs > 0) _liveLastDecodeMs = result.RunMs;
             // Record the latest Silero verdict: the tick's activity handling respects
             // VadUsed && !VadHasSpeech, otherwise trusts the O(1) activity snapshot.
@@ -1193,9 +1184,20 @@ namespace Murmur.App
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
+            // A second decode of the same audio would say the same: a part that is not the newest speech counts twice at once.
+            string wordsBefore = _liveCommitter.CommittedText;
+            if (_liveScheduler.HeardPart)
+                _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
+                    _livePauseDetected, result.Words != null && result.Words.Length > 0);
             LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
                 _livePauseDetected, result.Words != null && result.Words.Length > 0);
+            _liveScheduler.UnsettledFromMs = _liveCommitter.TentativeStartMs;
             update.HeardMs = windowEndMs;
+            if (_liveScheduler.HeardPart && update.CommittedText != wordsBefore)
+            {
+                update.CommittedChanged = true;
+                update.NewlyCommittedText = update.CommittedText;   // only looked at for being empty
+            }
             if (update.CommittedChanged)
             {
                 _liveCommitCount++;
