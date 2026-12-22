@@ -152,7 +152,8 @@ namespace Murmur.App.Settings
             grid.Columns.Add(enabled);
             grid.DefaultValuesNeeded += delegate(object sender, DataGridViewRowEventArgs e) { e.Row.Cells[2].Value = true; };
             grid.CurrentCellDirtyStateChanged += delegate { if (grid.IsCurrentCellDirty && grid.CurrentCell is DataGridViewCheckBoxCell) grid.CommitEdit(DataGridViewDataErrorContexts.Commit); };
-            grid.CellValueChanged += delegate { Save(); };
+            // The empty last row gets its tick as soon as it is entered. It counts once something is typed into it.
+            grid.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs e) { if (e.RowIndex < 0 || !grid.Rows[e.RowIndex].IsNewRow) Save(); };
             grid.UserDeletedRow += delegate { Save(); };
             return grid;
         }

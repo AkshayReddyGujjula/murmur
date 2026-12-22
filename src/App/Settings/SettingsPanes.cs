@@ -19,7 +19,7 @@ namespace Murmur.App.Settings
     internal abstract class SettingsPane : Panel
     {
         protected readonly SettingsForm Host;
-        protected readonly TableLayoutPanel Stack;
+        internal readonly TableLayoutPanel Stack;
 
         protected SettingsPane(SettingsForm host)
         {

@@ -1837,10 +1837,13 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   `KEYEVENTF_UNICODE` tagged with `AutoPaste.InjectedTag` (`0x4D524D52`), never sending Enter or Tab.
   Windows 11 Notepad (focused class `RichEditD2DPT`) garbles such bursts, so after the same checks it gets the edit
   as `EM_SETSEL`/`EM_REPLACESEL` messages (`NotepadTyping.cs`). After no answer within 200 ms the caret
-  tells whether the text landed; if it cannot, nothing is typed again and the text counts as missing.
+  tells whether the text landed; if it cannot, nothing is typed again and the text counts as missing. Input that
+  did not go in at all is tried again with the next words, for 5 s at most (`AppMayStillAnswer`).
   Reuses every `AutoPaste` guard including COM UIA password detection (fresh at take start and final
-  reconciliation, cached 250 ms during live bursts, 150 ms timeout so a hung UIA provider stops live typing
-  and delivers via normal paste with existing guards): refuses terminals, password fields, elevated targets
+  reconciliation). Live sends use an answer of the last 5 s for the same window and control; `RenewTakeCache` asks
+  again in the background when it is half as old, so words do not wait for it. No caller waits longer than 150 ms,
+  and an answer that comes later is kept, as old as its question. An app that was too slow at take start gets
+  live typing when it has answered, if nothing was pressed since (`CheckLiveTargetAgain`). Refuses terminals, password fields, elevated targets
   and unknown-integrity targets; search/omnibox boxes are allowed. Types only into the start `TakeTarget`
   window and focused control. At take start, `LiveTypingGuard.EvaluateEditable` on the classifier's UIA tail
   read must not be known-not-editable: verified classes (Edit/RichEdit*/Notepad) pass as editable even when
@@ -1887,7 +1890,11 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   bound; priority tail reads; single-selection range expands start endpoint only; strict `VerifyUiaTail`:
   `IdentityVerified`, matching `ElementRuntimeId`, no selection, non-empty tail ending with the typed
   suffix; top-level window fallback is never identity-verified; password controls surface no text) and skips
-  the patch without backspacing when verification fails or times out. A mid-take IME composition downgrades
+  the patch without backspacing when verification fails or times out. A read that needs longer than 40 ms is not
+  asked again: its answer comes through the message loop within 2.5 s (`ReadTailOrLater`), is used only if nothing
+  was typed, pressed or clicked since the question, and lets the waiting patch out at once. A box that does not end
+  with the typed text may only lag behind, so that ends live typing after 3 s of it; another editor or a selection
+  does at once. A mid-take IME composition downgrades
   to Tier C and stops live typing. Every live send re-checks foreground window/focus immediately before
   `SendInput` (pre-`SendInput` focus recheck) and aborts on change. **Pause while away & instant catch-up
   on return (`LivePauseResumeGate`):** when the user switches to another window (including elevated apps
@@ -1898,7 +1905,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   a resume attempt first requires `DesktopGuard.IsDefaultInputDesktop()` (the lock screen/UAC secure
   desktop holds the keyboard even when the target still looks focused) and otherwise stays paused.
   `LivePauseResumeGate` waits until modifiers and mouse buttons are released plus a 100 ms focus-settle
-  delay, then runs a non-cached password check, IME check, lightweight window liveness check, and UIA
+  delay, then runs a non-cached password check (when that is too slow, the password state in the read below decides), IME check, lightweight window liveness check, and UIA
   editor/caret verification (`EditorRuntimeId` — captured for heuristic-denied Electron/Chromium apps too
   while keeping them `TierC_CommittedOnly` — plus `!HasSelection` and `TailText` match; fast 200 ms retries
   up to 8 attempts then 1500 ms slow backoff for waking accessibility trees; 350 ms re-poll while on another
@@ -2042,7 +2049,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   combining marks or ZWJ in the deleted suffix. The final tail read also re-evaluates editability; a
   `NotEditable` control at that read counts as diverged. Patches retry on a bounded 25 ms timer via
   `TailPatchDelivery` (1 s deadline, 100 ms max step) while stop-shortcut modifiers are held; every attempt
-  re-checks foreign input and destructive patches re-verify the UIA tail; pure appends fall back to `Deliver`
+  re-checks foreign input and destructive patches re-verify the UIA tail, with one read that may take 2.5 s; a password
+  check that is too slow is asked again within the same second; pure appends fall back to `Deliver`
   on failure; any other failed patch, also one superseded before it settles (the next take or a cancel takes
   over), leaves the missing part to the user. Pure append > 64 chars or
   containing line breaks, or a focus change with no divergence (`FocusLostDeliverRemainder`, including
@@ -2093,7 +2101,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   emoji. Input
   after key-up is settled by that last read, so a click in another window is no edit; a box that cannot be read
   then gets nothing, as the user may have been in another tab. A password check that times out during live
-  typing pauses and looks again when the caret can be checked.
+  typing pauses and looks again when the caret can be checked; elsewhere the words wait for its answer, for 5 s at most.
 - **Log.** Every pause, stop, resume, failed caret check and fallback logs a fixed reason code and character
   counts, never text: `Live typing paused|stopped (reason=…, typed=N)`, `Live typing caret not confirmed
   (reason=…)` once per reason (`CaretProblem`: `Timeout`, `Unreadable`, `NoIdentity`, `OtherBox`, `Selection`,
@@ -2111,7 +2119,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   has landed; an ordinary take reads at once. `ContextVocabularyExtractor.Extract` (setting
   `ContextVocabulary`, default on) pulls up to 48 high-signal technical terms (versions, filenames, camel/
   snake/kebab/tag tokens, acronyms; rejects URLs/emails/secrets/hashes) from the window title and the
-  non-password UIA tail (read once at take start with a 60 ms timeout; discarded on password fields; never
+  non-password UIA tail (read once at take start in the background, with 1 s each for the password check and the read; discarded on password fields; never
   logged/persisted) and merges them ahead of global vocabulary (1024 cap). `CorrectionLearner` v2 (setting
   `AutoLearnCorrections`, default on) maintains a bounded delivery-keyed `PendingCorrectionCheck` queue (max 8
   checks, 512-char suffix, `EditorRuntimeId`; polled at +7 s, +25 s and +90 s plus next-take start; repeated polls of
