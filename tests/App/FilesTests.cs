@@ -49,6 +49,7 @@ namespace Murmur.Tests.App
                 TestCliConsole();
                 TestFaithfulRules();
                 TestMemoryGateOffline();
+                TestModelChoiceReachesFiles();
                 Console.WriteLine("PASS: media decoding, chunking, export formats, CLI parsing/exits, cancel, faithful rules, memory gate.");
             }
             catch (Exception error)
@@ -797,6 +798,41 @@ namespace Murmur.Tests.App
             Check(!FileTranscriptionEngine.CheckMemory(config, LocalHardwareFacts.Unknown(), out message, out modelId),
                 "memory gate refuses when no runtime/model exists");
             Check(message != null && message.Length > 0, "memory gate explains the refusal");
+        }
+
+        // Files load the model chosen for dictation, and the memory check looks at that one.
+        private static void TestModelChoiceReachesFiles()
+        {
+            const string small = "cohere-transcribe-2.0-nano-Q8_0", stream = "parakeet-unified-en-0.6b-Q8_0", other = "whisper-large-v3-turbo";
+            string models = Path.Combine(scratch, "choice");
+            foreach (string id in new[] { small, stream, other })
+            {
+                Directory.CreateDirectory(Path.Combine(models, id));
+                File.WriteAllBytes(Path.Combine(models, id, id + ".gguf"), new byte[1024]);
+            }
+            string runtime = Path.Combine(models, "runtime", LocalRuntime.FolderName);
+            Directory.CreateDirectory(runtime);
+            File.WriteAllBytes(Path.Combine(runtime, LocalRuntime.LibraryName), new byte[1]);
+            AppSettings settings = new AppSettings { ModelsDirectory = models, LocalModelId = other };
+            Action<LocalModelMode, string> picks = delegate(LocalModelMode mode, string expected)
+            {
+                settings.LocalModelMode = mode;
+                LocalEngineConfig config = FileTranscriptionEngine.BuildConfig(settings, null, self);
+                string message, modelId, loaded;
+                FileTranscriptionEngine.CheckMemory(config, LocalHardwareFacts.Unknown(), out message, out modelId);
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                {
+                    LocalModelTier tier;
+                    AsrBackend backend;
+                    long vram;
+                    local.Configure(config);
+                    local.TryGetPlanInfo(out tier, out backend, out vram, out loaded);
+                }
+                Check(modelId == expected && loaded == expected, mode + " checks " + modelId + " and loads " + loaded);
+            };
+            picks(LocalModelMode.Auto, small);
+            picks(LocalModelMode.Fastest, stream);
+            picks(LocalModelMode.Specific, other);
         }
 
         // ---- Live (MURMUR_LIVE_ASR=1) ---------------------------------------------------------

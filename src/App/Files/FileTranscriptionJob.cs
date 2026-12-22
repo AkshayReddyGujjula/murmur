@@ -697,6 +697,9 @@ namespace Murmur.App.Files
                 : settings.ModelsDirectory;
             config.RuntimeDirectory = settings.RuntimeDirectory;
             config.ModelId = settings.LocalModelId;
+            config.Preset = settings.LocalModelMode == LocalModelMode.Fastest ? LocalModelPreset.Fastest
+                : settings.LocalModelMode == LocalModelMode.BestQuality ? LocalModelPreset.BestQuality
+                : settings.LocalModelMode == LocalModelMode.Specific ? LocalModelPreset.Specific : LocalModelPreset.Auto;
             config.Backend = settings.LocalBackend == LocalBackendMode.Vulkan ? AsrBackend.Vulkan
                 : settings.LocalBackend == LocalBackendMode.Cpu ? AsrBackend.Cpu : (AsrBackend?)null;
             config.Style = settings.LocalStyle == LocalStyleMode.Verbatim || (rules != null && rules.Verbatim)
