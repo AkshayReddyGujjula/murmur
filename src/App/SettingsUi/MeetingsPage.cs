@@ -40,7 +40,7 @@ namespace Murmur.App.SettingsUi
 
         internal MeetingsPage(SettingsWindow host) : base(host)
         {
-            Group("Past meetings", "past");
+            Group(null, "past");
             meetings = new ListPanel(UiText.Of("past-meetings").Label, DrawMeeting, delegate(object m) { return Title((MeetingSummary)m) + ", " + Detail((MeetingSummary)m); }, 262);
             meetings.Main = delegate(object m) { if (((MeetingSummary)m).HasMarkdown) OpenTranscript(); else OpenMeetingFolder(); };
             meetings.Remove = Delete;
@@ -88,7 +88,7 @@ namespace Murmur.App.SettingsUi
                 string key = known.Key;
                 CheckBox box = SmallSwitch(known.DisplayName, delegate { return MeetingApps.IsAppOn(Store.Current.MeetingDetectionOffApps, key); },
                     delegate(bool on) { Host.Save(delegate(AppSettings s) { s.MeetingDetectionOffApps = MeetingApps.WithApp(s.MeetingDetectionOffApps, key, on); }); });
-                box.Width = 208;
+                box.MinWidth = 208;
                 detectedBox.Children.Add(box.At(0, 0, 8, 12));
             }
             Row("meeting-detection-apps", detectedBox, true);
@@ -107,7 +107,7 @@ namespace Murmur.App.SettingsUi
                 speakerState = on ? MeetingSpeakerLabelState.Enabled : MeetingSpeakerLabelState.Installed;
             });
 
-            Group("Claude Code access", "claude");
+            Group("Claude Code", "claude");
             allow = Make.Button(UiText.Say("meetings.allowClaude"), AllowClaude);
             remove = Make.Button(UiText.Say("meetings.removeClaude"), RemoveClaude);
             Row("meeting-claude-access", Make.Line(allow, remove.At(0, 0, 0, 0)));

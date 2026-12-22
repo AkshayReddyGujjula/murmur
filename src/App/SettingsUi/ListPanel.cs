@@ -138,13 +138,13 @@ namespace Murmur.App.SettingsUi
         }
 
         // The usual look of a row: a line, a quieter one below it and something at the right.
-        internal static FrameworkElement Row(string first, string second, FrameworkElement right = null, bool dim = false)
+        internal static FrameworkElement Row(string first, string second, FrameworkElement right = null, bool dim = false, bool whole = false)
         {
             DockPanel row = new DockPanel();
             if (right != null) { DockPanel.SetDock(right, Dock.Right); right.VerticalAlignment = VerticalAlignment.Center; row.Children.Add(right.At(12, 0, 0, 0)); }
             StackPanel lines = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             lines.Children.Add(OneLine(Make.Text(first, dim ? "Mut" : "Ink")));
-            if (!String.IsNullOrEmpty(second)) lines.Children.Add(OneLine(Make.Text(second, "Mut", 13)).At(0, 1, 0, 0));
+            if (!String.IsNullOrEmpty(second)) lines.Children.Add((whole ? Make.Text(second, "Mut", 13) : OneLine(Make.Text(second, "Mut", 13))).At(0, 1, 0, 0));
             row.Children.Add(lines);
             return row;
         }

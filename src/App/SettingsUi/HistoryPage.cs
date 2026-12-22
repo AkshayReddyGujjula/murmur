@@ -28,7 +28,7 @@ namespace Murmur.App.SettingsUi
 
         internal HistoryPage(SettingsWindow host) : base(host)
         {
-            Group("Recent dictations", "recent");
+            Group(null, "recent");
             search.Named(UiText.Say("history.search"));
             search.TextChanged += delegate { Fill(); };
             search.PreviewKeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Escape && search.Text.Length > 0) { search.Clear(); e.Handled = true; } };
@@ -48,6 +48,12 @@ namespace Murmur.App.SettingsUi
             list.Button(UiText.Say("history.addWord"), AddWord, 1);
             list.Button(UiText.Say("history.delete"), Delete, 1);
             preview.Named(UiText.Say("history.preview"));
+            // Ctrl+C in the text keeps to the private clipboard setting too.
+            preview.CommandBindings.Add(new CommandBinding(ApplicationCommands.Copy, delegate(object sender, ExecutedRoutedEventArgs e)
+            {
+                e.Handled = true;
+                if (preview.SelectionLength > 0) Host.Copy(preview.SelectedText);
+            }));
             StackPanel both = new StackPanel();
             both.Children.Add(search);
             both.Children.Add(list);
@@ -184,7 +190,15 @@ namespace Murmur.App.SettingsUi
 
         private void Keep(bool on)
         {
-            Action save = delegate { Host.Save(delegate(AppSettings s) { s.KeepHistory = on; }); Reload(); };
+            Action save = delegate
+            {
+                // A running Murmur deletes the file when it sees the setting. Without one it is done here.
+                string problem = null;
+                if (Host.Save(delegate(AppSettings s) { s.KeepHistory = on; }) && !on && SettingsIpc.FindTray() == IntPtr.Zero)
+                    try { TranscriptHistory.DeleteFile(Store.HistoryPath); } catch (Exception error) { problem = error.Message; }
+                Reload();
+                if (problem != null) Host.Alert(UiText.Say("history.notDeleted"), problem);
+            };
             if (on) save();
             else Host.Confirm(UiText.Say("history.offTitle"), UiText.Say("history.offText"), UiText.Say("history.offYes"), "Cancel", save, Reload);
         }

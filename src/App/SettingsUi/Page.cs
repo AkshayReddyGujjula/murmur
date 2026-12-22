@@ -55,7 +55,7 @@ namespace Murmur.App.SettingsUi
         {
             if (title != null)
             {
-                TextBlock heading = Make.Text(title, "Ink", 15, true).At(2, Children.Count == 0 ? 0 : 12, 0, 8);
+                TextBlock heading = Make.Text(title, "Ink", 15, true).At(2, groups.Count == 0 ? 0 : 12, 0, 8);
                 AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
                 Children.Add(heading);
             }

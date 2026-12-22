@@ -41,7 +41,6 @@ namespace Murmur.Tests.App
                 CheckValidation();
                 CheckVocabularyCsv();
                 CheckMessageNames();
-                CheckTeachPrefillMessage();
                 CheckPowerMessages();
                 CheckReloadDiff();
                 CheckHistoryRemove();
@@ -51,14 +50,9 @@ namespace Murmur.Tests.App
                 CheckTeachWord();
                 CheckWave2Settings();
                 CheckCorrectionReviewExample();
-                CheckSettingsFitTheScreen();
                 CheckShortcutBoxShowsItsWholeText();
                 CheckCorrectionReviewAliasCap();
                 CheckFilesDefaults();
-                CheckPaneHelpers();
-                CheckTextPaneUnsavedRows();
-                CheckTextPaneVoiceCommandSwitch();
-                CheckTextPaneSavesOnlyChanges();
                 CheckRecentProblems();
                 Console.WriteLine("PASS: Settings window arguments, settings round-trip, recorder, CSV, messages, reload diff, transcriber and local engine settings (" + checks + " checks).");
                 return 0;
@@ -104,156 +98,10 @@ namespace Murmur.Tests.App
             finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
         }
 
-        private static void CheckPaneHelpers()
-        {
-            using (Label caption = new Label())
-            {
-                SettingsPane.DimCaption(caption, false);
-                Check(caption.ForeColor == Theme.DisabledText, "a disabled control dims its caption to DisabledText");
-                SettingsPane.DimCaption(caption, true);
-                Check(caption.ForeColor == SettingsForm.Ink, "an enabled control restores its caption to Ink");
-            }
-            using (Label hint = new Label())
-            {
-                SettingsPane.DimHint(hint, false);
-                Check(hint.ForeColor == Theme.DisabledText, "a disabled control dims its hint to DisabledText");
-                SettingsPane.DimHint(hint, true);
-                Check(hint.ForeColor == SettingsForm.Muted, "an enabled control restores its hint to Muted");
-            }
-            SettingsPane.DimCaption(null, false);
-            SettingsPane.DimHint(null, true);
-            Check(FilesPane.OutputFolderText(true, @"D:\out") == "Saved next to each source file.",
-                "next-to-source label is the short consequence form, not a repeat of the checkbox");
-            Check(FilesPane.OutputFolderText(false, null) == "Choose an output folder with the button below.",
-                "no output folder chosen reads as an instruction, not a placeholder");
-            Check(FilesPane.OutputFolderText(false, "") == "Choose an output folder with the button below.",
-                "an empty output folder reads as an instruction");
-            Check(FilesPane.OutputFolderText(false, @"D:\out") == @"Transcripts are saved in: D:\out",
-                "a chosen output folder is named in the label");
-        }
-
-        // The host is never constructed: its constructor points at the real rules file and opens a pane.
-        private static SettingsForm NewPaneHost(string rulesPath)
-        {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            SettingsForm host = (SettingsForm)FormatterServices.GetUninitializedObject(typeof(SettingsForm));
-            GC.SuppressFinalize(host);
-            typeof(SettingsForm).GetField("_dpi", flags).SetValue(host, 96);
-            typeof(SettingsForm).GetField("TextRulesPath", flags).SetValue(host, rulesPath);
-            host.Loading = true; // nothing is saved and no running app is notified
-            host.Current = new AppSettings { CaretAwareInsertion = false };
-            return host;
-        }
-
-        // Going into the empty last row of a table sets its tick. That is no change yet.
-        private static void CheckTextPaneSavesOnlyChanges()
-        {
-            string path = Path.Combine(Path.GetTempPath(), "murmur-rules-" + Guid.NewGuid().ToString("N") + ".json");
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            try
-            {
-                SettingsForm host = NewPaneHost(path);
-                using (TextPane pane = new TextPane(host))
-                {
-                    pane.Build();
-                    pane.Reload();
-                    DataGridView grid = (DataGridView)typeof(TextPane).GetField("_vocabulary", flags).GetValue(pane);
-                    // Unreadable rules: Save stops before it writes or tells the running app, but drops the old test pipeline.
-                    typeof(TextPane).GetField("_readable", flags).SetValue(pane, false);
-                    FieldInfo pipeline = typeof(TextPane).GetField("_pipeline", flags);
-                    TextPipeline before = new TextPipeline(new TextRules());
-                    pipeline.SetValue(pane, before);
-                    host.Loading = false;
-                    grid.Rows[grid.NewRowIndex].Cells[2].Value = true;
-                    Check(pipeline.GetValue(pane) == before, "an untouched new row saves nothing");
-                    host.Loading = true;
-                    grid.Rows.Add("Kubernetes", "", true);
-                    host.Loading = false;
-                    grid.Rows[0].Cells[0].Value = "Kubectl";
-                    Check(pipeline.GetValue(pane) != before, "a changed row is saved");
-                    host.Loading = true;
-                    Check(!File.Exists(path), "this test writes nothing");
-                }
-            }
-            finally { File.Delete(path); }
-        }
-
-        private static void CheckTextPaneVoiceCommandSwitch()
-        {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            string path = Path.Combine(Path.GetTempPath(), "murmur-voice-" + Guid.NewGuid().ToString("N") + ".json");
-            try
-            {
-                foreach (bool on in new[] { false, true })
-                {
-                    TextRules saved = new TextRules { UseVoiceCommands = on, FixSelfCorrections = true };
-                    saved.VoiceCommands[0].Phrases = new[] { "break here" };
-                    saved.Save(path);
-                    using (TextPane pane = new TextPane(NewPaneHost(path)))
-                    {
-                        pane.Build();
-                        pane.Reload();
-                        Theme.StyleTree(pane); // as the window does after loading a pane
-                        CheckBox box = (CheckBox)typeof(TextPane).GetField("_voiceCommands", flags).GetValue(pane);
-                        CheckBox corrections = (CheckBox)typeof(TextPane).GetField("_corrections", flags).GetValue(pane);
-                        DataGridView commands = (DataGridView)typeof(TextPane).GetField("_commands", flags).GetValue(pane);
-                        Check(box.Text == "Use voice commands and spoken corrections" && box.Checked == on, "the voice command switch shows the saved value");
-                        Check(corrections.Enabled == on && commands.Enabled == on && corrections.Checked, "its settings are greyed out while it is off and keep their values");
-                        foreach (DataGridViewRow row in commands.Rows)
-                            Check(row.Cells[1].InheritedStyle.ForeColor == (on ? SettingsForm.Ink : SettingsForm.Muted), "every command row looks greyed out");
-                        object[] collected = { null };
-                        TextRules rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
-                        Check(rules.UseVoiceCommands == on && rules.FixSelfCorrections && rules.VoiceCommands[0].Phrases[0] == "break here", "and all of it is saved as shown");
-                        box.Checked = !on;
-                        typeof(TextPane).GetMethod("ShowVoiceCommandsState", flags).Invoke(pane, null);
-                        rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
-                        Check(rules.UseVoiceCommands == !on && commands.Enabled == !on, "a click on the switch is saved");
-                    }
-                }
-            }
-            finally { File.Delete(path); }
-        }
-
-        private static void CheckTextPaneUnsavedRows()
-        {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            SettingsForm host = NewPaneHost(Path.Combine(Path.GetTempPath(), "murmur-no-rules-" + Guid.NewGuid().ToString("N") + ".json"));
-            using (TextPane pane = new TextPane(host))
-            {
-                pane.Build();
-                pane.Reload();
-                DataGridView snippets = (DataGridView)typeof(TextPane).GetField("_snippets", flags).GetValue(pane);
-                snippets.Rows.Add("my address", " \n ", true, false);
-                object[] collected = { null };
-                TextRules rules = (TextRules)typeof(TextPane).GetMethod("Collect", flags).Invoke(pane, collected);
-                Check(rules.Snippets.Count == 0 && collected[0] != null && ((string)collected[0]).Contains("add the snippet text"),
-                    "snippet text of only spaces and newlines is reported, not shown as saved");
-
-                typeof(TextPane).GetField("_invalid", flags).SetValue(pane, true);
-                host.Current = new AppSettings { CaretAwareInsertion = true, PunctuationMode = PunctuationMode.Minimal };
-                pane.OnExternalChange(true);
-                Check(snippets.Rows.Count == 2 && (string)snippets.Rows[0].Cells[0].Value == "my address",
-                    "an outside settings change keeps the unsaved row");
-                Check(((CheckBox)typeof(TextPane).GetField("_caretAware", flags).GetValue(pane)).Checked
-                    && ((ComboBox)typeof(TextPane).GetField("_punctuationMode", flags).GetValue(pane)).SelectedIndex == TextPane.PunctuationIndex(PunctuationMode.Minimal),
-                    "an outside settings change still updates the controls from settings.ini");
-
-                typeof(TextPane).GetField("_invalid", flags).SetValue(pane, false);
-                pane.OnExternalChange(true);
-                Check(snippets.Rows.Count == 1, "without an unsaved row the grids reload as before");
-            }
-        }
-
         private static void CheckFilesDefaults()
         {
-            Check(FilesPane.DefaultFormats == (FileOutputFormats.Txt | FileOutputFormats.Markdown),
-                "file pane defaults to txt and md outputs");
-            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.md", "a.srt" }) == "a.md",
-                "open result prefers the markdown transcript");
-            Check(FilesPane.PrimaryOutput(new List<string> { "a.txt", "a.srt" }) == "a.txt",
-                "open result falls back to txt");
-            Check(VoiceCommandRule.DefaultPhrases(VoiceCommand.PressEnter).Contains("send"),
-                "send stays a default press-enter trigger");
+            Check(FileOutputFormats.Default == (FileOutputFormats.Txt | FileOutputFormats.Markdown), "files become txt and md unless told otherwise");
+            Check(VoiceCommandRule.DefaultPhrases(VoiceCommand.PressEnter).Contains("send"), "send stays a default press-enter trigger");
         }
 
         private static void CheckTeachWord()
@@ -291,8 +139,6 @@ namespace Murmur.Tests.App
             reply = " ... ";
             for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
             Check(teacher.Run(audio, out error) == null && error.StartsWith("Murmur did not hear anything"), "empty transcript");
-            Check(WordTeacher.Describe("Kubernetes", "kubernetes").Contains("already right") && WordTeacher.Describe("Kubernetes", "cooper net ease") == "cooper net ease",
-                "attempts equal to the word are marked");
         }
 
         private static void CheckWave2Settings()
@@ -307,22 +153,21 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.TakeBackupRetentionDays = 30; }, SettingsChange.Backups, "backup retention thirty days");
 
             // Tray-hosted dialog message names are registered and distinct.
-            Check(SettingsIpc.OpenTeachWord == "Murmur.OpenTeachWord" && SettingsIpc.OpenCorrectionReview == "Murmur.OpenCorrectionReview"
+            Check(SettingsIpc.OpenCorrectionReview == "Murmur.OpenCorrectionReview"
                 && SettingsIpc.OpenBackupRecovery == "Murmur.OpenBackupRecovery", "wave 2 tray dialog message names");
             HashSet<uint> ids = new HashSet<uint>();
             foreach (string name in new string[] { SettingsIpc.SettingsChanged, SettingsIpc.SuspendShortcuts, SettingsIpc.ResumeShortcuts,
-                SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear, SettingsIpc.OpenTeachWord, SettingsIpc.OpenCorrectionReview, SettingsIpc.OpenBackupRecovery })
+                SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear, SettingsIpc.OpenCorrectionReview, SettingsIpc.OpenBackupRecovery })
             {
                 uint id = SettingsIpc.Id(name);
                 Check(id >= 0xC000 && id == SettingsIpc.Id(name), "registered message id for " + name);
                 ids.Add(id);
             }
-            Check(ids.Count == 8, "wave 2 message ids are distinct");
+            Check(ids.Count == 7, "wave 2 message ids are distinct");
 
             // Teach a Word v2 helpers: five attempts, a 5 s / 0.9 s test-sentence stop,
             // phrase extraction that never blindly saves the heard phrase, and common
             // words that start unticked.
-            Check(TeachWordDialog.MaxAttempts == 5, "teach a word allows five attempts");
             Check(RecordingStopPolicy.TestMaxMs == 5000 && RecordingStopPolicy.TestQuietMs == 900, "test sentence stop limits");
             RecordingStopPolicy testPolicy = new RecordingStopPolicy(RecordingStopPolicy.TestMaxMs, RecordingStopPolicy.TestQuietMs);
             Check(!testPolicy.ShouldStop(1000, 0.6f) && testPolicy.HeardSpeech && !testPolicy.ShouldStop(1899, 0.1f), "test sentence keeps listening through a short pause");
@@ -332,15 +177,15 @@ namespace Murmur.Tests.App
             Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open mama") == "mama", "phrase extraction takes the misheard span");
             Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "close mama") == null, "anchor mismatch extracts nothing");
             Check(VocabularyTeaching.ExtractMisheardVariantFromPhrase("open Murmur", "Murmur", "open Murmur") == null, "correct phrase extracts nothing");
-            Check(TeachWordDialog.VariantForHeard(false, null, "Murmur", "murmur") == null, "alone hearing of the term adds no variant");
-            Check(TeachWordDialog.VariantForHeard(false, null, "Murmur", "mama") == "mama", "alone mishearing is the variant");
-            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "open mama") == "mama", "phrase variant is the extracted span, not the whole phrase");
-            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "open Murmur") == null, "correct phrase hearing adds no variant");
-            Check(TeachWordDialog.VariantForHeard(true, "open Murmur", "Murmur", "close mama") == "close mama", "ambiguous phrase hearing is shown whole for editing");
+            Check(WordTeacher.VariantForHeard(false, null, "Murmur", "murmur") == null, "alone hearing of the term adds no variant");
+            Check(WordTeacher.VariantForHeard(false, null, "Murmur", "mama") == "mama", "alone mishearing is the variant");
+            Check(WordTeacher.VariantForHeard(true, "open Murmur", "Murmur", "open mama") == "mama", "phrase variant is the extracted span, not the whole phrase");
+            Check(WordTeacher.VariantForHeard(true, "open Murmur", "Murmur", "open Murmur") == null, "correct phrase hearing adds no variant");
+            Check(WordTeacher.VariantForHeard(true, "open Murmur", "Murmur", "close mama") == "close mama", "ambiguous phrase hearing is shown whole for editing");
             Check(VocabularyTeaching.IsCommonWordWarningNeeded("mama") && !VocabularyTeaching.IsCommonWordWarningNeeded("momo")
                 && !VocabularyTeaching.IsCommonWordWarningNeeded("open mama"), "common-word warning scope");
-            Check(!TeachWordDialog.CheckedByDefault("mama") && TeachWordDialog.CheckedByDefault("momo")
-                && TeachWordDialog.CheckedByDefault("open mama"), "common words start unticked, phrases start ticked");
+            Check(!WordTeacher.CheckedByDefault("mama") && WordTeacher.CheckedByDefault("momo")
+                && WordTeacher.CheckedByDefault("open mama"), "common words start unticked, phrases start ticked");
 
             // Correction review default ticking mirrors the same rule.
             CorrectionAliasCandidate commonTwice = new CorrectionAliasCandidate { Heard = "mama", ObservationCount = 2, IsCommonWord = true, SelectedByDefault = true };
@@ -349,94 +194,8 @@ namespace Murmur.Tests.App
             Check(!CorrectionReviewDialog.ShouldPrecheck(commonTwice) && CorrectionReviewDialog.ShouldPrecheck(plainTwice)
                 && !CorrectionReviewDialog.ShouldPrecheck(plainOnce) && !CorrectionReviewDialog.ShouldPrecheck(null), "correction precheck rules");
 
-            // Settings pane pickers map list positions to the right enum values.
-            Check(TextPane.PunctuationOrder.Length == 3 && TextPane.PunctuationOrder[0] == PunctuationMode.FewerBreaks
-                && TextPane.PunctuationOrder[1] == PunctuationMode.Balanced && TextPane.PunctuationOrder[2] == PunctuationMode.Minimal
-                && TextPane.PunctuationIndex(PunctuationMode.FewerBreaks) == 0 && TextPane.PunctuationIndex(PunctuationMode.Minimal) == 2
-                && TextPane.PunctuationLabels.Length == 3, "punctuation picker order");
-            Check(EnginePane.BackupPolicyOrder.Length == 3 && EnginePane.BackupPolicyOrder[0] == TakeBackupPolicy.ArchiveAll
-                && EnginePane.BackupPolicyOrder[1] == TakeBackupPolicy.FailuresOnly && EnginePane.BackupPolicyOrder[2] == TakeBackupPolicy.Off
-                && EnginePane.BackupPolicyIndex(TakeBackupPolicy.Off) == 2 && EnginePane.BackupPolicyLabels.Length == 3, "backup policy picker order");
             Check(BackupRecoveryDialog.FormatDuration(65000) == "1:05" && BackupRecoveryDialog.FormatDuration(0) == "0:00"
                 && BackupRecoveryDialog.FormatSize(512) == "512 B" && BackupRecoveryDialog.FormatSize(2048).Contains("KB"), "backup list formatting");
-        }
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, int[] lParam);
-
-        // The window never gets larger than the screen it is on, and everything in it can be scrolled to.
-        private static void CheckSettingsFitTheScreen()
-        {
-            string folder = Path.Combine(Path.GetTempPath(), "murmur-small-screen-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            // Smaller than any real screen: Windows itself allows no window much larger than that one.
-            Rectangle screen = new Rectangle(0, 0, 1000, 700);
-            SettingsForm.WorkAreaOverride = delegate { return screen; };
-            try
-            {
-                using (SettingsForm form = new SettingsForm(folder, "General"))
-                {
-                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-                    Action<string> fits = delegate(string what)
-                    {
-                        Check(form.Width <= screen.Width && form.Height <= screen.Height, what + ": " + form.Size + " on " + screen.Size);
-                        Check(form.MinimumSize.Width <= screen.Width && form.MinimumSize.Height <= screen.Height, what + ": the smallest size fits too");
-                        ListBox nav = (ListBox)typeof(SettingsForm).GetField("_nav", flags).GetValue(form);
-                        Check(nav.Top >= 0 && nav.Bottom <= nav.Parent.ClientSize.Height, what + ": the section list ends inside the window (" + nav.Bottom + " of " + nav.Parent.ClientSize.Height + ")");
-                        foreach (Control control in Descendants(form))
-                            if (control is SettingsPane)
-                                Check(((SettingsPane)control).AutoScroll && control.Bottom <= control.Parent.ClientSize.Height, what + ": the page ends inside the window");
-                    };
-                    fits("at first");
-                    Size normal = form.Size;
-                    Action<int> scaling = delegate(int dpi)
-                    {
-                        int width = normal.Width * dpi / 96, height = normal.Height * dpi / 96;
-                        SendMessage(form.Handle, 0x02E0, new IntPtr(dpi | dpi << 16), new[] { 0, 0, width, height }); // WM_DPICHANGED
-                    };
-                    scaling(192);
-                    fits("at 200%");
-                    Check(form.Height == screen.Height, "and takes the whole height");
-                    screen = new Rectangle(0, 0, 950, 600);
-                    typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
-                    fits("on a lower screen with the same scaling");
-                    // Not Models: it starts this program again to read the hardware.
-                    Action<bool> rows = delegate(bool narrow)
-                    {
-                        foreach (string page in new[] { "General", "Shortcuts", "Paste", "History" })
-                        {
-                            form.ShowPaneByName(page);
-                            foreach (Control control in Descendants(form))
-                            {
-                                SettingsPane pane = control as SettingsPane;
-                                if (pane == null || pane.AccessibleName != page + " settings") continue;
-                                pane.PerformLayout();
-                                Check(pane.AutoScrollMinSize.Width > pane.ClientSize.Width == narrow, page + ": scrolls sideways only in a narrow window (" + pane.AutoScrollMinSize.Width + " of " + pane.ClientSize.Width + ")");
-                                foreach (Control row in Descendants(pane))
-                                    if (row is FlowLayoutPanel && row.Parent.Parent == pane && row.Controls.Count > 0)
-                                    {
-                                        int end = row.Left + row.Controls[row.Controls.Count - 1].Right;
-                                        Check(end <= pane.DisplayRectangle.Right, page + ": a long row can be scrolled to its end (" + end + " of " + pane.DisplayRectangle.Right + ")");
-                                    }
-                            }
-                        }
-                        form.ShowPaneByName("General");
-                    };
-                    rows(true);
-                    screen = new Rectangle(0, 0, 1000, 700);
-                    scaling(96);
-                    Check(form.Size == normal, "back at 100% it has its normal size: " + form.Size);
-                    rows(false);
-                    form.Size = new Size(normal.Width + 50, normal.Height + 40);
-                    typeof(Form).GetMethod("OnResizeEnd", flags).Invoke(form, new object[] { EventArgs.Empty });
-                    Check(form.Size == new Size(normal.Width + 50, normal.Height + 40), "a size the user chose stays");
-                }
-            }
-            finally
-            {
-                SettingsForm.WorkAreaOverride = null;
-                Directory.Delete(folder, true);
-            }
         }
 
         // The box draws the same as one with room to spare: nothing is shortened.
@@ -524,25 +283,25 @@ namespace Murmur.Tests.App
             var ram = new RamProfile { TotalMiB = 16384, AvailableMiB = 10000 };
             var facts = new LocalHardwareFacts { Known = true, VulkanUsable = true, FreeVramMiB = 4096 };
             string reason;
-            ModelEntry model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            ModelEntry model = ModelInstall.Recommend(catalog, facts, ram, out reason);
             Check(model.Id == "cohere-transcribe-2.0-Q8_0" && reason.Contains("4 GB"), "4 GiB of free Vulkan VRAM selects Cohere 2B");
-            Check(ModelsPane.DownloadLabel(model).Contains(model.DisplayName) && ModelsPane.DownloadLabel(model).Contains("Apache-2.0")
-                && ModelsPane.DownloadLabel(model).Contains(ModelsPane.FormatSize(model.SizeBytes)), "download label shows name, size, and license");
+            Check(ModelInstall.DownloadLabel(model).Contains(model.DisplayName) && ModelInstall.DownloadLabel(model).Contains("Apache-2.0")
+                && ModelInstall.DownloadLabel(model).Contains(ModelInstall.FormatSize(model.SizeBytes)), "download label shows name, size, and license");
             facts.FreeVramMiB = 4095;
-            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            model = ModelInstall.Recommend(catalog, facts, ram, out reason);
             Check(model.Id == "cohere-transcribe-2.0-nano-Q8_0" && reason.Contains("Vulkan"), "less free VRAM selects Nano with Vulkan");
             facts.VulkanUsable = false;
-            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            model = ModelInstall.Recommend(catalog, facts, ram, out reason);
             Check(model.Id == "cohere-transcribe-2.0-nano-Q8_0" && reason.Contains("CPU"), "CPU-only with sufficient RAM selects Nano Q8");
             ram.TotalMiB = 6144;
             ram.AvailableMiB = 3000;
-            model = ModelsPane.Recommend(catalog, facts, ram, out reason);
+            model = ModelInstall.Recommend(catalog, facts, ram, out reason);
             Check(model.Id == "cohere-transcribe-2.0-nano-Q4_K_M" && reason.Contains("memory"), "low physical RAM selects Nano Q4");
             ram.TotalMiB = 16384;
             ram.AvailableMiB = 2780;
-            Check(ModelsPane.Recommend(catalog, facts, ram, out reason).Id == "cohere-transcribe-2.0-nano-Q4_K_M", "low available RAM falls back to Nano Q4");
+            Check(ModelInstall.Recommend(catalog, facts, ram, out reason).Id == "cohere-transcribe-2.0-nano-Q4_K_M", "low available RAM falls back to Nano Q4");
             ram.AvailableMiB = 2000;
-            Check(ModelsPane.Recommend(catalog, facts, ram, out reason) == null && reason.Length != 0, "no recommendation when system memory cannot fit a model");
+            Check(ModelInstall.Recommend(catalog, facts, ram, out reason) == null && reason.Length != 0, "no recommendation when system memory cannot fit a model");
 
             string root = Path.Combine(Path.GetTempPath(), "murmur-catalog-ids-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
@@ -709,42 +468,6 @@ namespace Murmur.Tests.App
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
-        // Real WM_COPYDATA sends to a real tray message window.
-        private static void CheckTeachPrefillMessage()
-        {
-            UIntPtr magic = new UIntPtr(0x4D525731u);
-            using (TrayMessageWindow tray = new TrayMessageWindow())
-            {
-                Check(!SettingsIpc.SendTeachPrefillTo(tray.Handle, "Murmur"), "a tray without a handler reports nothing opened");
-
-                int calls = 0;
-                string got = null;
-                tray.OpenTeachWordPrefill = delegate(string term) { calls++; got = term; };
-                string unicode = "Zo\u00EB O\u2019Brien-\u6771\u4EAC, \U0001F600!";
-                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, unicode) && calls == 1 && got == unicode, "Unicode term arrives intact");
-                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, " \tAda\r\nLovelace\0x\n") && got == "Ada  Lovelace x", "control characters become spaces and the ends are trimmed");
-
-                string longest = new string('a', TextRules.MaxPhraseLength);
-                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest) && got == longest, "longest allowed term arrives whole");
-                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest + "bcd") && got == longest, "a longer term is capped");
-                Check(SettingsIpc.SendTeachPrefillTo(tray.Handle, longest.Substring(1) + "\U0001F600") && got == longest.Substring(1), "the cap never splits a surrogate pair");
-
-                calls = 0;
-                Check(!SettingsIpc.SendTeachPrefillTo(tray.Handle, null) && !SettingsIpc.SendTeachPrefillTo(tray.Handle, "")
-                    && !SettingsIpc.SendTeachPrefillTo(tray.Handle, " \r\n\t "), "empty terms are not sent");
-                Check(!SettingsIpc.SendTeachPrefillTo(IntPtr.Zero, "Murmur"), "no tray window");
-                byte[] good = Encoding.Unicode.GetBytes("Murmur");
-                Check(!SettingsIpc.SendCopyData(tray.Handle, new UIntPtr(0x12345678u), good), "wrong magic rejected");
-                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, new byte[0]), "empty payload rejected");
-                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, new byte[] { 65, 0, 66 }), "odd payload rejected");
-                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, Encoding.Unicode.GetBytes(longest + "b")), "oversized payload rejected");
-                Check(!SettingsIpc.SendCopyData(tray.Handle, magic, Encoding.Unicode.GetBytes(" \r\n ")), "blank payload rejected");
-                Check(SendMessage(tray.Handle, 0x004A, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero, "missing payload rejected");
-                Check(calls == 0, "rejected payloads never reach the handler");
-                Check(SettingsIpc.SendCopyData(tray.Handle, magic, good) && calls == 1 && got == "Murmur", "a valid payload still works afterwards");
-            }
-        }
-
         private static void CheckPowerMessages()
         {
             const uint powerBroadcast = 0x0218;
@@ -835,15 +558,13 @@ namespace Murmur.Tests.App
                 File.WriteAllText(path, "localidleminutes=999\r\nlocalstyle=verbatim\r\n");
                 AppSettings high = AppSettings.Load(path);
                 Check(high.LocalIdleMinutes == 240 && high.LocalStyle == LocalStyleMode.Verbatim, "idle clamps to 240; keys and values are case-insensitive");
-                Check(EnginePane.ModelModeLabels.Length == 4 && EnginePane.ModelModeOrder.Length == 4
-                    && EnginePane.ModelModeOrder[0] == LocalModelMode.Auto && EnginePane.ModelModeOrder[3] == LocalModelMode.Specific, "three presets plus Specific");
-                Check(EnginePane.ToLocalModelPreset(LocalModelMode.Auto) == LocalModelPreset.Auto
-                    && EnginePane.ToLocalModelPreset(LocalModelMode.Fastest) == LocalModelPreset.Fastest
-                    && EnginePane.ToLocalModelPreset(LocalModelMode.BestQuality) == LocalModelPreset.BestQuality
-                    && EnginePane.ToLocalModelPreset(LocalModelMode.Specific) == LocalModelPreset.Specific, "model mode maps to the matching preset");
+                Check(EngineSetup.ToLocalModelPreset(LocalModelMode.Auto) == LocalModelPreset.Auto
+                    && EngineSetup.ToLocalModelPreset(LocalModelMode.Fastest) == LocalModelPreset.Fastest
+                    && EngineSetup.ToLocalModelPreset(LocalModelMode.BestQuality) == LocalModelPreset.BestQuality
+                    && EngineSetup.ToLocalModelPreset(LocalModelMode.Specific) == LocalModelPreset.Specific, "model mode maps to the matching preset");
                 Check(!LocalHardwareFacts.Unknown().IntegratedGpu && LocalHardwareFacts.Unknown().VulkanUsable
                     && LocalHardwareFacts.Unknown().FreeVramMiB == -1, "unknown facts resolve Auto to compact Cohere 2B on Vulkan");
-                Check(EnginePane.DescribeResolved(null).Contains("No speech model installed"), "no installed model reads as download one in Models");
+                Check(EngineSetup.DescribeResolved(null).StartsWith("No speech model is installed"), "without a model it says to download one");
             }
             finally { Directory.Delete(folder, true); }
         }
@@ -940,39 +661,8 @@ namespace Murmur.Tests.App
                 Check(problems.Count == 20 && problems[0].Text == "Two lines  here" && problems[1].Text == "Problem 24", "damaged lines are skipped and a text stays on one line");
                 for (int i = 0; i < 2000; i++) ProblemLog.Add(path, start.AddHours(i), "Problem number " + i);
                 Check(new FileInfo(path).Length < 20000 && ProblemLog.Read(path)[19].Text == "Problem number 1980", "the file stays small");
-
-                using (SettingsForm form = new SettingsForm(folder, "General"))
-                {
-                    CheckBox alerts = null;
-                    ListView list = null;
-                    Button clear = null, copy = null;
-                    foreach (Control control in Descendants(form))
-                    {
-                        if (control is CheckBox && control.Text == "Show alerts on the recording pill") alerts = (CheckBox)control;
-                        if (control is ListView && control.AccessibleName == "Recent problems") list = (ListView)control;
-                        if (control is Button && control.Text == "Clear") clear = (Button)control;
-                        if (control is Button && control.Text == "Copy" && list != null && copy == null) copy = (Button)control;
-                    }
-                    Check(alerts != null && list != null && clear != null && copy != null, "General has the switch, the list, Copy and Clear");
-                    Check(!alerts.Checked, "the saved choice is shown");
-                    alerts.Checked = true;
-                    Check(AppSettings.Load(ini).PillAlerts, "ticking it saves");
-                    Check(list.Items.Count == 20 && list.Items[0].SubItems[1].Text == "Problem number 1999" && list.Items[0].Text.Length > 5, "the list shows time and text");
-                    Check(GeneralPane.ProblemsText(list).Split('\n').Length == 21 && GeneralPane.ProblemsText(list).Contains("\tProblem number 1980\r\n"), "Copy takes all of them");
-                    typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(clear, new object[] { EventArgs.Empty });
-                    Check(list.Items.Count == 0 && !File.Exists(path) && !clear.Enabled && !copy.Enabled, "Clear empties the list and the file");
-                }
             }
             finally { Directory.Delete(folder, true); }
-        }
-
-        private static System.Collections.Generic.IEnumerable<Control> Descendants(Control parent)
-        {
-            foreach (Control child in parent.Controls)
-            {
-                yield return child;
-                foreach (Control inner in Descendants(child)) yield return inner;
-            }
         }
 
         private static void CheckHistoryRemove()

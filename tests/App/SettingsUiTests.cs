@@ -12,11 +12,16 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Murmur.App;
+using Murmur.App.Audio;
 using Murmur.App.Core;
+using Murmur.App.Files;
 using Murmur.App.Local;
+using Murmur.App.Meetings;
+using Murmur.App.Update;
 using Murmur.App.Settings;
 using Murmur.App.SettingsUi;
 using Murmur.App.Ui;
+using Page = Murmur.App.SettingsUi.Page;
 
 namespace Murmur.Tests.App
 {
@@ -24,7 +29,7 @@ namespace Murmur.Tests.App
     internal static class SettingsUiTests
     {
         private static int checks;
-        private static string root;
+        private static string root, copied;
 
         private static void Check(bool condition, string name)
         {
@@ -73,6 +78,11 @@ namespace Murmur.Tests.App
             Directory.CreateDirectory(root);
             SettingsIpc.TrayOverride = delegate { return IntPtr.Zero; };
             HomePage.FakeAutostart(false);
+            MeetingsPage.SkillPath = delegate { return Path.Combine(root, "skills", "murmur-meetings", "SKILL.md"); };
+            MeetingsPage.ListApps = delegate { return new List<CaptureAppChoice> { new CaptureAppChoice { ExeName = "zoom.exe", DisplayName = "Zoom" }, new CaptureAppChoice { ExeName = "chrome.exe", DisplayName = "Chrome" } }; };
+            MeetingsPage.Support = LoopbackSupportLevel.Supported;
+            AdvancedPage.Hardware = delegate { return "Processor: Example"; };
+            SettingsWindow.Clipboard = delegate(string text, bool secret) { copied = text; return null; };
             Look.Animate = false;
             try
             {
@@ -86,7 +96,14 @@ namespace Murmur.Tests.App
                 TeachAWord();
                 FixAWord();
                 TheBubbleStaysInside();
-                Console.WriteLine("PASS: Settings window: texts, places, Home, Teach a word, Fix a word, info bubble and speech messages (" + checks + " checks).");
+                EverySettingIsThere();
+                EverySwitchIsSaved();
+                TheWords();
+                TheHistory();
+                TheFiles();
+                TheMeetings();
+                TheAdvancedPage();
+                Console.WriteLine("PASS: Settings window: texts, places, all seven pages, Teach a word, Fix a word, info bubble and speech messages (" + checks + " checks).");
                 return 0;
             }
             catch (Exception error)
@@ -418,6 +435,281 @@ namespace Murmur.Tests.App
                 }
                 window.Close();
             }
+        }
+
+        // Pages.
+
+        private static Page Show(SettingsWindow window, int page) { window.Go(page); Pump(150); return window.CurrentPage; }
+
+        private static void EverySettingIsThere()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            HashSet<string> shown = new HashSet<string> { "home-try-it-now" };   // in its own view
+            List<string> ids = UiText.Ids.ToList();
+            for (int page = 0; page < SettingsPages.Titles.Length; page++)
+            {
+                foreach (double width in new double[] { 980, 700 })
+                {
+                    window.Width = width; window.Height = width == 700 ? 460 : 690;
+                    Page now = Show(window, page);
+                    foreach (InfoIcon icon in All<InfoIcon>(now)) shown.Add(ids.First(delegate(string id) { return UiText.Of(id) == icon.About; }));
+                    foreach (FrameworkElement control in All<FrameworkElement>(now).Where(delegate(FrameworkElement c) { return c.IsVisible && c.Focusable && c is Control; }))
+                    {
+                        Rect at = control.TransformToAncestor(now).TransformBounds(new Rect(control.RenderSize));
+                        Check(at.Left >= -4 && at.Right <= now.ActualWidth + 4, SettingsPages.Titles[page] + ": nothing is cut off at the side in " + width + ": " + AutomationProperties.GetName(control));
+                        AutomationPeer peer = UIElementAutomationPeer.CreatePeerForElement(control);
+                        Check(!String.IsNullOrEmpty(AutomationProperties.GetName(control)) || (peer != null && !String.IsNullOrEmpty(peer.GetName())), SettingsPages.Titles[page] + ": a name for " + control.GetType().Name);
+                    }
+                }
+            }
+            string missing = String.Join(", ", ids.Where(delegate(string id) { return !shown.Contains(id); }).ToArray());
+            Check(missing.Length == 0, "every setting is on a page with its info icon, but not: " + missing);
+            foreach (string name in SettingsPages.Names)
+            {
+                SettingsPages.Place place = SettingsPages.Get(SettingsPages.Find(name));
+                window.Go(place); Pump(20);
+                Check(window.CurrentPage != null && (place.Group == null || window.HasOverlay || window.CurrentPage.FindGroup(place.Group) != null), "the place " + name + " is there");
+                while (window.HasOverlay) window.CloseOverlay();
+            }
+            window.Close();
+        }
+
+        // Each switch, choice and number is written at once, changes nothing else and can be put back.
+        private static void EverySwitchIsSaved()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            string ini = window.Store.SettingsPath, rules = window.Store.TextRulesPath;
+            window.Store.Update(delegate(AppSettings s) { s.AutoPaste = true; s.PasteInto = PasteDestination.OriginalWindow; s.LivePreview = LivePreviewMode.Both; s.MeetingDetection = true; s.MeetingCaptureAppOnly = true; s.MeetingCaptureApp = "zoom.exe"; s.LocalModelMode = LocalModelMode.Specific; });
+            new TextRules { UseVoiceCommands = true }.Save(rules);
+            window.WordsChanged();
+            Func<string> all = delegate { return File.ReadAllText(ini) + File.ReadAllText(rules) + (File.Exists(Path.Combine(window.Store.DataDirectory, "update.ini")) ? File.ReadAllText(Path.Combine(window.Store.DataDirectory, "update.ini")) : ""); };
+            int switches = 0, choices = 0, numbers = 0;
+            foreach (int page in new int[] { SettingsPages.Home, SettingsPages.Dictation, SettingsPages.Words, SettingsPages.Meetings, SettingsPages.History, SettingsPages.Advanced })
+            {
+                Page now = Show(window, page);
+                foreach (CheckBox box in All<CheckBox>(now).Where(delegate(CheckBox b) { return b.IsVisible && b.IsEnabled && b.Focusable; }))
+                {
+                    string name = AutomationProperties.GetName(box) + box.Content, before = all();
+                    bool? was = box.IsChecked;
+                    if (name == UiText.Of("home-start-with-windows").Label) continue;
+                    box.IsChecked = !was; Pump(5);
+                    if (window.HasOverlay) { Click(All<Button>(window).Last(delegate(Button b) { return b.IsVisible && (b.Content as string) != "Cancel" && (b.Content as string) != UiText.Say("stats.offNo") && b.IsEnabled; })); Pump(5); }
+                    Check(all() != before && box.IsChecked == !was, "switching is saved: " + name);
+                    box.IsChecked = was; Pump(5);
+                    while (window.HasOverlay) window.CloseOverlay();
+                    Check(box.IsChecked == was, "and back: " + name);
+                    switches++;
+                }
+                foreach (ComboBox box in All<ComboBox>(now).Where(delegate(ComboBox b) { return b.IsVisible && b.IsEnabled && b.Items.Count > 1; }))
+                {
+                    int was = box.SelectedIndex;
+                    HashSet<string> written = new HashSet<string>();
+                    for (int i = 0; i < box.Items.Count; i++) { box.SelectedIndex = i; Pump(5); written.Add(File.ReadAllText(ini)); }
+                    Check(written.Count == box.Items.Count - (AutomationProperties.GetName(box) == UiText.Of("shortcut-preset").Label ? 1 : 0), "each choice is saved (" + written.Count + " of " + box.Items.Count + "): " + AutomationProperties.GetName(box));
+                    box.SelectedIndex = was; Pump(5);
+                    Check(box.SelectedIndex == was, "and back: " + AutomationProperties.GetName(box));
+                    choices++;
+                }
+                foreach (NumberBox box in All<NumberBox>(now).Where(delegate(NumberBox b) { return b.IsEnabled; }))
+                {
+                    string before = File.ReadAllText(ini);
+                    int was = box.Value;
+                    RepeatButton[] steps = All<RepeatButton>(box).ToArray();
+                    typeof(ButtonBase).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(steps[steps.Length - 1], null);
+                    Check(box.Value > was && File.ReadAllText(ini) != before, "a number is saved: " + was);
+                    numbers++;
+                }
+            }
+            Check(switches >= 24 && choices >= 10 && numbers >= 6, "all were tried: " + switches + ", " + choices + ", " + numbers);
+            window.Close();
+        }
+
+        private static void TheWords()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            string path = window.Store.TextRulesPath;
+            WordsPage page = (WordsPage)Show(window, SettingsPages.Words);
+            ListPanel list = page.Of(WordKind.Vocabulary);
+            WordEntryView view = WordEntryView.Open(window, WordKind.Vocabulary, null); Pump(20);
+            view.First.Text = "Kubernetes"; view.Second.Text = "kuber netties; cooper net ease";
+            Click(Find(window, UiText.Say("words.addButton"))); Pump(30);
+            TextRules rules;
+            Check(!window.HasOverlay && TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Single().SoundsLike.Length == 2 && list.List.Items.Count == 1, "a word is added with two spellings");
+            list.List.SelectedIndex = 0; list.Toggle(list.Selected); Pump(20);
+            Check(TextRules.TryLoad(path, null, out rules) && !rules.Vocabulary.Single().Enabled, "its switch is saved");
+            list.Remove(); Pump(20);
+            while (window.HasOverlay) { Click(All<Button>(window).Last(delegate(Button b) { return b.IsVisible && (b.Content as string) != "Cancel"; })); Pump(20); }
+            Check(TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Count == 0 && list.Empty != null, "and it is deleted");
+            File.WriteAllText(path, "{ broken"); File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5)); window.WordsChanged(); Pump(20);
+            Check(Texts(window).Contains(UiText.Say("words.unreadable")), "an unreadable file is explained");
+            Check(!window.SaveRules(delegate(TextRules r) { r.UseVoiceCommands = true; return null; }) && File.ReadAllText(path) == "{ broken", "and never overwritten");
+            window.Close();
+        }
+
+        private static void TheHistory()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            SettingsStore store = window.Store;
+            TranscriptHistory history = new TranscriptHistory(store.HistoryPath, 25);
+            foreach (string text in new string[] { "Water the plants.", "Ask cloud about it.\r\nToday.", "Send the plan." }) { history.Add(text); Thread.Sleep(3); }
+            HistoryPage page = (HistoryPage)Show(window, SettingsPages.History);
+            Check(page.List.List.Items.Count == 3 && page.Preview.Text == "Send the plan.", "the newest is shown first");
+            page.Search.Text = "PLAN"; Check(page.List.List.Items.Count == 2, "search ignores capitals");
+            page.Search.Text = "zebra"; Check(page.List.Empty == UiText.Say("history.noMatch"), "nothing found is said");
+            page.Search.Text = ""; page.List.List.SelectedIndex = 1;
+            Click(Find(page, UiText.Say("history.copy"))); Check(copied == "Ask cloud about it.\r\nToday.", "Copy takes the whole text");
+            page.Preview.Select(4, 5); System.Windows.Input.ApplicationCommands.Copy.Execute(null, page.Preview); Check(copied == "cloud", "Ctrl+C in the text goes the same way");
+            Click(Find(page, UiText.Say("history.addWord"))); Pump(20);
+            Check(All<TextBox>(window).Any(delegate(TextBox t) { return t.IsVisible && t.Text == "cloud" && t != page.Preview; }), "the marked word is what was heard"); window.CloseOverlay();
+            page.Preview.Select(4, 5); Click(Find(page, UiText.Say("home.teachButton"))); Pump(20);
+            Check(All<TeachView>(window).Single().Step == 0 && All<TextBox>(All<TeachView>(window).Single())[0].Text == "cloud", "Teach a word starts with it, still to be corrected"); window.CloseOverlay();
+            history.Add("Meanwhile."); File.SetLastWriteTimeUtc(store.HistoryPath, DateTime.UtcNow.AddSeconds(3)); page.Returned();
+            Check(page.List.List.Items.Count == 4 && page.Preview.Text.StartsWith("Ask cloud", StringComparison.Ordinal), "a new dictation appears and the chosen one stays");
+            page.List.Remove(); Pump(20);
+            Check(page.List.List.Items.Count == 3 && new TranscriptHistory(store.HistoryPath, 25).Items.Count == 3, "Delete removes one");
+            CheckBox keep = All<CheckBox>(page)[0];
+            keep.IsChecked = false; Pump(20); window.CloseOverlay(); Pump(20);
+            Check(keep.IsChecked == true && AppSettings.Load(store.SettingsPath).KeepHistory && File.Exists(store.HistoryPath), "Esc leaves history on");
+            keep.IsChecked = false; Pump(20); Click(Find(window, UiText.Say("history.offYes"))); Pump(20);
+            Check(!AppSettings.Load(store.SettingsPath).KeepHistory && !File.Exists(store.HistoryPath) && page.List.Empty == UiText.Say("history.off"), "turning it off deletes what was kept");
+
+            using (UsageStats stats = new UsageStats(store.StatsPath)) stats.Record(DateTime.Now, 120, 600, 60000);
+            page.Reload();
+            Check(Texts(page).Contains("120") && Texts(page).Contains("120 words/min") && Texts(page).Contains("2 min"), "the totals are shown");
+            Click(Find(page, UiText.Say("stats.reset"))); Pump(20); Click(Find(window, UiText.Say("stats.reset"))); Pump(20);
+            Check(!File.Exists(store.StatsPath), "Reset deletes them");
+            Check(HistoryPage.Duration(59000) == "59 sec" && HistoryPage.Duration(3600000) == "1 h" && HistoryPage.Duration(5400000) == "1 h 30 min", "times read well");
+            window.Close();
+        }
+
+        private sealed class Engine : IFileTranscriber
+        {
+            internal bool Ready = true, Stopped;
+            internal readonly ManualResetEvent Go = new ManualResetEvent(true);
+            public bool IsReady(out string reason) { reason = Ready ? "" : "No model"; return Ready; }
+            public FileTranscribeOutcome Transcribe(short[] sound, string[] vocabulary) { Go.WaitOne(5000); return Stopped ? new FileTranscribeOutcome { Cancelled = true } : new FileTranscribeOutcome { Ok = true, Text = "Hello from a file." }; }
+            public void Cancel() { Stopped = true; Go.Set(); }
+        }
+
+        private static void TheFiles()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            FilesPage page = (FilesPage)Show(window, SettingsPages.Files);
+            string folder = Path.Combine(root, "files"), texts = Path.Combine(root, "texts");
+            Directory.CreateDirectory(folder); Directory.CreateDirectory(texts);
+            string good = Path.Combine(folder, "good.wav"), bad = Path.Combine(folder, "bad.wav");
+            Tone(good); File.WriteAllText(bad, "no sound");
+            page.Work.Add(new string[] { good, good.ToUpperInvariant(), Path.Combine(folder, "missing.wav"), bad });
+            Check(page.Work.Items.Count == 2 && page.List.List.Items.Count == 2, "a file is only added once and only when it exists");
+            Check(!Find(page, UiText.Say("files.start")).IsEnabled && Texts(page).Contains(UiText.Say("files.noModel")), "without a model it says so and does not start");
+            Engine engine = new Engine();
+            string problem = null; int stopped = 0;
+            FileWork.OpenEngine = delegate { return new FileWork.Engine { Transcriber = engine, Problem = problem, Stop = delegate { stopped++; } }; };
+            page.Work.Start(FileOutputFormats.Default | FileOutputFormats.Srt, texts); Wait(page.Work);
+            Check(page.Work.Items[0].State == "done" && page.Work.Items[1].State == "failed" && page.Work.Items[1].Problem.Length > 0 && stopped == 1, "one done, one failed with its reason, the model is let go");
+            Check(Directory.GetFiles(texts).Length == 3 && page.Work.LastResult.EndsWith(".md", StringComparison.Ordinal) && File.ReadAllText(page.Work.LastResult).Contains("Hello from a file"), "three formats, the readable one opens");
+            Check(page.Work.Text == UiText.Say("files.someDone", "done", "1", "count", "2"), "the end says how many");
+            engine.Go.Reset(); page.Work.Start(FileOutputFormats.Txt, texts); Pump(400); page.Work.Cancel(); Wait(page.Work);
+            Check(page.Work.Items.All(delegate(FileItem i) { return i.State == "cancelled"; }) && page.Work.Text == UiText.Say("files.cancelled"), "Cancel stops all");
+            engine.Stopped = false; engine.Go.Set(); engine.Ready = false; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
+            Check(page.Work.Items[0].State == "failed" && page.Work.Items[1].State == "skipped", "without an engine the rest is skipped");
+            problem = "Not enough memory"; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
+            Check(page.Message == problem, "too little memory is said before anything starts");
+            Check(FileWork.PrimaryOutput(new List<string> { "a.srt", "a.txt" }) == "a.txt" && FileWork.PrimaryOutput(new List<string>()) == null, "which file is opened");
+            Check(FileWork.Describe(new FileTranscriptionProgress { Stage = "Transcribing", ChunksDone = 3, ChunksTotal = 9, Eta = TimeSpan.FromSeconds(200) }) == "Turning speech into text, part 3 of 9. About 4 minutes left", "progress in words");
+            page.List.List.SelectAll(); page.List.Remove(); Check(page.Work.Items.Count == 0, "Remove empties the list");
+            window.Close();
+        }
+
+        private static void Wait(FileWork work) { for (int i = 0; i < 400 && work.Running; i++) Pump(25); Check(!work.Running, "the files end"); }
+
+        private static void Tone(string path)
+        {
+            using (BinaryWriter wav = new BinaryWriter(File.Create(path)))
+            {
+                int bytes = 64000;
+                wav.Write("RIFF".ToCharArray()); wav.Write(36 + bytes); wav.Write("WAVEfmt ".ToCharArray()); wav.Write(16); wav.Write((short)1); wav.Write((short)1); wav.Write(16000); wav.Write(32000); wav.Write((short)2); wav.Write((short)16); wav.Write("data".ToCharArray()); wav.Write(bytes);
+                for (int i = 0; i < bytes / 2; i++) wav.Write((short)(9000 * Math.Sin(i * 0.08)));
+            }
+        }
+
+        private static void TheMeetings()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            string folder = Path.Combine(root, "meetings");
+            window.Store.Update(delegate(AppSettings s) { s.MeetingsDirectory = folder; });
+            MeetingsPage page = (MeetingsPage)Show(window, SettingsPages.Meetings); Pump(200);
+            Check(page.List.Empty != null && !page.List.IsLoading, "no meetings is said");
+            string[] states = { MeetingManifest.StatusFinished, MeetingManifest.StatusRecording };
+            for (int i = 0; i < 2; i++)
+            {
+                string one = Path.Combine(folder, "m" + i); Directory.CreateDirectory(one);
+                new MeetingManifest { Id = "m" + i, Status = states[i], StartUtc = new DateTime(2026, 7, 1 + i, 9, 0, 0, DateTimeKind.Utc), DurationMs = 61000 }.Save(Path.Combine(one, MeetingPaths.ManifestName));
+            }
+            File.WriteAllText(Path.Combine(folder, "m0", MeetingPaths.MarkdownName), "# Test");
+            page.Returned(); Pump(300);
+            Check(page.List.List.Items.Count == 2, "both are listed");
+            page.List.List.SelectedIndex = 0;
+            Check(!Find(page, UiText.Say("meetings.delete")).IsEnabled && !Find(page, UiText.Say("meetings.openTranscript")).IsEnabled, "one that is being recorded cannot be deleted");
+            page.List.List.SelectedIndex = 1;
+            Check(Find(page, UiText.Say("meetings.delete")).IsEnabled && Find(page, UiText.Say("meetings.openTranscript")).IsEnabled && !Find(page, UiText.Say("meetings.label")).IsEnabled, "a finished one can, and labels need their model");
+            string skill = MeetingsPage.SkillPath();
+            Click(Find(page, UiText.Say("meetings.allowClaude"))); Pump(20);
+            Check(ClaudeSkill.IsInstalled(skill) && File.ReadAllText(skill).Contains(folder), "Claude Code is told the folder");
+            Click(Find(page, UiText.Say("meetings.removeClaude"))); Pump(20);
+            Check(!File.Exists(skill), "and access is taken back");
+            window.Close();
+        }
+
+        private static void TheAdvancedPage()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            SettingsStore store = window.Store;
+            string models = Path.Combine(root, "models"); Directory.CreateDirectory(models);
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = models; });
+            string problems = ProblemLog.PathIn(store.DataDirectory), update = Path.Combine(store.DataDirectory, "update.ini");
+            File.WriteAllText(update, "AutoCheck=0\r\n");
+            for (int i = 0; i < 3; i++) ProblemLog.Add(problems, new DateTime(2026, 7, 1, 9, i, 0, DateTimeKind.Utc), "Problem " + i);
+            AdvancedPage page = (AdvancedPage)Show(window, SettingsPages.Advanced); Pump(250);
+            Check(Texts(page).Contains("Processor: Example") && page.Installed.Empty == UiText.Say("models.none"), "this PC and no models");
+            Check(File.ReadAllText(update) == "AutoCheck=0\r\n", "showing the update choice writes nothing");
+            Check(page.Problems.List.Items.Count == 3, "the problems are listed");
+            Click(Find(page.Problems, UiText.Say("history.copy")));
+            Check(copied.Split('\n').Length == 4 && copied.Contains("\tProblem 0\r\n"), "Copy takes all problems");
+            Click(Find(page.Problems, UiText.Say("problems.clear"))); Check(page.Problems.Empty == UiText.Say("problems.none") && !File.Exists(problems), "Clear empties the list and the file");
+
+            AdvancedPage.SelfTest = delegate(LocalEngineConfig config, string data) { Check(config.ModelsRoot == models, "the test uses these settings"); return new LocalOutcome { Ok = true, ModelId = "m", Backend = "cpu", LoadMs = 10, RunMs = 5 }; };
+            Click(Find(page, UiText.Say("engine.test"))); Check(page.TestText == UiText.Say("engine.testWait"), "the test shows that it runs"); Pump(150);
+            Check(page.TestText.StartsWith("OK: m on CPU", StringComparison.Ordinal), "and how it went");
+            AdvancedPage.SelfTest = delegate { throw new IOException("broken"); };
+            Click(Find(page, UiText.Say("engine.test"))); Pump(150); Check(page.TestText.Contains("broken"), "a failure too");
+
+            // A download goes on while another page is open, and its model is only used when asked for.
+            ManualResetEvent go = new ManualResetEvent(false);
+            window.Work.Run("download-models", "Starting", "Ready", true, delegate { go.WaitOne(5000); return new ModelInstall.ModelActivation { Id = "new-model", Root = models }; }, "Stopped");
+            Check(!Find(page, UiText.Say("models.recommended")).IsEnabled, "one download at a time");
+            window.Go(SettingsPages.Home); window.Work.Report("Half", 500); Pump(60);
+            Check(Texts(window).Contains("Half") && Texts(window).Contains("50 %"), "Home shows it");
+            go.Set(); Pump(150);
+            Check(!window.Work.Busy && !Texts(window).Contains("Half") && store.Current.LocalModelId != "new-model", "it ends there and changes no setting");
+            window.Go(SettingsPages.Advanced); Click(Find(page, UiText.Say("models.use"))); Pump(50);
+            Check(AppSettings.Load(store.SettingsPath).LocalModelId == "new-model" && AppSettings.Load(store.SettingsPath).LocalModelMode == LocalModelMode.Specific && window.Work.Ready == null, "Use this model chooses it");
+            window.Work.Run("download-models", "Starting", "Ready", true, delegate(CancellationToken token) { token.WaitHandle.WaitOne(5000); token.ThrowIfCancellationRequested(); return null; }, "Stopped");
+            window.Work.Cancel(); Pump(150); Check(window.Work.Text == "Stopped" && !window.Work.Failed, "Cancel stops it");
+            window.Work.Run("download-models", "Starting", "Ready", false, delegate { return new ModelInstall.ModelActivation { Id = "other", Root = models }; }, null); Pump(150);
+            string elsewhere = Path.Combine(root, "elsewhere"); Directory.CreateDirectory(elsewhere);
+            store.Update(delegate(AppSettings s) { s.RuntimeDirectory = elsewhere; });
+            Click(Find(page, UiText.Say("models.use"))); Pump(30);
+            Check(window.HasOverlay && AppSettings.Load(store.SettingsPath).LocalModelId == "new-model", "a model for another folder is refused");
+            window.CloseOverlay();
+            window.Close();
         }
 
         private static List<string> Texts(DependencyObject root) { return All<TextBlock>(root).Where(delegate(TextBlock t) { return t.IsVisible; }).Select(delegate(TextBlock t) { return t.Text; }).ToList(); }

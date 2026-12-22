@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,8 +14,12 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Murmur.App;
+using Murmur.App.Audio;
 using Murmur.App.Core;
+using Murmur.App.Files;
 using Murmur.App.Local;
+using Murmur.App.Meetings;
+using Murmur.App.Models;
 using Murmur.App.Settings;
 using Murmur.App.SettingsUi;
 
@@ -55,6 +60,22 @@ namespace Murmur.UiShots
         private static FakeSpeech speech;
         private static SettingsStore store;
         private static int count;
+        private static readonly ManualResetEvent hold = new ManualResetEvent(true);
+        private static LocalOutcome tested;
+        private static bool noMemory;
+
+        private sealed class FakeFiles : IFileTranscriber
+        {
+            private int calls;
+            private bool stopped;
+            public bool IsReady(out string reason) { reason = ""; return true; }
+            public FileTranscribeOutcome Transcribe(short[] sound, string[] vocabulary)
+            {
+                if (++calls == 2) hold.WaitOne();
+                return stopped ? new FileTranscribeOutcome { Cancelled = true } : new FileTranscribeOutcome { Ok = true, Text = "This is an invented recording about nothing in particular.", RunMs = 200 };
+            }
+            public void Cancel() { stopped = true; hold.Set(); }
+        }
 
         [STAThread]
         public static int Main(string[] args)
@@ -65,6 +86,13 @@ namespace Murmur.UiShots
             Directory.CreateDirectory(output);
             SettingsIpc.TrayOverride = delegate { return new IntPtr(-1); };   // "running", but nothing receives
             HomePage.FakeAutostart(true);
+            MeetingsPage.SkillPath = delegate { return Path.Combine(AppDataLocation.Root, "skills", "murmur-meetings", "SKILL.md"); };
+            MeetingsPage.ListApps = delegate { return new List<CaptureAppChoice> { new CaptureAppChoice { ExeName = "zoom.exe", DisplayName = "Zoom", Running = true, PlayingAudio = true }, new CaptureAppChoice { ExeName = "chrome.exe", DisplayName = "Chrome", Running = true }, new CaptureAppChoice { ExeName = "ms-teams.exe", DisplayName = "Teams" } }; };
+            MeetingsPage.Support = LoopbackSupportLevel.Supported;
+            SettingsWindow.Clipboard = delegate { return null; };
+            AdvancedPage.Hardware = delegate { hold.WaitOne(); return "Processor: Example Ryzen 7 (8 cores, 16 threads), AVX2\r\nMemory: 16 GB (7.4 GB free)\r\nGraphics: Example RTX 4060, 8.0 GB video memory (Vulkan, CUDA)\r\nNPU: none"; };
+            AdvancedPage.SelfTest = delegate { hold.WaitOne(); return tested; };
+            FileWork.OpenEngine = delegate { return noMemory ? new FileWork.Engine { Problem = "There is not enough free memory for this model: it needs about 2.1 GB and 0.9 GB is free. Close some programs, then try again." } : new FileWork.Engine { Transcriber = new FakeFiles() }; };
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
             try
             {
@@ -84,6 +112,10 @@ namespace Murmur.UiShots
             yield return Part("try", TryIt);
             yield return Part("dictation", Dictation);
             yield return Part("words", Words);
+            yield return Part("meetings", Meetings);
+            yield return Part("files", Files);
+            yield return Part("history", History);
+            yield return Part("advanced", Advanced);
         }
 
         private static KeyValuePair<string, Action> Part(string name, Action run) { return new KeyValuePair<string, Action>(name, run); }
@@ -200,6 +232,136 @@ namespace Murmur.UiShots
             WordEntryView.Open(window, WordKind.Command, window.Rules.Current.VoiceCommands[3]); Shot("words-command"); window.CloseOverlay();
             File.WriteAllText(store.TextRulesPath, "{ broken"); window.WordsChanged(); Top(); Shot("words-unreadable");
         }
+
+        private static void Meetings()
+        {
+            string folder = Path.Combine(AppDataLocation.Root, "meetings");
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            Directory.CreateDirectory(folder);
+            store.Update(delegate(AppSettings s) { s.MeetingsDirectory = folder; s.ModelsDirectory = Models(false); });
+            Go("Meetings"); Scroll("meetings-empty");
+            string[] states = { MeetingManifest.StatusRecording, MeetingManifest.StatusFinished, MeetingManifest.StatusInterrupted, MeetingManifest.StatusFinished, MeetingManifest.StatusFinished, MeetingManifest.StatusFinished };
+            for (int i = 0; i < states.Length; i++)
+            {
+                string one = Path.Combine(folder, "2026-07-" + (20 - i * 2) + "_10-0" + i); Directory.CreateDirectory(one);
+                new MeetingManifest { Id = i.ToString(), Status = states[i], StartUtc = new DateTime(2026, 7, 20 - i * 2, 9, 3 * i, 0, DateTimeKind.Utc), DurationMs = 1000L * (735 + i * 1613) }.Save(Path.Combine(one, MeetingPaths.ManifestName));
+                if (i > 0 && i != 3) File.WriteAllText(Path.Combine(one, MeetingPaths.MarkdownName), "# Invented meeting");
+                File.WriteAllText(Path.Combine(one, MeetingPaths.SystemWavName), ""); File.WriteAllText(Path.Combine(one, MeetingPaths.TranscriptJsonlName), "");
+            }
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(true); s.MeetingCaptureAppOnly = true; s.MeetingCaptureApp = "chrome.exe"; s.MeetingDetection = true; });
+            window.CurrentPage.Reload(); Shot("meetings-loading"); Pump(500);
+            MeetingsPage page = (MeetingsPage)window.CurrentPage; page.List.List.SelectedIndex = 1;
+            Press(Find("meetings.allowClaude")); Scroll("meetings"); Shot("meetings", 1.5); Shot("meetings", 2);
+            Press(Find("meetings.delete")); Shot("meetings-delete"); window.CloseOverlay();
+            Size(700, 460); Shot("meetings-smallest"); Size(980, 690);
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(false); }); window.CurrentPage.Reload(); Pump(400);
+            window.Work.Run("meeting-speaker-model", "Starting the download", "The speaker labels model is checked and installed.", true, delegate(CancellationToken token) { window.Work.Report("Model \u00B7 71 MB of 199 MB \u00B7 11 MB/s", 357); WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle }); token.ThrowIfCancellationRequested(); return null; }, UiText.Say("work.cancelled"));
+            Pump(500); window.Go(SettingsPages.Meetings, "speakers"); Shot("meetings-download"); window.Go(SettingsPages.Home); Shot("home-download"); window.Go(SettingsPages.Meetings, "speakers");
+            window.Work.Cancel(); Pump(500); Shot("meetings-download-stopped");
+        }
+
+        private static void Files()
+        {
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Path.Combine(AppDataLocation.Root, "nothing"); });
+            Go("Files"); Pump(300); Shot("files-no-model");
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(false); s.RuntimeDirectory = Runtime(); });
+            window.CurrentPage.Reload(); Pump(300); Shot("files-empty");
+            string folder = Path.Combine(AppDataLocation.Root, "recordings");
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            Directory.CreateDirectory(folder);
+            foreach (string name in new[] { "Interview with Alex.wav", "Lecture 3.wav", "Voice note.wav" }) Sound(Path.Combine(folder, name), name[0] == 'V' ? 4 : 75);
+            File.WriteAllText(Path.Combine(folder, "Holiday.mp4"), "not a film");
+            FilesPage page = (FilesPage)window.CurrentPage;
+            page.Work.Add(new[] { "Interview with Alex.wav", "Holiday.mp4", "Lecture 3.wav", "Voice note.wav" }.Select(delegate(string n) { return Path.Combine(folder, n); })); page.List.List.SelectedIndex = 0; Shot("files-ready");
+            hold.Reset(); Press(Find("files.start")); Shot("files-preparing"); Pump(1500); Shot("files-working"); Shot("files-working", 1.5);
+            hold.Set(); for (int i = 0; i < 100 && page.Work.Running; i++) Pump(100); Scroll("files-done"); Shot("files-done");
+            hold.Reset(); page.Work.Start(FileOutputFormats.Default, null); Pump(1000); page.Work.Cancel(); Shot("files-stopping"); for (int i = 0; i < 100 && page.Work.Running; i++) Pump(100); Shot("files-stopped"); hold.Set();
+            noMemory = true; page.Work.Start(FileOutputFormats.Default, null); Pump(500); Shot("files-no-memory"); noMemory = false;
+            Size(700, 460); Shot("files-smallest");
+        }
+
+        private static void History()
+        {
+            Go("History"); Scroll("history-empty");
+            TranscriptHistory history = new TranscriptHistory(store.HistoryPath, 200);
+            foreach (string text in new[] { "Please send the notes to everyone before lunch.", "The new layout is ready for a first look. I moved the search box to the top and made the buttons larger.", "Dear Alex,\r\n\r\nthank you for the call this morning. I will come back to you with the numbers by Friday.\r\n\r\nBest wishes", "Can you ask cloud about the plan for next week?", "Remind me to water the plants.", "Let us use Kuber Netties for the test and keep the rest as it is.", "One more thing about the invoice: the address is still the old one." }) { history.Add(text); Pump(15); }
+            using (UsageStats stats = new UsageStats(store.StatsPath)) { int[] words = { 320, 0, 540, 812, 95, 0, 0, 410, 388, 1240, 640, 120, 0, 0, 530, 720, 910, 300, 460, 0, 60, 880, 1010, 430, 390, 505, 0, 90, 640, 372 }; for (int i = 0; i < 30; i++) if (words[i] > 0) for (int part = 0; part < 4; part++) stats.Record(DateTime.Now.AddDays(i - 29), words[i] / 4, words[i], words[i] * 100); }
+            window.CurrentPage.Reload(); Pump(200); Scroll("history"); Shot("history", 1.5); Shot("history", 2);
+            HistoryPage page = (HistoryPage)window.CurrentPage;
+            page.Search.Text = "plan"; Shot("history-search"); page.Search.Text = "zebra"; Shot("history-no-match"); page.Search.Text = "";
+            page.List.List.SelectedIndex = 3; page.Preview.Select(12, 5); Press(Find("home.teachButton")); Shot("history-teach"); window.CloseOverlay();
+            page.Preview.Select(12, 5); Press(Find("history.addWord")); Shot("history-add-word"); window.CloseOverlay();
+            Press(Find("history.clear")); Shot("history-clear"); window.CloseOverlay();
+            CheckBox keep = All<CheckBox>(window.CurrentPage)[0]; keep.IsChecked = false; Shot("history-turn-off"); window.CloseOverlay(); window.CurrentPage.Reload();
+            Size(700, 460); Shot("history-smallest"); Size(980, 690);
+            store.Update(delegate(AppSettings s) { s.KeepHistory = false; s.KeepStats = false; }); window.CurrentPage.Reload(); Scroll("history-off");
+        }
+
+        private static void Advanced()
+        {
+            hold.Reset();
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Path.Combine(AppDataLocation.Root, "nothing"); });
+            Go("Advanced"); Pump(400); Scroll("advanced-empty"); hold.Set();
+            ProblemLog.Add(ProblemLog.PathIn(store.DataDirectory), new DateTime(2026, 7, 19, 8, 12, 0, DateTimeKind.Utc), "The microphone was in use by another program.");
+            ProblemLog.Add(ProblemLog.PathIn(store.DataDirectory), new DateTime(2026, 7, 20, 14, 40, 0, DateTimeKind.Utc), "The speech engine stopped while it loaded the model, so it was started again. If this happens often, choose a smaller model.");
+            store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(true); s.RuntimeDirectory = Runtime(); s.LocalModelMode = LocalModelMode.Specific; s.LocalModelId = "gone-model"; });
+            window.CurrentPage.Reload(); Pump(500); Scroll("advanced"); Shot("advanced", 1.5); Shot("advanced", 2);
+            AdvancedPage page = (AdvancedPage)window.CurrentPage; page.Installed.List.SelectedIndex = 0;
+            Press(Find("models.showAll")); Size(980, 1000); Top(); Shot("advanced-all-models"); Size(980, 690);
+            Press(Find("models.delete")); Shot("advanced-delete"); window.CloseOverlay(); Press(Find("models.hideAll"));
+            hold.Reset(); window.Work.Run("download-models", UiText.Say("models.choosing"), UiText.Say("models.readyToUse"), true, delegate(CancellationToken token) { hold.WaitOne(); return new ModelInstall.ModelActivation { Id = "example-model", Root = store.Current.ModelsDirectory }; }, "");
+            Pump(200); Shot("advanced-choosing"); window.Work.Report("Model \u00B7 612 MB of 1.42 GB \u00B7 23 MB/s", 421); Pump(200); Shot("advanced-download"); hold.Set(); Pump(500); Shot("advanced-ready");
+            window.Work.Run("download-models", "x", "x", false, delegate { throw new IOException("There is not enough space on the disk: the model needs 1.42 GB and 0.80 GB is free."); }, ""); Pump(400); Shot("advanced-failed");
+            hold.Reset(); window.Go(SettingsPages.Advanced, "engine"); Press(Find("engine.test")); Shot("advanced-testing"); tested = new LocalOutcome { Ok = true, ModelId = "example-model", Backend = "vulkan", LoadMs = 1240, RunMs = 86 }; hold.Set(); Pump(300); Shot("advanced-tested");
+            tested = new LocalOutcome { ModelId = "example-model", Message = "The graphics card has too little free memory." }; Press(Find("engine.test")); Pump(300); Shot("advanced-test-failed");
+            Size(700, 460); Top(); Shot("advanced-smallest");
+        }
+
+        private static Button Find(string text) { return All<Button>(window).Find(delegate(Button b) { return b.IsVisible && (b.Content as string) == UiText.Say(text); }); }
+
+        // Model files of the right length that hold nothing and take no room on the disk.
+        private static string Models(bool speakers)
+        {
+            string root = Path.Combine(AppDataLocation.Root, speakers ? "models-with-speakers" : "models");
+            if (Directory.Exists(root)) return root;
+            ModelStore models = new ModelStore(root);
+            List<ModelEntry> entries = EmbeddedModelCatalog.Create().Entries.Where(ModelInstall.IsDownloadable).Where(delegate(ModelEntry e) { return e.Kind != DiarizationModelPin.Kind && e.Kind != VadModelPin.Kind; }).Take(2).ToList();
+            if (speakers) entries.Add(EmbeddedModelCatalog.CreateDiarization());
+            foreach (ModelEntry entry in entries)
+            {
+                string folder = models.ModelDirectory(entry.Id);
+                RuntimeInstaller.CreatePrivateDirectory(folder, "model folder");
+                ModelFile file = entry.Files[0];
+                using (FileStream empty = File.Create(Path.Combine(folder, file.FileName)))
+                {
+                    int got;
+                    if (!DeviceIoControl(empty.SafeFileHandle, 0x900C4, IntPtr.Zero, 0, IntPtr.Zero, 0, out got, IntPtr.Zero)) throw new IOException("no sparse files here");
+                    empty.SetLength(file.SizeBytes);
+                }
+                ModelStore.WriteMarker(folder, new InstallRecord { id = entry.Id, kind = entry.Kind, displayName = entry.DisplayName, family = entry.Family, runtime = entry.Runtime, catalogVersion = 2, installedUtc = new DateTime(2026, 7, 2, 9, 0, 0, DateTimeKind.Utc).ToString("o"), files = new[] { new InstalledFile { fileName = file.FileName, sizeBytes = file.SizeBytes, sha256 = file.Sha256 } } });
+            }
+            return root;
+        }
+
+        private static string Runtime()
+        {
+            string folder = Path.Combine(AppDataLocation.Root, "runtime");
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "transcribe.dll"), "");
+            return folder;
+        }
+
+        private static void Sound(string path, int seconds)
+        {
+            using (BinaryWriter wav = new BinaryWriter(File.Create(path)))
+            {
+                int bytes = seconds * 32000;
+                wav.Write("RIFF".ToCharArray()); wav.Write(36 + bytes); wav.Write("WAVEfmt ".ToCharArray()); wav.Write(16); wav.Write((short)1); wav.Write((short)1); wav.Write(16000); wav.Write(32000); wav.Write((short)2); wav.Write((short)16); wav.Write("data".ToCharArray()); wav.Write(bytes);
+                for (int i = 0; i < bytes / 2; i++) wav.Write((short)(9000 * Math.Sin(i * 0.08) * Math.Sin(i * 0.0007)));
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file, uint code, IntPtr input, int inputSize, IntPtr result, int resultSize, out int got, IntPtr overlapped);
 
         private static ScrollViewer View() { return (ScrollViewer)window.CurrentPage.Parent; }
 

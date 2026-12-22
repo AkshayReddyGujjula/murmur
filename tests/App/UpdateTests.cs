@@ -63,7 +63,6 @@ namespace Murmur.Tests.App
                 CheckArguments();
                 CheckTrayStart();
                 CheckMessage();
-                CheckAboutPane();
                 try { Directory.Delete(temp, true); } catch (Exception) { }
                 Console.WriteLine("PASS: Update versions, gh, downloads, the click, busy states, swap and rollback, restart, daily check and Settings (" + checks + " checks).");
                 return 0;
@@ -977,39 +976,6 @@ namespace Murmur.Tests.App
                 window.UpdateNow = delegate { asked++; };
                 SendMessage(window.Handle, SettingsIpc.Id(SettingsIpc.UpdateNow), IntPtr.Zero, IntPtr.Zero);
                 Check(asked == 1, "Settings' button reaches the tray");
-            }
-        }
-
-        // The button itself is never pressed here: it would reach a Murmur running on this PC.
-        private static void CheckAboutPane()
-        {
-            string data = Folder("settings");
-            string ini = Path.Combine(data, "update.ini");
-            File.WriteAllText(ini, "AutoCheck=0\r\n");
-            using (SettingsForm form = new SettingsForm(data, "About"))
-            {
-                CheckBox box = null;
-                Button button = null;
-                foreach (Control control in Descendants(form))
-                {
-                    if (control is CheckBox && control.Text == "Check for a new version once a day") box = (CheckBox)control;
-                    if (control is Button && control.Text == "Update Murmur") button = (Button)control;
-                }
-                Check(box != null && button != null, "About has the check box and the button");
-                Check(!box.Checked && File.ReadAllText(ini) == "AutoCheck=0\r\n", "About shows the saved choice without writing");
-                box.Checked = true;
-                Check(UpdateState.Load(ini).AutoCheck, "ticking it saves");
-                box.Checked = false;
-                Check(!UpdateState.Load(ini).AutoCheck, "unticking it saves");
-            }
-        }
-
-        private static IEnumerable<Control> Descendants(Control parent)
-        {
-            foreach (Control child in parent.Controls)
-            {
-                yield return child;
-                foreach (Control inner in Descendants(child)) yield return inner;
             }
         }
     }

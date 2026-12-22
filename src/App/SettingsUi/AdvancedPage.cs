@@ -264,7 +264,10 @@ namespace Murmur.App.SettingsUi
                 get.IsEnabled = !Host.Work.Busy;
                 Button licence = Make.Button(UiText.Say("models.licence"), delegate { Host.OpenUrl(entry.LicenseUrl); }, "Quiet");
                 licence.Named(UiText.Say("models.licence") + ", " + entry.DisplayName);
-                FrameworkElement row = ListPanel.Row(entry.DisplayName, ModelInstall.FormatSize(entry.SizeBytes) + "  \u00B7  " + entry.License, Make.Line(licence, get));
+                string about = entry.Kind == DiarizationModelPin.Kind ? "models.forSpeakers" : entry.Kind == VadModelPin.Kind ? "models.forSilence" : null;
+                string detail = ModelInstall.FormatSize(entry.SizeBytes) + "  \u00B7  " + entry.License + (about == null ? "" : "  \u00B7  " + UiText.Say(about));
+                foreach (InstalledModel m in installed.List.Items) if (m.Id == entry.Id) detail += "  \u00B7  " + UiText.Say("models.alreadyHere");
+                FrameworkElement row = ListPanel.Row(entry.DisplayName, detail, Make.Line(licence, get));
                 catalogue.Children.Add(new Border { Child = row, Padding = new Thickness(0, 8, 0, 8), BorderThickness = new Thickness(0, 1, 0, 0) }.Colour(Border.BorderBrushProperty, "Line"));
             }
         }

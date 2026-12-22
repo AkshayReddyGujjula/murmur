@@ -295,15 +295,16 @@ namespace Murmur.App.SettingsUi
             StackPanel view = new StackPanel();
             view.Children.Add(Make.Text(heading, "Ink", 19, true));
             view.Children.Add(Make.Text(message, "Mut").At(0, 8, 0, 20));
-            Button first = Make.Button(yes, delegate { CloseOverlay(); if (accepted != null) accepted(); }, "Primary");
+            bool agreed = false;
+            Button first = Make.Button(yes, delegate { agreed = true; CloseOverlay(); if (accepted != null) accepted(); }, "Primary");
             StackPanel buttons = Make.Line(first);
             Button focus = first;
-            if (no != null) { focus = Make.Button(no, delegate { CloseOverlay(); if (declined != null) declined(); }); buttons.Children.Insert(0, focus); first.Margin = new Thickness(10, 0, 0, 0); }
+            if (no != null) { focus = Make.Button(no, CloseOverlay); buttons.Children.Insert(0, focus); first.Margin = new Thickness(10, 0, 0, 0); }
             buttons.HorizontalAlignment = HorizontalAlignment.Right;
             view.Children.Add(buttons);
             view.Named(heading);
             focus.Named((string)focus.Content, heading + ". " + message);
-            Show(view, focus, null, null, 460);
+            Show(view, focus, delegate { if (!agreed && declined != null) declined(); }, null, 460);   // Esc is a no too
         }
 
         // Keys, colours, scaling.

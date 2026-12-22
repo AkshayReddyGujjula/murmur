@@ -172,7 +172,7 @@ namespace Murmur.App.SettingsUi
             if (p.ChunksTotal > 1) text += ", " + UiText.Say("files.part", "number", p.ChunksDone.ToString(), "count", p.ChunksTotal.ToString());
             if (!p.Eta.HasValue) return text;
             double seconds = Math.Max(1, Math.Ceiling(p.Eta.Value.TotalSeconds));
-            return text + ". " + (seconds < 90 ? UiText.Say("files.secondsLeft", "count", seconds.ToString()) : UiText.Say("files.minutesLeft", "count", Math.Ceiling(seconds / 60).ToString()));
+            return text + ". " + (seconds < 5 ? UiText.Say("files.almostDone") : seconds < 90 ? UiText.Say("files.secondsLeft", "count", seconds.ToString()) : UiText.Say("files.minutesLeft", "count", Math.Ceiling(seconds / 60).ToString()));
         }
 
         internal static string PrimaryOutput(List<string> paths)

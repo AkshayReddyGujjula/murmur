@@ -78,7 +78,7 @@ namespace Murmur.App.SettingsUi
             {
                 FileOutputFormats kind = kinds[i];
                 CheckBox box = SmallSwitch(UiText.Say("files.format." + kind), delegate { return (chosen & kind) != 0; }, delegate(bool on) { chosen = on ? chosen | kind : chosen & ~kind; });
-                box.Width = 208;
+                box.MinWidth = 208;
                 formatBox.Children.Add(box.At(0, 0, 8, 12));
             }
             Row("files-output-formats", formatBox, true);
@@ -155,7 +155,7 @@ namespace Murmur.App.SettingsUi
             FrameworkElement right = item.State == "working" ? new Spinner(18)
                 : item.State == "done" ? Look.Icon("\uE73E", 16, "Ok")
                 : item.State == "failed" ? Look.Icon("\uE7BA", 16, "Err") : (FrameworkElement)null;
-            FrameworkElement drawn = ListPanel.Row(item.Name, StateText(item), right);
+            FrameworkElement drawn = ListPanel.Row(item.Name, StateText(item), right, false, item.Problem != null);
             drawn.ToolTip = item.Path;
             return drawn;
         }
