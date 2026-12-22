@@ -415,7 +415,7 @@ namespace Murmur.App
         // (see UiaPasswordCheck), so this asks for it again until then, unless the user has left or touched anything.
         private void CheckLiveTargetAgain()
         {
-            if (_stopping || CurrentForeignGeneration() != _liveTakeStartForeignGeneration || QueryLiveForeground() != _takeTarget.Window)
+            if (_stopping || _takeTarget == null || CurrentForeignGeneration() != _liveTakeStartForeignGeneration || QueryLiveForeground() != _takeTarget.Window)
             {
                 _liveTargetUnchecked = false;
                 return;
@@ -1650,7 +1650,7 @@ namespace Murmur.App
                     // A click or window switch that is not classified yet explains the mismatch.
                     if (DeferLiveSendForForeignInput() || PauseIfLiveTargetLeft()) return;
                     // So does a busy app that has not shown the last words yet: only what stays wrong is wrong.
-                    if (_liveTailWrongSinceMs == 0) _liveTailWrongSinceMs = PauseClockMs();
+                    if (_liveTailWrongSinceMs == 0 || PauseClockMs() - _liveTailWrongSinceMs > 4 * LiveTailWrongMs) _liveTailWrongSinceMs = PauseClockMs();
                     string problem = CaretProblem(tail, _liveTarget.EditorRuntimeId);
                     if ((problem == "OtherText" || problem == "EmptyBox") && PauseClockMs() - _liveTailWrongSinceMs < LiveTailWrongMs) return;
                     _liveTypingDiverged = true;

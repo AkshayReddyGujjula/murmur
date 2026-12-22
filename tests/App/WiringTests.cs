@@ -5910,7 +5910,8 @@ namespace Murmur.Tests.App
         private static void AgainAfterTheWait(TrayApp app, LiveAgreementUpdate update)
         {
             Check(!Get<bool>(app, "_liveTypingDiverged"), "one different read is no stop yet");
-            Set(app, "_livePauseClockOverride", new Func<long>(delegate { return Int64.MaxValue / 2; }));
+            long since = Get<long>(app, "_liveTailWrongSinceMs");
+            Set(app, "_livePauseClockOverride", new Func<long>(delegate { return since + 3500; }));
             Call(app, "ApplyLivePreviewUpdate", update);
         }
 

@@ -547,15 +547,11 @@ namespace Murmur.App.Core
                         if (activeRequest == req) activeRequest = null;
                         workerBusy = false;
                         // Kept also when nobody waits for it any more; it is as old as its question.
-                        if (req.Result == PasswordCheckResult.IsPassword) hasCache = false;
-                        else if (req.Result == PasswordCheckResult.NotPassword)
-                        {
-                            cachedWindow = req.Window;
-                            cachedFocus = req.Focus;
-                            cachedAtMs = req.AskedAtMs;
-                            cachedResult = req.Result;
-                            hasCache = true;
-                        }
+                        hasCache = req.Result == PasswordCheckResult.NotPassword;
+                        cachedWindow = req.Window;
+                        cachedFocus = req.Focus;
+                        cachedAtMs = req.AskedAtMs;
+                        cachedResult = req.Result;
                         Monitor.PulseAll(Sync);
                     }
                     req.Signal();
