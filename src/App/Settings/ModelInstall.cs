@@ -107,7 +107,7 @@ namespace Murmur.App.Settings
 
         internal static string DescribeAmount(ModelDownloadProgress progress)
         {
-            return FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + (progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond) + "/s" : "");
+            return FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + (progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond).Replace(' ', '\u00A0') + "/s" : "");
         }
 
         internal static int Permille(long done, long total)

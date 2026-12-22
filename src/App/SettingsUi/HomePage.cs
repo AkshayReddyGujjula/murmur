@@ -121,7 +121,7 @@ namespace Murmur.App.SettingsUi
         {
             waited = 0;
             starting.Start();
-            Show("Work", UiText.Say("home.starting"), "", null, null);
+            Show("Work", UiText.Say("home.starting"), UiText.Say("home.startingDetail"), null, null);
         }
 
         private void LookForMurmur()

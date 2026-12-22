@@ -228,7 +228,7 @@ namespace Murmur.UiShots
             rules.Snippets.Add(new SnippetRule { Trigger = "my address", Text = "12 Example Street", Anywhere = true });
             rules.Save(store.TextRulesPath); window.WordsChanged(); Scroll("words"); Shot("words", 1.5);
             WordsPage page = (WordsPage)window.CurrentPage;
-            page.Said.Text = "I asked cloud about the murmur app. New line. My signature."; Go("Text"); window.Go(SettingsPages.Words, "commands"); Shot("words-test");
+            page.Said.Text = "I asked cloud about the murmur app. New line. My signature."; Go("Text"); window.Go(SettingsPages.Words, "commands"); Pump(150); page.Said.BringIntoView(); Shot("words-test");
             window.Go(SettingsPages.Words, "lists"); page.Of(WordKind.Vocabulary).List.SelectedIndex = 0; Shot("words-chosen");
             WordEntryView view = WordEntryView.Open(window, WordKind.Vocabulary, window.Rules.Current.Vocabulary[0]); view.Second.Text = "cloud; more"; Shot("words-edit-warning"); window.CloseOverlay();
             view = WordEntryView.Open(window, WordKind.Vocabulary, null); Shot("words-add");

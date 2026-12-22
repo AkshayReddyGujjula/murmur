@@ -916,6 +916,7 @@ home.notRunningButton = Start Murmur
 home.notStarted = Murmur has not started yet
 home.notStartedDetail = Press Start Murmur to try again. If that does not help, start Murmur from the Start menu.
 home.starting = Starting Murmur
+home.startingDetail = This takes a few seconds.
 home.fixButton = Fix a word
 home.teachButton = Teach a word
 home.tryHint = Press the button and say a sentence. It stops by itself.
