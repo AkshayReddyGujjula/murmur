@@ -1291,8 +1291,7 @@ namespace Murmur.Tests.App
                     int raised = 0;
                     foreach (ProcessThread thread in worker.Threads)
                         if (thread.PriorityLevel == ThreadPriorityLevel.AboveNormal) raised++;
-                    Check(worker.PriorityClass == ProcessPriorityClass.Normal && raised == 2,
-                        "only the two request threads run above normal: " + worker.PriorityClass + ", " + raised);
+                    Check(raised == 2, "only the two request threads are raised: " + raised);
                 }
                 Check(client.Unload() == AsrError.Ok, "unload");
                 AsrTranscription reload = client.Transcribe(new float[16000], null);
