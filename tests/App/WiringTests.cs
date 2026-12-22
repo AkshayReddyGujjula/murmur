@@ -1614,9 +1614,9 @@ namespace Murmur.Tests.App
         private static void MeetingsAndFilesCorrectTheName()
         {
             string said = "um, I asked Cloud about Google Cloud.";
-            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(true)).Apply(said) == "um, I asked Claude about Google Cloud.", "meetings correct the name");
-            Check(Murmur.App.Files.FileTranscriptionEngine.CreateFaithfulPipeline(NameTakeRules(true)).Apply(said) == "um, I asked Claude about Google Cloud.", "files correct the name");
-            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(false)).Apply(said) == said, "without the name meetings keep the text");
+            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(true), PunctuationMode.Balanced).Apply(said) == "um, I asked Claude about Google Cloud.", "meetings correct the name");
+            Check(Murmur.App.Files.FileTranscriptionEngine.CreateFaithfulPipeline(NameTakeRules(true), PunctuationMode.Balanced).Apply(said) == "um, I asked Claude about Google Cloud.", "files correct the name");
+            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(false), PunctuationMode.Balanced).Apply(said) == said, "without the name meetings keep the text");
         }
 
         private static TextRules NameTakeRules(bool withName)

@@ -223,14 +223,16 @@ namespace Murmur.App.Local
         public LocalModelInfo Model;
         public AsrBackend Backend;
         public string Reason;
+        public bool ShortOfMemory;   // Auto took a smaller model because the compact 2B did not fit in RAM
     }
 
     // Picks the model and backend for a preset. Only the Specific preset pins modelId; for
     // every other preset a stale modelId never overrides the preset's own choice. (The legacy
     // 5-arg overload has no preset argument: a non-empty modelId there means Specific, an
     // empty one means Auto, preserving legacy caller behavior.)
-    // - Auto: compact Cohere 2B (Q4_K_M, <= 1.6 GiB) on Vulkan when usable and projected RAM
-    //   stays within 85%; else CohereNano -> Parakeet -> Other -> compact Cohere2B. A model
+    // - Auto: compact Cohere 2B (Q4_K_M, <= 1.6 GiB) on Vulkan when usable and either already
+    //   loaded (whatever the RAM use is) or let in by the load gate (MemoryGate.DefaultMaxSystemPercent,
+    //   lower on small PCs) with a smaller loaded model counted as used RAM; else CohereNano -> Parakeet -> Other -> compact Cohere2B. A model
     //   over 1.6 GiB is never picked unless it is the only installed model.
     // - Fastest: streaming-native models first (Parakeet Unified, Nemotron streaming), then
     //   CohereNano -> Parakeet -> Other -> compact Cohere2B (same >1.6 GiB rule as Auto).
@@ -256,7 +258,7 @@ namespace Murmur.App.Local
         public static LocalPlan Resolve(IList<LocalModelInfo> installed, string modelId, AsrBackend? forced,
             LocalHardwareFacts facts, Func<string, bool> vulkanBad, LocalModelPreset preset,
             ulong availableRamBytes = 0, ulong totalRamBytes = 0,
-            string currentlyLoadedModelId = null, long currentlyLoadedBytes = 0)
+            string currentlyLoadedModelId = null, long currentlyLoadedBytes = 0, bool keepSmaller = false)
         {
             if (installed == null || installed.Count == 0) return null;
             if (facts == null) facts = LocalHardwareFacts.Unknown();
@@ -276,26 +278,29 @@ namespace Murmur.App.Local
 
             if (preset == LocalModelPreset.Fastest) return ResolveFastest(installed, forced, facts, vulkanOk, prefix);
             if (preset == LocalModelPreset.BestQuality) return ResolveBestQuality(installed, forced, facts, vulkanOk, prefix, availableRamBytes, totalRamBytes, currentlyLoadedModelId);
-            return ResolveAuto(installed, forced, facts, vulkanOk, prefix, availableRamBytes, totalRamBytes, currentlyLoadedModelId);
+            return ResolveAuto(installed, forced, facts, vulkanOk, prefix, availableRamBytes, totalRamBytes, currentlyLoadedModelId, keepSmaller);
         }
 
+        // keepSmaller: a smaller model already serves this take or meeting, so the compact 2B is not loaded now.
         private static LocalPlan ResolveAuto(IList<LocalModelInfo> installed, AsrBackend? forced,
             LocalHardwareFacts facts, Func<LocalModelInfo, bool> vulkanOk, string prefix,
-            ulong availableRamBytes, ulong totalRamBytes, string currentlyLoadedModelId)
+            ulong availableRamBytes, ulong totalRamBytes, string currentlyLoadedModelId, bool keepSmaller)
         {
             LocalModelInfo compact = BestCompact2B(installed);
-            if (compact != null && forced != AsrBackend.Cpu
-                && (forced == AsrBackend.Vulkan || vulkanOk(compact))
-                && RamSafe(compact, AsrBackend.Vulkan, facts.IntegratedGpu, availableRamBytes, totalRamBytes, 85, currentlyLoadedModelId))
+            bool wanted = compact != null && forced != AsrBackend.Cpu && (forced == AsrBackend.Vulkan || vulkanOk(compact));
+            if (wanted && (String.Equals(compact.Id, currentlyLoadedModelId, StringComparison.OrdinalIgnoreCase)
+                || (!keepSmaller && RamSafe(compact, AsrBackend.Vulkan, facts.IntegratedGpu, availableRamBytes, totalRamBytes, MemoryGate.DefaultMaxSystemPercent, null))))
             {
-                return Plan(compact, AsrBackend.Vulkan, prefix + "Auto: compact Cohere 2B on Vulkan (RAM safe within 85%)");
+                return Plan(compact, AsrBackend.Vulkan, prefix + "Auto: compact Cohere 2B on Vulkan");
             }
             LocalModelTier[] order = { LocalModelTier.CohereNano, LocalModelTier.Parakeet, LocalModelTier.Other, LocalModelTier.Cohere2B };
             foreach (LocalModelTier tier in order)
             {
                 LocalModelInfo model = tier == LocalModelTier.Cohere2B ? Best2BAllowed(installed) : Best(installed, tier);
                 if (model == null) continue;
-                return Plan(model, PickBackend(model, forced, facts, vulkanOk), prefix + "recommended for this PC");
+                LocalPlan plan = Plan(model, PickBackend(model, forced, facts, vulkanOk), prefix + "recommended for this PC");
+                plan.ShortOfMemory = wanted && model != compact;
+                return plan;
             }
             return null;
         }

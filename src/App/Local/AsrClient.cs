@@ -82,6 +82,8 @@ namespace Murmur.App.Local
         private ulong NextRequestId() { return (ulong)Interlocked.Increment(ref nextId); }
 
         public bool IsRunning { get { Worker w = worker; return w != null && !HasExited(w.Process); } }
+        // False once the worker has said that its model is gone.
+        internal bool ModelLoaded { get { return Volatile.Read(ref modelLoaded); } }
         public AsrLoadRequest LastLoad { get { return lastLoad; } }
 
         public AsrLoadResult Load(AsrLoadRequest request)

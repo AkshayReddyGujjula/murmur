@@ -17,7 +17,7 @@ namespace Murmur.App.Local
         public LocalModelPreset Preset = LocalModelPreset.Auto;
         public AsrStyle Style = AsrStyle.Clean;
         public int IdleMinutes = 5;
-        public byte MaxSystemRamPercent = 90;
+        public byte MaxSystemRamPercent = MemoryGate.DefaultMaxSystemPercent;
 
         // Settings whose change needs a fresh worker process.
         internal string ProcessKey()
@@ -76,6 +76,7 @@ namespace Murmur.App.Local
         private volatile FailedRuntime failedRuntime;
         private string aclWarnedPath;
         private long cancelEpoch;          // Cancel() bumps it; a call is cancelled when it changes after the call began
+        private volatile bool keepSmaller;   // Auto took a smaller model for lack of RAM: stay with it until StartNewJob
         private volatile bool diarizing;   // a meeting speaker-labelling pass owns the worker; take Cancel() leaves it alone
         private bool disposed;
         private int recycleInFlight;         // Interlocked single-flight guard for RecycleAfterResume
@@ -233,6 +234,13 @@ namespace Murmur.App.Local
         {
             AsrClient c = client;
             if (c != null) c.CancelPreview();
+        }
+
+        // A take or meeting begins while no other runs: Auto may go back to the better model. Within one it
+        // never does, so a PC near the RAM limit does not load the two in turns.
+        internal void StartNewJob()
+        {
+            keepSmaller = false;
         }
 
         public void Prewarm()
@@ -397,6 +405,12 @@ namespace Murmur.App.Local
                 outcome.ModelId = plan.Model.Id;
                 AsrBackend backend = plan.Backend;
                 RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch, timestamps, style);
+                if (TakeSmallerModel(c, outcome, ref plan))
+                {
+                    backend = plan.Backend;
+                    outcome = new LocalOutcome { AudioSeconds = outcome.AudioSeconds, ModelId = plan.Model.Id };
+                    RunOnce(c, plan, backend, pcm16k, vocabulary, outcome, epoch, timestamps, style);
+                }
                 return FinishWithVulkanPolicy(c, plan, backend, outcome, epoch,
                     delegate { return TranscriberPolicy.HasSound(pcm16k); },
                     delegate { return TranscriberPolicy.SpeechLevelSoundMs(pcm16k); },
@@ -405,6 +419,25 @@ namespace Murmur.App.Local
                         RunOnce(c, plan, retryBackend, pcm16k, vocabulary, retryOutcome, epoch, timestamps, style);
                     });
             }
+        }
+
+        // The load gate refused the model Auto wanted, for example because the memory guard had unloaded it
+        // and RAM filled up since: the audio goes to the smaller model, if there is one. Callers hold gate.
+        private bool TakeSmallerModel(LocalEngineConfig c, LocalOutcome outcome, ref LocalPlan plan)
+        {
+            if (outcome.Ok || outcome.Error != AsrError.InsufficientMemory || c.Preset != LocalModelPreset.Auto) return false;
+            AsrClient current = client;
+            if (current != null && current.ModelLoaded) return false;   // the run, not the load, was short of memory
+            loadedKey = null;
+            loadedModelId = null;
+            loadedModelBytes = 0;
+            bool before = keepSmaller;
+            keepSmaller = true;
+            LocalPlan smaller;
+            string message;
+            if (!Plan(c, out smaller, out message) || smaller.Model.Id == plan.Model.Id) { keepSmaller = before; return false; }
+            plan = smaller;
+            return true;
         }
 
         // Vulkan verdict for one finished first attempt: verify, strike after two confirmed
@@ -547,6 +580,12 @@ namespace Murmur.App.Local
                 SegmentStats stats = new SegmentStats();
                 AsrBackend backend = plan.Backend;
                 RunOnceInt16(c, plan, backend, source, sampleCount, vocabulary, outcome, epoch, timestamps, style);
+                if (TakeSmallerModel(c, outcome, ref plan))
+                {
+                    backend = plan.Backend;
+                    outcome = new LocalOutcome { AudioSeconds = outcome.AudioSeconds, ModelId = plan.Model.Id };
+                    RunOnceInt16(c, plan, backend, source, sampleCount, vocabulary, outcome, epoch, timestamps, style);
+                }
                 return FinishWithVulkanPolicy(c, plan, backend, outcome, epoch,
                     delegate { stats.EnsureComputed(source); return stats.HasSound; },
                     delegate { stats.EnsureComputed(source); return stats.SpeechLevelMs; },
@@ -760,6 +799,7 @@ namespace Murmur.App.Local
         {
             AsrClient stale;
             lock (gate) { stale = client; client = null; loadedKey = null; loadedModelId = null; loadedModelBytes = 0; warmedKey = null; }
+            keepSmaller = false;
             if (stale != null) stale.Dispose();
         }
 
@@ -799,6 +839,9 @@ namespace Murmur.App.Local
             return CurrentCancelEpoch != epoch;
         }
 
+        internal delegate bool MemoryReading(out ulong total, out ulong available);
+        internal MemoryReading SystemMemory = LocalMemory.TryGetSystem;   // tests fake the reading
+
         private bool Plan(LocalEngineConfig c, out LocalPlan plan, out string message)
         {
             plan = null;
@@ -815,13 +858,14 @@ namespace Murmur.App.Local
             string key = facts.Key;
             DateTime nowUtc = DateTime.UtcNow;
             ulong totalRamBytes, availableRamBytes;
-            if (!LocalMemory.TryGetSystem(out totalRamBytes, out availableRamBytes)) { totalRamBytes = 0; availableRamBytes = 0; }
+            if (!SystemMemory(out totalRamBytes, out availableRamBytes)) { totalRamBytes = 0; availableRamBytes = 0; }
             // No double-counting: a candidate already resident in the running worker adds no
             // new RAM, so its projected load is discounted to zero by the resolver.
             AsrClient currentClient = client;
             string residentModelId = null;
             long residentModelBytes = 0;
-            if (loadedKey != null && currentClient != null && currentClient.IsRunning)
+            if (loadedKey != null && currentClient != null && currentClient.IsRunning
+                && (c.Preset != LocalModelPreset.Auto || currentClient.ModelLoaded))
             {
                 residentModelId = loadedModelId;
                 residentModelBytes = loadedModelBytes;
@@ -830,7 +874,8 @@ namespace Murmur.App.Local
             {
                 BenchRecord record = bench == null ? null : bench.Get(key, id, AsrBackend.Vulkan);
                 return BenchStore.IsBadUnexpired(record, nowUtc);
-            }, c.Preset, availableRamBytes, totalRamBytes, residentModelId, residentModelBytes);
+            }, c.Preset, availableRamBytes, totalRamBytes, residentModelId, residentModelBytes, keepSmaller);
+            if (plan != null && plan.ShortOfMemory) keepSmaller = true;
             message = plan == null ? "No usable local model." : "";
             return plan != null;
         }

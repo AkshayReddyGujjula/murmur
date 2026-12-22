@@ -422,7 +422,7 @@ namespace Murmur.App.Local
         public AsrStyle Style;
         public AsrTimestamps Timestamps;
         public uint MemoryLimitMB;          // 0 = default by model size (3584 for > 1 GiB files, else 1536)
-        public byte MaxSystemRamPercent;    // 0 = 90
+        public byte MaxSystemRamPercent;    // 0 = 95
         public bool AllowCpuFallback = true;
         public bool IntegratedGpu;          // unified-memory iGPU; trailing wire bool, default false
         public string VadModelPath;         // optional Silero VAD model; trailing wire string, null/empty = none

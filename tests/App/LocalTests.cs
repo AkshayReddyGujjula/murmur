@@ -80,6 +80,8 @@ namespace Murmur.Tests.App
                 TestStreamBeginMintsFreshId();
                 TestPrewarmSkipsWarmupOnFakeWorker();
                 TestModelPresets();
+                TestAutoUnderMemoryPressure();
+                TestAutoStaysWithItsModel();
                 TestAutoRecoverAndTruncatedPropagation();
                 TestVadHelpersAndLiveSmoke();
                 TestInt16DirectTransport();
@@ -493,7 +495,28 @@ namespace Murmur.Tests.App
             MemoryGateResult tight = MemoryGate.Check(16 * GB, 2 * GB, (long)GB, 88);
             Check(!tight.Allowed && tight.ProjectedPercent > 93, "93.75% projected is refused");
             Check(!MemoryGate.Check(0, 0, 0, 90).Allowed, "unknown memory is refused");
-            Check(MemoryGate.Check(16 * GB, 2 * GB, 0, 0).ProjectedPercent < 90 == MemoryGate.Check(16 * GB, 2 * GB, 0, 0).Allowed, "default limit 90%");
+            // Faked readings: a PC with 31.5 GB and shared graphics, and the 1.31 GiB model.
+            ulong shared = 63 * GB / 2;
+            long compact = (long)(1.31 * GB), needed = MemoryGate.EstimateLoadBytes(compact, AsrBackend.Vulkan, true);
+            Func<ulong, double, MemoryGateResult> loadAt = delegate(ulong ram, double usedPercent)
+            {
+                return MemoryGate.Check(ram, (ulong)(ram * (100 - usedPercent) / 100), needed, 0);
+            };
+            Check(Math.Abs(loadAt(shared, 85).ProjectedPercent - 90.4) < 0.1, "the model adds 5.4% there: " + loadAt(shared, 85).Message);
+            Check(loadAt(shared, 85).Allowed && loadAt(shared, 89.5).Allowed && !loadAt(shared, 90).Allowed, "it loads with up to 89.5% in use");
+            Check(new LocalEngineConfig().MaxSystemRamPercent == 95 && MemoryGate.DefaultMaxSystemPercent == 95, "dictation and meetings load up to 95%");
+            Check(AsrWorker.SpeakerLabelCeiling(0) == 90 && AsrWorker.SpeakerLabelCeiling(95) == 90 && AsrWorker.SpeakerLabelCeiling(80) == 80, "speaker labels keep to 90%");
+            Check(!MemoryGate.Check(16 * GB, 16 * GB / 100 * 9, 0, 90).Allowed, "a limit of 90% is still 90%");
+            // The guard leaves alone whatever the gate lets in, also once the model really runs (2092 MiB measured).
+            foreach (ulong size in new[] { 8 * GB, 16 * GB, shared, 64 * GB })
+                for (double used = 60; used < 100; used += 0.1)
+                {
+                    MemoryGateResult gate = loadAt(size, used);
+                    double running = used + 100.0 * 2092 * 1024 * 1024 / size;
+                    if (gate.Allowed) Check(running < MemoryGate.ExhaustedSystemMemoryPercent
+                        && AsrWorker.EvaluateSystemPressure((int)running, false, true, 0, 0) == AsrWorker.SystemPressureAction.None, "a model loaded at " + used + "% stays loaded");
+                    else Check(gate.ProjectedPercent > 90, "nothing that 90% let in is refused");
+                }
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L) == 3584 && MemoryGate.DefaultPrivateLimitMB(527797280L) == 1536, "private limits");
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L, "cpu") == 3584 && MemoryGate.DefaultPrivateLimitMB(2352361856L, "vulkan") == 3584 + 2243 + 1024, "vulkan limit covers the WDDM mirror");
             // Strict budget: models <= 1.6 GiB (Cohere 2B Q4_K_M ~1.31 GiB) cap at 2304 MiB on CPU
@@ -1009,6 +1032,112 @@ namespace Murmur.Tests.App
             Check(LocalModelResolver.Resolve(new List<LocalModelInfo>(), null, null, null, null) == null && LocalModelResolver.Resolve(null, null, null, null, null) == null, "nothing installed");
         }
 
+        // Which model Auto takes on PCs with the compact 2B and nano, by RAM use (the loaded model included).
+        private static void TestAutoUnderMemoryPressure()
+        {
+            const double GiB = 1024.0 * 1024 * 1024;
+            LocalModelInfo good = Model("cohere-transcribe-2.0-Q4_K_M", (long)(1.31 * GiB)), small = Model("cohere-transcribe-2.0-nano-Q8_0", (long)(0.97 * GiB)),
+                q8 = Model("cohere-transcribe-2.0-Q8_0", 2352361856L);
+            List<LocalModelInfo> both = new List<LocalModelInfo> { good, small };
+            LocalHardwareFacts shared = new LocalHardwareFacts { Known = true, VulkanUsable = true, IntegratedGpu = true, FreeVramMiB = 8192, Key = "test" };
+            Func<IList<LocalModelInfo>, LocalHardwareFacts, double, double, LocalModelInfo, bool, LocalPlan> auto = delegate(IList<LocalModelInfo> installed,
+                LocalHardwareFacts facts, double ramGiB, double used, LocalModelInfo resident, bool keepSmaller)
+            {
+                ulong total = (ulong)(ramGiB * GiB);
+                return LocalModelResolver.Resolve(installed, "", null, facts, null, LocalModelPreset.Auto, (ulong)(total * (100 - used) / 100), total,
+                    resident == null ? null : resident.Id, 0, keepSmaller);
+            };
+            // RAM in GiB, use in percent, and what Auto takes with nothing loaded and with nano loaded.
+            object[][] cases =
+            {
+                new object[] { 31.5, 80, good }, new object[] { 31.5, 86, good }, new object[] { 31.5, 89, good }, new object[] { 31.5, 92, small },
+                new object[] { 16.0, 80, good }, new object[] { 16.0, 86, small }, new object[] { 16.0, 92, small },
+                new object[] { 8.0, 70, good }, new object[] { 8.0, 80, small }, new object[] { 8.0, 86, small }
+            };
+            foreach (object[] c in cases)
+            {
+                double ram = (double)c[0], used = (int)c[1];
+                string at = ram + " GB at " + used + "%";
+                foreach (LocalModelInfo resident in new[] { null, small })
+                {
+                    LocalPlan plan = auto(both, shared, ram, used, resident, false);
+                    Check(plan.Model == c[2] && plan.Backend == AsrBackend.Vulkan && plan.ShortOfMemory == (c[2] == small), at + ": " + plan.Model.Id);
+                    ulong total = (ulong)(ram * GiB);
+                    Check(plan.Model == small || MemoryGate.Check(total, (ulong)(total * (100 - used) / 100),
+                        MemoryGate.EstimateLoadBytes(good.SizeBytes, AsrBackend.Vulkan, true), 0).Allowed, at + ": the load gate lets the choice in");
+                    Check(auto(both, shared, ram, used, resident, true).Model == small, at + ": within a take that began with nano, nano stays");
+                }
+                foreach (bool keep in new[] { false, true })
+                    Check(auto(both, shared, ram, used, good, keep).Model == good && auto(both, shared, ram, 99, good, keep).Model == good, at + ": a loaded good model stays");
+            }
+            // 17 GB, GTX 1660 Ti: the only model, on the card, whatever the RAM use is.
+            foreach (int used in new[] { 80, 86, 89, 92 })
+                foreach (LocalModelInfo resident in new[] { null, q8 })
+                {
+                    LocalPlan plan = auto(new List<LocalModelInfo> { q8 }, Gpu(true, 5800), 15.9, used, resident, false);
+                    Check(plan.Model == q8 && plan.Backend == AsrBackend.Vulkan && !plan.ShortOfMemory, "home PC at " + used + "%");
+                }
+        }
+
+        // The same in a real worker process, with faked RAM readings on both sides.
+        private static void TestAutoStaysWithItsModel()
+        {
+            const string good = "cohere-transcribe-2.0-Q4_K_M", small = "cohere-transcribe-2.0-nano-Q8_0";
+            const ulong GiB = 1024UL * 1024 * 1024;
+            string root = LocalScratch(), percent = Path.Combine(root, "percent");
+            try
+            {
+                string models = Path.Combine(root, "models");
+                SetupFakeModels(root, models);
+                File.Delete(Path.Combine(models, "m", "fake-model.gguf"));
+                Touch(Path.Combine(models, "a", good + ".gguf"), 1024);
+                Touch(Path.Combine(models, "b", small + ".gguf"), 1024);
+                LocalHardwareFacts facts = new LocalHardwareFacts { Known = true, VulkanUsable = true, IntegratedGpu = true, FreeVramMiB = 8192, Key = "test" };
+                using (LocalTranscriber local = new LocalTranscriber(delegate { return facts; }))
+                {
+                    int used = 0;
+                    Action<int> ram = delegate(int value) { used = value; File.WriteAllText(percent, value.ToString(CultureInfo.InvariantCulture)); };
+                    local.SystemMemory = delegate(out ulong total, out ulong available) { total = 8 * GiB; available = total * (ulong)(100 - used) / 100; return true; };
+                    LocalEngineConfig config = FakeLocalConfig("pressure", models);
+                    config.WorkerArguments = new[] { "--fake-worker", "pressure", percent };
+                    local.Configure(config);
+                    int loads = 0;
+                    local.Diagnostic += delegate(string line) { if (line.StartsWith("Local model ", StringComparison.Ordinal)) loads++; };
+                    short[] speech = FloatsToInt16(LoudSpeech(16000));
+                    Action<string, string> takes = delegate(string model, string what)
+                    {
+                        LocalOutcome one = local.Transcribe(LoudSpeech(16000), null), two = local.TranscribeInt16(speech, 0, speech.Length, null);
+                        Check(one.Ok && one.ModelId == model && two.Ok && two.ModelId == model && !two.RetriedOnCpu,
+                            what + ": " + one.ModelId + " " + one.Error + " " + one.Message + ", " + two.ModelId + " " + two.Error);
+                    };
+                    ram(80);
+                    takes(good, "with enough memory Auto takes the good model");
+                    ram(96);
+                    local.StartNewJob();
+                    takes(good, "and keeps it at 96%");
+                    Check(loads == 1, "without another load: " + loads);
+                    ram(98);
+                    Thread.Sleep(6500);   // the memory guard unloads the idle model and tells nobody
+                    ram(94);
+                    takes(small, "a refused reload gives the audio to the small model");
+                    ram(60);
+                    loads = 0;
+                    takes(small, "which stays for the rest of the take or meeting");
+                    Check(loads == 0, "without a load: " + loads);
+                    local.StartNewJob();
+                    takes(good, "the next one goes back to the good model");
+                    for (int i = 0; i < 6; i++)
+                    {
+                        ram(i % 2 == 0 ? 94 : 60);
+                        local.StartNewJob();
+                        takes(good, "RAM around the limit changes nothing");
+                    }
+                    Check(loads == 1, "one load for all of it: " + loads);
+                }
+            }
+            finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
         private static void TestModelPresets()
         {
             const long MiB = 1024L * 1024L;
@@ -1029,7 +1158,7 @@ namespace Murmur.Tests.App
             // Auto: compact 2B Q4_K_M on Vulkan when RAM allows (discrete and integrated alike).
             Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "Auto + healthy RAM -> 2B Q4_K_M");
             Check(is_(LocalModelResolver.Resolve(all, "", null, integrated, null, LocalModelPreset.Auto, healthyAvail, healthyTotal), bigQ4.Id, AsrBackend.Vulkan), "Auto + integrated GPU + healthy RAM -> 2B Q4_K_M");
-            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + tight RAM (>85% projected) -> Nano Q8_0");
+            Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + tight RAM (over the load gate) -> Nano Q8_0");
             Check(is_(LocalModelResolver.Resolve(all, "", null, integrated, null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + integrated + tight RAM -> Nano Q8_0");
             Check(is_(LocalModelResolver.Resolve(all, "", null, Gpu(false, -1), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Cpu), "Auto + no Vulkan -> Nano on CPU");
             Check(is_(LocalModelResolver.Resolve(noBigQ4, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, healthyAvail, healthyTotal), nanoQ8.Id, AsrBackend.Vulkan), "Auto + no compact 2B installed -> Nano before 2B Q8_0");
@@ -3701,11 +3830,11 @@ namespace Murmur.Tests.App
                 paraStream = Model("parakeet-unified-en-0.6b-Q8_0", 730 * MiB);
             List<LocalModelInfo> allModels = new List<LocalModelInfo> { bigQ8, bigQ4, nanoQ8, paraStream };
             Func<LocalPlan, string, AsrBackend, bool> isPlan = delegate(LocalPlan p, string id, AsrBackend b) { return p != null && p.Model.Id == id && p.Backend == b; };
-            ulong tightTotal = 16 * GiB, tightAvail = 5 * GiB / 2;   // 84.375% already used
+            ulong tightTotal = 16 * GiB, tightAvail = 5 * GiB / 4;   // 92.2% already used
             Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal), nanoQ8.Id, AsrBackend.Vulkan),
                 "tight RAM without resident discount falls back from compact 2B to Nano");
             Check(isPlan(LocalModelResolver.Resolve(allModels, "", null, Gpu(true, 6000), null, LocalModelPreset.Auto, tightAvail, tightTotal, bigQ4.Id, bigQ4.SizeBytes), bigQ4.Id, AsrBackend.Vulkan),
-                "resident compact 2B is not double-counted near the 85% gate");
+                "resident compact 2B is not double-counted near the limit");
             Check(isPlan(LocalModelResolver.Resolve(allModels, bigQ8.Id, null, Gpu(true, 6000), null, LocalModelPreset.Auto, 24 * GiB, 32 * GiB), bigQ4.Id, AsrBackend.Vulkan),
                 "Auto ignores a stale Q8 modelId and follows the preset");
             Check(isPlan(LocalModelResolver.Resolve(allModels, bigQ8.Id, null, Gpu(true, 6000), null, LocalModelPreset.Fastest), paraStream.Id, AsrBackend.Vulkan),
@@ -4281,6 +4410,8 @@ namespace Murmur.Tests.App
             else if (request.Backend == AsrBackend.Vulkan && !vulkanAllowed) throw new AsrException(AsrError.BackendLocked, "locked");
             if (request.Backend == AsrBackend.Vulkan && request.ModelPath.Contains("vulkan-broken"))
                 throw new AsrException(AsrError.BackendUnavailable, "fake vulkan broken");
+            if (mode == "pressure" && request.ModelPath.EndsWith("2.0-Q4_K_M.gguf", StringComparison.Ordinal) && AsrWorker.SystemLoadPercent() > 88)
+                throw new AsrException(AsrError.InsufficientMemory, "fake: the gate refuses it");
             Loaded = true;
             Backend = request.Backend == AsrBackend.Vulkan ? "vulkan" : "cpu";
             Arch = "fake";

@@ -1558,6 +1558,7 @@ namespace Murmur.App
                 CancelExtraTranscriptions();
                 LocalTranscriber local = EnsureLocal();
                 ConfigureLocal();
+                if (!IsMeetingActive) local.StartNewJob();
                 local.Prewarm();
                 if (_tray != null) _tray.SetState(true, "Murmur - Listening (local engine)");
                 _log.Info("Take " + _takeId + " runs on the local engine.");
@@ -3239,6 +3240,7 @@ namespace Murmur.App
                 _meetingWarning = null;
                 _lastMeetingCaption = "00:00";
                 _lastMeetingTooltip = "Murmur - Recording meeting (00:00)";
+                if (_takeId == 0) local.StartNewJob();
                 session.Start();
                 CancelExtraTranscriptions();
                 if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Meeting, "00:00");

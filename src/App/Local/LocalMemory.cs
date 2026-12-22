@@ -13,7 +13,8 @@ namespace Murmur.App.Local
 
     public static class MemoryGate
     {
-        public const int DefaultMaxSystemPercent = 90;
+        public const int DefaultMaxSystemPercent = 95;
+        public const int SpeakerLabelMaxSystemPercent = 90;   // labels can wait, dictation and meetings cannot
         public const long LargeModelBytes = 1024L * 1024 * 1024;
         public const uint LargeModelLimitMB = 3584;   // Cohere 2B class
         public const uint DefaultLimitMB = 1536;
@@ -85,6 +86,15 @@ namespace Murmur.App.Local
             return LocalMemory.SystemMemoryLoadPercent();
         }
 
+        // A model on shared graphics takes about 370 MB more in its first run than the estimate says. Above
+        // 90% that has to fit below the point where the memory guard unloads a model at once, or a small
+        // PC would load and unload it in turns. 16 GB: 94.7%, 8 GB: 92.3%.
+        private static double LoadLimit(ulong totalPhysical, int maxPercent)
+        {
+            double room = ExhaustedSystemMemoryPercent - 100.0 * LoadOverheadBytes / totalPhysical;
+            return maxPercent <= 90 ? maxPercent : Math.Max(90, Math.Min(maxPercent, room));
+        }
+
         public static MemoryGateResult Check(ulong totalPhysical, ulong availablePhysical, long requiredBytes, int maxPercent)
         {
             MemoryGateResult result = new MemoryGateResult();
@@ -96,9 +106,10 @@ namespace Murmur.App.Local
             }
             double used = (double)(totalPhysical - Math.Min(availablePhysical, totalPhysical)) + Math.Max(0, requiredBytes);
             result.ProjectedPercent = 100.0 * used / totalPhysical;
-            result.Allowed = result.ProjectedPercent <= maxPercent;
+            double limit = LoadLimit(totalPhysical, maxPercent);
+            result.Allowed = result.ProjectedPercent <= limit;
             result.Message = String.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "Projected system RAM {0:F1}% (limit {1}%).", result.ProjectedPercent, maxPercent);
+                "Projected system RAM {0:F1}% (limit {1:0.#}%).", result.ProjectedPercent, limit);
             return result;
         }
     }

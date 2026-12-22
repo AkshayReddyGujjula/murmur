@@ -11,6 +11,11 @@ namespace Murmur.App.Local
 
     internal sealed partial class AsrWorker
     {
+        internal static int SpeakerLabelCeiling(byte requested)
+        {
+            return requested == 0 ? MemoryGate.SpeakerLabelMaxSystemPercent : Math.Min((int)requested, MemoryGate.SpeakerLabelMaxSystemPercent);
+        }
+
         private DiarizeResult Diarize(DiarizeRequest request)
         {
             IAsrDiarizer diarizer = engine as IAsrDiarizer;
@@ -19,8 +24,7 @@ namespace Murmur.App.Local
             loaded = null;
             limitBytes = 0;
             memoryTripped = false;
-            int ceiling = request.MaxSystemRamPercent == 0 ? MemoryGate.DefaultMaxSystemPercent
-                : Math.Min((int)request.MaxSystemRamPercent, MemoryGate.DefaultMaxSystemPercent);
+            int ceiling = SpeakerLabelCeiling(request.MaxSystemRamPercent);
             MemoryGateResult gate = LocalMemory.CheckSystem(MemoryGate.EstimateLoadBytes(DiarizationModelPin.SizeBytes, AsrBackend.Cpu), ceiling);
             if (!gate.Allowed) return DiarizeResult.Failure(request.Id, AsrError.InsufficientMemory, gate.Message);
 
