@@ -71,6 +71,8 @@ namespace Murmur.Tests.App
                 SpokenCorrectionsTypeCorrected();
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
+                MisheardNameWaitsForItsNextWord();
+                MeetingsAndFilesCorrectTheName();
                 SlowBoxKeepsTyping();
                 SlowPasswordAnswersKeepTyping();
                 FailedInputIsTriedAgain();
@@ -1549,6 +1551,86 @@ namespace Murmur.Tests.App
                     }
                 }
             }
+        }
+
+        // A word that may be a misheard name is typed with the next word, and only for users who have the name.
+        private static void MisheardNameWaitsForItsNextWord()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                foreach (PunctuationMode mode in Enum.GetValues(typeof(PunctuationMode)))
+                {
+                    // said | typed while its last word is open | typed when speech goes on with "then" | the end without going on
+                    string[][] cases = {
+                        new[] { "Today I asked Cloud", "Today I asked", "Today I asked Claude then", "Today I asked Claude." },
+                        new[] { "Today I saw a cloud", "Today I saw a", "Today I saw a cloud then", "Today I saw a cloud." },
+                        new[] { "Today we use Google Cloud", "Today we use Google", "Today we use Google Cloud then", "Today we use Google Cloud." },
+                        new[] { "Today I asked um Cloud", "Today I asked", "Today I asked Claude then", "Today I asked Claude." }
+                    };
+                    foreach (string[] c in cases)
+                    {
+                        foreach (bool goesOn in new[] { true, false })
+                        {
+                            AwayHarness take = NameTake(tier, mode, true);
+                            SpeakWords(take, "", c[0]);
+                            Check(take.Text == c[1], tier + " " + mode + ": waits (" + take.Text + ")");
+                            if (goesOn) { SpeakWords(take, c[0], c[0] + " then we"); Speak(take, c[0] + " then we left"); }
+                            if (goesOn) Check(take.Text.StartsWith(c[2], StringComparison.Ordinal), tier + " " + mode + ": typed with the next word (" + take.Text + ")");
+                            string end = Final(take, c[0] + (goesOn ? " then we left." : ".")), expected = goesOn ? c[2] + " we left." : c[3];
+                            Check(end == expected, tier + " " + mode + ": the end (" + end + ")");
+                        }
+                    }
+                    AwayHarness off = NameTake(tier, mode, false);
+                    SpeakWords(off, "", "Today I asked Cloud");
+                    Check(off.Text == "Today I asked Cloud", "without the name nothing waits (" + off.Text + ")");
+                }
+            }
+            // What is typed never changes, whichever word is the last one heard.
+            string said = "Um, I asked Cloud. About the garden, and Cloud, um, said. Yes. Google Cloud is fine... Cloud Opus wrote it. The cloud. Code and claud. Then Cloud's friend saw Cloud";
+            TextRules rules = NameTakeRules(true);
+            LiveTypingCommandGuard guard = new LiveTypingCommandGuard(rules);
+            foreach (PunctuationMode mode in Enum.GetValues(typeof(PunctuationMode)))
+            {
+                rules.PunctuationMode = mode;
+                TextPipeline pipeline = new TextPipeline(rules);
+                string[] words = said.Split(' ');
+                string typed = "";
+                for (int i = 1; i <= words.Length; i++)
+                {
+                    string now = pipeline.ApplyLiveSafe(String.Join(" ", words, 0, i)), none = "";
+                    TrayApp.HoldBackEnd(guard, ref now, ref none);
+                    Check(now.StartsWith(typed, StringComparison.Ordinal), mode + ": [" + typed + "] became [" + now + "]");
+                    typed = now;
+                }
+                Check(pipeline.Apply(said).StartsWith(typed, StringComparison.Ordinal), mode + ": the final text goes on from [" + typed + "]: [" + pipeline.Apply(said) + "]");
+            }
+        }
+
+        // Meetings, files and recovered audio run the same text rules.
+        private static void MeetingsAndFilesCorrectTheName()
+        {
+            string said = "um, I asked Cloud about Google Cloud.";
+            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(true)).Apply(said) == "um, I asked Claude about Google Cloud.", "meetings correct the name");
+            Check(Murmur.App.Files.FileTranscriptionEngine.CreateFaithfulPipeline(NameTakeRules(true)).Apply(said) == "um, I asked Claude about Google Cloud.", "files correct the name");
+            Check(MeetingTextRules.CreateSafePipeline(NameTakeRules(false)).Apply(said) == said, "without the name meetings keep the text");
+        }
+
+        private static TextRules NameTakeRules(bool withName)
+        {
+            TextRules rules = new TextRules();
+            if (withName) rules.Vocabulary.Add(new VocabularyRule { Term = "Claude" });
+            return rules;
+        }
+
+        private static AwayHarness NameTake(LiveTargetTier tier, PunctuationMode mode, bool withName)
+        {
+            AwayHarness take = EditTake(tier);
+            TextRules rules = NameTakeRules(withName);
+            rules.PunctuationMode = mode;
+            Set(take.App, "_textRules", rules);
+            Set(take.App, "_liveCommandGuard", new LiveTypingCommandGuard(rules));
+            Set(take.App, "_textPipeline", new TextPipeline(rules));
+            return take;
         }
 
         private static AwayHarness PauseTake(LiveTargetTier tier)
