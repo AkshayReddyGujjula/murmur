@@ -1,15 +1,16 @@
-// Builds and runs the off-screen UI screenshot harness (tools/ui-shots/UiShots.cs).
+// Builds and runs the off-screen UI screenshot harness: SettingsShots.cs for the
+// Settings window, UiShots.cs for setup, dialogs, tray menu and recording pill.
 //
-//   node scripts/ui-shots.mjs [--out <folder>] [--overlay-only]
+//   node scripts/ui-shots.mjs [--settings [part]] [--out <folder>] [--scratch <folder>] [--overlay-only]
 //
 // The harness exe is compiled from the real app sources into a scratch folder
-// under D:\murmur-dev\tmp (never the repo, never the installed Murmur), with
+// under .test-output (never the installed Murmur), with
 // TEMP/TMP pinned there too. Murmur keeps its data beside the exe in a `data`
 // folder, so the scratch copy is fully isolated: it only ever sees the fake
 // seeded history/stats/settings the harness writes. Nothing here launches
 // build\Murmur.exe, touches %LOCALAPPDATA%\Murmur, opens the microphone, or
-// sends input. Output PNGs + index.md land in D:\murmur-dev\ui-audit\before
-// by default. This tool is not shipped: scripts/package.mjs only copies
+// sends input. Output PNGs + index.md land in
+// .test-output/ui-shots by default. This tool is not shipped: scripts/package.mjs only copies
 // Murmur.exe, Install.ps1 and README.txt into the release zip.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
@@ -20,8 +21,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 if (process.platform !== 'win32') throw new Error('The UI screenshot harness is Windows-only.');
 
 const args = process.argv.slice(2);
-let outDir = 'D:\\murmur-dev\\ui-audit\\before';
-let scratch = 'D:\\murmur-dev\\tmp\\ui-shots';
+let outDir = join(root, '.test-output', 'ui-shots');
+let scratch = join(root, '.test-output', 'shots', 'ui');
 let overlayOnly = false;
 let settings = null; // --settings [part]: only the WPF Settings window
 for (let i = 0; i < args.length; i++) {

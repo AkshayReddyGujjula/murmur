@@ -11,10 +11,10 @@
 //   SW_SHOWNOACTIVATE; SetForegroundWindow is never called and no real
 //   keyboard/mouse input is sent. State changes are plain property sets.
 // - Data lives beside this exe (AppDataLocation: <exeDir>\data), which the
-//   driver puts under D:\murmur-dev\tmp. Only fake history/stats/settings
+//   driver puts under .test-output. Only fake history/stats/settings
 //   are seeded there. The microphone is never opened: the setup
-//   Microphone page is built without its meter, and Teach-a-word is shown
-//   in its not-ready state (no model in the scratch store).
+//   Microphone page is built without its meter.
+// - The Settings window has its own tool: SettingsShots.cs.
 // - Every form opened is closed again; the run logs the foreground window
 //   before/after so any accidental activation is visible in harness.log.
 using System;
@@ -79,8 +79,7 @@ namespace Murmur.UiShots
         private const uint SwpShowWindow = 0x0040;
         private const int Offscreen = -32000;
 
-        // STA is required: controls with AllowDrop (FilesPane) register for
-        // OLE drag-and-drop, which throws ThreadStateException on an MTA
+        // Windows Forms needs an STA
         // thread. The exception handlers below guarantee the harness never
         // shows a dialog: every failure is logged and exits non-zero.
         [STAThread]
@@ -163,23 +162,11 @@ namespace Murmur.UiShots
                 return;
             }
 
-            SettingsForm settings = null;
-            try
-            {
-                settings = new SettingsForm(_dataDir);
-                ShowOffscreen(settings);
-                Pump(500);
-                CaptureSettingsPanes(settings);
-                CaptureDialogs(settings);
-                CaptureMenus(settings);
-            }
-            finally
-            {
-                if (settings != null) { CloseForm(settings); }
-            }
+            try { CaptureDialogs(); }
+            catch (Exception error) { Fail("dialogs", error); }
 
-            try { CaptureSettingsHistoryOff(); }
-            catch (Exception error) { Fail("settings-history-off", error); RestoreHistoryOn(); }
+            try { CaptureMenus(); }
+            catch (Exception error) { Fail("menus", error); }
 
             try { CaptureSetup(); }
             catch (Exception error) { Fail("setup", error); }
@@ -252,180 +239,20 @@ namespace Murmur.UiShots
             Log("Seeded isolated data under " + _dataDir);
         }
 
-        private static void RestoreHistoryOn()
-        {
-            try
-            {
-                AppSettings settings = AppSettings.Load(SettingsPath);
-                settings.KeepHistory = true;
-                settings.Save(SettingsPath);
-            }
-            catch (Exception error) { Log("restore history-on failed: " + error.Message); }
-        }
-
-        // ---------- settings window ----------
-
-        private static readonly string[] PaneNames = { "General", "Shortcuts", "Paste", "Engine", "Text", "Models", "Meetings", "Files", "History", "Stats", "About" };
-
-        private static void CaptureSettingsPanes(SettingsForm form)
-        {
-            Size normalClient = form.ClientSize;
-            foreach (string paneName in PaneNames)
-            {
-                Step("settings pane " + paneName, delegate
-                {
-                    form.ShowPaneByName(paneName);
-                    Pump(PanePumpMs(paneName));
-                    Panel pane = GetPane(form, paneName);
-                    if (paneName == "General") { FitAndPrint(form, pane, "settings-general-01-history-on.png", "Settings > General (history on: limit enabled)"); CaptureTitleBar(form); }
-                    else if (paneName == "Shortcuts")
-                    {
-                        FitAndPrint(form, pane, "settings-shortcuts-01-hybrid.png", "Settings > Shortcuts (Hybrid mode, hold threshold enabled)");
-                        ComboBox mode = FindControl<ComboBox>(pane, delegate(ComboBox c) { return c.AccessibleName == "Shortcut mode"; });
-                        if (mode != null) { mode.SelectedIndex = 2; Pump(250); FitAndPrint(form, pane, "settings-shortcuts-02-toggle.png", "Settings > Shortcuts (Toggle mode: hold threshold disabled)"); mode.SelectedIndex = 0; Pump(250); }
-                    }
-                    else if (paneName == "Paste")
-                    {
-                        FitAndPrint(form, pane, "settings-paste-01-autopaste-off.png", "Settings > Paste (auto paste off: destination/Enter/return controls disabled)");
-                        CheckBox auto = FindCheck(pane, "Paste automatically");
-                        if (auto != null)
-                        {
-                            auto.Checked = true; Pump(250);
-                            FitAndPrint(form, pane, "settings-paste-02-autopaste-on.png", "Settings > Paste (auto paste on: destination enabled)");
-                            auto.Checked = false; Pump(250);
-                        }
-                    }
-                    else if (paneName == "Text") CaptureTextPane(form, pane);
-                    else if (paneName == "Meetings")
-                    {
-                        FitAndPrint(form, pane, "settings-meetings-01-detection-off.png", "Settings > Meetings (detection off: app checkboxes disabled)");
-                        CheckBox detect = FindCheck(pane, "Ask to record when a meeting starts");
-                        if (detect != null)
-                        {
-                            detect.Checked = true; Pump(300);
-                            FitAndPrint(form, pane, "settings-meetings-02-detection-on.png", "Settings > Meetings (detection on: per-app checkboxes enabled)");
-                            detect.Checked = false; Pump(250);
-                        }
-                    }
-                    else if (paneName == "Files") CaptureFilesPane(form, pane);
-                    else if (paneName == "History")
-                    {
-                        FitAndPrint(form, pane, "settings-history-01-none-selected.png", "Settings > History (seeded entries, nothing selected: Copy/Delete/Add disabled)");
-                        ListView list = FindControl<ListView>(pane, delegate(ListView l) { return l.AccessibleName == "Recent transcripts"; });
-                        if (list != null && list.Items.Count > 0) { list.Items[0].Selected = true; Pump(300); }
-                        FitAndPrint(form, pane, "settings-history-02-selected.png", "Settings > History (first entry selected: preview filled, actions enabled)");
-                        if (list != null && list.Items.Count > 0) { list.Items[0].Selected = false; Pump(200); }
-                    }
-                    else
-                    {
-                        string slug = paneName.ToLowerInvariant();
-                        FitAndPrint(form, pane, "settings-" + slug + "-01.png", "Settings > " + paneName);
-                    }
-                    form.ClientSize = normalClient;
-                    Pump(150);
-                });
-            }
-        }
-
-        private static int PanePumpMs(string paneName)
-        {
-            if (paneName == "Models") return 16000;   // hardware-summary child process
-            if (paneName == "Engine" || paneName == "Meetings") return 1200;
-            return 550;
-        }
-
-        private static void CaptureTextPane(SettingsForm form, Panel pane)
-        {
-            TabControl tabs = FindControl<TabControl>(pane, delegate(TabControl t) { return true; });
-            FitAndPrint(form, pane, "settings-text-01-cleanup-replacements.png", "Settings > Text (clean-up toggles + Replacements tab; voice commands grid below)");
-            if (tabs == null || tabs.TabCount < 4) return;
-            tabs.SelectedIndex = 1; Pump(300);
-            FitAndPrint(form, pane, "settings-text-02-vocabulary.png", "Settings > Text > Vocabulary tab (Add word / Teach a word buttons)");
-            tabs.SelectedIndex = 2; Pump(300);
-            FitAndPrint(form, pane, "settings-text-03-snippets.png", "Settings > Text > Snippets tab (Mid-dictation checkbox column)");
-            tabs.SelectedIndex = 3; Pump(300);
-            TextBox testIn = FindControl<TextBox>(pane, delegate(TextBox t) { return t.AccessibleName == "Test text, as if dictated"; });
-            if (testIn != null) testIn.Text = "um so the murmur app on tuesday sorry wednesday costs 4000 dollars";
-            Pump(300);
-            FitAndPrint(form, pane, "settings-text-04-test.png", "Settings > Text > Test tab (sample input run through the rules)");
-            tabs.SelectedIndex = 0; Pump(200);
-        }
-
-        private static void CaptureFilesPane(SettingsForm form, Panel pane)
-        {
-            FitAndPrint(form, pane, "settings-files-01-empty.png", "Settings > Files (empty queue, save next to source on)");
-            CheckBox nextToSource = FindCheck(pane, "Save transcripts next to each source file");
-            if (nextToSource != null) { nextToSource.Checked = false; Pump(300); }
-            FitAndPrint(form, pane, "settings-files-02-choose-output.png", "Settings > Files (next-to-source off: \"Change output folder…\" enabled)");
-            if (nextToSource != null) nextToSource.Checked = true;
-
-            ListView queue = GetPrivateField<ListView>(pane, "_queue");
-            ProgressBar progress = GetPrivateField<ProgressBar>(pane, "_progress");
-            Label status = GetPrivateField<Label>(pane, "_status");
-            if (queue != null)
-            {
-                ListViewItem item = new ListViewItem("sample-recording.wav");
-                item.Tag = @"D:\murmur-dev\tmp\ui-shots\sample-recording.wav";
-                item.SubItems.Add("Transcribing");
-                queue.Items.Add(item);
-            }
-            if (progress != null) progress.Value = 450;
-            if (status != null) status.Text = "Transcribing sample-recording.wav (chunk 2/6) - about 12s left";
-            SetPrivateField(pane, "_running", true);
-            InvokePrivate(pane, "UpdateButtons", null);
-            Pump(350);
-            FitAndPrint(form, pane, "settings-files-03-running.png", "Settings > Files (running state: fake queued file, progress at 45%, controls disabled)");
-            SetPrivateField(pane, "_running", false);
-            InvokePrivate(pane, "UpdateButtons", null);
-            Pump(200);
-        }
-
-        private static void CaptureTitleBar(SettingsForm form)
-        {
-            // Whole-window PrintWindow already includes the non-client area;
-            // save a titled crop of just the top strip for a closer look.
-            // The harness never activates windows, so this is the inactive
-            // frame; the dark active caption comes from Theme.ApplyDarkTitleBar.
-            using (Bitmap whole = PrintWindowToBitmap(form))
-            {
-                int strip = Math.Min(whole.Height, Math.Max(36, form.Font.Height * 2));
-                using (Bitmap crop = whole.Clone(new Rectangle(0, 0, whole.Width, strip), whole.PixelFormat))
-                {
-                    SavePng(crop, "settings-titlebar.png", "Settings window title bar strip (inactive frame: harness windows are never activated; caption colour is the dark DWM title bar)");
-                }
-            }
-        }
-
-        private static void CaptureSettingsHistoryOff()
-        {
-            AppSettings settings = AppSettings.Load(SettingsPath);
-            settings.KeepHistory = false;
-            settings.Save(SettingsPath);
-            SettingsForm form = new SettingsForm(_dataDir);
-            try
-            {
-                ShowOffscreen(form);
-                Pump(500);
-                Size normalClient = form.ClientSize;
-                form.ShowPaneByName("General");
-                Pump(600);
-                FitAndPrint(form, GetPane(form, "General"), "settings-general-02-history-off.png", "Settings > General (history off: \"Keep the last\" disabled)");
-                form.ClientSize = normalClient;
-                form.ShowPaneByName("History");
-                Pump(600);
-                FitAndPrint(form, GetPane(form, "History"), "settings-history-00-off.png", "Settings > History with history turned off");
-                form.ClientSize = normalClient;
-            }
-            finally
-            {
-                CloseForm(form);
-                RestoreHistoryOn();
-            }
-        }
-
         // ---------- dialogs ----------
 
-        private static void CaptureDialogs(SettingsForm host)
+        private static void CaptureDialogs()
+        {
+            using (Form host = new Form())
+            {
+                host.Text = "Murmur";
+                ShowOffscreen(host);
+                CaptureDialogs(host);
+                CloseForm(host);
+            }
+        }
+
+        private static void CaptureDialogs(Form host)
         {
             Step("dialog theme confirm", delegate
             {
@@ -440,29 +267,6 @@ namespace Murmur.UiShots
                 {
                     Theme.ShowAlert(host, "Murmur needs the microphone permission before it can dictate. Open Windows Settings > Privacy > Microphone and allow desktop apps.");
                 }, host, "dialog-theme-alert.png", "Theme.ShowAlert example (single OK button, long wrapped text)");
-            });
-            Step("dialog add word", delegate
-            {
-                CaptureModal(delegate
-                {
-                    string term, heard;
-                    AddWordDialog.Ask(host, host, "Murmur", "murmer", out term, out heard);
-                }, host, "dialog-add-to-vocabulary.png", "Add to vocabulary dialog (Correct spelling / Sounds like)");
-            });
-            Step("dialog snippet editor", delegate
-            {
-                object pane = GetPane(host, "Text");
-                CaptureModal(delegate { InvokePrivate(pane, "EditSnippet", new object[] { 0 }); }, host, "dialog-snippet-editor.png", "Snippet text editor (Text > Snippets, Edit text)");
-            });
-            Step("dialog teach a word", delegate
-            {
-                using (TeachWordDialog dialog = new TeachWordDialog(host))
-                {
-                    ShowOffscreen(dialog);
-                    Pump(4000);
-                    PrintFormToFile(dialog, "dialog-teach-a-word.png", "Teach a word dialog (offline engine not ready in scratch store: Open Models shown; ready state needs a downloaded model)");
-                    dialog.Close();
-                }
             });
         }
 
@@ -507,7 +311,7 @@ namespace Murmur.UiShots
 
         // ---------- menus ----------
 
-        private static void CaptureMenus(SettingsForm settingsForm)
+        private static void CaptureMenus()
         {
             Step("tray menu", delegate
             {
@@ -537,15 +341,6 @@ namespace Murmur.UiShots
                     ContextMenuStrip menu = tray.MenuForTests;
                     CaptureStrip(menu, "tray-menu.png", "Tray context menu (representative idle items with headers, checks, separators and submenus)");
                 }
-            });
-            Step("history context menu", delegate
-            {
-                Panel pane = GetPane(settingsForm, "History");
-                ListView list = FindControl<ListView>(pane, delegate(ListView l) { return l.AccessibleName == "Recent transcripts"; });
-                Control menuOwner = list != null ? (Control)list : pane;
-                ContextMenuStrip menu = menuOwner.ContextMenuStrip;
-                if (menu == null) throw new InvalidOperationException("history context menu not found");
-                CaptureStrip(menu, "settings-history-context-menu.png", "History right-click menu (Add to vocabulary / Copy transcript)");
             });
         }
 
@@ -1177,15 +972,6 @@ namespace Murmur.UiShots
             }
             scrollable.AutoScrollPosition = Point.Empty;
             Pump(150);
-        }
-
-        private static Panel GetPane(SettingsForm form, string paneName)
-        {
-            Array panes = GetPrivateFieldValue(form, "_panes") as Array;
-            int index = Array.IndexOf(PaneNames, paneName);
-            Panel pane = panes != null && index >= 0 && index < panes.Length ? panes.GetValue(index) as Panel : null;
-            if (pane == null) throw new InvalidOperationException("pane not built: " + paneName);
-            return pane;
         }
 
         private static IEnumerable<Control> AllControls(Control root)

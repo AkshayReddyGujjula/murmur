@@ -46,7 +46,7 @@ namespace Murmur.App.Files
             "  --format <fmts> txt, md, srt, vtt, all, or a comma list like txt,srt (default: txt,md)\r\n" +
             "\r\n" +
             "Exit codes: 0 ok/help, 1 usage, 2 file not found, 3 decode failed (unsupported,\r\n" +
-            "damaged or DRM-protected file), 4 local engine not ready (see Settings > Models),\r\n" +
+            "damaged or DRM-protected file), 4 local engine not ready (see Settings > Advanced),\r\n" +
             "5 transcription failed, 6 cancelled, 7 output write failed.\r\n" +
             "\r\n" +
             "Murmur.exe is a Windows app, so a console prompt does not wait for it. To see progress,\r\n" +

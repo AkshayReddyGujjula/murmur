@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 namespace Murmur.App.Ui
 {
-    // The one dark theme for every Murmur window. SettingsForm's Ink/Muted/... members and
-    // the setup wizard's colours point here, so retokening this class restyles the app.
+    // The one dark theme for every Murmur window. Styles.xaml has the same colours for Settings,
+    // and the setup wizard's colours point here.
     // Palette (all text pairings meet WCAG AA on Window/Card):
     //   Window #0B0B0D, Sidebar #111114, Card #16161A inputs/cards, Raised #1F1F26 hover,
     //   Line #26262B, Text #F4F4F5, Muted #93939E, Link #84B8FF, Error #FF6A5E,

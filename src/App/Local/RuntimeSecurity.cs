@@ -409,7 +409,7 @@ namespace Murmur.App.Local
         }
 
         internal const string PrivateRuntimeAdvice =
-            " In Settings > Models, use \"Download recommended model\" to install a private copy of the runtime,"
+            " In Settings > Advanced, use \"Download the best for this PC\" to install a private copy of the runtime,"
             + " or remove write access for other users from this folder.";
 
         // NT SERVICE\TrustedInstaller (owns Windows system files).

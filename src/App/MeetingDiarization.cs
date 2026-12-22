@@ -77,7 +77,7 @@ namespace Murmur.App
             string model = InstalledPath(root);
             if (model == null) throw new IOException("Download Nemotron-3 Diarization in Settings > Meetings.");
             string runtime = LocalRuntime.Resolve(settings.RuntimeDirectory, root);
-            if (runtime == null) throw new IOException("Install a speech runtime in Settings > Models.");
+            if (runtime == null) throw new IOException("Install a speech runtime in Settings > Advanced.");
             var options = new AsrClientOptions { WorkerPath = executable, RuntimeDirectory = runtime };
             return DiarizationRewrite.Apply(meeting.FolderPath, meeting.Manifest, settings.MeetingEchoDedup, true, delegate(string systemWav)
             {

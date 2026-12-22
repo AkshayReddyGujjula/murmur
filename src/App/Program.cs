@@ -986,7 +986,7 @@ namespace Murmur.App
             if (!_hotkeyReady)
             {
                 _log.Info("Shortcut unavailable: " + ShortcutLabel());
-                if (background) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Shortcuts.");
+                if (background) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Dictation.");
             }
             else if (background) _tray.Notify("Hold-to-talk unavailable", "Using " + ShortcutLabel() + " to start and stop.");
             if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
@@ -1403,7 +1403,7 @@ namespace Murmur.App
                 _hotkeyReady = _hotkeys.Register(FallbackBinding());
                 if (_settings.DictationShortcut.IsModifierOnly && _tray != null)
                     _tray.Notify("Hold-to-talk unavailable", _settings.DictationShortcut.Label + " needs hold-to-talk. Using " + FallbackBinding().Label + " instead.");
-                if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Shortcuts.");
+                if (!_hotkeyReady && _tray != null) _tray.Notify("Shortcut unavailable", ShortcutLabel() + " is used by another app. Pick another in Settings > Dictation.");
                 if (!_settings.PasteLastShortcut.IsEmpty && !_hotkeys.RegisterPasteLast(_settings.PasteLastShortcut))
                     _log.Info("Paste-last shortcut unavailable: " + _settings.PasteLastShortcut.Label);
                 if (!_settings.MeetingShortcut.IsEmpty && !_hotkeys.RegisterMeeting(_settings.MeetingShortcut))
@@ -3139,9 +3139,9 @@ namespace Murmur.App
             string whyNotReady;
             if (!local.IsReady(out whyNotReady))
             {
-                string message = "Meetings require a local speech model (" + (whyNotReady ?? "open Settings > Models") + ").";
+                string message = "Meetings require a local speech model (" + (whyNotReady ?? "open Settings > Advanced") + ").";
                 _log.Info("Meeting start blocked: " + message);
-                if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Error, "Meetings need a local model - see Settings > Models");
+                if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Error, "Meetings need a local model - see Settings > Advanced");
                 NotifyUnlessOnPill("Local model required", message);
                 return;
             }
@@ -3651,7 +3651,7 @@ namespace Murmur.App
             LocalTranscriber local;
             if (!File.Exists(record.WavPath) || !PrepareLocalForExtraWork(out local))
             {
-                if (_tray != null) _tray.Notify("Retry last take", File.Exists(record.WavPath) ? "The offline model isn't ready. See Settings > Models." : "That recording is no longer available.");
+                if (_tray != null) _tray.Notify("Retry last take", File.Exists(record.WavPath) ? "The offline model isn't ready. See Settings > Advanced." : "That recording is no longer available.");
                 return;
             }
             _retryRunning = true;

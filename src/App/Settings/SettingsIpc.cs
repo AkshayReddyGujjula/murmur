@@ -9,7 +9,7 @@ namespace Murmur.App.Settings
     // The settings process and the tray talk through registered window messages sent to a
     // message-only window the tray owns. Settings themselves travel through settings.ini and
     // text-rules.json (atomic writes); the messages only say "reload" or ask for one action.
-    // The one exception is WM_COPYDATA, which carries the starting word for Teach a Word, and a short
+    // The one exception is WM_COPYDATA, which carries a short
     // recording to the tray's loaded speech model and its text back. Those are the user's words: they
     // are never logged or written to disk here.
     internal static class SettingsIpc

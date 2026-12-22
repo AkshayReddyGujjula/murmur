@@ -381,7 +381,7 @@ namespace Murmur.Tests.App
 
             public bool IsReady(out string reason)
             {
-                reason = ready ? null : "No local model installed - see Settings > Models";
+                reason = ready ? null : "No local model installed - see Settings > Advanced";
                 return ready;
             }
 

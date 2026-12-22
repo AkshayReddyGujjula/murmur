@@ -7655,7 +7655,7 @@ namespace Murmur.Tests.App
         private static void PillAlertWordsMatchTheApp()
         {
             foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
-                "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
+                "No local model installed - see Settings > Advanced", "Meetings need a local model - see Settings > Advanced", "Could not start meeting recording", "Local engine runtime not found - see Settings > Advanced" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
             Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
                 && Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone stopped delivering audio.").Alert == Murmur.App.Ui.PillAlert.MicStopped, "a stuck microphone needs a restart, not a cable");

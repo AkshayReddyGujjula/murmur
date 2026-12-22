@@ -34,17 +34,17 @@ public sealed class AppSettings {
     public MouseTrigger MouseTrigger = MouseTrigger.None;   // None | XButton1 | XButton2
     public void NormalizeShortcuts();           // invalid/duplicate bindings -> defaults (see Input)
     public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
-    public bool PillAlerts = true;              // Settings > General > Show alerts on the recording pill (read live)
+    public bool PillAlerts = true;              // Settings > Dictation > Show problems on the recording pill (read live)
     public bool KeepHistory = true;
     public int HistoryLimit = 25;               // clamp 1..200
     public bool AutoPaste = false;
     public PasteDestination PasteInto = OriginalWindow;  // OriginalWindow | CurrentWindow | CopyOnly; one-time PasteTargetChosen migration moves pre-0.2 CurrentWindow files to OriginalWindow (explicit ReturnToPreviousWindow preserved)
-    public bool ReturnToPreviousWindow = true;  // Settings > Paste > Return me to the window I was in
-    public bool RestoreMinimizedTarget = false; // Settings > Paste > Also switch back to a minimized window
+    public bool ReturnToPreviousWindow = true;  // Settings > Dictation > Return me to the window I was in
+    public bool RestoreMinimizedTarget = false; // Settings > Dictation > Also switch back to a minimized window
     public bool EscapeCancels = true;
     public bool PrivateClipboard = true;        // tray: Keep transcripts out of clipboard history
-    public bool SendEnterAfterPaste = false;    // Settings > Paste > Press Enter after pasting
-    public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Models)
+    public bool SendEnterAfterPaste = false;    // Settings > Dictation > Press Enter after pasting
+    public string ModelsDirectory = null;       // absolute folder; null = <data>\models (Settings > Advanced)
     public string LocalModelId = null;          // .gguf file name without extension; Specific preset only (pre-preset files with an id load as Specific)
     public LocalModelMode LocalModelMode = Auto; // Auto | Fastest | BestQuality | Specific
     public LocalBackendMode LocalBackend = Auto;// Auto | Vulkan | Cpu
@@ -223,7 +223,7 @@ replace that session's clipboard. Neither test mode sends input.
   The check is repeated just before injection (and before Enter-after-paste); when paste is skipped
   because of a password field, tray notices never tell the user to press Ctrl+V. With auto paste off
   the destination is unknown and the transcript is always copied.
-- **If I switch windows while Murmur is finishing** (`PasteInto`, Settings > Paste and setup). At take
+- **If I switch windows while Murmur is finishing** (`PasteInto`, Settings > Dictation and setup). At take
   start Murmur remembers the foreground window, its process ID and process start time, and the focused
   control (`GetGUIThreadInfo`); the caret is not recorded. At delivery, if the foreground is still that
   window and the focused control is unchanged (or was unknown at start), delivery is unchanged. Moving
@@ -785,7 +785,7 @@ The pill stretches sideways to say what went wrong and what to do, and springs b
   notices. Alerts that have no such notice are only written down.
 - **Recent problems** (`Core/ProblemLog.cs`). Every alert goes to the log and to `problems.txt` in the app data
   folder: UTC time, tab, the fixed text with an `AsrError` name at most. Never a transcript, window title, file
-  content, vocabulary or the original message. Settings > General > Troubleshooting shows the last 20 with Copy
+  content, vocabulary or the original message. Settings > Advanced > Troubleshooting shows the last 20 with Copy
   and Clear. Both processes write it, so a line is appended and readers skip what they cannot parse.
 - **Screen readers.** `AccessibleName` is "Murmur: <alert>", or "Murmur recording, live typing paused".
 
@@ -805,8 +805,8 @@ Window/Sidebar/Card) sits below Muted on every surface, so a disabled control is
 never more prominent than an enabled one. Text pairings on Window/Card meet WCAG AA;
 Muted also meets AA on Selection.
 The accent is soft white: primary fills are Text with near-black lettering.
-`SettingsForm`'s Ink/Muted/Surface/Line/Link/... members point here, and the
-setup wizard and every pane read them, so one retoken restyles all windows.
+The setup wizard and the dialogs read these members; the Settings window has the same colours in
+`SettingsUi/Look.cs` and `Styles.xaml`, so change both.
 
 ```csharp
 public static class Theme {
@@ -829,7 +829,7 @@ public static class Theme {
 
 Body text is the system message font **one point larger** (9 pt -> 10 pt typical),
 scaled by the window DPI ratio; headings/sections scale proportionally (`HeadingScale`,
-`SectionScale` in SettingsForm). Layouts are AutoSize/scroll-based, so nothing clips
+`SectionScale` in FormStyle). Layouts are AutoSize/scroll-based, so nothing clips
 at 100% or 150% DPI. Stock buttons are restyled flat-dark with the LineStrong enabled
 border; the wizard's already-flat pair keeps its (token-identical) colours — Ink fill
 for the one footer primary, Card fill + LineStrong edge for every in-page secondary —
@@ -932,13 +932,17 @@ the store lock). A loaded model does not keep
 its GGUF open: transcribe.cpp 0.6.0 reads it into memory.
 
 A runtime that is otherwise verified is still not reused when other users can write to it (see the
-worker's runtime ACL rule). In that case **Download recommended model** installs a private copy and
+worker's runtime ACL rule). In that case **Download the best for this PC** installs a private copy and
 **Use this model** selects it. The Engine pane shows the same problem under the runtime folder.
 
-## Settings window (`src/App/Settings/`, namespace `Murmur.App.Settings`)
+## Settings window (`src/App/SettingsUi/`, `src/App/Settings/`)
 
-Test file: `tests/App/SettingsTests.cs` (group `Settings`). Like Program.cs, this folder
-composes other modules (Core, Models, Hardware, Ui); no other module references it.
+Test files: `tests/App/SettingsUiTests.cs` (group `SettingsUi`, the window) and `tests/App/SettingsTests.cs`
+(group `Settings`, the logic and messages). `SettingsUi` is the WPF window; `Settings` holds what the window,
+setup and the tray share, and the WinForms dialogs. Like Program.cs, both compose other modules.
+
+**WPF only here.** Only the `--settings` process may load a WPF assembly. The tray must never touch a type of
+`Murmur.App.SettingsUi`, except `SettingsPages`, which has no WPF in it.
 
 **Processes.** `Murmur.exe --settings` (exact, case-sensitive, alone) opens the window in its
 own process, which exits when the window closes, so the resident tray never loads the
@@ -947,21 +951,20 @@ self-install, no desktop-integrity gate. It is single-instance per session throu
 `Local\Murmur.Settings.<user SID>`; a second launch finds the visible "Murmur Settings" window
 owned by a process with the same image name, restores and focuses it, and exits. Only this
 process opts into per-monitor v2 DPI (`SetProcessDpiAwarenessContext(-4)`, falling back to
-`SetProcessDpiAwareness(2)`); the tray keeps its system-aware setup. The form handles
-`WM_DPICHANGED` itself: fonts are the system message font scaled by window DPI / system DPI,
-pixel sizes go through `Px`, and built panes are rebuilt from disk. `Murmur.exe --hardware-summary`
-prints `ModelsPane.Describe(HardwareProbe.Run())` to stdout and exits; the Models pane runs it as a
+`SetProcessDpiAwareness(2)`); the tray keeps its system-aware setup. WPF scales the
+window itself; setup and the dialogs handle `WM_DPICHANGED` (`ScaledForm`). `Murmur.exe --hardware-summary`
+prints a description of `HardwareProbe.Run()` to stdout and exits; the Advanced page runs it as a
 child so WMI and GPU driver libraries never stay loaded (in-process they added about 50 MB).
 
 **Saving.** Every control saves as it changes (no OK/Apply); a "✓ Saved" label shows briefly.
 `UpdateSettings` re-reads settings.ini, applies the one change, saves atomically
 (`AppSettings.Save`) and posts `Murmur.SettingsChanged`. Shortcut changes are validated first
 (`ShortcutValidation.Check`: dictation required, paste-last and meeting need a main key, no
-conflicts) because `NormalizeShortcuts` would silently repair them. The Text pane saves the
-whole `TextRules` (atomic) only when every non-blank row is within the TextPipeline limits
+conflicts) because `NormalizeShortcuts` would silently repair them. Each change of a word list
+re-reads text-rules.json, applies the one change and writes it (atomic) only within the TextPipeline limits
 (phrase ≤ 200, replacement and snippet text ≤ 4000, ≤ 16 sounds-like per term, ≤ 2000 entries
-per list); bad rows get a row error and nothing is written. Flags the pane does not show are
-carried over from the loaded file. If text-rules.json cannot be read, the pane never writes it.
+per list); otherwise the entry shows why and nothing is written.
+If text-rules.json cannot be read, the window never writes it.
 Autostart is written directly (`Autostart.Set` with this exe path, which is the tray's path).
 On activation the window compares settings.ini, text-rules.json and history.dat write times and
 reloads what changed, so tray-menu changes appear when the window is re-activated.
@@ -978,18 +981,19 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateNow` | PostMessage | the same as clicking Update Murmur in the tray menu (see Updates); the tray shows the result |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
-| `Murmur.OpenTeachWord` | PostMessage | opens the tray-hosted Teach a word dialog, reusing the single warm local worker |
+| `Murmur.PrepareSpeech` | SendMessageTimeout | loads the speech model for Teach a word and Try it; 0 when none is installed |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
 | `Murmur.OpenBackupRecovery` | PostMessage | opens the tray-hosted `BackupRecoveryDialog` for manual backup recovery/copy |
 
-**Teach a word prefill (`WM_COPYDATA`).** History's Teach-from-transcript sends the selected preview text
-(one line, at most `TextRules.MaxPhraseLength` characters) to the tray message window as `WM_COPYDATA`
-(`dwData` magic `MRW1` = `0x4D525731`, UTF-16 payload, 3 s timeout via `SettingsIpc.SendTeachPrefill`).
-The tray copies and re-sanitizes it (controls to spaces, trimmed, capped, never ending in half a surrogate
-pair), posts `ShowTeachWordDialog(term)` to the UI thread (the sender blocks on the reply, so no dialog
-opens inside `WndProc`), and replies 1 for a well-formed term; any other outcome falls back to
-the plain `Murmur.OpenTeachWord` dialog, then the settings-process dialog. The term is never logged or
-written to disk by the IPC code.
+**Speech for Settings (`WM_COPYDATA`).** Teach a word and Try it record in the settings process and let the tray's
+loaded model write the text: `MRW2` (a number, then 16 kHz 16-bit audio) to the tray, `MRW3` (the number, 1 = text or
+0 = problem, then UTF-16) back to the window. Both sides accept only a window of another process of this same
+Murmur.exe (`SettingsIpc.IsOurWindow`). Audio and text are never logged or written to disk. Without a tray the
+settings process loads the model itself.
+
+**Places.** `SettingsPages` maps a name to a page and a group on it. The older names (`General`, `Shortcuts`,
+`Paste`, `Engine`, `Text`, `Models`, `Stats`, `About`) stay valid. A second launch sends the number of the place to
+the open window (`Murmur.ShowSettingsPlace`), so the order of the list must not change between the two.
 
 `SettingsDiff` flags: `Shortcuts` (dictation, mode, hold threshold, paste-last, meeting, mouse,
 Esc) → hook `Configure` or fallback re-registration; `Overlay` → `PlaceAtTop`; `KeepHistory` off → clear and delete history.dat;
@@ -1005,69 +1009,33 @@ so a write from the settings process would be lost on the next take (TranscriptH
 in-process only). The window therefore reads history.dat read-only (DPAPI, same user) and asks
 the tray to delete or clear. Only when no tray window exists does it edit the file itself.
 
-**Panes.** General (autostart, Run setup again…, recording pill position, alerts on the pill, keep history +
-limit, clear history, recent problems with Copy and Clear, logs folder) · Shortcuts (`RecorderBox` recorder + presets, mode with explanation, hold threshold
-100–1000 ms, mouse side button, Esc cancels, paste-last and meeting recorders, inline conflict
-error) · Paste (auto paste, destination, Enter after paste, private clipboard) · Engine (model preset Auto / Fastest / Best quality / Specific model (with resolved-model note), backend Auto / GPU
-(Vulkan) / CPU, style Clean / Verbatim, adaptive microphone cleanup toggle, live preview Off / Caption pill / Type
-live into the app / Both, speculative typing toggle, keep loaded 1–240 minutes, runtime folder with Change… and Use
-default, and "Test local engine", which probes the GPU in a child, then loads the model in a worker child of the
-settings process and transcribes a generated 1 s tone, reporting model, backend, load and run time; no microphone
-audio) ·
-Text (five clean-up toggles, `PunctuationMode` selector `FewerBreaks` / `Balanced` / `Minimal`, plus caret-aware
-spacing/capitalization, context vocabulary and auto-learn correction suggestions with "Review suggested words…"
-opening `CorrectionReviewDialog` via tray IPC; Replacements, Vocabulary and Snippets grids, Snippets with a Mid-dictation
-column (`Anywhere`); vocabulary CSV import/export as `Term,SoundsLike1|SoundsLike2` with RFC 4180 quoting,
-merged by term; Add word… and Teach a word…; a live Test tab that also notes "then presses Enter"; open the
-rules file; a "Use voice commands and spoken corrections" checkbox, off by default, with the self-corrections toggle and the
-Voice commands grid greyed out under it while it is off; the grid has phrases separated by `;`, on/off, Reset to defaults and a link to
-Snippets for custom phrases) · Models (`ModelsDirectory` with folder picker, installed list
-with size and delete, .gguf import with progress and cancel, disabled download button,
-hardware summary) · History (search, list, preview, copy, delete, clear all; Add to vocabulary… from the button or the
-right-click menu, with the text selected in the preview as the sounds-like spelling) · Stats (keep usage stats, words today/this week/all time,
-average speaking speed, time saved at an editable typing WPM, dictation count, 30-day GDI bar chart, reset) · About (version
-from the embedded `VERSION` resource, links, licenses note). Ctrl+Tab cycles sections. A row caption, inline
-suffix or note belonging to a disabled control dims with it (`Theme.DisabledText`); General's **Clear history…**
-is disabled while history is off; Engine's runtime folder shows the resolved path in Ink on its own line with any
-problem (not found / unsafe ACL) on a separate red line below, wrapping at the pane width; the Stats bar chart
-draws the last 29 days in Muted, today in Link blue with a "today" caption under the axis; the Shortcuts preset
-combo has its own row below the shortcut, and an idle `RecorderBox` shows a muted "— click to record" hint after
-its binding and is as wide as that text needs; Text's Remove selected buttons enable only when a real (non-new) row is selected, the tab control
-is tall enough for the Vocabulary button bar to wrap its fifth button onto a second row, and the read-only Test
-output is drawn in Muted on Sidebar so it cannot be mistaken for the editable input; History's preview shows a
-scrollbar only when a transcript is selected, and the empty search cue banner is repainted in Muted (the native
-cue colour cannot be set).
+**Pages.** Home (ready or not, Try it, Teach a word, the few switches most people need) · Dictation (shortcuts,
+pasting, recording pill, writing and punctuation, live words) · My words (Teach a word, Fix a word, vocabulary,
+replacements, snippets, voice commands, a test box, suggested words, CSV import/export as `Term,SoundsLike1|SoundsLike2`
+with RFC 4180 quoting) · Meetings · Files · History (list, search, what is kept, usage) · Advanced (models, engine,
+backups, troubleshooting, updates and about). Each page derives from `Page`, whose helpers (`Switch`, `Choice`,
+`Number`, `Shortcut`, `Folder`, `Row`) make one row with label, info icon and hint.
 
-**Vocabulary edits from dialogs.** Add word, Teach a word and History's Add to vocabulary go through
-`SettingsForm.AddVocabulary`: when the Text pane is built it merges into its grid and saves (so its next
-save cannot drop the addition; a row with an error blocks it with a message), else
-`VocabularyTeaching.AddToFile` writes text-rules.json and the tray is notified.
+**Texts.** All labels, hints and info bubbles are in `SettingsUi/Texts.txt` (embedded). A setting without a complete
+bubble fails the tests, and so does one that is on no page. Plain British English, no em dashes, no exclamation marks.
 
-**Engine pane backup controls.** `Settings > Engine` (`SettingsPanes.cs`) adds a **Backup recordings** section
-with the `TakeBackupPolicy` picker (`ArchiveAll` default / `FailuresOnly` / `Off`), retention days (1–30,
-disabled when `Off`), and **Recover backups…**, which posts `Murmur.OpenBackupRecovery` to the tray (or
-opens `<data>\backups` if no tray answers). `CorrectionReviewDialog` (`CorrectionReviewDialog.cs`) shows
-target-grouped Auto-Learn suggestions (common words never pre-checked) and saves only on explicit **Save
-selected**; `BackupRecoveryDialog` (`BackupRecoveryDialog.cs`) lists metadata only (no transcript text),
+**Long work.** `ModelWork` (one download, import or delete at a time) and `FileWork` (the file queue) belong to the
+window, not to a page, so they go on while another page is shown. Closing the window asks first.
+
+**Animation.** 150 to 250 ms through `Look`; none when Windows has animations switched off.
+
+**Backups and suggestions.** Recover posts `Murmur.OpenBackupRecovery` to the tray (or opens `<data>\backups` if no
+tray answers). `CorrectionReviewDialog` shows target-grouped Auto-Learn suggestions (common words never pre-checked)
+and saves only on explicit **Save selected**; `BackupRecoveryDialog` lists metadata only (no transcript text),
 transcribes through the active local engine, and shows recovered text for manual review/copy only (never
 auto-pastes or runs voice commands).
 
-**Teach a word** (`TeachWord.cs`). The user types the word or phrase and records it up to five times
-(`MaxAttempts = 5`; phrase mode uses `TestMaxMs = 5000` / `TestQuietMs = 900` and `RunRaw`). Text > **Teach a word…**
-prefers `Murmur.OpenTeachWord` so the tray hosts the dialog and reuses the already-warm local worker; a local
-fallback runs only when no tray answers. History's Teach-from-transcript reaches the same dialog through the
-`WM_COPYDATA` prefill above, with the selected text as the starting word. Capture uses
-`MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker); `RecordingStopPolicy` stops at
-3 s (5 s in test/phrase mode), or after 0.7 s (0.9 s in test/phrase mode) below about -45 dBFS once speech above about -39 dBFS was heard; a live `LevelBar` (Card
-track, centred in its button row; all dialog buttons share one 30 px height) shows the level. Each recording is snapshotted, the buffer is discarded, and the samples are transcribed by a
-`LocalTranscriber` owned by the dialog (a worker child of the settings process, configured from settings.ini
-exactly like Test local engine, with the user's local style and no vocabulary boost), then zeroed
-(`WordTeacher`). Silent recordings never reach the engine. Nothing is written to disk. The dialog prewarms
-the model when it opens and disposes the worker when it closes. The settings process is used rather than
-the tray because it already hosts this worker for Test local engine, needs no new IPC carrying audio, and
-leaves the tray's engine and takes untouched. Without a usable runtime or model the dialog shows why and an
-Open Models button. Attempts equal to the word (apart from case and punctuation) are shown as "already right"
-and not added.
+**Teach a word** (`TeachView`, `TeachModel`, `SpeakPanel`, `Speech`). Three steps: type the word, say it, check what
+Murmur heard. Capture uses `MicLevelMeter` + `TakeAudioBuffer` on the default microphone (no picker);
+`RecordingStopPolicy` ends a recording once it is quiet. The tray's shortcuts are suspended while it records. The
+samples are zeroed after use and nothing is written to disk. Attempts equal to the word (apart from case and
+punctuation) are shown as already right and not added. **Fix a word** (`FixWordView`) takes the wrong word from
+a recent dictation and the right spelling, without the microphone.
 
 `ShortcutRecorder` (pure): modifier key-downs are tracked by side (extended flag for Ctrl/Alt,
 scan code 0x36 for right Shift). A bindable main key completes a chord with side-agnostic
@@ -1095,7 +1063,7 @@ own short-lived process, branched in Main beside `--settings`: no tray mutex or 
 Single instance per session (`Local\Murmur.Setup.<user SID>`; a second launch focuses the window).
 Per-monitor v2 DPI and `WM_DPICHANGED` handling as in Settings; every page rebuilds from the form's
 state. The window is clamped to the monitor's work area and pages scroll. Colours and fonts come only
-from `SettingsForm` members (`Ink`, `Muted`, `ErrorRed`, `SavedGreen`, `Surface`, `SurfaceAlt`, `Line`,
+from `FormStyle` members (`Ink`, `Muted`, `ErrorRed`, `SavedGreen`, `Surface`, `SurfaceAlt`, `Line`,
 `Link`, `Warning`, `OnInk`, `CreateFont`), set on every control; buttons, check boxes and combos are
 flat, and the step strip, level meter and progress bar are owner-drawn, so a theme change is one place.
 
@@ -1107,7 +1075,7 @@ settings.ini existed and whether `murmur.log` existed in the data folder. `First
   `SetupCompleted=True`.
 - otherwise, while `SetupPrompts < 2` → `Offer`: the tray increments and saves `SetupPrompts`, then starts
   `--setup`. A new install therefore gets setup on its first start and, if closed early, once more on the
-  next start; after that only the tray menu ("Run setup…") and Settings > General ("Run setup again…").
+  next start; after that only the tray menu ("Run setup…") and Settings > Advanced ("Run setup again").
 - While an offered wizard is open the tray skips its own launch balloon and pill.
 Background (autostart) starts follow the same rule. Closing the wizard early leaves the tray on defaults.
 
@@ -1119,13 +1087,13 @@ switched on without the consent tick):
    quality warning. A `MicLevelMeter` runs only while this page is shown; nothing is recorded or kept.
    ✓ when `SpeechDetector` sees meter level ≥ 0.35 (about -39 dBFS) for 300 ms in total (ticks count at
    most 100 ms). Links to `ms-settings:sound` and `ms-settings:privacy-microphone`.
-3. Offline model: `ModelsPane.Recommend` with the `--hardware-facts` child, plus the download size
+3. Offline model: `ModelInstall.Recommend` with the `--hardware-facts` child, plus the download size
    (model, and the runtime when no verified private runtime exists). Models folder with Change… and free
    space; when its drive has < 10 GB free, `DriveAdvice` suggests `<roomiest fixed drive>\Murmur\models`
-   if that drive has ≥ 10 GB and more room. "Download now" runs `ModelsPane.InstallModel` (the same
-   pipeline as Settings > Models: verified runtime, then the model, SHA-256 checked) with progress and
+   if that drive has ≥ 10 GB and more room. "Download now" runs `ModelInstall.InstallModel` (the same
+   pipeline as Settings > Advanced: verified runtime, then the model, SHA-256 checked) with progress and
    Cancel (resumable). Success selects the model like **Use this model** and saves at once. ✓ when the
-   store lists an installed model (marker and sizes) and `ModelsPane.RuntimeFailure` passes for the
+   store lists an installed model (marker and sizes) and `ModelInstall.RuntimeFailure` passes for the
    resolved runtime.
 4. Shortcuts: dictation (`RecorderBox`), mode (Hybrid default), paste last; `ShortcutValidation.Check`
    against the meeting shortcut. "Press it now": a focusable box feeds its key messages (sided with
@@ -1164,10 +1132,10 @@ written with a temp sibling and atomic replace. The newest 365 local days are ke
 buckets are trimmed on load/record, while all-time totals survive.
 
 `AppSettings.KeepStats` (default true) stops recording when off; `StatsTypingWpm` (default 40,
-clamp 10..200) drives the estimate. Settings > Stats is placed after History and reads the file
+clamp 10..200) drives the estimate. Settings > History is placed after History and reads the file
 read-only, tolerating a missing, busy or corrupt file. It shows words today/this week/all time,
 average words per minute, time saved versus typing (`words ÷ WPM − speaking time`), take count,
-and a GDI 30-day bar chart using the shared colours and fonts. Reset asks the
+and a 30-day bar chart. Reset asks the
 tray (`Murmur.StatsReset`) to clear and delete the file; without a tray it deletes the file
 itself. Turning the toggle off stops recording and offers to delete the saved stats.
 
@@ -1276,7 +1244,7 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   import MSVCP140/VCRUNTIME140 (and vulkan-1) through the search path, which checks this folder
   before System32, and ggml enumerates `ggml-cpu-*.dll` here. The unexpected-DLL check is only a
   snapshot, so another local user could plant a DLL after it runs. The message names those
-  principals and says to use **Download recommended model** in Settings > Models, which installs
+  principals and says to use **Download the best for this PC** in Settings > Advanced, which installs
   into a private-DACL folder, or to remove write access for other users. The log callback
   delegate is pinned for the process.
 - **Backends:** `transcribe_init_backends_ex` runs once, at the first Load: CPU-only mask for a
@@ -1450,7 +1418,7 @@ controller; Program wires them.
   platform folder), holds a non-reparse-point `transcribe.dll`. Future runtime downloads (Phase 6c)
   must verify the pinned tarball SHA-256 and satisfy the same per-DLL pins.
 - **Model presets** (`LocalModelPreset`, setting `LocalModelMode`). `Auto` / `Fastest` /
-  `BestQuality` / `Specific`, wired from Settings > Engine; selection never depends on battery/AC
+  `BestQuality` / `Specific`, wired from Settings > Advanced; selection never depends on battery/AC
   state. Only `Specific` pins `LocalModelId` (case-insensitive; a stale id falls back to Auto with
   a "chosen model not found" reason; the legacy 5-arg `Resolve` maps non-empty modelId to
   Specific and empty to Auto; a pre-preset settings file with an explicit model id loads as
@@ -1533,7 +1501,7 @@ controller; Program wires them.
 
 ### Offline live preview (`LivePreview.cs`, `LiveTyping.cs`, `OverlayLivePreview.cs`, `LivePreviewWiring.cs`)
 
-Settings > Engine has **Live preview (offline)** with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`;
+Settings > Dictation has the live preview with choices `Off` / `Caption pill` (default) / `Type live into the app` / `Both`;
 `LiveSpeculativeTyping` defaults on and applies only to typing modes with the hook present).
 
 - **Rolling-window preview (`0x09 Preview` / `0x89 PreviewReply`).** Reuses the loaded model and its main
@@ -2107,8 +2075,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   session meter (`IAudioMeterInformation` peak >= 0.001) was audible on >= 2 probes (probes every 3 s, only
   during a zero streak). New Teams (`ms-teams.exe`) is labelled experimental. Browsers capture all tabs.
   `manifest.json` gains `"capture_source": {"mode": "system"|"app", "app": "<exe>", "name": "<display>",
-  "switched_to_system_ms": null|<ms>}` (missing = system). The Meetings pane section "Record audio from"
-  (`MeetingsPane.Capture.cs`) lists `AudioSessionApps.ListChoices`: apps with render sessions on every
+  "switched_to_system_ms": null|<ms>}` (missing = system). The Meetings page section "Other side's audio"
+  lists `AudioSessionApps.ListChoices`: apps with render sessions on every
   active output endpoint mapped to their root exe (WebView2 children attributed to their host; Murmur's
   own tree, `claude.exe`, `audiodg`/`svchost`/system sounds excluded), then Zoom, Teams, Teams classic,
   Webex, Slack, Discord, Chrome, Edge, Firefox, then the saved exe. No icons. Below build 19041 the choice
@@ -2120,7 +2088,7 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   startup. `MeetingRetention` deletes
   only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
-- **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
+- **Settings pane.** `Settings > Meetings` (`MeetingsPage.cs`) configures `MeetingsDirectory`, meeting
   shortcut (`RecorderBox`), retention days, echo dedup toggle, consent note, meeting detection (on/off + apps), and lists past meetings
   (Open transcript for `meeting.md`, open folder, delete to Recycle Bin). **Speaker labels** offers the extra model
   download, progress and a toggle available after installation. **Label speakers** applies the same
@@ -2190,7 +2158,7 @@ Exit code 4 or HTTP 401 = signed out, HTTP 404 = releases not found (`NoAccess`)
 check; a failed check never counts as up to date. Only codes are logged, not gh's text.
 
 **One click.** **Update Murmur** in the tray menu (**Update to X** once a newer X is known), or `Murmur.UpdateNow`
-from Settings > About: look up, compare (`ReleaseVersion`, numeric; only a plain `vX.Y.Z` newer than the embedded
+from Settings > Advanced: look up, compare (`ReleaseVersion`, numeric; only a plain `vX.Y.Z` newer than the embedded
 VERSION, never a downgrade), download, check the SHA-256 file and the file's embedded `Murmur.VERSION`
 (reflection-only, nothing runs), close the Settings window, swap, restart. No further question. These checks
 catch broken downloads; they are not a signature. Every outcome is one tray notice; a missing or signed-out gh or
@@ -2217,7 +2185,7 @@ data folder and `data-location.txt` are not touched.
 **Once a day.** `UpdateService.Tick` runs 3 minutes after start and then hourly, and asks GitHub at most once in 24
 hours, only to look. Offline is skipped until the next tick; other failures are only logged. One notice per new version.
 
-**`<data>\app\update.ini`**: `AutoCheck` (default 1; Settings > About > "Check for a new version once a day") and
+**`<data>\app\update.ini`**: `AutoCheck` (default 1; Settings > Advanced > "Check for a new version once a day") and
 `AvailableVersion` (the newer version the user was already told about). Keys of older versions are dropped at the next save.
 
 **Publishing.** By hand from our own PC, see `docs/RELEASING.md`: the release holds `Murmur-Setup.exe`, the ZIP and
@@ -2325,7 +2293,7 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   `MemoryGate.EstimateLoadBytes`, and refuses with a clear message when the projected system RAM
   exceeds the load gate (95%, `LocalMemory.CheckSystem`) - the same ceiling the worker enforces at Load, so the
   tray worker and a file worker cannot both load a 2B model on a tight machine. No model/runtime
-  is the same refusal, pointed at Settings > Models/Engine. The pane also stops its worker
+  is the same refusal, pointed at Settings > Advanced. The pane also stops its worker
   (`LocalTranscriber.Stop`) when its queue finishes.
 - **Output (`FileExporter`).** `.txt` (`[HH:MM:SS] text` lines), `.md`, `.srt` and `.vtt` with
   cue timestamps, written next to the source file or into a chosen folder. The default outputs are
@@ -2347,19 +2315,14 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   (`%ERRORLEVEL%` is then the exit code) or `Murmur.exe --transcribe <file> | Out-Host` in PowerShell
   (`$LASTEXITCODE`); run bare, the prompt returns at once and output interleaves with it. The usage text
   says the same. Scripts that capture output (pipes) need no wrapper.
-- **Settings pane & tray.** `Settings > Files` (`FilesPane.cs`): drag & drop or Browse (multi-
+- **Settings pane & tray.** `Settings > Files` (`FilesPage.cs`, `FileWork.cs`): drag & drop or Browse (multi-
   select), a queue processed one file at a time, output-format checkboxes (text and Markdown on by
   default), next-to-source or a chosen folder, progress bar with ETA, Cancel, and Open result
-  (opens the `.md`, falling back to `.txt`). During a run the format checkboxes disable (the job snapshots
-  the formats at start) and the progress bar is visible; while idle the bar is hidden. **Transcribe** is the
-  white primary button and stays disabled until files are queued and a model and runtime are ready
-  (Browse… stays enabled so files can be queued while a model installs). The output-folder label reads
-  "Saved next to each source file." under its checkbox, "Choose an output folder with the button below."
-  until one is picked, then the chosen path. With no model/runtime it shows
-  why and a **Go to Models…** button. The tray menu item "Transcribe a file…" launches
-  `Murmur.exe --settings-files`, which opens Settings directly on the Files pane
-  (`SettingsProgram.RunPane("Files")`). Pane colours/fonts come only from the shared
-  `SettingsForm` statics.
+  (opens the `.md`, falling back to `.txt`). The job
+  snapshots the formats at start. **Transcribe files** stays disabled until files are queued and a model and
+  runtime are ready (Browse stays enabled so files can be queued while a model installs). With no
+  model/runtime the page shows why and a button to the models. The tray menu item "Transcribe a file…" launches
+  `Murmur.exe --settings-files`, which opens Settings directly on the Files page.
 - **Live test.** Gates on `MURMUR_LIVE_ASR=1` like `LocalTests`: private runtime + models under
   `D:\murmur-dev` by default (`MURMUR_ASR_RUNTIME`, `MURMUR_ASR_MODELS`, `MURMUR_ASR_WAV`
   overrides; the default wav is a LibriSpeech test asset, never a user recording), run through

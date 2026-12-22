@@ -125,7 +125,7 @@ namespace Murmur.App.Local
             LocalEngineConfig c = config;
             if (c == null) { reason = "The local engine is not configured."; return false; }
             string runtime = LocalRuntime.Resolve(c.RuntimeDirectory, c.ModelsRoot);
-            if (runtime == null) { reason = "Local engine runtime not found - see Settings > Engine"; return false; }
+            if (runtime == null) { reason = "Local engine runtime not found - see Settings > Advanced"; return false; }
             FailedRuntime failed = failedRuntime;
             if (failed != null && String.Equals(runtime, failed.Path, StringComparison.OrdinalIgnoreCase))
             {
@@ -142,7 +142,7 @@ namespace Murmur.App.Local
                 string quickProblem = RuntimeSecurity.QuickCheckLayout(runtime);
                 if (quickProblem != null) { reason = quickProblem; return false; }
             }
-            if (LocalModels.Scan(c.ModelsRoot).Count == 0) { reason = "No local model installed - see Settings > Models"; return false; }
+            if (LocalModels.Scan(c.ModelsRoot).Count == 0) { reason = "No local model installed - see Settings > Advanced"; return false; }
             reason = null;
             return true;
         }

@@ -858,7 +858,7 @@ namespace Murmur.Tests.App
                 Directory.SetAccessControl(aclDir, tight);
                 string aclRefusal = RuntimeSecurity.CheckDirectoryAcl(aclDir);
                 Check(aclRefusal != null && aclRefusal.StartsWith(RuntimeSecurity.VerificationFailedMessage, StringComparison.Ordinal)
-                    && aclRefusal.Contains("can be changed by other users") && aclRefusal.Contains("Download recommended model"),
+                    && aclRefusal.Contains("can be changed by other users") && aclRefusal.Contains("Download the best for this PC"),
                     "permissive ACL is refused: " + aclRefusal);
                 Check(RuntimeSecurity.CheckDirectoryAcl(Path.Combine(root, "no-such-folder")) != null, "an uncheckable folder is refused");
             }
@@ -915,7 +915,7 @@ namespace Murmur.Tests.App
                 Directory.SetAccessControl(copyDir, open);
                 HelloReply writable = ProbeRealWorkerHello(copyDir);
                 Check(writable.Error == AsrError.RuntimeVerificationFailed && writable.Message.Contains("can be changed by other users")
-                    && writable.Message.Contains("Download recommended model"),
+                    && writable.Message.Contains("Download the best for this PC"),
                     "real worker refuses a runtime folder other users can write: " + writable.Error + " " + writable.Message);
                 open.RemoveAccessRule(authUsersModify);
                 Directory.SetAccessControl(copyDir, open);

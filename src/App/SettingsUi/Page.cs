@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -87,6 +88,10 @@ namespace Murmur.App.SettingsUi
                 row.ColumnDefinitions.Add(new ColumnDefinition());
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 if (control != null) { Grid.SetColumn(control, 1); control.Margin = new Thickness(18, 0, 0, 0); }
+                Panel several = control as Panel;
+                ComboBox list = control as ComboBox ?? (several == null ? null : several.Children.OfType<ComboBox>().FirstOrDefault());
+                // In a narrow window the list gives way, so that the label and its icon stay readable.
+                if (list != null) row.SizeChanged += delegate { list.MaxWidth = Math.Max(110, row.ActualWidth - 170 - (control.ActualWidth - list.ActualWidth)); };
             }
             row.Children.Add(left);
             if (control != null) { row.Children.Add(control); labels[control] = left; }

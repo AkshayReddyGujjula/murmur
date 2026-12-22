@@ -1820,7 +1820,7 @@ namespace Murmur.Tests.App
                 Check(rig.Window.Mode == OverlayMode.Hidden, "and then goes away as a whole");
 
                 rig.Window.ShowMode(OverlayMode.Starting, "");
-                rig.Window.ShowMode(OverlayMode.Error, "No local model installed - see Settings > Models");
+                rig.Window.ShowMode(OverlayMode.Error, "No local model installed - see Settings > Advanced");
                 Check(rig.Window.AlertShowing && rig.Target == (float)Math.Round(OverlayMotion.Height * 1.75f), "a refused start looks the same");
                 rig.Window.ShowMode(OverlayMode.Starting, "");
                 Check(!rig.Window.AlertShowing && rig.Alerts.Widest == 0f, "the next take starts with a plain pill");

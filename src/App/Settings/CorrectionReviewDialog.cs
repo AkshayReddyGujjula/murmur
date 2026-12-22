@@ -212,7 +212,7 @@ namespace Murmur.App.Settings
             TextRules rules;
             if (!TextRules.TryLoad(textRulesPath, null, out rules))
             {
-                SetStatus("text-rules.json couldn't be read, so nothing was saved. It stays unmarked — fix or delete it in Settings > Text, then try again.", true);
+                SetStatus("text-rules.json couldn't be read, so nothing was saved. It stays unmarked — fix or delete it in Settings > My words, then try again.", true);
                 return;
             }
             List<VocabularyMergeResult> merges = new List<VocabularyMergeResult>();

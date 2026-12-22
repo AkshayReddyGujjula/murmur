@@ -35,7 +35,7 @@ namespace Murmur.App.Settings
             return "In use now: " + LocalModels.Describe(plan.Model);
         }
 
-        // Where "Download recommended model" installs the runtime when no folder is configured.
+        // Where "Download the best for this PC" installs the runtime when no folder is configured.
         internal static string DefaultInstallFolder(AppSettings s)
         {
             return LocalRuntime.InstallFolder(s.ModelsDirectory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));

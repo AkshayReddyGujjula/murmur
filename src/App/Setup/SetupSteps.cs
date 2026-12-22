@@ -330,7 +330,7 @@ namespace Murmur.App.Setup
             _bar = new LevelBar { Size = new Size(Host.Px(380), Host.Px(12)), AccessibleName = "Download progress", BackColor = FormStyle.Surface, ForeColor = FormStyle.Ink };
             Add(_bar);
             _status = Status();
-            Note("Prefer to wait? Click Next: you can download a model any time in Settings > Models.");
+            Note("Prefer to wait? Click Next: you can download a model any time in Settings > Advanced.");
         }
 
         public override void OnEnter()
@@ -378,7 +378,7 @@ namespace Murmur.App.Setup
             });
         }
 
-        // The same recommendation as Settings > Models: hardware facts from a child process,
+        // The same recommendation as Settings > Advanced: hardware facts from a child process,
         // ranked against current memory.
         private void StartRecommendation()
         {
@@ -486,7 +486,7 @@ namespace Murmur.App.Setup
                     else if (failure != null) SetStatus(failure, true);
                     else if (activation != null && SamePath(activation.Root, Root()))
                     {
-                        // Like "Use this model" in Settings > Models; saved now so the tray can use it.
+                        // Like "Use this model" in Settings > Advanced; saved now so the tray can use it.
                         Host.Choices.LocalModelId = activation.Id;
                         if (activation.RuntimeOverride != null) Host.Choices.RuntimeDirectory = activation.RuntimeOverride;
                         SetStatus(Host.SaveChoices(false) ? "Downloaded and verified. Murmur will use this model." : "Downloaded, but the setting couldn't be saved.", false);
@@ -932,7 +932,7 @@ namespace Murmur.App.Setup
             Section("Startup");
             _autostart = Check("Start Murmur when you sign in to Windows", delegate(bool on) { Host.StartWithWindows = on; });
             Add(Link("Open Settings", delegate { Host.OpenSettings(); }));
-            Note("Everything here can be changed later in Settings. You can run setup again from the Murmur menu or Settings > General.");
+            Note("Everything here can be changed later in Settings. You can run setup again from the Murmur menu or Settings > Advanced.");
         }
 
         internal sealed class Line

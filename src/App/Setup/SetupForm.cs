@@ -448,7 +448,7 @@ namespace Murmur.App.Setup
             if (!SaveChoices(true)) return;
             Autostart.Set(StartWithWindows, ExecutablePath);
             if (Autostart.IsEnabled() != StartWithWindows)
-                ShowError("Windows didn't accept the Start with Windows change. You can try again in Settings > General.");
+                ShowError("Windows didn't accept the Start with Windows change. You can try again in Settings > Home.");
             Close();
         }
 

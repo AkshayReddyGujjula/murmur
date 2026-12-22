@@ -167,7 +167,7 @@
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="CheckBox">
-          <StackPanel x:Name="Root" Orientation="Horizontal" Background="Transparent">
+          <DockPanel x:Name="Root" Background="Transparent">
             <Grid Width="44" Height="24">
               <Border CornerRadius="12" Background="{DynamicResource Sel}" BorderBrush="{DynamicResource Line2}" BorderThickness="1"/>
               <Border x:Name="OnTrack" CornerRadius="12" Background="{DynamicResource Ink}" Opacity="0"/>
@@ -177,7 +177,9 @@
                 <Ellipse x:Name="OnKnob" Fill="{DynamicResource On}" Opacity="0"/>
               </Grid>
             </Grid>
-            <ContentPresenter Margin="10,0,0,0" VerticalAlignment="Center" x:Name="Text"/>
+            <ContentPresenter Margin="10,0,0,0" VerticalAlignment="Center" x:Name="Text">
+              <ContentPresenter.Resources><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style></ContentPresenter.Resources>
+            </ContentPresenter>
             <VisualStateManager.VisualStateGroups>
               <VisualStateGroup x:Name="CheckStates">
                 <VisualStateGroup.Transitions><VisualTransition GeneratedDuration="$fast$"/></VisualStateGroup.Transitions>
@@ -199,7 +201,7 @@
                 </VisualState>
               </VisualStateGroup>
             </VisualStateManager.VisualStateGroups>
-          </StackPanel>
+          </DockPanel>
           <ControlTemplate.Triggers>
             <Trigger Property="HasContent" Value="False"><Setter TargetName="Text" Property="Visibility" Value="Collapsed"/></Trigger>
           </ControlTemplate.Triggers>

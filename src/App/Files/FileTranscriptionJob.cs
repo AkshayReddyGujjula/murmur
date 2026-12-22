@@ -205,7 +205,7 @@ namespace Murmur.App.Files
                 string readyWhy;
                 if (!engine.IsReady(out readyWhy))
                     return Fail(result, FileTranscriptionStatus.EngineNotReady,
-                        String.IsNullOrEmpty(readyWhy) ? "No local speech model is ready. Add one in Settings > Models." : readyWhy, clock);
+                        String.IsNullOrEmpty(readyWhy) ? "No local speech model is ready. Add one in Settings > Advanced." : readyWhy, clock);
 
                 string outputDirectory = String.IsNullOrEmpty(options.OutputDirectory)
                     ? Path.GetDirectoryName(source)
@@ -716,13 +716,13 @@ namespace Murmur.App.Files
             if (config == null) { message = "The local engine is not configured."; return false; }
             if (LocalRuntime.Resolve(config.RuntimeDirectory, config.ModelsRoot) == null)
             {
-                message = "Local engine runtime not found - see Settings > Engine.";
+                message = "Local engine runtime not found - see Settings > Advanced.";
                 return false;
             }
             IList<LocalModelInfo> installed = LocalModels.Scan(config.ModelsRoot);
             if (installed.Count == 0)
             {
-                message = "No local model installed. Add one in Settings > Models.";
+                message = "No local model installed. Add one in Settings > Advanced.";
                 return false;
             }
             if (facts == null) facts = LocalHardwareFacts.Unknown();

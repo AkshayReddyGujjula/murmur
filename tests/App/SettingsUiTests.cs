@@ -445,6 +445,7 @@ namespace Murmur.Tests.App
         {
             Speech speech;
             SettingsWindow window = Open(out speech);
+            window.Store.Update(delegate(AppSettings s) { s.LocalModelMode = LocalModelMode.Specific; s.MeetingCaptureAppOnly = true; });
             HashSet<string> shown = new HashSet<string> { "home-try-it-now" };   // in its own view
             List<string> ids = UiText.Ids.ToList();
             for (int page = 0; page < SettingsPages.Titles.Length; page++)
@@ -454,6 +455,8 @@ namespace Murmur.Tests.App
                     window.Width = width; window.Height = width == 700 ? 460 : 690;
                     Page now = Show(window, page);
                     foreach (InfoIcon icon in All<InfoIcon>(now)) shown.Add(ids.First(delegate(string id) { return UiText.Of(id) == icon.About; }));
+                    foreach (WrapLabel label in All<WrapLabel>(now).Where(delegate(WrapLabel l) { return l.IsVisible; }))
+                        Check(label.ActualWidth >= 130, SettingsPages.Titles[page] + ": room for a label and its icon in " + width + ": " + label.ActualWidth);
                     foreach (FrameworkElement control in All<FrameworkElement>(now).Where(delegate(FrameworkElement c) { return c.IsVisible && c.Focusable && c is Control; }))
                     {
                         Rect at = control.TransformToAncestor(now).TransformBounds(new Rect(control.RenderSize));

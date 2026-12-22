@@ -280,6 +280,8 @@ namespace Murmur.App.SettingsUi
             }
             if (entry != null) { first.Text = entry.First; second.Text = entry.Second.Replace("\r\n", "\n").Replace("\n", "\r\n"); }
             else if (heard != null) second.Text = heard.Length > TextRules.MaxPhraseLength ? heard.Substring(0, TextRules.MaxPhraseLength) : heard;
+            first.CaretIndex = first.Text.Length;
+            second.CaretIndex = second.Text.Length;
             Children.Add(problem.At(0, 12, 0, 0));
             Make.Visible(problem, false);
             second.TextChanged += delegate { Warn(); };

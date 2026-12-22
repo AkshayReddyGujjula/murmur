@@ -67,31 +67,32 @@ Click into any text box, press **Ctrl+Space**, speak once the moving bars appear
 
 Murmur is silent. It plays no sounds, and the small pill shows what is happening.
 
-To have words typed straight into your app as you speak, choose that during setup or in **Settings → Engine → Live preview**. By default, live words appear on the pill.
+To have words typed straight into your app as you speak, choose that during setup or in **Settings → Dictation**. By default, live words appear on the pill.
 
 ## Teach it your words
 
-Open **Settings → Text** to help Murmur spell names, brands and technical terms your way:
+Open **Settings → My words** to help Murmur spell names, brands and technical terms your way:
 
-- **Teach a word…** guides you through typing a word and saying it so Murmur learns how it mishears you.
+- **Teach a word** guides you through typing a word and saying it so Murmur learns how it mishears you.
+- **Fix a word** lets you click the wrong word in a recent dictation and type the right one.
 - **Vocabulary, Replacements and Snippets** let you list custom spellings, phrase swaps, and short triggers that expand into longer text.
 - **Suggested words** notices when you fix the same dictated word by hand more than once and lets you review it under **Review suggested words…** before saving anything.
-- **Voice commands** are off by default. Turn on **Use voice commands and spoken corrections** in **Settings → Text** to say "new line", "new paragraph", "scratch that" or "press enter", and to correct yourself out loud.
+- **Voice commands** are off by default. Turn on **Use voice commands** in **Settings → My words** to say "new line", "new paragraph", "scratch that" or "press enter", and to correct yourself out loud.
 
 ## Meetings and files
 
 **Meetings** stay on your PC. Press **Ctrl+Alt+M** (or use the tray menu) to record your microphone and computer sound (or one chosen app) and transcribe the meeting offline. Recordings and transcripts are saved in `Documents\Murmur Meetings`. In **Settings → Meetings**, you can also turn on a reminder when a call app starts using your microphone (Murmur always asks first and never records on its own), or download an optional offline speaker labels model (about 104 MB) to label different voices on the other side. If you use Claude Code, the optional **Allow Claude to access meetings** button in **Settings → Meetings** adds a read-only skill so your own Claude Code can read your saved meeting transcripts.
 
-**Files** are transcribed offline too. Open **Settings → Files**, drop or browse for audio or video files, choose output formats (`.txt`, `.md`, `.srt` or `.vtt`), and click **Transcribe**. Files are processed one at a time in short chunks, and any failed part is retried so nothing is silently skipped.
+**Files** are transcribed offline too. Open **Settings → Files**, drop or browse for audio or video files, choose output formats (`.txt`, `.md`, `.srt` or `.vtt`), and click **Transcribe files**. Files are processed one at a time in short chunks, and any failed part is retried so nothing is silently skipped.
 
 ## Privacy
 
 - **Audio:** dictation, meetings and files are transcribed on your PC. Audio is never uploaded.
-- **Dictation backups:** Murmur keeps a recording of each dictation for 3 days so you can recover a failed take. These are plain, unencrypted WAV files in a folder only your Windows account and administrators can open. Pressing **Esc** deletes that take's backup. Change the number of days or turn backups off in **Settings → Engine → Backup recordings**.
-- **Recent history:** your last 25 dictations are encrypted with Windows DPAPI for your Windows user. Clear history from **Recent** in the tray menu, or turn it off in **Settings → General**.
+- **Dictation backups:** Murmur keeps a recording of each dictation for 3 days so you can recover a failed take. These are plain, unencrypted WAV files in a folder only your Windows account and administrators can open. Pressing **Esc** deletes that take's backup. Change the number of days or turn backups off in **Settings → Advanced → Backup recordings**.
+- **Recent history:** your last 25 dictations are encrypted with Windows DPAPI for your Windows user. Clear history from **Recent** in the tray menu, or turn it off in **Settings → History**.
 - **Clipboard:** dictated text is marked private by default so Windows leaves it out of Win+V clipboard history and cloud sync. When **Auto paste** is on, Murmur restores your previous clipboard afterwards and refuses detected password fields.
 - **Meetings:** saved as ordinary files in `Documents\Murmur Meetings`. Meeting audio older than 7 days moves to the Recycle Bin, while transcripts stay until you delete them. Change this in **Settings → Meetings**.
-- **Logs and recent problems:** only record app events and errors, never what you said. Open the folder from **Settings → General → Open logs folder**.
+- **Logs and recent problems:** only record app events and errors, never what you said. Open the folder from **Settings → Advanced → Open logs folder**.
 - **Where data lives:** fresh installs store app data in `%LOCALAPPDATA%\Murmur\data` (or the folder named in `%LOCALAPPDATA%\Murmur\data-location.txt`).
 
 ## Problems and fixes
@@ -106,7 +107,7 @@ Windows often hides small tray icons. Click the **^** arrow next to the clock at
 <details>
 <summary><strong>"No local model" appears</strong></summary>
 
-Murmur needs an offline speech model before it can transcribe. Click the Murmur icon, choose **Run setup…**, and download the recommended model, or open **Settings → Models**.
+Murmur needs an offline speech model before it can transcribe. Click the Murmur icon, choose **Run setup…**, and download the recommended model, or open **Settings → Advanced**.
 
 </details>
 
@@ -120,21 +121,21 @@ Open Windows **Settings → Privacy & security → Microphone** and turn on **Mi
 <details>
 <summary><strong>Ctrl+Space does not work</strong></summary>
 
-Another app may already use Ctrl+Space. Click the Murmur icon, open **Settings → Shortcuts**, and choose another shortcut such as **Ctrl+Shift+Space** or **Right Ctrl**.
+Another app may already use Ctrl+Space. Click the Murmur icon, open **Settings → Dictation**, and choose another shortcut such as **Ctrl+Shift+Space** or **Right Ctrl**.
 
 </details>
 
 <details>
 <summary><strong>Auto paste copied my text instead of pasting</strong></summary>
 
-Windows blocks automatic pasting into apps running as administrator, and Murmur refuses password fields on purpose. In both cases you can paste by hand with **Ctrl+V** (unless it was a password field). If you switch windows while Murmur finishes, check **If I switch windows** in **Settings → Paste**.
+Windows blocks automatic pasting into apps running as administrator, and Murmur refuses password fields on purpose. In both cases you can paste by hand with **Ctrl+V** (unless it was a password field). If you switch windows while Murmur finishes, check **If I switch windows** in **Settings → Dictation**.
 
 </details>
 
 <details>
 <summary><strong>How do I update Murmur?</strong></summary>
 
-Click the Murmur icon and choose **Update Murmur**. Murmur checks for a new version once a day and shows one notice when one is ready, but never installs without your click. You can turn off daily checks in **Settings → About**.
+Click the Murmur icon and choose **Update Murmur**. Murmur checks for a new version once a day and shows one notice when one is ready, but never installs without your click. You can turn off daily checks in **Settings → Advanced**.
 
 One-click updates need the [GitHub CLI](https://cli.github.com) (`gh`) installed and signed in once with `gh auth login` to any GitHub account. Without `gh`, update by hand: download `Murmur-Setup.exe` from the [latest release](https://github.com/AkshayReddyGujjula/murmur/releases/latest), choose **Quit Murmur**, and double-click the file. Your settings and history are kept.
 
@@ -142,11 +143,11 @@ One-click updates need the [GitHub CLI](https://cli.github.com) (`gh`) installed
 
 ## Uninstall
 
-1. Click the Murmur icon, open **Settings → General**, and turn off **Start Murmur when you sign in to Windows** if it is on.
+1. Click the Murmur icon, open **Settings → Home**, and turn off **Start with Windows** if it is on.
 2. Choose **Quit Murmur**.
 3. Press **Windows key + R**, type `%LOCALAPPDATA%`, and press Enter. Open the **Murmur** folder. If it contains `data-location.txt`, delete the folder named inside it after checking nothing else is in there, then delete the **Murmur** folder.
 4. Remove the Start menu shortcut: press **Windows key + R**, type `shell:programs`, press Enter, and delete **Murmur**.
-5. Delete `Documents\Murmur Meetings` (or your chosen meetings folder) and any custom models folder from **Settings → Models** if you do not want to keep them.
+5. Delete `Documents\Murmur Meetings` (or your chosen meetings folder) and any custom models folder from **Settings → Advanced** if you do not want to keep them.
 
 ## For developers
 
@@ -190,7 +191,8 @@ Releases are built on the maintainer's PC and uploaded to GitHub Releases with `
 | `src/App/Local` | Offline speech worker and live preview |
 | `src/App/Meetings` | Dual-track meeting capture, detection and speaker labels |
 | `src/App/Models` | Model catalogue, downloads and checksum checks |
-| `src/App/Settings` | Settings window and panes |
+| `src/App/Settings` | What Settings, setup and the tray share, and the small dialogs |
+| `src/App/SettingsUi` | The Settings window (WPF) |
 | `src/App/Setup` | First-run setup guide |
 | `src/App/Ui` | Tray menu, recording pill and theme |
 | `src/App/Update` | Update checks, verification and self-replacement |

@@ -12,7 +12,7 @@ namespace Murmur.App.Core
         internal string Text;
     }
 
-    // The last alerts, newest first, for Settings > General. Only Murmur's own fixed texts and error
+    // The last alerts, newest first, for Settings > Advanced. Only Murmur's own fixed texts and error
     // codes are ever written here. The tray adds lines; the settings window reads and clears the file.
     internal static class ProblemLog
     {

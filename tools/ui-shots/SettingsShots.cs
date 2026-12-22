@@ -249,8 +249,9 @@ namespace Murmur.UiShots
                 File.WriteAllText(Path.Combine(one, MeetingPaths.SystemWavName), ""); File.WriteAllText(Path.Combine(one, MeetingPaths.TranscriptJsonlName), "");
             }
             store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(true); s.MeetingCaptureAppOnly = true; s.MeetingCaptureApp = "chrome.exe"; s.MeetingDetection = true; });
-            window.CurrentPage.Reload(); Shot("meetings-loading"); Pump(500);
-            MeetingsPage page = (MeetingsPage)window.CurrentPage; page.List.List.SelectedIndex = 1;
+            MeetingsPage page = (MeetingsPage)window.CurrentPage; page.Reload(); Pump(500);
+            page.List.Loading(UiText.Say("meetings.loading")); Shot("meetings-loading"); page.Reload(); Pump(500);
+            page.List.List.SelectedIndex = 1;
             Press(Find("meetings.allowClaude")); Scroll("meetings"); Shot("meetings", 1.5); Shot("meetings", 2);
             Press(Find("meetings.delete")); Shot("meetings-delete"); window.CloseOverlay();
             Size(700, 460); Shot("meetings-smallest"); Size(980, 690);
