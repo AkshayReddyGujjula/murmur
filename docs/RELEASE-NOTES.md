@@ -1,14 +1,16 @@
-Murmur 0.4.2 for Windows 10 and 11 (64-bit). This is beta software.
+Murmur 0.4.3 for Windows 10 and 11 (64-bit). This is beta software.
 
-## What's new in 0.4.2
+## What's new in 0.4.3
 
-- **Live typing keeps going on a busy PC.** Typing as you speak no longer stops for the rest of a dictation when your PC is very busy or its memory is almost full: it slows down if it has to, keeps going and catches up. In our simulated tests of a PC running five times slower than normal, the longest wait for new words fell from 44 seconds to under 5 seconds for a typical dictation.
-- **Faster live words on a fully busy PC.** In a test with the PC working at full stretch (measured on one of our PCs), live words arrived about 4 times faster than in 0.4.1.
-- **More accurate meetings and audio files.** Recordings are now transcribed about as accurately as dictation, and any parts that fail are tried again. In our test with a quiet recording (where quiet voices and long pauses used to be the weak spot), wrong words fell from about 22 in 100 to about 9 in 100.
-- **Better handling when memory is almost full.** Murmur now keeps using the better speech model for longer when memory is tight. If there really is no room left, it switches to the smaller speech model for that dictation instead of failing.
-- **No missing words in slower apps.** In apps with slow text boxes, words no longer go missing on the screen while you speak. They arrive a moment later instead.
-- **Faster Settings pages.** Settings opens its pages faster, with the Text page about 4 times faster.
-- **Better recognition for the name Claude.** If you have Claude in your Vocabulary, Murmur now gets it right more often when it sounds like "cloud" (about 80 in 100 instead of 56 in 100 in our test with unusual pronunciations). You can add it in **Settings > Text > Vocabulary**.
+This version gives Murmur's Settings window a new look.
+
+- **A new Settings window.** Settings is now organised into seven pages: Home, Dictation, My words, Meetings, Files, History and Advanced. All the settings from before are still there, and your own settings are kept.
+- **A new Home page.** See at a glance whether Murmur is ready, find the few switches most people need, and use the "Try it now" button.
+- **Help on every setting.** Every setting has a small info icon. Point at it (or reach it with the keyboard) to see what the setting does, what is good about it, what to watch out for, and a tip.
+- **Fix a word.** This new option lets you click the wrong word in your last dictation and type the right one.
+- **"Teach a word" in three steps.** Type the word, say it three times, and check the result. It also shows a before and after example.
+- **Progress bars and clear messages.** When something takes time, such as downloading a speech model or transcribing files, Murmur shows a progress bar and clear messages.
+- **Same colours and same speed.** The colours are the same as before, with short, soft animations that stay off if you turned animations off in Windows. Dictation itself is unchanged and as fast as in 0.4.2, and the new Settings window only runs while you have it open.
 
 ## Install in 3 steps
 
