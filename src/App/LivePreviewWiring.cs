@@ -575,6 +575,8 @@ namespace Murmur.App
                 return;
             }
 
+            // No caption, and live typing never began in this box: the text comes with the final pass only.
+            _liveScheduler.Unseen = _liveActiveMode == LivePreviewMode.TypeLive && !_liveTypingEligible && !_liveTargetAsleep && !HasLiveTypedText();
             PreviewWindowPlan plan = _liveScheduler.PlanNext(totalAudioMs, _liveCommitter.CommittedEndMs, false, IsMeetingActive, _livePauseDetected);
             if (!plan.ShouldRun)
             {

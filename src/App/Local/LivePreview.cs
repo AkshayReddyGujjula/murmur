@@ -98,6 +98,7 @@ namespace Murmur.App.Local
         public const int MinBatteryPercent = 25;
         public const double MaxDuty = 0.45;
         public const int MaxErrorWaitMs = 2000;
+        public const int UnseenStrideMs = 2000;
         private const int CatchUpDecodes = 4;
         private const int CatchUpRunMs = 4000;   // how long one catch-up decode may take; it is given up after 8 s
 
@@ -118,6 +119,7 @@ namespace Murmur.App.Local
         private int catchUpLeft;             // decodes without a new committed word until that is given up; 0: not behind
         private long catchUpFromMs, catchUpCommittedMs;
         private long heardMs;                // the end of the last window that was heard
+        public bool Unseen;                  // nobody sees the words: only what the voice detector hears is still of use
         public long UnsettledFromMs = Int64.MaxValue;   // where the first word begins that was heard and is not committed
         public bool HeardPart { get; private set; }     // the last window ended before the newest speech: the next one starts where it has to
         public bool StartedLate { get; private set; }   // the engine was not ready when the take outgrew the window; stays on for the take
@@ -332,6 +334,7 @@ namespace Murmur.App.Local
                 requiredStrideMs = Math.Max(200, dutyCooldownMs);
             else
                 requiredStrideMs = Math.Max(currentStrideMs, dutyCooldownMs);
+            if (Unseen) requiredStrideMs = Math.Max(requiredStrideMs, UnseenStrideMs);
             if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < requiredStrideMs)
             {
                 plan.SkipReason = "Waiting for stride.";
@@ -461,6 +464,7 @@ namespace Murmur.App.Local
             catchUpLeft = 0;
             catchUpFromMs = catchUpCommittedMs = heardMs = 0;
             UnsettledFromMs = Int64.MaxValue;
+            Unseen = false;
             lastWindowEndMs = lastWindowMs = silentUpToMs = 0;
             silentFromMs = silentToMs = pauseFromMs = pauseToMs = pauseAfterMs = 0;
             HasDetector = false;

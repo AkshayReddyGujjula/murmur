@@ -1718,6 +1718,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   A slow PC makes the preview slower, it never ends it: the wait depends on the last decode only, so the first cheap one
   brings the normal pace back. After errors it waits 1, 2, 4 strides, at most `MaxErrorWaitMs` (2 s); a decode that
   timed out (8 s) is paid for like any other.
+  When nobody sees the words (`Unseen`: `Type live` without the caption, and live typing never began in this box) a decode
+  comes every 2 s only (`UnseenStrideMs`), for the voice detector's verdict.
   **Catching up.** `heardMs` is the end of the last window that was heard. When more than the window less the overlap
   went by since then (engine late, busy, slow or gone), or decodes were refused and a normal window would begin behind
   the committed text, windows begin at the first word that is not committed, at most one window before `heardMs`, and no

@@ -141,6 +141,7 @@ namespace Murmur.Tests.App
                 RefusedDecodesAreNotLate();
                 PartsOfALongGapAreTypedAtOnce();
                 SlowPcPutsOffTheChunkDecode();
+                UnseenWordsAreDecodedSeldom();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7905,6 +7906,28 @@ namespace Murmur.Tests.App
                 Set(app, "_liveScheduler", scheduler);
                 using (LocalTranscriber local = new LocalTranscriber(null))
                     Check((bool)Call(app, "MaybeStartBackgroundChunkDecode", 5, (pc == "slow for too long" ? 51 : 40) * 16000, local) == (pc != "slow"), pc + ": when the chunk is decoded");
+            }
+        }
+
+        // No caption, and live typing is not possible in this box.
+        private static void UnseenWordsAreDecodedSeldom()
+        {
+            LivePreviewScheduler scheduler = StartedScheduler();
+            foreach (bool unseen in new[] { false, true })
+            {
+                string reason;
+                scheduler.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 12000, false, out reason);
+                Check(!scheduler.Unseen, "a take starts with words that are seen");
+                scheduler.Unseen = unseen;
+                int decodes = 0;
+                for (int at = 30; at < 60000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, Math.Max(0, at - 1500), false, false, at % 5000 > 4000);
+                    if (!plan.ShouldRun) continue;
+                    decodes++;
+                    scheduler.RecordObservation(150, plan.WindowEndMs - plan.WindowStartMs, true, false);
+                }
+                Check(unseen ? decodes <= 30 : decodes > 140, "decodes in a minute: " + decodes + (unseen ? ", unseen" : ""));
             }
         }
 
