@@ -1455,8 +1455,11 @@ controller; Program wires them.
   a "chosen model not found" reason; the legacy 5-arg `Resolve` maps non-empty modelId to
   Specific and empty to Auto; a pre-preset settings file with an explicit model id loads as
   Specific). `Auto` picks compact Cohere 2B (Q4_K_M preferred, any ≤ 1.6 GiB 2B otherwise) on
-  Vulkan when usable, not bad, and projected RAM stays within 85%; else CohereNano → Parakeet →
-  Other → compact Cohere 2B. `Fastest` prefers streaming-native models first
+  Vulkan when usable, not bad, and either already loaded, whatever the RAM use is, or let in by the
+  load gate (95%, lower on small PCs; a smaller loaded model counts as used RAM); else CohereNano →
+  Parakeet → Other → compact Cohere 2B. After a smaller model was taken for lack of RAM, Auto stays
+  with it until the next take or meeting starts while no other runs (`LocalTranscriber.StartNewJob`).
+  When the gate refuses the model for a run, the audio goes to the smaller one. `Fastest` prefers streaming-native models first
   (`parakeet-unified-en-0.6b`, then `nemotron-speech-streaming-en-0.6b`), then the same order.
   `BestQuality` allows a > 1.6 GiB Cohere 2B only on a discrete GPU with free VRAM ≥ 4096 MiB and
   a Vulkan-not-bad model within 85% projected RAM; else compact Cohere 2B, then Nano → Parakeet →
