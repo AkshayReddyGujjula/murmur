@@ -1122,7 +1122,8 @@ namespace Murmur.Tests.App
                         finishedEvent.Set();
                     };
                     session.Start();
-                    Thread.Sleep(400);
+                    WaitForAudio(session, "micChunker", 64000);
+                    WaitForAudio(session, "systemChunker", 64000);
                     Check(session.StopAndWait(10000), "StopAndWait finishes slow transcriber backlog");
                 }
                 Check(finishedEvent.WaitOne(2000), "Finished event fired");
@@ -1300,9 +1301,16 @@ namespace Murmur.Tests.App
             session.FinalRetryDelaysMs = new[] { 0, 1, 1, 1 };
             if (prepare != null) prepare(session);
             session.Start();
-            Thread.Sleep(500);
+            WaitForAudio(session, "micChunker", 3 * 64000);
             Check(session.StopAndWait(20000), "scripted meeting finishes");
             return session.FolderPath;
+        }
+
+        // Until the fake device's packets are through, however busy this PC is.
+        private static void WaitForAudio(MeetingSession session, string chunker, long samples)
+        {
+            FieldInfo field = typeof(MeetingSession).GetField(chunker, BindingFlags.Instance | BindingFlags.NonPublic);
+            for (int i = 0; i < 1000 && ((MeetingChunker)field.GetValue(session)).TotalSamplesSeen < samples; i++) Thread.Sleep(10);
         }
 
         private static int CountOf(string text, string part)
