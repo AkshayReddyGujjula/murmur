@@ -73,6 +73,7 @@ namespace Murmur.Tests.App
                 TestVulkanVerifiedWorkingGate();
                 TestPreviewErrorStreak();
                 TestLivePreviewUnderLoad();
+                TestVerySlowCatchUp();
                 TestRecycleAfterResume();
                 TestNoteWorkerModelUnloaded();
                 TestPreviewDropRepliesCancelled();
@@ -3041,6 +3042,43 @@ namespace Murmur.Tests.App
                 string[] got = committer.LatestHypothesisText.Split(' ');
                 for (int i = 0; i < got.Length; i++) Check(got[i] == name(i), "word " + i + " is " + got[i] + about);
                 Check(got.Length > (loadMs == 60000 && factor > 3 ? 60 : 130), "live words go on: " + got.Length + about);
+            }
+        }
+
+        // Decoding takes almost as long as the audio, after a gap of 12 s: a part has to be short enough to be finished in time.
+        private static void TestVerySlowCatchUp()
+        {
+            foreach (double cost in new[] { 0.9, 1.2 })
+            {
+                string reason;
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, 6000, false, out reason);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int late = 0;
+                long gapEnd = 0;
+                for (int now = 30; now <= 180000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    if (now > 8000 && now < 20000) { scheduler.RecordObservation(0, 0, false, true); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = audioMs * (now < 8000 ? 0.1 : cost);
+                    if (now >= 20000 && gapEnd == 0) gapEnd = committer.CommittedEndMs;
+                    now += (int)Math.Min(runMs, 8000);
+                    if (runMs > 8000)
+                    {
+                        late++;
+                        scheduler.RecordObservation(8000, 0, false, false);
+                        continue;
+                    }
+                    scheduler.RecordObservation(runMs, audioMs, true, false);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
+                        if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, "w" + (char)('a' + i / 26) + (char)('a' + i % 26)));
+                    if (scheduler.HeardPart) committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                    committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                    scheduler.UnsettledFromMs = committer.TentativeStartMs;
+                }
+                Check(late <= 3 && committer.CommittedEndMs > gapEnd + 20000, "the same audio is not decoded for ever: " + late + " decodes given up, words from " + gapEnd + " to " + committer.CommittedEndMs + " (" + cost + ")");
             }
         }
 

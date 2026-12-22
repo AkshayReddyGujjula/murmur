@@ -101,6 +101,7 @@ namespace Murmur.App.Local
         public const int UnseenStrideMs = 2000;
         private const int CatchUpDecodes = 4;
         private const int CatchUpRunMs = 4000;   // how long one catch-up decode may take; it is given up after 8 s
+        private const int LongestPartRunMs = 6500;   // or this, for a part of two windows: shorter ones hear too much twice
 
         private LivePreviewProfile profile;
         private int currentWindowMs;
@@ -388,7 +389,7 @@ namespace Murmur.App.Local
             if (count <= 0) { plan.SkipReason = "Empty sample range."; return plan; }
             int most = PreviewRequest.MaxSamples;
             if (catchingUp && costPerMs > 0)   // a slow PC takes it in parts
-                most = (int)Math.Min(most, Math.Max(2 * currentWindowMs, CatchUpRunMs / costPerMs) * TranscribeRequest.SampleRate / 1000);
+                most = (int)Math.Min(most, Math.Max(Math.Max(currentWindowMs, CatchUpRunMs / costPerMs), Math.Min(2 * currentWindowMs, LongestPartRunMs / costPerMs)) * TranscribeRequest.SampleRate / 1000);
             HeardPart = catchingUp && count > most;
             if (count > most)
             {
