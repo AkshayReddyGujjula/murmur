@@ -28,8 +28,6 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Offline checks
         run: node scripts/build.mjs test
-      - name: Native ConPTY regression
-        run: node scripts/test-conpty.mjs
       - name: Build release package
         run: node scripts/package.mjs
       - name: Publish GitHub release

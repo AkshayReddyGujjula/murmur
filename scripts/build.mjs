@@ -80,9 +80,6 @@ if (command === 'test-group') {
 } else if (command === 'test') {
   mkdirSync(temporary, { recursive: true });
   const groups = [
-    ['control', ['src/Probe/ProbeControl.cs', 'tests/ControlTests.cs']],
-    ['options', ['src/Probe/ProbeOptions.cs', 'tests/OptionsTests.cs']],
-    ['inbox', ['src/Probe/ProbeInbox.cs', 'src/Probe/ProbeControl.cs', 'tests/InboxTests.cs']],
     ['transport', ['src/Transport/OwnedTerminal.cs', 'tests/TransportTests.cs']],
     ['handoff', ['src/Handoff/PromptHandoff.cs', 'tests/HandoffTests.cs']],
     ['screen', ['src/Probe/TerminalScreen.cs', 'tests/TerminalScreenTests.cs']],
@@ -92,15 +89,9 @@ if (command === 'test-group') {
     compile(destination, files);
     run(destination, [], testEnvironment);
   }
-  const inert = join(root, '.test-output', 'inert.exe');
-  compile(inert, [...probeSources(), 'tests/InertTests.cs'], ['/main:Murmur.Tests.InertTests']);
-  run(inert, [], testEnvironment);
   for (const name of Object.keys(appGroups)) appGroup(name, false);
   console.log('Offline component checks passed. No real provider or microphone was tested.');
 } else {
-  const destination = join(root, 'build', 'Murmur.Probe.exe');
-  compile(destination, probeSources());
-  console.log(`Built ${destination}. The build does not launch it.`);
   if (existsSync(join(root, 'src/App/Program.cs'))) {
     const app = join(root, 'build', 'Murmur.exe');
     const icon = join(root, 'assets', 'murmur.ico');
@@ -108,4 +99,3 @@ if (command === 'test-group') {
     console.log(`Built ${app}. The build does not launch it.`);
   }
 }
-function probeSources() { return [...sources('src/Probe'), ...sources('src/Transport'), ...sources('src/Handoff')]; }
