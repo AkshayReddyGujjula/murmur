@@ -139,6 +139,9 @@ namespace Murmur.Tests.App
                 QuietWordsAreNotSilence();
                 BreathsInAPauseAreSilence();
                 RefusedDecodesAreNotLate();
+                PartsOfALongGapAreTypedAtOnce();
+                SlowPcPutsOffTheChunkDecode();
+                UnseenWordsAreDecodedSeldom();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7369,8 +7372,11 @@ namespace Murmur.Tests.App
                 Set(take.App, "_liveVadTrailingSilenceMs", 10000L);
                 Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "ten seconds of silence do not");
                 Set(take.App, "_liveVadTrailingSilenceMs", 0L);
-                for (int i = 0; i < LivePreviewScheduler.ConsecutiveErrorLimit; i++) scheduler.RecordObservation(0, 0, false, false);
-                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "nor does the last verdict of a preview that has stopped");
+                Set(take.App, "_localConfigured", true);
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, AsrPreviewResult.Failure(1, 1, 0, AsrError.NotLoaded, "test"));
+                Set(take.App, "_liveRunCount", 1);
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, AsrPreviewResult.Failure(1, 2, 0, AsrError.NotLoaded, "test"));
+                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "nor does the last verdict of a preview that has lost its model");
             }
             foreach (ShortcutMode mode in new[] { ShortcutMode.Toggle, ShortcutMode.Hybrid }) // Hybrid: hands-free
             {
@@ -7699,7 +7705,25 @@ namespace Murmur.Tests.App
                 fail(AsrError.WorkerCrashed);
                 Check(LoadedKey(take.Local) == "model" && !scheduler.DisabledForTake, "at most one reload in five seconds, and two failures are tolerated");
                 fail(AsrError.NotLoaded);
-                Check(scheduler.DisabledForTake, "the third failure in a row ends the preview for the take");
+                for (int i = 0; i < 20; i++) fail(AsrError.NotLoaded);
+                Check(!scheduler.DisabledForTake, "a model that stays away does not end the preview");
+                Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - 16000));
+                AsrPreviewResult tripped = AsrPreviewResult.Failure(1, ++revision, 0, AsrError.MemoryLimit, "test");
+                tripped.Aborted = true;
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, tripped);
+                Check(LoadedKey(take.Local) == null, "a decode stopped because memory ran out reloads the model at once");
+                loadedKey.SetValue(take.Local, "model");
+                Func<AsrError, int, bool> reloads = delegate(AsrError error, int secondsAfterLast)
+                {
+                    loadedKey.SetValue(take.Local, "model");
+                    Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - secondsAfterLast * 1000 - 100));
+                    fail(error);
+                    return LoadedKey(take.Local) == null;
+                };
+                for (int i = 0; i < 4; i++) Check(reloads(AsrError.NotLoaded, 5), "while memory is short a load is tried every 5 s");
+                fail(AsrError.WorkerCrashed);
+                fail(AsrError.WorkerCrashed);
+                Check(!reloads(AsrError.WorkerCrashed, 10) && !reloads(AsrError.NotLoaded, 10) && reloads(AsrError.NotLoaded, 15), "a worker that keeps crashing is loaded less often");
                 Call(take.App, "ClearLiveTakeState");
                 Call(take.App, "KickLocalReloadAfterWorkerError", take.Local);
                 Check(LoadedKey(take.Local) == null, "the next take may reload at once");
@@ -7818,6 +7842,92 @@ namespace Murmur.Tests.App
                         AudioMs = busy ? 0 : 3500, RunMs = busy ? 0 : revision == 4 ? 660 : 140, Text = "", Words = new AsrWord[0], Aborted = busy, Error = busy ? AsrError.Cancelled : AsrError.Ok });
                 }
                 Check(refused.Count > 8 && !scheduler.DisabledForTake, "the attempts go on (" + refused.Count + ")");
+            }
+        }
+
+        // The PC is slow and the engine is busy for 20 s: what was said meanwhile comes in parts, each typed after one decode.
+        private static void PartsOfALongGapAreTypedAtOnce()
+        {
+            using (AwayHarness take = VerifiedTake())
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                audio.Begin(5);
+                audio.Append(new short[16000 * 40], 0, 16000 * 40);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                Set(take.App, "_takeAudio", audio);
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeLocal", true);
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveCommitter", committer);
+                ulong revision = 0;
+                int parts = 0;
+                for (int at = 600; at <= 38000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    bool busy = at > 8000 && at < 28000;
+                    List<AsrWord> words = new List<AsrWord>();
+                    for (int i = 0; i * 1000 + 700 <= plan.WindowEndMs; i++)
+                        if (i * 1000 >= plan.WindowStartMs) words.Add(new AsrWord { Text = "word" + (char)('a' + i / 26) + (char)('a' + i % 26), StartMs = i * 1000, EndMs = i * 1000 + 700 });
+                    double length = plan.WindowEndMs - plan.WindowStartMs;
+                    bool part = !busy && scheduler.HeardPart;
+                    string before = take.Text;
+                    Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, new AsrPreviewResult { Id = 1, Revision = ++revision, WindowStartMs = plan.WindowStartMs,
+                        AudioMs = length, RunMs = busy ? 0 : length * 0.4, Text = "", Words = words.ToArray(), Aborted = busy, Error = busy ? AsrError.Cancelled : AsrError.Ok });
+                    take.TypeQueued();
+                    if (!part) continue;
+                    parts++;
+                    Check(committer.CommittedEndMs > plan.WindowEndMs - 1500 && take.Text.Length > before.Length, "a part is typed after one decode (" + committer.CommittedEndMs + " of " + plan.WindowEndMs + ")");
+                }
+                Check(parts >= 1, "a slow PC takes the gap in parts");
+                string[] typed = take.Text.Split(' ');
+                for (int i = 0; i < typed.Length; i++) Check(typed[i] == "word" + (char)('a' + i / 26) + (char)('a' + i % 26), "no word is missing or doubled: " + i + " is " + typed[i]);
+                Check(typed.Length > 20, "and it goes on (" + typed.Length + ")");
+            }
+        }
+
+        private static void SlowPcPutsOffTheChunkDecode()
+        {
+            foreach (string pc in new[] { "fast", "slow", "slow for too long" })
+            {
+                TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+                Set(app, "_livePreviewTakeId", 5);
+                Set(app, "_takeId", 6);   // the decode itself ends at once
+                Set(app, "_cachedChunks", NewCachedEntryList(typeof(TrayApp).GetNestedType("CachedChunkEntry", BindingFlags.NonPublic)));
+                Set(app, "_cachedChunkLock", new object());
+                Set(app, "_takeVocabulary", new string[0]);
+                Set(app, "_livePauseDetected", true);
+                LivePreviewScheduler scheduler = StartedScheduler();
+                scheduler.RecordObservation(pc == "fast" ? 200 : 900, 3500, true, false);
+                Set(app, "_liveScheduler", scheduler);
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                    Check((bool)Call(app, "MaybeStartBackgroundChunkDecode", 5, (pc == "slow for too long" ? 51 : 40) * 16000, local) == (pc != "slow"), pc + ": when the chunk is decoded");
+            }
+        }
+
+        // No caption, and live typing is not possible in this box.
+        private static void UnseenWordsAreDecodedSeldom()
+        {
+            LivePreviewScheduler scheduler = StartedScheduler();
+            foreach (bool unseen in new[] { false, true })
+            {
+                string reason;
+                scheduler.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 12000, false, out reason);
+                Check(!scheduler.Unseen, "a take starts with words that are seen");
+                scheduler.Unseen = unseen;
+                int decodes = 0;
+                for (int at = 30; at < 60000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, Math.Max(0, at - 1500), false, false, at % 5000 > 4000);
+                    if (!plan.ShouldRun) continue;
+                    decodes++;
+                    scheduler.RecordObservation(150, plan.WindowEndMs - plan.WindowStartMs, true, false);
+                }
+                Check(unseen ? decodes <= 30 : decodes > 140, "decodes in a minute: " + decodes + (unseen ? ", unseen" : ""));
             }
         }
 

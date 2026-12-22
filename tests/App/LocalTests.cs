@@ -72,6 +72,7 @@ namespace Murmur.Tests.App
                 TestIntegratedGpuWiring();
                 TestVulkanVerifiedWorkingGate();
                 TestPreviewErrorStreak();
+                TestLivePreviewUnderLoad();
                 TestRecycleAfterResume();
                 TestNoteWorkerModelUnloaded();
                 TestPreviewDropRepliesCancelled();
@@ -2425,7 +2426,7 @@ namespace Murmur.Tests.App
 
             LivePreviewProfile gpu2B = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000);
             Check(gpu2B.Allowed && gpu2B.WindowMs == 3500 && gpu2B.MaxWindowMs == 4500 && gpu2B.StrideMs == 360 && gpu2B.FirstPreviewMs == 600
-                && gpu2B.OverlapMs == 1000 && gpu2B.PollIntervalMs == 30 && gpu2B.TailStabilityMarginMs == 320 && Math.Abs(gpu2B.NominalRtf - 0.045) < 1e-9, "2B on fast Vulkan keeps its cadence with a 320 ms stability margin");
+                && gpu2B.OverlapMs == 1000 && gpu2B.PollIntervalMs == 30 && gpu2B.TailStabilityMarginMs == 320, "2B on fast Vulkan keeps its cadence with a 320 ms stability margin");
             LivePreviewProfile gpu2BUnknown = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, -1);
             Check(gpu2BUnknown.Allowed && gpu2BUnknown.WindowMs == 3500 && gpu2BUnknown.MaxWindowMs == 4500 && gpu2BUnknown.StrideMs == 360 && gpu2BUnknown.FirstPreviewMs == 600, "2B on Vulkan with unknown VRAM uses the 3.5s/360ms cadence");
             Check(LivePreviewScheduler.MaxDuty == 0.45, "duty cap is 45%");
@@ -2514,36 +2515,13 @@ namespace Murmur.Tests.App
             for (int i = 0; i < 15; i++) dutySched.RecordObservation(80, 1100, true, false);
             Check(dutySched.CurrentStrideMs == initialStride, "healthy decodes recover from one-time session warm-up");
 
-            LivePreviewScheduler overBudget = new LivePreviewScheduler(power, false);
-            Check(overBudget.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "window backoff test start");
-            overBudget.RecordObservation(2400, 5000, true, false);
-            Check(overBudget.CurrentWindowMs == 3500 && !overBudget.DisabledForTake, "shrinks the window (to its 3500 ms floor) when stride hits its cap");
-            overBudget.RecordObservation(2400, 3750, true, false);
-            overBudget.RecordObservation(2400, 3500, true, false);
-            Check(overBudget.DisabledForTake, "exhausting stride and window headroom disables preview");
-
-            // Short initial windows must calibrate cleanly despite fixed overhead.
-            LivePreviewScheduler calibSched = new LivePreviewScheduler(power, false);
-            Check(calibSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "calib test start");
-            calibSched.RecordObservation(400.0, 2500.0, true, false); // update 1: calibrates (0.08) & backs off stride for >45% duty
-            calibSched.RecordObservation(380.0, 3800.0, true, false); // update 2: refines baseline to 0.076
-            Check(!calibSched.DisabledForTake && calibSched.CurrentStrideMs > 800, "calibration adapts without false drift disable");
-            // Sustained mild drift (> 1.5x calibrated) for 3 consecutive updates backs off stride.
-            int strideBeforeMild = calibSched.CurrentStrideMs;
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // 0.13 > 0.114 (streak 1)
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 2
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 3 -> backoff
-            Check(calibSched.CurrentStrideMs > strideBeforeMild, "3x mild drift backs off stride");
-            int backedOffStride = calibSched.CurrentStrideMs;
-            for (int i = 0; i < 5; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == backedOffStride, "five healthy decodes leave the sustained backoff in place");
-            calibSched.RecordObservation(500.0, 5000.0, true, false);
-            for (int i = 0; i < 5; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == backedOffStride, "an intervening slow decode resets the healthy streak");
-            calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == (int)Math.Floor(backedOffStride / 1.35), "six healthy decodes step the stride floor down");
-            for (int i = 0; i < 60; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == gpu2B.StrideMs, "sustained recovery returns to the profile stride");
+            // However slow every decode is, the preview goes on at the pace it can carry, and one cheap decode ends the wait.
+            LivePreviewScheduler slowPc = new LivePreviewScheduler(power, false);
+            Check(slowPc.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "slow PC test start");
+            for (int i = 0; i < 20; i++) slowPc.RecordObservation(2400, 5000, true, false);
+            Check(!slowPc.DisabledForTake && slowPc.CurrentStrideMs == 5334, "twenty slow decodes only pay the duty cooldown, stride=" + slowPc.CurrentStrideMs);
+            slowPc.RecordObservation(80, 4500, true, false);
+            Check(slowPc.CurrentStrideMs == 350, "the first cheap decode restores the cadence, stride=" + slowPc.CurrentStrideMs);
 
             LivePreviewScheduler coverage = new LivePreviewScheduler(power, false);
             Check(coverage.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "coverage test start");
@@ -2553,11 +2531,13 @@ namespace Murmur.Tests.App
             Check(expanded.ShouldRun && expanded.WindowStartMs == 0 && expanded.SampleCount == 62400, "window grows beyond 3.5 seconds without sliding");
             PreviewWindowPlan cap = coverage.PlanNext(4500, 0, false, false);
             Check(cap.ShouldRun && cap.WindowStartMs == 0 && cap.SampleCount == 72000, "force-commit window covers the entire first 4.5 seconds");
+            coverage.RecordObservation(150.0, 4500.0, true, false);
             LocalAgreementCommitter stalled = new LocalAgreementCommitter(coverage.TailStabilityMarginMs);
             stalled.Update(new[] { Word(100, 800, "alpha") }, null, expanded.WindowStartMs, expanded.WindowEndMs, coverage.MaxWindowMs);
             LiveAgreementUpdate forced = stalled.Update(new[] { Word(100, 800, "beta") }, null, cap.WindowStartMs, cap.WindowEndMs, coverage.MaxWindowMs);
             Check(forced.ForcedCommit && forced.CommittedText == "beta", "first-word disagreement still has audio available at force commit");
             Check(coverage.PlanNext(4920, 800, false, false).WindowStartMs == 420, "expansion retains useful overlap behind a nonzero frontier");
+            coverage.RecordObservation(150.0, 4500.0, true, false);
             Check(coverage.PlanNext(5380, 800, false, false).WindowStartMs == 800, "first stride past the force deadline still covers the frontier");
 
             // A cheap first window must not make normal full windows look like a slowdown.
@@ -2578,16 +2558,6 @@ namespace Murmur.Tests.App
             Check(afterSpike.ShouldRun && afterSpike.WindowStartMs == 7900, "a late decode reaches back to the commit frontier, start=" + afterSpike.WindowStartMs);
             spike.RecordObservation(200.0, 6900.0, true, false);
             Check(spike.CurrentStrideMs == 450 && !spike.DisabledForTake, "one cheap decode restores the cadence: stride=" + spike.CurrentStrideMs);
-
-            // Sustained severe RTF drift (> 2.5x calibrated) disables after 2 updates.
-            LivePreviewScheduler driftSched = new LivePreviewScheduler(power, false);
-            Check(driftSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "drift test start");
-            driftSched.RecordObservation(140.0, 5000.0, true, false); // calibrate at 0.028 (baseline floored at nominal 0.045)
-            driftSched.RecordObservation(140.0, 5000.0, true, false);
-            driftSched.RecordObservation(700.0, 5000.0, true, false); // 0.14 > 2.5 x 0.045 (streak 1)
-            Check(!driftSched.DisabledForTake, "single spike does not kill session");
-            driftSched.RecordObservation(700.0, 5000.0, true, false); // streak 2 -> disabled
-            Check(driftSched.DisabledForTake, "2 consecutive > 2.5x RTF spikes disable preview");
 
             // CancelLastTrigger reverts the trigger so a silent window does not burn the stride, and
             // sets a 150 ms silence backoff so silent polls do not re-snapshot every 30 ms.
@@ -3019,32 +2989,59 @@ namespace Murmur.Tests.App
         {
             LivePreviewScheduler sched = new LivePreviewScheduler(new FakePowerProvider(), false);
             string reason;
-            Check(LivePreviewScheduler.ConsecutiveErrorLimit == 3, "three failures in a row end live preview");
             Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "error-streak take begins");
             int stride = sched.CurrentStrideMs;
-            double rtf = sched.CalibratedRtf;
-            sched.RecordObservation(9000, 1100, false, false);
-            Check(!sched.DisabledForTake, "one worker error does not pause live preview");
-            sched.RecordObservation(9000, 1100, false, false);
-            Check(!sched.DisabledForTake && sched.CurrentStrideMs == stride && sched.CalibratedRtf == rtf,
-                "two errors neither pause live preview nor feed the speed statistics");
+            sched.RecordObservation(0, 1100, false, false);
+            Check(sched.CurrentStrideMs == stride, "one worker error does not slow live preview down");
+            for (int i = 0; i < 40; i++) sched.RecordObservation(0, 1100, false, false);
+            Check(!sched.DisabledForTake && sched.CurrentStrideMs == LivePreviewScheduler.MaxErrorWaitMs, "errors never end it, it tries every two seconds: " + sched.CurrentStrideMs);
             sched.RecordObservation(80, 1100, true, false);
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(!sched.DisabledForTake, "a success between errors restarts the streak");
-            sched.RecordObservation(80, 1100, false, true);
-            Check(!sched.DisabledForTake, "an aborted preview does not count as an error");
-            sched.RecordObservation(80, 1100, false, false);
-            Check(sched.DisabledForTake && sched.DisabledReason == "Live preview paused after repeated worker errors.",
-                "three errors in a row pause live preview: " + sched.DisabledReason);
+            Check(sched.CurrentStrideMs == stride, "a success ends the wait");
+            sched.RecordObservation(8000, 0, false, false);
+            Check(sched.CurrentStrideMs == 17778, "a decode that timed out is paid for: " + sched.CurrentStrideMs);
+        }
 
-            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "next take begins");
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "another take begins");
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(!sched.DisabledForTake, "the error streak does not carry over to the next take");
+        // One word every 400 ms for 60 s. The engine is slow for a while or always, or gone for a while.
+        private static void TestLivePreviewUnderLoad()
+        {
+            // Letters: a word with a digit waits for the one after it.
+            Func<int, string> name = delegate(int i) { return "w" + (char)('a' + i / 26) + (char)('a' + i % 26); };
+            foreach (bool cpu in new[] { false, true })
+            foreach (double factor in new[] { 1.0, 3, 5, 10, 0 })   // 0: the model is gone
+            foreach (int loadMs in new[] { 5000, 20000, 60000 })
+            {
+                if (factor == 0 && loadMs == 60000) continue;
+                string about = " (" + factor + "x for " + loadMs + " ms, " + (cpu ? "CPU" : "GPU") + ")", reason;
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(cpu ? LocalModelTier.CohereNano : LocalModelTier.Cohere2B, cpu ? AsrBackend.Cpu : AsrBackend.Vulkan, 6000, false, out reason);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int from = loadMs == 60000 ? 0 : 12000, to = from + loadMs, decodesAfter = 0;
+                double busyMs = 0;
+                for (int now = 30; now <= 60000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    bool load = now >= from && now < to;
+                    if (load && factor == 0) { scheduler.RecordObservation(0, 0, false, false); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = (60 + audioMs * (cpu ? 0.056 : 0.035)) * (load ? factor : 1);
+                    Check(runMs < 8000, "a decode ends before its time limit: " + runMs + about);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
+                        if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, name(i)));
+                    now += (int)(runMs / 30) * 30;
+                    busyMs += runMs;
+                    scheduler.RecordObservation(runMs, audioMs, true, false);
+                    if (scheduler.HeardPart) committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                    committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+                    scheduler.UnsettledFromMs = committer.TentativeStartMs;
+                    if (now > to && ++decodesAfter == 5)
+                        Check(now - committer.CommittedEndMs < 4000 && scheduler.CurrentStrideMs < 900, "it has caught up five decodes after the load: " + (now - committer.CommittedEndMs) + " ms behind" + about);
+                }
+                Check(!scheduler.DisabledForTake && busyMs < 0.47 * 60000 + 4000, "it goes on, within its share of the time: " + busyMs + about);
+                string[] got = committer.LatestHypothesisText.Split(' ');
+                for (int i = 0; i < got.Length; i++) Check(got[i] == name(i), "word " + i + " is " + got[i] + about);
+                Check(got.Length > (loadMs == 60000 && factor > 3 ? 60 : 130), "live words go on: " + got.Length + about);
+            }
         }
 
         // A LocalTranscriber on one scripted fake worker, so behaviour changes between takes

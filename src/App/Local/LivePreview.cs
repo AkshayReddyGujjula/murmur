@@ -40,7 +40,6 @@ namespace Murmur.App.Local
         public int OverlapMs;
         public int PollIntervalMs = 250;
         public int TailStabilityMarginMs = LocalAgreementCommitter.TailStabilityMarginMs;
-        public double NominalRtf;
     }
 
     public sealed class PreviewWindowPlan
@@ -91,38 +90,40 @@ namespace Murmur.App.Local
     }
 
     // Decides whether live preview is allowed, picks tier-appropriate window/stride cadences,
-    // enforces power/battery/duty/RTF guardrails, and plans each rolling audio window.
+    // enforces the duty guardrail, and plans each rolling audio window.
     public sealed class LivePreviewScheduler
     {
         public const int DefaultFirstPreviewMs = 2500;
         public const int DefaultOverlapMs = 1000;
         public const int MinBatteryPercent = 25;
         public const double MaxDuty = 0.45;
-        public const int MinWindowMs = 3500;
-        public const int MaxStrideMs = 5000;
-        public const int ConsecutiveErrorLimit = 3;
+        public const int MaxErrorWaitMs = 2000;
+        public const int UnseenStrideMs = 2000;
         private const int CatchUpDecodes = 4;
+        private const int CatchUpRunMs = 4000;   // how long one catch-up decode may take; it is given up after 8 s
 
         private LivePreviewProfile profile;
         private int currentWindowMs;
         private int currentStrideMs;
-        private int minimumStrideMs;
         private long dutyCooldownMs;
         private long lastTriggeredAudioMs;
         private long previousTriggeredAudioMs;
         private long silenceCooldownUntilAudioMs;
-        private double calibratedRtf;
-        private int calibrationCount;
-        private int mildDriftStreak;
-        private int severeDriftStreak;
-        private int healthyFastStreak;
+        private double costPerMs;   // what the last decode took per ms of audio
+        private int decodeCount;
         private int consecutiveErrors;
         private bool disabledForTake;
         private string disabledReason = "";
-        private int backoffSteps;
-        private bool lateStart;   // the engine was not ready when the take outgrew the window: catch up from the start
-        public bool StartedLate { get; private set; }   // stays on for the take
-        private long lastWindowEndMs;
+        // Speech went by unheard (the engine was late, busy, slow or gone): catch up from where it was heard last.
+        private bool catchingUp;             // the last window was one of those
+        private int catchUpLeft;             // decodes without a new committed word until that is given up; 0: not behind
+        private long catchUpFromMs, catchUpCommittedMs;
+        private long heardMs;                // the end of the last window that was heard
+        public bool Unseen;                  // nobody sees the words: only what the voice detector hears is still of use
+        public long UnsettledFromMs = Int64.MaxValue;   // where the first word begins that was heard and is not committed
+        public bool HeardPart { get; private set; }     // the last window ended before the newest speech: the next one starts where it has to
+        public bool StartedLate { get; private set; }   // the engine was not ready when the take outgrew the window; stays on for the take
+        private long lastWindowEndMs, lastWindowMs;
         private long silentUpToMs;   // while catching up: nothing was said before this
         private long silentFromMs, silentToMs;               // the silence the voice detector heard last
         private long pauseFromMs, pauseToMs, pauseAfterMs;   // the last one of more than 600 ms, and the end of the one before
@@ -142,10 +143,10 @@ namespace Murmur.App.Local
         public int PollIntervalMs { get { return profile.PollIntervalMs; } }
         public int TailStabilityMarginMs { get { return profile.TailStabilityMarginMs; } }
         // A catch-up window is not settled by force: two decodes agree on it like on any other, full stops included.
-        public int MaxWindowMs { get { return profile == null ? 10000 : lateStart && calibrationCount < CatchUpDecodes ? PreviewRequest.MaxSamples / (TranscribeRequest.SampleRate / 1000)
-            : profile.MaxWindowMs - (profile.WindowMs - currentWindowMs); } }
-        public double CalibratedRtf { get { return calibratedRtf; } }
-        public int BackoffSteps { get { return backoffSteps; } }
+        public int MaxWindowMs { get { return profile == null ? 10000 : catchUpLeft > 0 ? PreviewRequest.MaxSamples / (TranscribeRequest.SampleRate / 1000)
+            : profile.MaxWindowMs; } }
+        // How long a decode of this much audio would take at the speed of the last one; 0: not known yet.
+        public double ExpectedRunMs(double audioMs) { return costPerMs * audioMs; }
         public long SilenceCooldownUntilAudioMs { get { return silenceCooldownUntilAudioMs; } }
 
         // Pure tier selection (benchmarked on Lunar Lake / Arc 140V: short windows decode in
@@ -184,7 +185,6 @@ namespace Murmur.App.Local
                     p.OverlapMs = 1000;
                     p.PollIntervalMs = 30;
                     p.TailStabilityMarginMs = 320;
-                    p.NominalRtf = 0.045;
                 }
                 else if (fastVulkan)
                 {
@@ -195,7 +195,6 @@ namespace Murmur.App.Local
                     p.OverlapMs = 1100;
                     p.PollIntervalMs = 30;
                     p.TailStabilityMarginMs = 150;
-                    p.NominalRtf = 0.015;
                 }
                 else
                 {
@@ -206,7 +205,6 @@ namespace Murmur.App.Local
                     p.OverlapMs = 1100;
                     p.PollIntervalMs = 40;
                     p.TailStabilityMarginMs = 180;
-                    p.NominalRtf = 0.035;
                 }
             }
             else
@@ -218,7 +216,6 @@ namespace Murmur.App.Local
                 p.OverlapMs = 1100;
                 p.PollIntervalMs = 35;
                 p.TailStabilityMarginMs = 150;
-                p.NominalRtf = 0.077;
             }
             return p;
         }
@@ -250,8 +247,7 @@ namespace Murmur.App.Local
                 return false;
             }
             currentWindowMs = profile.WindowMs;
-            minimumStrideMs = currentStrideMs = profile.StrideMs;
-            calibratedRtf = profile.NominalRtf;
+            currentStrideMs = profile.StrideMs;
             reason = "";
             return true;
         }
@@ -304,7 +300,8 @@ namespace Murmur.App.Local
             silenceCooldownUntilAudioMs = totalAudioMs + 150;
             lastTriggeredAudioMs = previousTriggeredAudioMs;
             previousTriggeredAudioMs = 0;
-            if (lateStart && !heardWords) silentUpToMs = lastWindowEndMs;
+            heardMs = Math.Max(heardMs, lastWindowEndMs);
+            if (catchUpLeft > 0 && !heardWords) silentUpToMs = lastWindowEndMs;
         }
 
         // Plans the next rolling audio window, or returns ShouldRun=false with a skip reason.
@@ -328,36 +325,49 @@ namespace Murmur.App.Local
                 plan.SkipReason = "Waiting for initial audio.";
                 return plan;
             }
-            // First-commit accelerator: for the 2nd decode only (calibrationCount == 1), trigger
+            // First-commit accelerator: for the 2nd decode only (decodeCount == 1), trigger
             // after max(200 ms, dutyCooldown) instead of the full stride so first words commit fast.
             long requiredStrideMs;
             if (pauseDetected && lastTriggeredAudioMs > 0)
                 requiredStrideMs = Math.Max(120, dutyCooldownMs);
-            else if (calibrationCount == 1 && lastTriggeredAudioMs > 0)
+            else if (decodeCount == 1 && lastTriggeredAudioMs > 0)
                 requiredStrideMs = Math.Max(200, dutyCooldownMs);
             else
                 requiredStrideMs = Math.Max(currentStrideMs, dutyCooldownMs);
+            if (Unseen) requiredStrideMs = Math.Max(requiredStrideMs, UnseenStrideMs);
             if (lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs < requiredStrideMs)
             {
                 plan.SkipReason = "Waiting for stride.";
                 return plan;
             }
 
-            // Decodes were tried, none has come back, and the take is already longer than the window (the model
-            // was still loading). Until what is not committed fits the normal window again, no window slides past it;
-            // for a few decodes only, or silence after the first words would make every window longer.
-            if (calibrationCount == 0 && lastTriggeredAudioMs > 0 && totalAudioMs > currentWindowMs) lateStart = StartedLate = true;
-            else if (totalAudioMs - committedEndMs <= currentWindowMs || calibrationCount >= CatchUpDecodes) lateStart = false;
-
-            long startMs = committedEndMs > profile.OverlapMs ? committedEndMs - profile.OverlapMs : 0;
             // After a late decode (a CPU spike) look further back once: a normal window would slide past
             // speech that was never committed and leave a hole in the typed text.
             bool late = lastTriggeredAudioMs > 0 && totalAudioMs - lastTriggeredAudioMs > 2 * profile.StrideMs;
+            // When more went by unheard, or decodes were refused meanwhile, that is not enough.
+            // Until what is not committed fits the normal window again, no window slides past it. It is given up after a few
+            // decodes without a new word, or silence would make every window longer.
+            if (decodeCount == 0 && lastTriggeredAudioMs > 0 && totalAudioMs > currentWindowMs) StartedLate = true;
+            if (catchingUp)
+            {
+                if (committedEndMs > catchUpCommittedMs) catchUpLeft = CatchUpDecodes;
+                if (totalAudioMs - committedEndMs <= currentWindowMs) catchUpLeft = 0;
+            }
+            if (catchUpLeft == 0 && lastTriggeredAudioMs > 0 && (totalAudioMs - heardMs > currentWindowMs - profile.OverlapMs
+                || (!late && totalAudioMs - heardMs > 2 * profile.StrideMs && totalAudioMs - committedEndMs > profile.MaxWindowMs)))
+            {
+                catchUpLeft = CatchUpDecodes;
+                catchUpFromMs = Math.Max(0, Math.Min(heardMs - currentWindowMs, UnsettledFromMs - 300));
+            }
+            catchUpCommittedMs = committedEndMs;
+            catchingUp = catchUpLeft > 0;
+
+            long startMs = committedEndMs > profile.OverlapMs ? committedEndMs - profile.OverlapMs : 0;
             int windowMs = late ? 2 * currentWindowMs : currentWindowMs;
             long uncommittedMs = totalAudioMs - committedEndMs;
             if (uncommittedMs > currentWindowMs)
                 windowMs = Math.Max(windowMs, (int)Math.Min(MaxWindowMs, totalAudioMs - startMs));
-            if (totalAudioMs - startMs > windowMs && !lateStart)
+            if (totalAudioMs - startMs > windowMs && !catchingUp)
                 startMs = Math.Max(0, totalAudioMs - windowMs);
             // The first scheduled decode at the force-commit threshold can overshoot it by a
             // stride. Keep the frontier in that decode even if it costs some extra lookback.
@@ -365,7 +375,7 @@ namespace Murmur.App.Local
                 && lastTriggeredAudioMs - committedEndMs < MaxWindowMs)
                 startMs = Math.Min(startMs, Math.Max(0, committedEndMs));
             // Or the same silent 30 seconds would be planned for ever.
-            if (lateStart) startMs = Math.Max(startMs, silentUpToMs - profile.OverlapMs);
+            if (catchingUp) startMs = Math.Max(startMs, Math.Max(catchUpFromMs, silentUpToMs - profile.OverlapMs));
             if (startMs >= totalAudioMs)
             {
                 plan.SkipReason = "Empty window.";
@@ -376,10 +386,14 @@ namespace Murmur.App.Local
             int endSample = (int)(totalAudioMs * TranscribeRequest.SampleRate / 1000L);
             int count = endSample - startSample;
             if (count <= 0) { plan.SkipReason = "Empty sample range."; return plan; }
-            if (count > PreviewRequest.MaxSamples)
+            int most = PreviewRequest.MaxSamples;
+            if (catchingUp && costPerMs > 0)   // a slow PC takes it in parts
+                most = (int)Math.Min(most, Math.Max(2 * currentWindowMs, CatchUpRunMs / costPerMs) * TranscribeRequest.SampleRate / 1000);
+            HeardPart = catchingUp && count > most;
+            if (count > most)
             {
-                count = PreviewRequest.MaxSamples;
-                if (lateStart) endSample = startSample + count;   // the next window takes the rest
+                count = most;
+                if (catchingUp) endSample = startSample + count;   // the next window takes the rest
                 else startSample = endSample - count;
                 startMs = startSample * 1000L / TranscribeRequest.SampleRate;
             }
@@ -388,13 +402,15 @@ namespace Murmur.App.Local
             lastTriggeredAudioMs = totalAudioMs;
             plan.ShouldRun = true;
             plan.WindowStartMs = startMs;
-            plan.WindowEndMs = lastWindowEndMs = lateStart ? endSample * 1000L / TranscribeRequest.SampleRate : totalAudioMs;
+            plan.WindowEndMs = lastWindowEndMs = catchingUp ? endSample * 1000L / TranscribeRequest.SampleRate : totalAudioMs;
             plan.StartSample = startSample;
             plan.SampleCount = count;
+            lastWindowMs = count * 1000L / TranscribeRequest.SampleRate;
             return plan;
         }
 
-        // Records a completed preview timing and enforces the <= 45% duty and RTF drift guardrails.
+        // Records a completed preview timing and enforces the <= 45% duty. However slow the PC is or however often a decode
+        // fails, the preview never ends for that: it goes on at the pace the last decode allows, so it is back at once.
         public void RecordObservation(double runMs, double audioMs, bool ok, bool aborted)
         {
             if (disabledForTake || profile == null) return;
@@ -403,118 +419,31 @@ namespace Murmur.App.Local
                 // Refused, or stopped for speech: the decode before it has been paid for by now. Otherwise one slow decode
                 // makes every attempt late while the engine is busy, and the first that gets through hears the longest window.
                 dutyCooldownMs = Math.Min(dutyCooldownMs, profile.StrideMs);
-                currentStrideMs = minimumStrideMs;
+                currentStrideMs = profile.StrideMs;
                 return;
             }
             if (!ok)
             {
-                // A single failed decode is usually a transient RAM or worker hiccup: skip it
-                // (its timing says nothing about speed) and give up only on a run of failures.
-                consecutiveErrors++;
-                if (consecutiveErrors >= ConsecutiveErrorLimit)
-                    Disable("Live preview paused after repeated worker errors.");
+                // Usually a short RAM or worker problem, or the model is being loaded again: try less and less often.
+                consecutiveErrors = Math.Min(consecutiveErrors + 1, 8);
+                dutyCooldownMs = Math.Max((long)Math.Ceiling(runMs / MaxDuty), Math.Min(MaxErrorWaitMs, profile.StrideMs << (consecutiveErrors - 1)));
+                currentStrideMs = (int)Math.Max(profile.StrideMs, dutyCooldownMs);
+                // After a timeout the next one is half as long.
+                if (runMs > 0 && lastWindowMs > 0) costPerMs = Math.Max(costPerMs, runMs / lastWindowMs);
                 return;
             }
             consecutiveErrors = 0;
+            heardMs = Math.Max(heardMs, lastWindowEndMs);
             if (audioMs <= 0 || runMs <= 0) return;
-            if (lateStart && audioMs > currentWindowMs)
-            {
-                // A long catch-up decode says nothing about the pace: count what a normal window would have cost.
-                runMs *= currentWindowMs / audioMs;
-                audioMs = currentWindowMs;
-            }
+            if (runMs > audioMs / 100) costPerMs = runMs / audioMs;   // less: only the voice detector ran
+            if (catchUpLeft > 0) catchUpLeft--;
+            // The long decodes after a late start say nothing about the pace: count what a normal window would have cost.
+            if (StartedLate && decodeCount < CatchUpDecodes && audioMs > currentWindowMs) runMs *= currentWindowMs / audioMs;
+            decodeCount++;
 
-            // Floor the denominator at 5 s to account for fixed overhead on short windows.
-            double rtf = runMs / Math.Max(audioMs, 5000.0);
+            // Reserve enough audio time to pay for this decode. The next cheap one returns to the normal cadence.
             dutyCooldownMs = (long)Math.Ceiling(runMs / MaxDuty);
-
-            // Calibrate baseline RTF from the first two healthy updates (first call may include
-            // session warm-up).
-            calibrationCount++;
-            if (calibrationCount == 1)
-            {
-                calibratedRtf = rtf;
-            }
-            else if (calibrationCount == 2)
-            {
-                calibratedRtf = Math.Min(calibratedRtf, rtf);
-            }
-            else
-            {
-                // The first windows are short, so they can look far cheaper than a normal full window.
-                // Never treat a speed the profile already expects as drift (the duty cap still applies).
-                double baselineRtf = Math.Max(calibratedRtf, profile.NominalRtf);
-
-                // Severe drift (> 2.5x calibrated baseline) disables for the take after 2 consecutive updates.
-                if (rtf > baselineRtf * 2.5 && runMs > 300.0)
-                {
-                    severeDriftStreak++;
-                    if (severeDriftStreak >= 2)
-                    {
-                        Disable("Live preview paused: decode speed drifted > 2.5x.");
-                        return;
-                    }
-                }
-                else
-                {
-                    severeDriftStreak = 0;
-                }
-
-                // Mild drift (> 1.5x calibrated baseline) for 3 consecutive updates increases stride x1.5.
-                if (rtf > baselineRtf * 1.5 && runMs > 180.0)
-                {
-                    mildDriftStreak++;
-                    if (mildDriftStreak >= 3)
-                    {
-                        mildDriftStreak = 0;
-                        minimumStrideMs = Math.Min(MaxStrideMs, (int)Math.Ceiling(currentStrideMs * 1.5));
-                        if (currentStrideMs == MaxStrideMs && dutyCooldownMs <= MaxStrideMs) ShrinkWindowOrDisable();
-                        currentStrideMs = minimumStrideMs;
-                        backoffSteps++;
-                    }
-                }
-                else
-                {
-                    mildDriftStreak = 0;
-                }
-
-                if (rtf <= baselineRtf * 1.15 && dutyCooldownMs <= minimumStrideMs && minimumStrideMs > profile.StrideMs)
-                {
-                    if (++healthyFastStreak >= 6)
-                    {
-                        minimumStrideMs = Math.Max(profile.StrideMs, (int)Math.Floor(minimumStrideMs / 1.35));
-                        healthyFastStreak = 0;
-                    }
-                }
-                else
-                {
-                    healthyFastStreak = 0;
-                }
-            }
-
-            // Reserve enough audio time to pay for the latest decode. One slow decode pays its own
-            // cooldown only: the next cheap one returns to the normal cadence.
-            if (disabledForTake) return;
-            if (dutyCooldownMs > currentStrideMs)
-            {
-                currentStrideMs = (int)Math.Min(MaxStrideMs, dutyCooldownMs);
-                if (dutyCooldownMs > MaxStrideMs) ShrinkWindowOrDisable();
-                backoffSteps++;
-            }
-            else
-            {
-                currentStrideMs = (int)Math.Max(minimumStrideMs, dutyCooldownMs);
-            }
-        }
-
-        private void ShrinkWindowOrDisable()
-        {
-            if (currentWindowMs > MinWindowMs)
-            {
-                currentWindowMs = Math.Max(MinWindowMs, (int)Math.Round(currentWindowMs * 0.75));
-                return;
-            }
-            Disable("Live preview paused: exceeded 45% duty budget.");
+            currentStrideMs = (int)Math.Max(profile.StrideMs, dutyCooldownMs);
         }
 
         private void ResetState()
@@ -522,22 +451,21 @@ namespace Murmur.App.Local
             profile = null;
             currentWindowMs = 0;
             currentStrideMs = 0;
-            minimumStrideMs = 0;
             dutyCooldownMs = 0;
             lastTriggeredAudioMs = 0;
             previousTriggeredAudioMs = 0;
             silenceCooldownUntilAudioMs = 0;
-            calibratedRtf = 0;
-            calibrationCount = 0;
-            mildDriftStreak = 0;
-            severeDriftStreak = 0;
-            healthyFastStreak = 0;
+            costPerMs = 0;
+            decodeCount = 0;
             consecutiveErrors = 0;
             disabledForTake = false;
             disabledReason = "";
-            backoffSteps = 0;
-            lateStart = StartedLate = false;
-            lastWindowEndMs = silentUpToMs = 0;
+            StartedLate = HeardPart = catchingUp = false;
+            catchUpLeft = 0;
+            catchUpFromMs = catchUpCommittedMs = heardMs = 0;
+            UnsettledFromMs = Int64.MaxValue;
+            Unseen = false;
+            lastWindowEndMs = lastWindowMs = silentUpToMs = 0;
             silentFromMs = silentToMs = pauseFromMs = pauseToMs = pauseAfterMs = 0;
             HasDetector = false;
         }
@@ -607,6 +535,7 @@ namespace Murmur.App.Local
 
         public string CommittedText { get { return committedBuilder.ToString(); } }
         public string TentativeText { get { return lastTentativeText; } }
+        public long TentativeStartMs { get { return currentTentative.Count > 0 ? currentTentative[0].StartMs : Int64.MaxValue; } }
 
         // Committed + tentative joined with the same spacing rules as commits (a leading
         // punctuation token in the tentative span still attaches to the last committed word).

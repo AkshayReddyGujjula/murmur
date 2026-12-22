@@ -1705,27 +1705,31 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   are accepted but unused; `WindowsPowerStateProvider` returns unknown), so preview runs identically on
   AC/battery/Battery Saver/any charge; only meeting recordings disable it for the take. `SelectProfile`:
   Cohere 2B on CPU is disabled; Cohere 2B on fast Vulkan (free VRAM unknown or ≥ 1536 MiB) = 3500 ms window
-  (4500 max), 360 ms stride, first at 600 ms, 1000 ms overlap, 30 ms poll, 320 ms tail margin, nominal RTF
-  0.045; Nano/Parakeet/Other on fast Vulkan = 4500 ms (5000 max), 350 ms stride, first at 650 ms, 1100 ms
-  overlap, 30 ms poll, 150 ms margin, nominal RTF 0.015; low-VRAM integrated Vulkan (0 ≤ VRAM < 1536 MiB) =
-  4500 ms (6000 max), 650 ms stride, first at 950 ms, 1100 ms overlap, 40 ms poll, 180 ms margin, nominal
-  RTF 0.035; CPU (Nano/Parakeet/Other) = 4500 ms (5000 max), 450 ms stride, first at 750 ms, 1100 ms overlap,
-  35 ms poll, 150 ms margin, nominal RTF 0.077. Window start is committed end − overlap (or total − window);
+  (4500 max), 360 ms stride, first at 600 ms, 1000 ms overlap, 30 ms poll, 320 ms tail margin; Nano/Parakeet/Other on fast Vulkan = 4500 ms (5000 max), 350 ms stride, first at 650 ms, 1100 ms
+  overlap, 30 ms poll, 150 ms margin; low-VRAM integrated Vulkan (0 ≤ VRAM < 1536 MiB) =
+  4500 ms (6000 max), 650 ms stride, first at 950 ms, 1100 ms overlap, 40 ms poll, 180 ms margin; CPU (Nano/Parakeet/Other) = 4500 ms (5000 max), 450 ms stride, first at 750 ms, 1100 ms overlap,
+  35 ms poll, 150 ms margin. Window start is committed end − overlap (or total − window);
   when uncommitted audio exceeds `currentWindowMs` the window expands up to `MaxWindowMs` (keeping the
   frontier at the force-commit threshold), and a decode that starts > 2 strides late doubles the window so
   no uncommitted speech is skipped. `MaxDuty =
   0.45`: cooldown = ceil(runMs / 0.45), next trigger needs `max(stride, cooldown)`; pause detection triggers
   at `max(120 ms, cooldown)`; the second decode gets a first-commit accelerator at `max(200 ms, cooldown)`. A refused or
   aborted decode ends the wait of the one before it: the next attempt comes at the normal stride, so it is not late.
-  Calibration uses the first two healthy updates (baseline = min, compared to
-  `max(calibratedRtf, NominalRtf)`; audio denominator floored at 5000 ms); RTF drift > 1.5× (runMs > 180 ms)
-  for 3 updates raises minimum stride ×1.5 (window shrinks ×0.75 down to 3500 ms when already at the 5000 ms
-  stride cap before disabling), 6 consecutive healthy fast updates decay `minimumStrideMs` back down
-  (`÷ 1.35`, floored at `profile.StrideMs`), and drift > 2.5× (runMs > 300 ms) for 2 consecutive updates or duty-budget
-  exhaustion disables preview for the rest of the take. Three consecutive worker errors disable preview
-  for the rest of the take (a successful decode resets the count). Lost-model errors
+  A slow PC makes the preview slower, it never ends it: the wait depends on the last decode only, so the first cheap one
+  brings the normal pace back. After errors it waits 1, 2, 4 strides, at most `MaxErrorWaitMs` (2 s); a decode that
+  timed out (8 s) is paid for like any other.
+  When nobody sees the words (`Unseen`: `Type live` without the caption, and live typing never began in this box) a decode
+  comes every 2 s only (`UnseenStrideMs`), for the voice detector's verdict.
+  **Catching up.** `heardMs` is the end of the last window that was heard. When more than the window less the overlap
+  went by since then (engine late, busy, slow or gone), or decodes were refused and a normal window would begin behind
+  the committed text, windows begin at the first word that is not committed, at most one window before `heardMs`, and no
+  word is settled by force. That ends when the rest fits a normal window, or after four decodes without a new word. A
+  part is as long as a decode of about 4 s allows at the last speed (at least two windows, at most 30 s). A part that ends before the
+  newest speech (`HeardPart`) counts as heard twice, because a second decode of the same audio would say the same.
+  Lost-model errors
   (`NotLoaded`/`MemoryLimit`/`WorkerCrashed`) on a preview or stream result kick a rate-limited reload
-  (`NoteWorkerModelUnloaded()`, at most one per 5 s); on the preview path they count as worker errors,
+  (`NoteWorkerModelUnloaded()`, at most one per 5 s, per 10 and 15 s after the second and third crash in a row), also when the memory
+  limit stopped the decode; on the preview path they count as worker errors,
   except a `NotLoaded` before the first preview of a take (the model may still be loading).
 - **The words before a pause (`PreviewWindowPlan.AddMemory`).** After a pause to think the model needs the words
   before it to tell whether the sentence goes on. Once something is committed and sound follows a pause of more than
@@ -1787,6 +1791,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   the authoritative final runs.
 - **Background chunk cache (long rolling takes > 34.5 s / 552,000 samples).** At most one background chunk
   decode runs between previews, single-flight and never contending with stream/preview/speculative work.
+  Live words stop while a chunk is decoded, so while it would take over 5 s at the speed of the last preview
+  (`SlowChunkMs`) it waits, at most 15 s.
   Chunks are planned like the worker (34 s for Cohere/≥ 34 s max audio, else 30 s; 0.25 s pad; quiet-split
   search over the last 5 s materialized only for the small search window), streamed as Int16 segments, and
   sealed as contiguous core ranges with guarded text (no PCM) only when neither suspect nor truncated. At

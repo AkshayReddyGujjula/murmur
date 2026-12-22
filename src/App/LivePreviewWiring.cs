@@ -56,6 +56,8 @@ namespace Murmur.App
         private string _liveQueuedCommittedText;
         private LiveInputSender _liveSenderOverride;
         private const int ReloadKickIntervalMs = 5000;
+        private const int PreviewTimeoutMs = 8000;
+        private int _liveCrashes;       // of the worker since the last decode that worked
         private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
@@ -213,6 +215,7 @@ namespace Murmur.App
 
         private const int ChunkCacheThresholdSamples = 552000; // 34.5 s at 16 kHz
         private const int ChunkPauseGraceSamples = 3 * TranscribeRequest.SampleRate;
+        private const int SlowChunkWaitSamples = 15 * TranscribeRequest.SampleRate, SlowChunkMs = 5000;
         private readonly List<CachedChunkEntry> _cachedChunks = new List<CachedChunkEntry>();
         private object _cachedChunkLock = new object();
         private int _cachedChunkNextCoreStart;
@@ -572,6 +575,8 @@ namespace Murmur.App
                 return;
             }
 
+            // No caption, and live typing never began in this box: the text comes with the final pass only.
+            _liveScheduler.Unseen = _liveActiveMode == LivePreviewMode.TypeLive && !_liveTypingEligible && !_liveTargetAsleep && !HasLiveTypedText();
             PreviewWindowPlan plan = _liveScheduler.PlanNext(totalAudioMs, _liveCommitter.CommittedEndMs, false, IsMeetingActive, _livePauseDetected);
             if (!plan.ShouldRun)
             {
@@ -644,7 +649,7 @@ namespace Murmur.App
                     writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.CutStart - plan.StartSample);
                     writer += TakeAudioSegmentWriter(takeId, rest, totalSamplesAtPlan - rest);
                 }
-                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
+                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, PreviewTimeoutMs, cancellation, false, styleOverride);
             }
             catch (Exception error)
             {
@@ -1111,7 +1116,8 @@ namespace Murmur.App
         private void KickLocalReloadAfterWorkerError(LocalTranscriber local)
         {
             int now = Environment.TickCount;
-            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs) return;
+            // A worker that keeps crashing is loaded less often: after 5, 10 and then every 15 s. A load that memory refuses costs nothing.
+            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs * Math.Max(1, Math.Min(3, _liveCrashes))) return;
             _liveLastReloadKickTick = now;
             local.NoteWorkerModelUnloaded();
         }
@@ -1125,19 +1131,16 @@ namespace Murmur.App
                 return;
             if (result == null || result.Revision <= _liveLastAppliedRevision)
                 return;
-            if (!result.Aborted && IsLostModelError(result.Error))
+            if (IsLostModelError(result.Error)) // also when a memory problem stopped the decode: the model is gone
             {
                 _liveLastAppliedRevision = result.Revision;
+                if (result.Error == AsrError.WorkerCrashed) _liveCrashes++;
                 KickLocalReloadAfterWorkerError(EnsureLocal());
                 // Before the first preview of a take the model may just be loading still, which can
                 // take longer than three previews.
                 if (result.Error == AsrError.NotLoaded && _liveRunCount == 0) return;
                 _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, false, false);
-                if (_liveScheduler.DisabledForTake)
-                {
-                    _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                    StopLocalLivePreviewTimers();
-                }
+                _liveVadUsed = false;
                 return;
             }
             if (result.Aborted || result.Error == AsrError.Cancelled)
@@ -1147,13 +1150,7 @@ namespace Murmur.App
             }
 
             _liveLastAppliedRevision = result.Revision;
-            _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, result.Ok, result.Aborted);
-            if (_liveScheduler.DisabledForTake)
-            {
-                _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                StopLocalLivePreviewTimers();
-                return;
-            }
+            _liveScheduler.RecordObservation(result.Error == AsrError.Timeout ? PreviewTimeoutMs : result.RunMs, result.AudioMs, result.Ok, result.Aborted);
             if (result.RunMs > 0) _liveLastDecodeMs = result.RunMs;
             // Record the latest Silero verdict: the tick's activity handling respects
             // VadUsed && !VadHasSpeech, otherwise trusts the O(1) activity snapshot.
@@ -1190,12 +1187,24 @@ namespace Murmur.App
                 }
             }
             if (!result.Ok) return;
+            _liveCrashes = 0;
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
+            // A second decode of the same audio would say the same: a part that is not the newest speech counts twice at once.
+            string wordsBefore = _liveCommitter.CommittedText;
+            if (_liveScheduler.HeardPart)
+                _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
+                    _livePauseDetected, result.Words != null && result.Words.Length > 0);
             LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
                 _livePauseDetected, result.Words != null && result.Words.Length > 0);
+            _liveScheduler.UnsettledFromMs = _liveCommitter.TentativeStartMs;
             update.HeardMs = windowEndMs;
+            if (_liveScheduler.HeardPart && update.CommittedText != wordsBefore)
+            {
+                update.CommittedChanged = true;
+                update.NewlyCommittedText = update.CommittedText;   // only looked at for being empty
+            }
             if (update.CommittedChanged)
             {
                 _liveCommitCount++;
@@ -3945,6 +3954,7 @@ namespace Murmur.App
             _liveTailUnverifiedLogged = false;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
+            _liveCrashes = 0;
             _liveStreamingWanted = false;
             _liveStreamingBegun = false;
             _liveStreamingFailed = false;
@@ -4189,7 +4199,11 @@ namespace Murmur.App
                 int padSamples = ChunkPadSamples();
                 int maxCoreSamples = Math.Max(1, maxChunkSamples - 2 * padSamples);
                 // Only seal a chunk whose full right padding is already captured.
-                if (!ShouldStartChunkDecode(totalSamples, nextCoreStart + maxCoreSamples + padSamples, _livePauseDetected)) return false;
+                int readyAt = nextCoreStart + maxCoreSamples + padSamples;
+                if (!ShouldStartChunkDecode(totalSamples, readyAt, _livePauseDetected)) return false;
+                // No live word comes while a chunk is decoded: on a PC that is slow just now it waits for better times first.
+                if (totalSamples - readyAt < SlowChunkWaitSamples && _liveScheduler != null
+                    && _liveScheduler.ExpectedRunMs(maxChunkSamples * 1000L / TranscribeRequest.SampleRate) > SlowChunkMs) return false;
                 // Never contend with a speculative pause decode on the same worker gate.
                 SpeculativeFinalRun speculative = _speculativeFinal;
                 if (speculative != null && !speculative.Completed && !speculative.Cancelled) return false;
