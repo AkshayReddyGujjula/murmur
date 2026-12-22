@@ -51,6 +51,9 @@ namespace Murmur.App.Settings
                         FocusExisting(WindowTitle);
                         return 0;
                     }
+                    // .NET keeps the names of the methods this window needs and prepares them on another core next time.
+                    System.Runtime.ProfileOptimization.SetProfileRoot(dataDirectory);
+                    System.Runtime.ProfileOptimization.StartProfile("settings.jit");
                     EnableDpiAwareness();
                     Theme.EnableProcessDarkMode();
                     Application.EnableVisualStyles();
