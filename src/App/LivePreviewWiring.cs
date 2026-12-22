@@ -3723,7 +3723,7 @@ namespace Murmur.App
             patchTimer.Interval = 25;
             Stopwatch elapsed = Stopwatch.StartNew();
             TailPatchDelivery delivery = new TailPatchDelivery();
-            bool asked = false, slowPasswordCheck = false;
+            bool asked = false, askedAgain = false, slowPasswordCheck = false;
             UiaTextTailResult? read = null;
 
             EventHandler attempt = delegate
@@ -3744,7 +3744,7 @@ namespace Murmur.App
                         bool answersLater;
                         UiaTextTailResult now = UiaPasswordCheck.TryReadTailBeforeCaret(target.WindowHandle, target.FocusHandle,
                             Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40, false, false, LateReadMs,
-                            delegate(UiaTextTailResult answer) { Post(delegate { read = answer; elapsed.Restart(); }); }, out answersLater);
+                            delegate(UiaTextTailResult answer) { Post(delegate { read = answer; if (!askedAgain) elapsed.Restart(); }); }, out answersLater);
                         if (!answersLater) read = now;
                     }
                     if (read == null) return; // the next tick looks again
@@ -3782,7 +3782,17 @@ namespace Murmur.App
                     out sendResult, out patchError);
                 string onScreen = partialInsert
                     ? UnicodeTextInjector.AfterPartialSend(typedText, plan.Backspaces, plan.TypeText, UnicodeTextInjector.LastSentInputs) : typedText;
-                if (progress == TailPatchProgress.WaitingForKeys) return;
+                if (progress == TailPatchProgress.WaitingForKeys)
+                {
+                    // Without the hook nobody tells what was typed until the next try: the box is read again.
+                    if (inputAtPatch == null)
+                    {
+                        askedAgain = true;
+                        asked = false;
+                        read = null;
+                    }
+                    return;
+                }
                 _pendingDeliveryTakeId = 0;
                 _pendingLivePatch = null; // settled here
                 CancelPendingLivePatch();

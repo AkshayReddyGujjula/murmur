@@ -7591,6 +7591,31 @@ namespace Murmur.Tests.App
                     else Check(inputs == 4 && reads == 1 && Count(take.Log, "aborted") == 0, "a box that answers in " + readMs + " ms gets the correction");
                 }
             }
+            // The stop shortcut is still held, there is no keyboard hook, and the user types meanwhile.
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                bool held = true;
+                string box = "he typed";
+                int inputs = 0;
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, false, box, false, false, true, "421.7"); };
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return held; };
+                UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                ReconcilePlan plan = AppendPlan("s");
+                plan.Backspaces = 1;
+                Call(take.App, "EndTakeUi", false, true);
+                ShortcutHook hook = take.Hook;
+                Set(take.App, "_input", null);
+                try
+                {
+                    Call(take.App, "BeginLiveTailPatch", 5, target, plan, "he typed", "he types", null, "", false, false, null, 0L);
+                    Check(Get<Timer>(take.App, "_livePatchTimer") != null, "the correction waits for the keys");
+                    box = "he typed my own";
+                    held = false;
+                    for (int i = 0; i < 400 && Get<Timer>(take.App, "_livePatchTimer") != null; i++) Pump(5);
+                    Check(inputs == 0, "without the hook the box is read before every try");
+                }
+                finally { Set(take.App, "_input", hook); }
+            }
             UiaPasswordCheck.TailProbeOverride = null;
         }
 
