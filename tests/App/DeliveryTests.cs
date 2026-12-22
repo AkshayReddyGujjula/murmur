@@ -3129,6 +3129,18 @@ namespace Murmur.Tests.App
                     Check(from == content.Length && to == from, "Notepad: no selection is left behind");
                 }
 
+                // The selection is not answered in time but happens all the same, and is taken back only later.
+                failing = NotepadTyping.EmSetSel;
+                from = to = content.Length;
+                Check(send(2, "x") == LiveSendResult.InputFailed, "Notepad: the selection timed out");
+                failing = 0;
+                from = content.Length - 2;
+                Check(send(0, " more") == LiveSendResult.InputFailed && content == before && from == to, "Notepad: a try that only adds text does not replace it");
+                Check(send(0, " more") == LiveSendResult.Sent && content == before + " more", "Notepad: the next one adds the text");
+                Check(send(5, "") == LiveSendResult.Sent && content == before, "Notepad: and it goes again");
+                from = content.Length - 1;
+                Check(send(0, before.Substring(before.Length - 1)) == LiveSendResult.Sent && content == before, "Notepad: words said over the user's own selection replace it");
+
                 // The insert is not answered in time.
                 failing = NotepadTyping.EmReplaceSel;
                 Check(send(0, "x") == LiveSendResult.InputFailed && !partial, "Notepad: the caret has not moved, so the text was dropped and may be typed again");

@@ -28,6 +28,9 @@ namespace Murmur.App.Core
         [DllImport("user32.dll")]
         private static extern bool PostMessageW(IntPtr window, uint message, IntPtr start, IntPtr end);
 
+        private static IntPtr deselectedBox;   // whose selection was taken back, while it may still be there
+        private static int deselectedEnd;
+
         internal static bool Handles(IntPtr box)
         {
             if (box == IntPtr.Zero) return false;
@@ -45,18 +48,25 @@ namespace Murmur.App.Core
             int start = 0, end = 0;
             if (!send(box, EmGetSel, ref start, ref end, null)) return 0;
             if (backspaces > 0 && (start != end || end < backspaces)) return 0;
+            // Still the selection of an edit that failed: text would replace it. The user's own selection it may replace.
+            if (start != end && box == deselectedBox && end == deselectedEnd)
+            {
+                Deselect(box, end);
+                return 0;
+            }
+            deselectedBox = IntPtr.Zero;
             if (shouldAbort()) return 0; // messages ignore the focus, and the box may have taken a while to answer
             if (backspaces > 0)
             {
                 start = end - backspaces;
                 if (!send(box, EmSetSel, ref start, ref end, null))
                 {
-                    Deselect(box); // it may still be selected later
+                    Deselect(box, end); // it may still be selected later
                     return 0;
                 }
                 if (shouldAbort()) // the user may have typed or left in the meantime
                 {
-                    Deselect(box);
+                    Deselect(box, end);
                     return 0;
                 }
             }
@@ -68,14 +78,16 @@ namespace Murmur.App.Core
             if (answered && from == to && from == start + text.Length) return (uint)inputs;
             // The box selects whole emoji, so the selection may start earlier than asked.
             bool untouched = answered && to == end && (backspaces > 0 ? from < to : from == start);
-            if (backspaces > 0 && (untouched || !answered)) Deselect(box);
+            if (backspaces > 0 && (untouched || !answered)) Deselect(box, end);
             return untouched ? 0 : (uint)Math.Min(inputs - 1, Math.Max(1, backspaces * 2)); // never all of them
         }
 
         // Takes back the selection of the characters to replace, or the next key would replace them. The
         // caret goes behind them, and stays where it is when they are not selected (any more).
-        private static void Deselect(IntPtr box)
+        private static void Deselect(IntPtr box, int selectedEnd)
         {
+            deselectedBox = box;
+            deselectedEnd = selectedEnd;
             int start = -1, end = 0;
             if (SenderOverride != null) SenderOverride(box, EmSetSel, ref start, ref end, null);
             else PostMessageW(box, EmSetSel, new IntPtr(start), new IntPtr(end));
