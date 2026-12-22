@@ -128,7 +128,7 @@ namespace Murmur.App
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
         private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
-        private long _livePasswordWaitSinceMs;    // since when no words went out as the password check gives no answer; 0: they do
+        private long _liveAnswerWaitSinceMs;      // since when no words went out as the app is too slow to answer; 0: they do
         private LateTailRead _liveLateRead;       // a read of the box that is still waiting for its answer, or has one to use
         private long _liveTailWrongSinceMs;       // since when the box has not ended with the typed text; 0: it does
         // Test seams; null in production.
@@ -1690,7 +1690,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true; // only now does the document depend on it
                 _liveModifierWaitWatch = null;
-                _livePasswordWaitSinceMs = 0;
+                _liveAnswerWaitSinceMs = 0;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
                 _liveTypedBuilder.Append(_livePatcher.TypedText);
@@ -1704,7 +1704,7 @@ namespace Murmur.App
                 if (_liveModifierWaitWatch.ElapsedMilliseconds >= LiveModifierWaitLimitMs) PauseForHeldModifier();
                 return;
             }
-            if (HandleLiveSendInterrupted(result)) return;
+            if (HandleLiveSendInterrupted(result, partialInsert)) return;
             StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
         }
 
@@ -1759,7 +1759,7 @@ namespace Murmur.App
                 ApplySpeculativeUpdate(_liveLastCleanCommitted, _liveLastCleanTentative);
         }
 
-        // SendInput failed, or the target refused: never retried here, as that could duplicate text.
+        // The target refused, or input failed and stayed so. Never retried here, as that could duplicate text.
         private void StopLiveTypingAfterSend(LiveSendResult result, bool partialInsert, int backspaces, string text, string error)
         {
             ClearLiveTypingQueues();
@@ -1945,7 +1945,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true;
                 _liveModifierWaitWatch = null;
-                _livePasswordWaitSinceMs = 0;
+                _liveAnswerWaitSinceMs = 0;
                 _liveTypedBuilder.Append(chunk);
                 _liveCaretLeadingSpacePending = false;
                 _liveTypeOffset += runLength;
@@ -1979,7 +1979,7 @@ namespace Murmur.App
                 return;
             }
 
-            if (HandleLiveSendInterrupted(result)) return;
+            if (HandleLiveSendInterrupted(result, partialInsert)) return;
             StopLiveTypingAfterSend(result, partialInsert, 0, chunk, error);
         }
 
@@ -2383,7 +2383,7 @@ namespace Murmur.App
 
         // Sends that stopped only because the user did something: nothing was typed, so the take
         // waits instead of ending.
-        private bool HandleLiveSendInterrupted(LiveSendResult result)
+        private bool HandleLiveSendInterrupted(LiveSendResult result, bool partialInsert)
         {
             if (result == LiveSendResult.Aborted)
             {
@@ -2397,7 +2397,8 @@ namespace Murmur.App
                 EnterLiveTypingPendingClickVerify("PasswordCheckTimeout");
                 return true;
             }
-            if (result == LiveSendResult.UiaTimeout && !_stopping && _input != null && PasswordAnswerMayStillCome())
+            // The same goes for input that did not go in at all: Notepad did not answer in time.
+            if ((result == LiveSendResult.UiaTimeout || (result == LiveSendResult.InputFailed && !partialInsert)) && !_stopping && _input != null && AppMayStillAnswer())
             {
                 if (_liveTypeTimer != null) _liveTypeTimer.Interval = 100;
                 return true;
@@ -2405,12 +2406,12 @@ namespace Murmur.App
             return (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged) && PauseForLostTarget();
         }
 
-        private const int LivePasswordWaitMs = 5000;
+        private const int LiveAnswerWaitMs = 5000;
 
-        private bool PasswordAnswerMayStillCome()
+        private bool AppMayStillAnswer()
         {
-            if (_livePasswordWaitSinceMs == 0) _livePasswordWaitSinceMs = PauseClockMs();
-            return PauseClockMs() - _livePasswordWaitSinceMs < LivePasswordWaitMs;
+            if (_liveAnswerWaitSinceMs == 0) _liveAnswerWaitSinceMs = PauseClockMs();
+            return PauseClockMs() - _liveAnswerWaitSinceMs < LiveAnswerWaitMs;
         }
 
         // Foreign input the pause gate has not accounted for: either still to be classified or,
@@ -3400,7 +3401,7 @@ namespace Murmur.App
             else if (result == LiveSendResult.Aborted) PauseIfLiveTargetLeft(); // else the queued classifier decides
             else if (result == LiveSendResult.InputFailed)
             {
-                StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
+                if (!HandleLiveSendInterrupted(result, partialInsert)) StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
             }
             else EnterLiveTypingPauseAway(); // focus, modifier key or a slow check: resume from here
         }
@@ -4059,7 +4060,7 @@ namespace Murmur.App
             _liveStopReasonsLogged = 0;
             _liveTailUnverifiedLogged = false;
             _liveLateRead = null;
-            _liveTailWrongSinceMs = _livePasswordWaitSinceMs = 0;
+            _liveTailWrongSinceMs = _liveAnswerWaitSinceMs = 0;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
             _liveStreamingWanted = false;

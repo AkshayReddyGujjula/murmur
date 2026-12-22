@@ -73,6 +73,7 @@ namespace Murmur.Tests.App
                 TypedTextOnlyGrows();
                 SlowBoxKeepsTyping();
                 SlowPasswordAnswersKeepTyping();
+                FailedInputIsTriedAgain();
                 ThinkingPauses();
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
@@ -796,6 +797,40 @@ namespace Murmur.Tests.App
                 take.Say("hello world", "def");
                 Settle(take);
                 Check(take.Text == "something else entirely" && take.Flag("_liveTypingDiverged"), "a text that stays different ends live typing");
+            }
+        }
+
+        // Notepad did not answer in time and got nothing: the words go out with the next ones, but not for ever.
+        private static void FailedInputIsTriedAgain()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                bool speculative = tier != LiveTargetTier.TierC_CommittedOnly;
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
+                    take.FailNextSend = LiveSendResult.InputFailed;
+                    take.Say("one two three", "");
+                    Check(take.Text == "one two", tier + ": the send has failed");
+                    Speak(take, "one two three four");
+                    Check(take.Text == "one two three four" && take.Recorded == take.Text, tier + ": the next one brings all words once (" + take.Text + ")");
+                    for (int i = 0; i < 12; i++)
+                    {
+                        take.Now += 500;
+                        take.FailNextSend = LiveSendResult.InputFailed;
+                        take.Say("one two three four five" + new string('x', i), "");
+                    }
+                    take.FailNextSend = null;
+                    Speak(take, "one two three four five six");
+                    Check(take.Text == "one two three four" && !(take.Flag("_liveTypingEligible") && !take.Flag("_liveTypingDiverged")), tier + ": an app that never takes them ends live typing (" + take.Text + ")");
+                }
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
+                    take.PartialInputs = 3;
+                    take.Say("one two three", "");
+                    Check(take.Flag("_liveTypingDiverged"), tier + ": a send that went in partly is never repeated");
+                }
             }
         }
 
