@@ -139,41 +139,43 @@ namespace Murmur.App.Meetings
                 && label[5] >= '1' && label[5] <= '8' ? label : null;
         }
 
+        // The times of the shown words, from the words the engine heard. A word that the text rules changed gets none.
         internal static TranscriptWord[] AlignWords(TranscriptSegment segment, TranscriptWord[] spoken, long offsetMs)
         {
             if (spoken == null || spoken.Length == 0) return null;
             var tokens = new List<TranscriptWord>();
             foreach (TranscriptWord word in spoken)
             {
+                long from = Math.Max(segment.StartMs, offsetMs + word.StartMs), to = Math.Min(segment.EndMs, offsetMs + word.EndMs);
+                if (word.StartMs < 0 || to <= from) continue;
                 foreach (Match match in Word.Matches(word.Text ?? ""))
-                    tokens.Add(new TranscriptWord { Text = match.Value, StartMs = word.StartMs, EndMs = word.EndMs });
+                    tokens.Add(new TranscriptWord { Text = match.Value.Replace('\u2019', '\''), StartMs = from, EndMs = to });
             }
-            MatchCollection displayed = Word.Matches(segment.Text);
-            if (displayed.Count == 0 || displayed.Count > tokens.Count) return null;
-            int start = -1;
-            for (int i = 0; i <= tokens.Count - displayed.Count; i++)
+            Match[] shown = Word.Matches(segment.Text).Cast<Match>().ToArray();
+            // Longest run of equal words in the same order.
+            var common = new int[shown.Length + 1, tokens.Count + 1];
+            for (int i = shown.Length - 1; i >= 0; i--)
+                for (int j = tokens.Count - 1; j >= 0; j--)
+                    common[i, j] = Same(shown[i], tokens[j]) ? common[i + 1, j + 1] + 1 : Math.Max(common[i + 1, j], common[i, j + 1]);
+            var aligned = new List<TranscriptWord>();
+            for (int i = 0, j = 0; i < shown.Length && j < tokens.Count; )
             {
-                int j = 0;
-                while (j < displayed.Count && String.Equals(tokens[i + j].Text.Replace('\u2019', '\''), displayed[j].Value.Replace('\u2019', '\''),
-                    StringComparison.OrdinalIgnoreCase)) j++;
-                if (j != displayed.Count) continue;
-                // If repeated matches make a padding trim ambiguous, use the whole segment instead.
-                if (start >= 0) return null;
-                start = i;
+                if (Same(shown[i], tokens[j]))
+                {
+                    if (aligned.Count == 0 || tokens[j].StartMs >= aligned[aligned.Count - 1].StartMs)
+                        aligned.Add(new TranscriptWord { Text = shown[i].Value, StartMs = tokens[j].StartMs, EndMs = tokens[j].EndMs, TextOffset = shown[i].Index });
+                    i++;
+                    j++;
+                }
+                else if (common[i + 1, j] >= common[i, j + 1]) i++;
+                else j++;
             }
-            if (start < 0) return null;
-            var aligned = new TranscriptWord[displayed.Count];
-            long previousStart = segment.StartMs;
-            for (int i = 0; i < aligned.Length; i++)
-            {
-                TranscriptWord token = tokens[start + i];
-                long from = Math.Max(segment.StartMs, offsetMs + token.StartMs);
-                long to = Math.Min(segment.EndMs, offsetMs + token.EndMs);
-                if (token.StartMs < 0 || from < previousStart || to <= from) return null;
-                aligned[i] = new TranscriptWord { StartMs = from, EndMs = to, TextOffset = displayed[i].Index };
-                previousStart = from;
-            }
-            return aligned;
+            return aligned.Count == 0 || aligned.Count * 2 < shown.Length ? null : aligned.ToArray();
+        }
+
+        private static bool Same(Match shown, TranscriptWord token)
+        {
+            return String.Equals(shown.Value.Replace('\u2019', '\''), token.Text, StringComparison.OrdinalIgnoreCase);
         }
 
         internal static TranscriptWord[] ParseWordSpans(TranscriptSegment segment, object value)

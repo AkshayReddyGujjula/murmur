@@ -444,7 +444,7 @@ namespace Murmur.Tests.App
         {
             public bool IsReady(out string reason) { reason = null; return true; }
             public void Prewarm() { }
-            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 MeetingTranscribeOutcome o = new MeetingTranscribeOutcome();
                 o.Ok = true;

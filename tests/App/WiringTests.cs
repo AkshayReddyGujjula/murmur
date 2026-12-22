@@ -5489,7 +5489,7 @@ namespace Murmur.Tests.App
             Murmur.App.Core.TextRules rules = new Murmur.App.Core.TextRules();
             rules.Snippets.Add(new Murmur.App.Core.SnippetRule { Trigger = "sig", Text = "Alex", Anywhere = true });
             string spoken = "We agreed. New line. Scratch that. Sig. Send.";
-            if (MeetingTextRules.CreateSafePipeline(rules).Apply(spoken) != spoken)
+            if (MeetingTextRules.CreateSafePipeline(rules, Murmur.App.Core.PunctuationMode.FewerBreaks).Apply(spoken) != spoken)
                 throw new Exception("meeting transcripts must not act on voice commands or custom phrases");
         }
 
