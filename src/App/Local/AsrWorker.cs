@@ -44,7 +44,7 @@ namespace Murmur.App.Local
         private const double MaxChunkSeconds = AudioChunker.DefaultMaxSeconds;
         private const uint DefaultIdleExitSeconds = 1800;
         private const int GuardGraceMs = 5000;
-        private const int PressureIdleMs = 60000;
+        private const int PressureIdleMs = 5 * 60000;   // like the default idle stop
         private const double VadNoSpeechPeakDbfs = -44.0;   // aligned with HasSound so quiet one-word takes survive
         // Silero VAD pin, local to this module (the Local module must not reference VadModelPin.cs).
         internal const long VadModelSizeBytes = 1241056;
@@ -295,6 +295,14 @@ namespace Murmur.App.Local
             return copy;
         }
 
+        // The idle time counts from here: the memory guard would otherwise take a model that has just
+        // finished a long run for one that nobody uses.
+        private void EndRun()
+        {
+            idle.Restart();
+            busy = false;
+        }
+
         private AsrLoadResult TryLoad(AsrLoadRequest request, long size)
         {
             MemoryGateResult gate = LocalMemory.CheckSystem(MemoryGate.EstimateLoadBytes(size, request.Backend, request.IntegratedGpu), request.MaxSystemRamPercent);
@@ -302,7 +310,7 @@ namespace Murmur.App.Local
             busy = true;
             try { return engine.Load(request); }
             catch (AsrException error) { engine.Unload(); return AsrLoadResult.Failure(error.Code, error.Message); }
-            finally { busy = false; }
+            finally { EndRun(); }
         }
 
         // Opts this process out of EcoQoS power throttling (PROCESS_POWER_THROTTLING_EXECUTION_SPEED):
@@ -613,13 +621,13 @@ namespace Murmur.App.Local
             catch (AsrException error)
             {
                 clock.Stop();
-                busy = false;
+                EndRun();
                 result.Error = error.Code;
                 result.Message = error.Message;
                 result.RunMs = clock.Elapsed.TotalMilliseconds;
                 return result;
             }
-            finally { clock.Stop(); busy = false; }
+            finally { clock.Stop(); EndRun(); }
 
             result.RunMs = clock.Elapsed.TotalMilliseconds;
             result.EncodeMs = output.EncodeMs;
@@ -684,7 +692,7 @@ namespace Murmur.App.Local
                 lastStreamCommitted = "";
                 return StreamUpdateResult.Failure(id, error.Code, error.Message);
             }
-            finally { busy = false; engine.StreamAbortCheck = null; }
+            finally { EndRun(); engine.StreamAbortCheck = null; }
         }
 
         private StreamUpdateResult StreamFeed(StreamFeedRequest request)
@@ -752,7 +760,7 @@ namespace Murmur.App.Local
                     lastStreamCommitted = "";
                     return StreamUpdateResult.Failure(id, error.Code, error.Message);
                 }
-                finally { busy = false; engine.StreamAbortCheck = null; }
+                finally { EndRun(); engine.StreamAbortCheck = null; }
             }
             finally { lock (cancelled) { hasCurrent = false; cancelled.Remove(request.Id); } }
         }
@@ -792,7 +800,7 @@ namespace Murmur.App.Local
                     lastStreamCommitted = "";
                     return StreamUpdateResult.Failure(id, error.Code, error.Message);
                 }
-                finally { busy = false; engine.StreamAbortCheck = null; }
+                finally { EndRun(); engine.StreamAbortCheck = null; }
             }
             finally { lock (cancelled) { if (id != 0) { hasCurrent = false; cancelled.Remove(id); } } }
         }
@@ -878,7 +886,7 @@ namespace Murmur.App.Local
                 catch (AsrException error)
                 {
                     clock.Stop();
-                    busy = false;
+                    EndRun();
                     if (error.Code == AsrError.BackendUnavailable && !retried && loaded.Backend == AsrBackend.Vulkan && loaded.AllowCpuFallback)
                     {
                         retried = true;
@@ -889,7 +897,7 @@ namespace Murmur.App.Local
                     }
                     return AsrTranscription.Failure(id, error.Code, error.Message);
                 }
-                finally { clock.Stop(); busy = false; }
+                finally { clock.Stop(); EndRun(); }
                 if (output.Aborted) break;
                 RepetitionResult guard = RepetitionGuard.Check(output.Text);
                 string chunkText = guard.Text;
@@ -997,7 +1005,7 @@ namespace Murmur.App.Local
                 if (subB.Aborted || abort()) return false;
             }
             catch (AsrException) { return false; }
-            finally { busy = false; }
+            finally { EndRun(); }
 
             RepetitionResult guardA = RepetitionGuard.Check(subA.Text);
             RepetitionResult guardB = RepetitionGuard.Check(subB.Text);
@@ -1214,8 +1222,8 @@ namespace Murmur.App.Local
 
         // Pure policy, split out so tests can drive every branch without filling the machine's RAM.
         // Other programs cause most of the pressure, and stopping a run gives little back, so work goes on:
-        // - RAM is nearly full (>= 93%): only a model nobody has used for a minute is unloaded, which no
-        //   take or meeting in progress reaches.
+        // - RAM is nearly full (>= 93%): only a model nobody has used for five minutes is unloaded. A
+        //   shorter limit would hit a quiet stretch of a meeting, and the reload may then be refused.
         // - RAM is running out (>= 97% for 5 s, exhaustedMs): the model goes, used or not. A run is asked
         //   to stop, and the worker exits if it has not after 5 more seconds.
         internal static SystemPressureAction EvaluateSystemPressure(int systemPercent, bool isBusy, bool holdsRam, long idleMs, long exhaustedMs)

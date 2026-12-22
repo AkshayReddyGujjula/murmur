@@ -333,6 +333,12 @@ a listed component must also keep its spelling. If two terms qualify for the sam
 best normalized distance must lead by at least 0.05. Each transcript gets up to three fuzzy
 rewrites. Explicit sounds-like entries and exact vocabulary casing work with short terms.
 
+The name Claude is often misheard as "Cloud". When Claude, or a term that begins with it, is enabled in
+the vocabulary, a capital "Cloud" inside a sentence becomes "Claude" unless the words beside it name a
+product or a person ("Google Cloud", "Cloud Storage"); "claud" and "cloud" before Opus, Sonnet or Haiku
+always do. Entries of the user with the word go first. Live typing holds a last "cloud" back until the
+next word. Without the name in the vocabulary, and in Verbatim, nothing changes.
+
 Vocabulary uses the configured display form even at sentence start. Exact matches retain a
 possessive apostrophe and suffix, and regular plurals formed with a simple trailing `s` keep that
 suffix. URLs, email addresses, paths, bare filenames such as `config.cs`, single- and double-dash
@@ -1367,8 +1373,8 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
 - **System RAM watchdog:** the guard thread also reads `GlobalMemoryStatusEx` every 200 ms. It acts
   only on a model that takes system RAM (CPU, or Vulkan with `integratedGpu`); on a graphics card
   with its own memory an unload would free about 0.2 GB. At ≥ 93% (`CriticalSystemMemoryPercent`)
-  a model with no request for 60 s is unloaded, so a take or meeting in progress goes on, however
-  long the pressure lasts. At ≥ 97% (`ExhaustedSystemMemoryPercent`) for 5 s without a break an idle
+  a model with no request for 5 minutes is unloaded, so work goes on under pressure. A meeting that
+  stays silent that long loses its model too, and the reload has to pass the RAM gate again. At ≥ 97% (`ExhaustedSystemMemoryPercent`) for 5 s without a break an idle
   model is unloaded and a busy run is stopped (`MemoryLimit`); a run still going 5 s later ends in
   exit 86. The trip flag clears below 93% while idle with private bytes under the cap; Load/Unload
   reset it too. The guard's own unload sends no reply.
@@ -1995,7 +2001,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 
 - **Capture.** Two independent streams on dedicated MTA threads sharing one wall-clock/QPC anchor:
   default capture endpoint (`eConsole`) = `You`; default render endpoint in shared-mode WASAPI loopback
-  (`AUDCLNT_STREAMFLAGS_LOOPBACK`, polled every 15 ms) = `Them`. Both resample to 16 kHz mono s16 via
+  (`AUDCLNT_STREAMFLAGS_LOOPBACK`, polled every 15 ms) = `Them`. Both have a 1 s buffer, because the capture thread
+  also writes the WAV and its flushes. Both resample to 16 kHz mono s16 via
   `PcmResampler`. Loopback silence (no packets) and device outages are zero-filled against the shared
   anchor (`TrackTimelineAligner`, 80 ms jitter tolerance). On `AUDCLNT_E_DEVICE_INVALIDATED` or open/read
   failure, the affected track reopens the current default with exponential backoff (250 ms..4 s), records
@@ -2030,17 +2037,30 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   one invalid LAST line (a crash mid-append, including a torn UTF-8 sequence): it is skipped and logged.
   Any other invalid row fails the action.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
-  in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
-  last 5 s with 0.25 s read padding; a chunker resumed at a sample offset keeps its frame boundaries
-  aligned to the original track by the sub-frame remainder. `DiskBackedChunkQueue` keeps at most 128
+  in RAM). Pieces are long, because the engine punctuates like dictation only with context: a piece ends after
+  6 s of silence, or at 30 s in the middle of the longest quiet stretch of its last 15 s (the quietest frame if
+  there is none), with 0.25 s read padding. A frame is speech from 3 times the tracked noise floor, at least
+  0.0006 and at most 0.008 RMS, so quiet voices count. A chunker resumed at a sample offset keeps its frame boundaries
+  aligned to the original track by the sub-frame remainder. Every piece is decoded with word times, and
+  `TranscriptLines.Split` writes it as shorter segments: a new one after a pause of 1.5 s, and after a sentence
+  end once the segment is 6 s long. `DiskBackedChunkQueue` keeps at most 128
   lightweight offset descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
   worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`.
   A chunk transcription repeats once in place on a transient
   failure (`MeetingRetry.Once` in the adapter): always after `Cancelled` (a dictation cancel is
   transcriber-wide), and after `MemoryLimit`/`NotLoaded`/`InsufficientMemory`/`WorkerCrashed`/`Timeout`
   only when `LocalTranscriber` has not already retried that chunk on CPU (`RetriedOnCpu`), so one chunk
-  cannot earn two Vulkan strikes. Text post-processing applies a faithful `TextPipeline`
-  copy (replacements + vocabulary enabled; snippets, filler removal, and self-corrections disabled).
+  cannot earn two Vulkan strikes. A chunk that still failed is kept and tried again (`RetryFailedJobs`) once
+  another chunk succeeds with no backlog, and at the end of the meeting at once and after 5, 15 and 40 s, at
+  most 6 tries (`MaxTriesPerPiece`; one extra try only when `MayWorkLater` is false, i.e. not short memory or a
+  cancel). Until it succeeds it is a `gaps` entry in `manifest.json` with the reason `not transcribed`; the
+  exports show what is left as "[Part of the recording could not be transcribed]" at its place, and the tray
+  says that parts are missing. A segment that cannot be appended to `transcript.jsonl` waits in memory for the
+  next append and is still exported. When the exports cannot be written (3 tries) `ExportFailed` is set, the
+  tray says so instead of "Meeting saved", and the manifest stays `recording` for the next startup recovery.
+  Text post-processing applies a faithful `TextPipeline`
+  copy (replacements + vocabulary and the `PunctuationMode` setting; snippets, filler removal, and self-corrections
+  disabled).
 - **Echo/bleed dedup.** Before rendering outputs, `EchoDeduplicator` (when `MeetingEchoDedup` is on)
   drops any `You` segment with ≥ 3 normalized words whose ordered LCS containment in overlapping `Them`
   segment(s) within ±2 s is ≥ 80%; 1- and 2-word backchannels are always kept.
@@ -2090,7 +2110,9 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   is disabled with a note.
 - **Crash recovery & retention.** On startup, `MeetingRecovery` scans for `status="recording"` manifests,
   repairs WAV headers from file length (`CrashSafeWavWriter.RepairHeader`), transcribes any remaining tail
-  in 1 s streaming reads, renders md/srt/vtt, and marks `status="interrupted"`. `MeetingRetention` deletes
+  in 1 s streaming reads, then the `not transcribed` gaps (again after 5, 15 and 40 s), renders md/srt/vtt, and
+  marks `status="interrupted"`. Without a ready engine it only renders and leaves `recording` for the next
+  startup. `MeetingRetention` deletes
   only `mic.wav`/`system.wav` older than `MeetingAudioRetentionDays` (0 = keep forever) via
   `SHFileOperationW` (`FOF_ALLOWUNDO`, Recycle Bin); transcripts are kept forever.
 - **Settings pane.** `Settings > Meetings` (`MeetingsPane.cs`) configures `MeetingsDirectory`, meeting
@@ -2279,13 +2301,16 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   drive rather than `%TEMP%` on C:; the WAV and the emptied folder are deleted when the run ends). Each
   run first sweeps `murmur-file-*.wav` older than 1 hour from its scratch folder and from the legacy
   `%TEMP%\murmur-files`; tray startup sweeps the legacy folder too (crash/kill leftovers) while feeding
-  `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
+  `MeetingChunker` (same pieces and lines as a meeting). The file is read on its own thread (`SourceReader`), and
+  pieces are transcribed while the rest is still being read. If the chunker hears no
   speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
   Each chunk is read back from the WAV by sample offset and transcribed one at a time through
   `IFileTranscriber` (`LocalFileTranscriber` adapts `LocalTranscriber`); chunk text gets the
-  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on,
+  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on, `PunctuationMode` followed,
   snippets/fillers/self-corrections off) via the caller's post-processor, and contiguous chunks
-  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). Progress is reported
+  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). A chunk that failed for a passing
+  reason (`MayWorkLater`: short memory, or a crash not already repeated on CPU) is tried again at once and after
+  5, 15 and 40 s; only then does the job fail. Progress is reported
   as `FileTranscriptionProgress` (stage, overall fraction with decode weighted 25%, ETA, chunk
   counts) on the job thread. `Cancel()` is thread-safe: it stops the decode, cancels the engine
   run in flight, and abandons the job before any output is written.

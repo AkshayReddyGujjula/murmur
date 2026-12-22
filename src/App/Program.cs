@@ -3046,7 +3046,7 @@ namespace Murmur.App
                         TextRules rules;
                         if (TextRulesReader.Read(textRulesPath, _log, out rules) == TextRulesReadStatus.Busy || rules == null)
                             rules = new TextRules();
-                        TextPipeline safe = MeetingTextRules.CreateSafePipeline(rules);
+                        TextPipeline safe = MeetingTextRules.CreateSafePipeline(rules, settingsSnapshot.PunctuationMode);
                         Func<string, string> postProcess = delegate(string raw)
                         {
                             try { return safe.Apply(raw); }
@@ -3110,7 +3110,7 @@ namespace Murmur.App
 
         private Func<string, string> CreateMeetingPostProcessor()
         {
-            TextPipeline safe = MeetingTextRules.CreateSafePipeline(_textRules);
+            TextPipeline safe = MeetingTextRules.CreateSafePipeline(_textRules, _settings.PunctuationMode);
             return delegate(string raw)
             {
                 try { return safe.Apply(raw); }
@@ -3183,7 +3183,7 @@ namespace Murmur.App
             if (!ConfigureMeetingCapture(options)) return;
 
             MeetingDiarization.Configure(options, _settings, local, delegate(string line) { _log.Info(line); });
-            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null, options.LabelSpeakers != null));
+            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null));
             session.Diagnostic += delegate(string line) { _log.Info(line); };
             session.LevelsUpdated += delegate(float you, float them) { if (!_overlayFailed) _overlay.PushMeetingLevels(you, them); };
             session.Warning += delegate(string warning)
@@ -3216,8 +3216,14 @@ namespace Murmur.App
                     if (_meeting == session) _meeting = null;
                     StopMeetingUiTimer();
                     if (_tray != null && _takeId == 0) _tray.SetState(false, IdleTooltip);
-                    if (_tray != null)
-                        _tray.Notify("Meeting saved", "Saved transcript to " + Path.GetFileName(folder) + ".");
+                    if (_tray == null) return;
+                    string name = Path.GetFileName(folder);
+                    if (session.ExportFailed)
+                        _tray.Notify("Meeting transcript not finished", "The recording is in " + name + ". Murmur tries to finish the transcript when it next starts.");
+                    else if (session.NotTranscribedMs > 0)
+                        _tray.Notify("Meeting saved, parts are missing", "About " + (session.NotTranscribedMs + 999) / 1000 + " s could not be transcribed. The transcript in " + name + " shows where.");
+                    else
+                        _tray.Notify("Meeting saved", "Saved transcript to " + name + ".");
                 });
             };
 

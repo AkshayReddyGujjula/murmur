@@ -57,7 +57,7 @@ namespace Murmur.App
         private LiveInputSender _liveSenderOverride;
         private const int ReloadKickIntervalMs = 5000;
         private const int PreviewTimeoutMs = 8000;
-        private int _liveCrashes;       // of the worker since the last decode that worked
+        private int _liveCrashes;       // of the worker, and stops at its memory limit, since the last decode that worked
         private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
@@ -1141,7 +1141,7 @@ namespace Murmur.App
         private void KickLocalReloadAfterWorkerError(LocalTranscriber local)
         {
             int now = Environment.TickCount;
-            // A worker that keeps crashing is loaded less often: after 5, 10 and then every 15 s. A load that memory refuses costs nothing.
+            // A worker that keeps crashing or running into its memory limit is loaded less often: after 5, 10 and then every 15 s. A load that memory refuses costs nothing.
             if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs * Math.Max(1, Math.Min(3, _liveCrashes))) return;
             _liveLastReloadKickTick = now;
             local.NoteWorkerModelUnloaded();
@@ -1159,7 +1159,7 @@ namespace Murmur.App
             if (IsLostModelError(result.Error)) // also when a memory problem stopped the decode: the model is gone
             {
                 _liveLastAppliedRevision = result.Revision;
-                if (result.Error == AsrError.WorkerCrashed) _liveCrashes++;
+                if (result.Error == AsrError.WorkerCrashed || result.Error == AsrError.MemoryLimit) _liveCrashes++;
                 KickLocalReloadAfterWorkerError(EnsureLocal());
                 // Before the first preview of a take the model may just be loading still, which can
                 // take longer than three previews.
@@ -1566,9 +1566,9 @@ namespace Murmur.App
         }
 
         // Holds back what the next word decides: trailing words that may still become a voice command, counted over
-        // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, fillers the
-        // clean-up drops then, and the stop or comma before them. In a pause to think nobody knows yet whether the
-        // sentence is over. At the end of the take the final pass adds it.
+        // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, a word that may
+        // be a misheard name, fillers the clean-up drops then, and the stop or comma before them. In a pause to think
+        // nobody knows yet whether the sentence is over. At the end of the take the final pass adds it.
         internal static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
         {
             if (guard != null)
@@ -1576,6 +1576,7 @@ namespace Murmur.App
                 string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
                     .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 int fillers = guard.TrailingFillerWordCount(words), hold = Math.Max(guard.TrailingCommandPrefixWordCount(words), fillers);
+                if (guard.EndsWithOpenName(words, hold)) hold++;
                 int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
                 tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
                 if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);

@@ -42,6 +42,7 @@ namespace Murmur.Tests.App
                 TestCliParsingAndExits();
                 TestJobWithFakeTranscriber();
                 TestQuietFileTrimsOverlap();
+                TestFailedChunkIsTriedAgain();
                 TestCancel();
                 TestScratchLocationAndSweep();
                 TestMeetingRetryPolicy();
@@ -371,6 +372,8 @@ namespace Murmur.Tests.App
             public int Calls;
             public Action OnTranscribe;
             public string[] Texts;
+            public int FailCalls;          // the first calls fail
+            public bool MayWorkLater;
 
             public FakeTranscriber() : this(true) { }
             public FakeTranscriber(bool ready) { this.ready = ready; }
@@ -381,12 +384,13 @@ namespace Murmur.Tests.App
                 return ready;
             }
 
-            public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 Calls++;
                 if (OnTranscribe != null) OnTranscribe();
                 FileTranscribeOutcome outcome = new FileTranscribeOutcome();
-                outcome.Ok = true;
+                outcome.Ok = Calls > FailCalls;
+                outcome.MayWorkLater = MayWorkLater;
                 outcome.Text = Texts != null ? Texts[Calls - 1] : "chunk speech " + Calls;
                 outcome.ModelId = "fake-model";
                 outcome.RunMs = 50;
@@ -417,15 +421,14 @@ namespace Murmur.Tests.App
 
         private static void TestJobWithFakeTranscriber()
         {
-            // 4 s tone, 2 s pause at second 4... build: 7s tone + 2s silence + 7s tone = 16 s file
-            // with a natural pause cut between two speech chunks.
+            // 7 s of tone, 8 s of silence and 7 s of tone: the long pause makes two chunks.
             string dir = Path.Combine(scratch, "job");
             Directory.CreateDirectory(dir);
             string wav = Path.Combine(dir, "meeting.wav");
             using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav))
             {
                 WriteSeconds(writer, 7, true);
-                WriteSeconds(writer, 2, false);
+                WriteSeconds(writer, 8, false);
                 WriteSeconds(writer, 7, true);
             }
 
@@ -441,9 +444,11 @@ namespace Murmur.Tests.App
             Check(result.OutputPaths.Count == 4, "all four formats written");
             for (int i = 0; i < result.OutputPaths.Count; i++)
                 Check(File.Exists(result.OutputPaths[i]), "output exists: " + result.OutputPaths[i]);
-            Check(result.Segments[0].StartMs >= 0 && result.Segments[result.Segments.Count - 1].EndMs <= 16500,
+            Check(result.Segments[0].StartMs >= 0 && result.Segments[result.Segments.Count - 1].EndMs <= 22500,
                 "segment timestamps inside the file");
             Check(seen.Count > 0 && seen[seen.Count - 1].Fraction >= 0.99, "progress reaches the end");
+            for (int i = 1; i < seen.Count; i++)
+                Check(seen[i].Fraction >= seen[i - 1].Fraction && seen[i].Fraction <= 1, "progress never goes back (" + seen[i - 1].Fraction + " then " + seen[i].Fraction + ")");
 
             string txt = File.ReadAllText(result.OutputPaths[0]);
             Check(txt.Contains("chunk speech"), "txt output contains transcribed text");
@@ -468,6 +473,32 @@ namespace Murmur.Tests.App
             Check(result.Ok && fake.Calls == 2, "a quiet 30 s file is transcribed as two tiles (got " + fake.Calls + ")");
             Check(result.Segments.Count == 2 && result.Segments[0].Text == "one two three" && result.Segments[1].Text == "four",
                 "words heard by both tiles appear once");
+        }
+
+        private static void TestFailedChunkIsTriedAgain()
+        {
+            string dir = Path.Combine(scratch, "failed");
+            Directory.CreateDirectory(dir);
+            string wav = Path.Combine(dir, "failed.wav");
+            using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav)) WriteSeconds(writer, 3, true);
+            FileTranscriptionOptions options = new FileTranscriptionOptions();
+            options.SourcePath = wav;
+            options.OutputDirectory = dir;
+            options.ScratchDirectory = Path.Combine(scratch, "scratch");
+
+            FakeTranscriber passing = new FakeTranscriber { FailCalls = 3, MayWorkLater = true };
+            FileTranscriptionResult result = new FileTranscriptionJob { RetryDelaysMs = new[] { 0, 1, 1, 1 } }.Run(passing, options, null);
+            Check(result.Ok && passing.Calls == 4 && result.Segments.Count == 1, "a chunk that failed for a passing reason is tried again (" + passing.Calls + ")");
+            FakeTranscriber lasting = new FakeTranscriber { FailCalls = 99, MayWorkLater = true };
+            result = new FileTranscriptionJob { RetryDelaysMs = new[] { 0, 1, 1, 1 } }.Run(lasting, options, null);
+            Check(result.Status == FileTranscriptionStatus.EngineFailed && lasting.Calls == 5, "and then the job fails (" + lasting.Calls + ")");
+            FakeTranscriber broken = new FakeTranscriber { FailCalls = 99 };
+            result = new FileTranscriptionJob().Run(broken, options, null);
+            Check(result.Status == FileTranscriptionStatus.EngineFailed && broken.Calls == 1, "a chunk the engine cannot take fails at once");
+            FileTranscriptionJob waiting = new FileTranscriptionJob { RetryDelaysMs = new[] { 60000 } };
+            FakeTranscriber stuck = new FakeTranscriber { FailCalls = 99, MayWorkLater = true };
+            stuck.OnTranscribe = delegate { ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(100); waiting.Cancel(); }); };
+            Check(waiting.Run(stuck, options, null).Status == FileTranscriptionStatus.Cancelled, "cancel works while waiting");
         }
 
         private static void WriteSeconds(CrashSafeWavWriter writer, int seconds, bool loud)
@@ -743,12 +774,16 @@ namespace Murmur.Tests.App
             rules.RemoveFillers = true;
             rules.FixSelfCorrections = true;
 
-            TextPipeline safe = FileTranscriptionEngine.CreateFaithfulPipeline(rules);
+            TextPipeline safe = FileTranscriptionEngine.CreateFaithfulPipeline(rules, PunctuationMode.FewerBreaks);
             Check(safe.Apply("kubernetis") == "Kubernetes", "faithful rules keep replacements");
             Check(safe.Apply("um, hello there") == "um, hello there", "faithful rules keep fillers (no removal)");
             Check(safe.Apply("magic phrase") == "magic phrase", "faithful rules disable snippets");
             Check(safe.Apply("Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday",
                 "faithful rules disable self-correction fixes");
+            string breaks = "So, we met. And, then, we left.";
+            foreach (PunctuationMode mode in new[] { PunctuationMode.FewerBreaks, PunctuationMode.Balanced })
+                Check(FileTranscriptionEngine.CreateFaithfulPipeline(new TextRules(), mode).Apply(breaks) == TextPipeline.ApplyPunctuation(breaks, mode),
+                    "files and meetings follow the punctuation setting (" + mode + ")");
         }
 
         private static void TestMemoryGateOffline()

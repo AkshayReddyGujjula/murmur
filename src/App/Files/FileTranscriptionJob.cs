@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading;
 using Murmur.App.Core;
 using Murmur.App.Local;
 using Murmur.App.Meetings;
@@ -59,10 +62,12 @@ namespace Murmur.App.Files
     {
         public bool Ok;
         public bool Cancelled;
+        public bool MayWorkLater;      // failed for a reason that can pass, such as short memory
         public string Text = "";
         public string Message = "";
         public string ModelId = "";
         public double RunMs;
+        public TranscriptWord[] Words;
     }
 
     // The offline transcription seam. Production uses LocalFileTranscriber (the configured local
@@ -70,7 +75,7 @@ namespace Murmur.App.Files
     public interface IFileTranscriber
     {
         bool IsReady(out string reason);
-        FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary);
+        FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary);
         void Cancel();
     }
 
@@ -86,9 +91,9 @@ namespace Murmur.App.Files
 
         public bool IsReady(out string reason) { return local.IsReady(out reason); }
 
-        public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        public FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
         {
-            LocalOutcome outcome = local.Transcribe(pcm16k, vocabulary);
+            LocalOutcome outcome = local.TranscribeInt16(pcm16k, 0, pcm16k.Length, vocabulary, null, AsrTimestamps.Word);
             FileTranscribeOutcome mapped = new FileTranscribeOutcome();
             if (outcome == null)
             {
@@ -97,10 +102,12 @@ namespace Murmur.App.Files
             }
             mapped.Ok = outcome.Ok;
             mapped.Cancelled = outcome.Error == AsrError.Cancelled;
+            mapped.MayWorkLater = LocalMeetingTranscriber.MayWorkLater(outcome);
             mapped.Text = outcome.Text ?? "";
             mapped.Message = outcome.Message ?? "";
             mapped.ModelId = outcome.ModelId ?? "";
             mapped.RunMs = outcome.RunMs;
+            mapped.Words = LocalMeetingTranscriber.Words(outcome);
             return mapped;
         }
 
@@ -161,11 +168,16 @@ namespace Murmur.App.Files
     public sealed class FileTranscriptionJob
     {
         private volatile bool cancelled;
+        private readonly ManualResetEvent cancelSignal = new ManualResetEvent(false);
         private IFileTranscriber transcriber;
+
+        // Waits before a chunk that failed for a passing reason is tried again.
+        internal int[] RetryDelaysMs = { 0, 5000, 15000, 40000 };
 
         public void Cancel()
         {
             cancelled = true;
+            cancelSignal.Set();
             IFileTranscriber current = transcriber;
             if (current != null)
             {
@@ -210,6 +222,7 @@ namespace Murmur.App.Files
                 FileTranscriptionEngine.SweepStaleScratch(scratchDirectory);
                 FileTranscriptionEngine.SweepStaleScratch(FileTranscriptionEngine.LegacyScratchDirectory());
                 string scratchWav = null;
+                SourceReader reader = null;
                 try
                 {
                     FileTranscriptionEngine.CreateScratchDirectory(scratchDirectory);
@@ -218,52 +231,14 @@ namespace Murmur.App.Files
                     DecodedAudioInfo probeInfo = MediaFoundationDecoder.Probe(source);
                     double durationSeconds = probeInfo.DurationSeconds;
 
-                    List<MeetingChunkSpec> specs = new List<MeetingChunkSpec>();
-                    MeetingChunker chunker = new MeetingChunker("You");
-                    long totalSamples = 0;
-                    long lastReportTicks = 0;
-                    using (CrashSafeWavWriter writer = new CrashSafeWavWriter(scratchWav))
-                    {
-                        DecodedAudioInfo info;
-                        MediaFoundationDecoder.DecodeTo16kS16(source, delegate(short[] buf, int offset, int count)
-                        {
-                            if (cancelled) throw new OperationCanceledException();
-                            writer.Write(buf, offset, count);
-                            List<MeetingChunkSpec> emitted = chunker.Feed(buf, offset, count);
-                            if (emitted != null) specs.AddRange(emitted);
-                            totalSamples += count;
-                        }, delegate { return cancelled; }, delegate(double decodedSeconds)
-                        {
-                            long now = DateTime.UtcNow.Ticks;
-                            if (now - lastReportTicks < TimeSpan.TicksPerMillisecond * 200) return;
-                            lastReportTicks = now;
-                            double fraction = durationSeconds > 0
-                                ? Math.Min(1.0, decodedSeconds / durationSeconds) * 0.25
-                                : 0;
-                            Report(progress, "Decoding", fraction, null, 0, 0);
-                        }, out info);
-                        if (info.DurationSeconds > 0) durationSeconds = info.DurationSeconds;
-                        MeetingChunkSpec tail = chunker.Flush();
-                        if (tail != null) specs.Add(tail);
-                        writer.FlushData();
-                    }
-
-                    if (cancelled)
-                    {
-                        try { engine.Cancel(); } catch (Exception) { }
-                        return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
-                    }
-                    if (totalSamples <= 0)
-                        return Fail(result, FileTranscriptionStatus.DecodeFailed,
-                            "Murmur found no audio in '" + Path.GetFileName(source) + "'.", clock);
-                    result.AudioSeconds = totalSamples / (double)CrashSafeWavWriter.SampleRate;
-                    if (specs.Count == 0) specs = TileSpecs(totalSamples);
-
-                    Report(progress, "Transcribing", 0.25, null, 0, specs.Count);
+                    reader = new SourceReader(source, scratchWav, durationSeconds, delegate { return cancelled; },
+                        delegate(double read) { Report(progress, "Decoding", read * 0.25, null, 0, 0); });
                     string previousText = "";
                     double runMs = 0;
-                    for (int i = 0; i < specs.Count; i++)
+                    int done = 0;
+                    foreach (MeetingChunkSpec spec in reader.Chunks.GetConsumingEnumerable())
                     {
+                        if (reader.Error != null) break;
                         if (cancelled)
                         {
                             try { engine.Cancel(); } catch (Exception) { }
@@ -271,10 +246,15 @@ namespace Murmur.App.Files
                         }
                         // Keeps another job's SweepStaleScratch from taking this file for a leftover.
                         try { File.SetLastWriteTimeUtc(scratchWav, DateTime.UtcNow); } catch (Exception) { }
-                        MeetingChunkSpec spec = specs[i];
-                        float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
+                        short[] pcm = CrashSafeWavWriter.ReadSamplesAsInt16(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
                         if (pcm.Length == 0) continue;
                         FileTranscribeOutcome outcome = engine.Transcribe(pcm, options.Vocabulary);
+                        for (int retry = 0; retry < RetryDelaysMs.Length && outcome != null && !outcome.Ok
+                            && outcome.MayWorkLater && !outcome.Cancelled; retry++)
+                        {
+                            if (cancelSignal.WaitOne(RetryDelaysMs[retry])) break;
+                            outcome = engine.Transcribe(pcm, options.Vocabulary);
+                        }
                         runMs += outcome == null ? 0 : outcome.RunMs;
                         if (outcome == null || !outcome.Ok)
                         {
@@ -284,7 +264,7 @@ namespace Murmur.App.Files
                             }
                             string message = outcome == null ? "The local engine returned no result." : outcome.Message;
                             return Fail(result, FileTranscriptionStatus.EngineFailed,
-                                "Local transcription failed on chunk " + (i + 1) + " of " + specs.Count + ": " + message, clock);
+                                "Local transcription failed on chunk " + (done + 1) + ": " + message, clock);
                         }
                         if (!String.IsNullOrEmpty(outcome.ModelId)) result.ModelId = outcome.ModelId;
                         string text = (outcome.Text ?? "").Trim();
@@ -298,15 +278,23 @@ namespace Murmur.App.Files
                         if (text.Length > 0)
                         {
                             previousText = text;
-                            result.Segments.Add(new TranscriptSegment("You", spec.StartMs, spec.EndMs, text));
+                            result.Segments.AddRange(TranscriptLines.Split(new TranscriptSegment("You", spec.StartMs, spec.EndMs, text), outcome.Words,
+                                spec.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate, false));
                         }
-                        double fraction = 0.25 + 0.75 * (totalSamples > 0 ? (double)spec.CoreEndSample / totalSamples : 0);
-                        Report(progress, "Transcribing", fraction, Eta(clock, fraction), i + 1, specs.Count);
+                        done++;
+                        double transcribed = spec.CoreEndSample / Math.Max(reader.TotalSamples, durationSeconds * CrashSafeWavWriter.SampleRate);
+                        Report(progress, "Transcribing", 0.25 * reader.Fraction + 0.75 * transcribed, Eta(clock, transcribed), done, done + reader.Chunks.Count);
                     }
+                    if (reader.Error != null) ExceptionDispatchInfo.Capture(reader.Error).Throw();
+                    if (cancelled) return Fail(result, FileTranscriptionStatus.Cancelled, "Cancelled.", clock);
+                    if (reader.TotalSamples <= 0)
+                        return Fail(result, FileTranscriptionStatus.DecodeFailed,
+                            "Murmur found no audio in '" + Path.GetFileName(source) + "'.", clock);
+                    result.AudioSeconds = reader.TotalSamples / (double)CrashSafeWavWriter.SampleRate;
                     result.RunSeconds = runMs / 1000.0;
-                    result.ChunkCount = specs.Count;
+                    result.ChunkCount = done;
 
-                    Report(progress, "Writing", 1.0, null, specs.Count, specs.Count);
+                    Report(progress, "Writing", 1.0, null, done, done);
                     long durationMs = (long)Math.Round(result.AudioSeconds * 1000.0);
                     string baseName = Path.GetFileNameWithoutExtension(source);
                     try
@@ -340,6 +328,7 @@ namespace Murmur.App.Files
                 }
                 finally
                 {
+                    if (reader != null) reader.Dispose();
                     if (!String.IsNullOrEmpty(scratchWav))
                     {
                         try { if (File.Exists(scratchWav)) File.Delete(scratchWav); } catch (Exception) { }
@@ -350,6 +339,75 @@ namespace Murmur.App.Files
             finally
             {
                 transcriber = null;
+            }
+        }
+
+        // Writes the file to the scratch WAV on its own thread and lists its chunks, so the first ones are transcribed
+        // while the rest is still being read.
+        private sealed class SourceReader : IDisposable
+        {
+            public readonly BlockingCollection<MeetingChunkSpec> Chunks = new BlockingCollection<MeetingChunkSpec>();
+            private readonly Thread thread;
+            private volatile Exception error;
+            private volatile bool stop;
+            private long totalSamples;
+            private double fraction;
+
+            public Exception Error { get { return error; } }
+            public long TotalSamples { get { return Volatile.Read(ref totalSamples); } }
+            public double Fraction { get { return Volatile.Read(ref fraction); } }
+
+            public SourceReader(string source, string scratchWav, double durationSeconds, Func<bool> cancelled, Action<double> report)
+            {
+                thread = new Thread(delegate()
+                {
+                    try { Read(source, scratchWav, durationSeconds, delegate { return stop || cancelled(); }, report); }
+                    catch (Exception failure) { error = failure; }
+                    finally { Chunks.CompleteAdding(); }
+                });
+                thread.Name = "Murmur file reader";
+                thread.IsBackground = true;
+                thread.Start();
+            }
+
+            private void Read(string source, string scratchWav, double durationSeconds, Func<bool> stopped, Action<double> report)
+            {
+                MeetingChunker chunker = new MeetingChunker("You");
+                long lastReportTicks = 0;
+                int chunks = 0;
+                using (CrashSafeWavWriter writer = new CrashSafeWavWriter(scratchWav))
+                {
+                    DecodedAudioInfo info;
+                    MediaFoundationDecoder.DecodeTo16kS16(source, delegate(short[] buf, int offset, int count)
+                    {
+                        if (stopped()) throw new OperationCanceledException();
+                        writer.Write(buf, offset, count);
+                        Volatile.Write(ref totalSamples, totalSamples + count);
+                        List<MeetingChunkSpec> emitted = chunker.Feed(buf, offset, count);
+                        if (emitted == null) return;
+                        writer.FlushData();
+                        foreach (MeetingChunkSpec spec in emitted) { Chunks.Add(spec); chunks++; }
+                    }, stopped, delegate(double decodedSeconds)
+                    {
+                        if (durationSeconds > 0) Volatile.Write(ref fraction, Math.Min(1.0, decodedSeconds / durationSeconds));
+                        long now = DateTime.UtcNow.Ticks;
+                        if (chunks > 0 || now - lastReportTicks < TimeSpan.TicksPerMillisecond * 200) return;
+                        lastReportTicks = now;
+                        report(fraction);
+                    }, out info);
+                    MeetingChunkSpec tail = chunker.Flush();
+                    writer.FlushData();
+                    if (tail != null) { Chunks.Add(tail); chunks++; }
+                }
+                Volatile.Write(ref fraction, 1.0);
+                if (chunks == 0) foreach (MeetingChunkSpec spec in TileSpecs(totalSamples)) Chunks.Add(spec);
+            }
+
+            public void Dispose()
+            {
+                stop = true;
+                thread.Join();
+                Chunks.Dispose();
             }
         }
 
@@ -377,7 +435,7 @@ namespace Murmur.App.Files
 
         private static TimeSpan? Eta(Stopwatch clock, double fraction)
         {
-            if (fraction <= 0.25 || fraction >= 1.0) return null;
+            if (fraction <= 0 || fraction >= 1.0) return null;
             double elapsed = clock.Elapsed.TotalSeconds;
             double remaining = elapsed * (1.0 - fraction) / fraction;
             return TimeSpan.FromSeconds(remaining);
@@ -690,9 +748,9 @@ namespace Murmur.App.Files
             return true;
         }
 
-        public static TextPipeline CreateFaithfulPipeline(TextRules rules)
+        public static TextPipeline CreateFaithfulPipeline(TextRules rules, PunctuationMode punctuation)
         {
-            return MeetingTextRules.CreateSafePipeline(rules);
+            return MeetingTextRules.CreateSafePipeline(rules, punctuation);
         }
 
         public static string[] VocabularyTerms(TextRules rules)

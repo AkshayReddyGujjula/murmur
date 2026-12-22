@@ -134,6 +134,11 @@ namespace Murmur.App.Meetings
         public long StartMs;
         public long EndMs;
         public string Reason = "";
+
+        // The audio is in the WAV, but this part is not in the transcript. All other gaps are missing audio.
+        public const string NotTranscribed = "not transcribed";
+
+        internal bool IsNotTranscribed { get { return Reason == NotTranscribed; } }
     }
 
     public sealed class MeetingManifest
@@ -380,8 +385,8 @@ namespace Murmur.App.Meetings
             if (segment == null || string.IsNullOrWhiteSpace(segment.Text)) return;
             StringBuilder sb = new StringBuilder(160);
             AppendLine(sb, segment, true);
-            byte[] bytes = Utf8NoBom.GetBytes(sb.ToString());
-            using (FileStream fs = new FileStream(jsonlPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
+            // Unbuffered, so a failed write is taken back here and not tried again by Dispose.
+            using (FileStream fs = new FileStream(jsonlPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1))
             {
                 // A crash can leave a partial (or zero-filled) last line; start a fresh line so the
                 // new segment is not glued onto it and lost.
@@ -389,11 +394,17 @@ namespace Murmur.App.Meetings
                 if (length > 0)
                 {
                     fs.Position = length - 1;
-                    if (fs.ReadByte() != '\n') fs.WriteByte((byte)'\n');
+                    if (fs.ReadByte() != '\n') sb.Insert(0, '\n');
                 }
-                fs.Position = fs.Length;
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(false);
+                byte[] bytes = Utf8NoBom.GetBytes(sb.ToString());
+                fs.Position = length;
+                try { fs.Write(bytes, 0, bytes.Length); }
+                catch (Exception)
+                {
+                    try { fs.SetLength(length); }
+                    catch (Exception) { }
+                    throw;
+                }
             }
         }
 
