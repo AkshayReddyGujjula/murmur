@@ -7705,6 +7705,23 @@ namespace Murmur.Tests.App
                 fail(AsrError.NotLoaded);
                 for (int i = 0; i < 20; i++) fail(AsrError.NotLoaded);
                 Check(!scheduler.DisabledForTake, "a model that stays away does not end the preview");
+                Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - 16000));
+                AsrPreviewResult tripped = AsrPreviewResult.Failure(1, ++revision, 0, AsrError.MemoryLimit, "test");
+                tripped.Aborted = true;
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, tripped);
+                Check(LoadedKey(take.Local) == null, "a decode stopped because memory ran out reloads the model at once");
+                loadedKey.SetValue(take.Local, "model");
+                Func<AsrError, int, bool> reloads = delegate(AsrError error, int secondsAfterLast)
+                {
+                    loadedKey.SetValue(take.Local, "model");
+                    Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - secondsAfterLast * 1000 - 100));
+                    fail(error);
+                    return LoadedKey(take.Local) == null;
+                };
+                for (int i = 0; i < 4; i++) Check(reloads(AsrError.NotLoaded, 5), "while memory is short a load is tried every 5 s");
+                fail(AsrError.WorkerCrashed);
+                fail(AsrError.WorkerCrashed);
+                Check(!reloads(AsrError.WorkerCrashed, 10) && !reloads(AsrError.NotLoaded, 10) && reloads(AsrError.NotLoaded, 15), "a worker that keeps crashing is loaded less often");
                 Call(take.App, "ClearLiveTakeState");
                 Call(take.App, "KickLocalReloadAfterWorkerError", take.Local);
                 Check(LoadedKey(take.Local) == null, "the next take may reload at once");

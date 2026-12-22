@@ -1726,7 +1726,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   newest speech (`HeardPart`) counts as heard twice, because a second decode of the same audio would say the same.
   Lost-model errors
   (`NotLoaded`/`MemoryLimit`/`WorkerCrashed`) on a preview or stream result kick a rate-limited reload
-  (`NoteWorkerModelUnloaded()`, at most one per 5 s); on the preview path they count as worker errors,
+  (`NoteWorkerModelUnloaded()`, at most one per 5 s, per 10 and 15 s after the second and third crash in a row), also when the memory
+  limit stopped the decode; on the preview path they count as worker errors,
   except a `NotLoaded` before the first preview of a take (the model may still be loading).
 - **The words before a pause (`PreviewWindowPlan.AddMemory`).** After a pause to think the model needs the words
   before it to tell whether the sentence goes on. Once something is committed and sound follows a pause of more than

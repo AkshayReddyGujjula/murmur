@@ -57,6 +57,7 @@ namespace Murmur.App
         private LiveInputSender _liveSenderOverride;
         private const int ReloadKickIntervalMs = 5000;
         private const int PreviewTimeoutMs = 8000;
+        private int _liveCrashes;       // of the worker since the last decode that worked
         private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
@@ -1112,7 +1113,8 @@ namespace Murmur.App
         private void KickLocalReloadAfterWorkerError(LocalTranscriber local)
         {
             int now = Environment.TickCount;
-            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs) return;
+            // A worker that keeps crashing is loaded less often: after 5, 10 and then every 15 s. A load that memory refuses costs nothing.
+            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs * Math.Max(1, Math.Min(3, _liveCrashes))) return;
             _liveLastReloadKickTick = now;
             local.NoteWorkerModelUnloaded();
         }
@@ -1126,9 +1128,10 @@ namespace Murmur.App
                 return;
             if (result == null || result.Revision <= _liveLastAppliedRevision)
                 return;
-            if (!result.Aborted && IsLostModelError(result.Error))
+            if (IsLostModelError(result.Error)) // also when a memory problem stopped the decode: the model is gone
             {
                 _liveLastAppliedRevision = result.Revision;
+                if (result.Error == AsrError.WorkerCrashed) _liveCrashes++;
                 KickLocalReloadAfterWorkerError(EnsureLocal());
                 // Before the first preview of a take the model may just be loading still, which can
                 // take longer than three previews.
@@ -1181,6 +1184,7 @@ namespace Murmur.App
                 }
             }
             if (!result.Ok) return;
+            _liveCrashes = 0;
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
@@ -3947,6 +3951,7 @@ namespace Murmur.App
             _liveTailUnverifiedLogged = false;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
+            _liveCrashes = 0;
             _liveStreamingWanted = false;
             _liveStreamingBegun = false;
             _liveStreamingFailed = false;
