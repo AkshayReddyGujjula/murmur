@@ -2130,7 +2130,7 @@ Test file: `tests/App/UpdateTests.cs` (group `Update`). `TrayUpdates.cs` (namesp
 wiring: the tray's half (`partial class TrayApp`), `UpdateBusy` and `UpdateRestart`. The other files use only
 `Core.AtomicFile` and `StartupArguments` from outside the module.
 
-**gh.** The repository is private, so Murmur asks the GitHub CLI already signed in on the PC (`GhCli`). Murmur
+**gh.** Murmur asks the GitHub CLI already signed in on the PC, with any GitHub account (`GhCli`). Murmur
 never reads, passes, stores or logs a token, and makes no network call of its own for updates. `gh.exe` comes
 from PATH, then `Program Files\GitHub CLI`, `%LOCALAPPDATA%\Programs\GitHub CLI` and the WinGet links folder.
 It runs hidden without input, with prompts, its update notifier and its telemetry off, and is ended on timeout
@@ -2138,7 +2138,7 @@ It runs hidden without input, with prompts, its update notifier and its telemetr
 - `gh api --hostname github.com repos/AkshayReddyGujjula/murmur/releases/latest --jq .tag_name`
 - `gh release download v<X> -R github.com/AkshayReddyGujjula/murmur -p Murmur-Setup.exe -p Murmur-Setup.exe.sha256 -D <install>\updates --clobber`
 
-Exit code 4 or HTTP 401 = signed out, HTTP 404 = no access, connection errors = offline, anything else = failed
+Exit code 4 or HTTP 401 = signed out, HTTP 404 = releases not found (`NoAccess`), connection errors = offline, anything else = failed
 check; a failed check never counts as up to date. Only codes are logged, not gh's text.
 
 **One click.** **Update Murmur** in the tray menu (**Update to X** once a newer X is known), or `Murmur.UpdateNow`
@@ -2146,7 +2146,7 @@ from Settings > About: look up, compare (`ReleaseVersion`, numeric; only a plain
 VERSION, never a downgrade), download, check the SHA-256 file and the file's embedded `Murmur.VERSION`
 (reflection-only, nothing runs), close the Settings window, swap, restart. No further question. These checks
 catch broken downloads; they are not a signature. Every outcome is one tray notice; a missing or signed-out gh or
-no access also opens the releases page. A second click while one runs starts nothing. Only
+releases not found also opens the releases page. A second click while one runs starts nothing. Only
 `%LOCALAPPDATA%\Murmur\Murmur.exe` updates itself; other copies open the releases page.
 
 **Busy.** Checked at the click, after the download and right before the swap: a dictation or its delivery, a

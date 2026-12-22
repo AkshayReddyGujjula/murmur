@@ -46,7 +46,7 @@ Alternative: open PowerShell in the extracted folder and run
 To update, choose Update Murmur in the tray menu: Murmur downloads the newest release,
 replaces itself and restarts. It also looks for a new version once a day and tells you
 once; turn this off in Settings > About. Updating needs the GitHub CLI (gh), signed in
-on this PC. Without it, download Murmur-Setup.exe from the releases page below, quit
+on this PC with any GitHub account. Without it, download Murmur-Setup.exe from the releases page below, quit
 Murmur and run it.
 Updates preserve existing Murmur data. Fresh installs store data
 under %LOCALAPPDATA%\\Murmur\\data. This ZIP contains no transcript data.

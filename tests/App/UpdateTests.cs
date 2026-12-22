@@ -364,7 +364,7 @@ namespace Murmur.Tests.App
             Check(LookupFailure(new GhResult { TimedOut = true }) == UpdateFailure.TimedOut, "timeout");
             Check(LookupFailure(Error(4, "To get started with GitHub CLI, please run:  gh auth login")) == UpdateFailure.SignedOut, "signed out");
             Check(LookupFailure(Error(1, "gh: Bad credentials (HTTP 401)")) == UpdateFailure.SignedOut, "expired sign-in");
-            Check(LookupFailure(Error(1, "gh: Not Found (HTTP 404)")) == UpdateFailure.NoAccess, "404 is no access, never up to date");
+            Check(LookupFailure(Error(1, "gh: Not Found (HTTP 404)")) == UpdateFailure.NoAccess, "404 is a failure, never up to date");
             Check(LookupFailure(Error(1, "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com")) == UpdateFailure.Offline, "offline");
             Check(LookupFailure(Error(1, "Get \"https://api.github.com/\": proxyconnect tcp: dial tcp 127.0.0.1:9: connectex: No connection could be made")) == UpdateFailure.Offline, "proxy down");
             Check(LookupFailure(Error(1, "gh: Server Error (HTTP 502)")) == UpdateFailure.CheckFailed, "GitHub trouble");
@@ -435,7 +435,7 @@ namespace Murmur.Tests.App
 
             Fails(new Rig { Lookup = new GhResult { Missing = true } }, "isn't installed on this PC", 1);
             Fails(new Rig { Lookup = Error(4, "gh auth login") }, "isn't signed in on this PC", 1);
-            Fails(new Rig { Lookup = Error(1, "gh: Not Found (HTTP 404)") }, "can't see Murmur's releases", 1);
+            Fails(new Rig { Lookup = Error(1, "gh: Not Found (HTTP 404)") }, "releases weren't found on GitHub", 1);
             Fails(new Rig { Lookup = Error(1, "Error: unknown flag: --jq") }, "too old to update Murmur", 1);
             Fails(new Rig { Download = Error(1, "Error: unknown flag: --clobber") }, "too old to update Murmur", 1);
             Fails(new Rig { Lookup = Error(1, "error connecting to api.github.com") }, "couldn't reach GitHub", 0);

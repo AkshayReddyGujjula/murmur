@@ -58,7 +58,7 @@ jobs:
 
           Then click into any text box, press **Ctrl+Space**, speak, press **Ctrl+Space** again, and paste with **Ctrl+V**.
 
-          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC. **From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe.** Your settings are kept. Murmur also looks for a new version once a day and tells you once.
+          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC with any GitHub account. **From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe.** Your settings are kept. Murmur also looks for a new version once a day and tells you once.
 
           Murmur transcribes on your PC with an offline speech model: your voice stays on your computer and no account is needed.
 
