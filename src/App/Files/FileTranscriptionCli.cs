@@ -160,7 +160,7 @@ namespace Murmur.App.Files
             TextRules rules;
             TextRulesReadStatus read = TextRulesReader.Read(AppDataLocation.TextRulesPath, null, out rules);
             if (rules == null || read == TextRulesReadStatus.Busy) rules = new TextRules();
-            TextPipeline pipeline = FileTranscriptionEngine.CreateFaithfulPipeline(rules);
+            TextPipeline pipeline = FileTranscriptionEngine.CreateFaithfulPipeline(rules, settings.PunctuationMode);
             string[] vocabulary = FileTranscriptionEngine.VocabularyTerms(rules);
 
             string executable = Assembly.GetExecutingAssembly().Location;

@@ -704,9 +704,9 @@ namespace Murmur.App.Files
             return true;
         }
 
-        public static TextPipeline CreateFaithfulPipeline(TextRules rules)
+        public static TextPipeline CreateFaithfulPipeline(TextRules rules, PunctuationMode punctuation)
         {
-            return MeetingTextRules.CreateSafePipeline(rules);
+            return MeetingTextRules.CreateSafePipeline(rules, punctuation);
         }
 
         public static string[] VocabularyTerms(TextRules rules)

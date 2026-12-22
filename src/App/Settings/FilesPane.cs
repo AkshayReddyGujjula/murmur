@@ -341,7 +341,7 @@ namespace Murmur.App.Settings
             TextRules rules;
             if (TextRulesReader.Read(textRulesPath, null, out rules) == TextRulesReadStatus.Busy || rules == null)
                 rules = new TextRules();
-            TextPipeline pipeline = FileTranscriptionEngine.CreateFaithfulPipeline(rules);
+            TextPipeline pipeline = FileTranscriptionEngine.CreateFaithfulPipeline(rules, settings.PunctuationMode);
             string[] vocabulary = FileTranscriptionEngine.VocabularyTerms(rules);
             LocalHardwareFacts facts = HardwareFactsMapping.ProbeChild(executable, dataDirectory);
             _facts = facts;

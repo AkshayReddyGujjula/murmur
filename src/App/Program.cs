@@ -3483,7 +3483,7 @@ namespace Murmur.App
                         TextRules rules;
                         if (TextRulesReader.Read(textRulesPath, _log, out rules) == TextRulesReadStatus.Busy || rules == null)
                             rules = new TextRules();
-                        TextPipeline safe = MeetingTextRules.CreateSafePipeline(rules);
+                        TextPipeline safe = MeetingTextRules.CreateSafePipeline(rules, settingsSnapshot.PunctuationMode);
                         Func<string, string> postProcess = delegate(string raw)
                         {
                             try { return safe.Apply(raw); }
@@ -3547,7 +3547,7 @@ namespace Murmur.App
 
         private Func<string, string> CreateMeetingPostProcessor()
         {
-            TextPipeline safe = MeetingTextRules.CreateSafePipeline(_textRules);
+            TextPipeline safe = MeetingTextRules.CreateSafePipeline(_textRules, _settings.PunctuationMode);
             return delegate(string raw)
             {
                 try { return safe.Apply(raw); }

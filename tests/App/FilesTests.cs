@@ -773,12 +773,16 @@ namespace Murmur.Tests.App
             rules.RemoveFillers = true;
             rules.FixSelfCorrections = true;
 
-            TextPipeline safe = FileTranscriptionEngine.CreateFaithfulPipeline(rules);
+            TextPipeline safe = FileTranscriptionEngine.CreateFaithfulPipeline(rules, PunctuationMode.FewerBreaks);
             Check(safe.Apply("kubernetis") == "Kubernetes", "faithful rules keep replacements");
             Check(safe.Apply("um, hello there") == "um, hello there", "faithful rules keep fillers (no removal)");
             Check(safe.Apply("magic phrase") == "magic phrase", "faithful rules disable snippets");
             Check(safe.Apply("Tuesday, sorry, Wednesday") == "Tuesday, sorry, Wednesday",
                 "faithful rules disable self-correction fixes");
+            string breaks = "So, we met. And, then, we left.";
+            foreach (PunctuationMode mode in new[] { PunctuationMode.FewerBreaks, PunctuationMode.Balanced })
+                Check(FileTranscriptionEngine.CreateFaithfulPipeline(new TextRules(), mode).Apply(breaks) == TextPipeline.ApplyPunctuation(breaks, mode),
+                    "files and meetings follow the punctuation setting (" + mode + ")");
         }
 
         private static void TestMemoryGateOffline()

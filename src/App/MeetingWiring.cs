@@ -117,9 +117,12 @@ namespace Murmur.App
             return safe;
         }
 
-        public static TextPipeline CreateSafePipeline(TextRules source)
+        // The punctuation setting lives in the app settings, not in the rules.
+        public static TextPipeline CreateSafePipeline(TextRules source, PunctuationMode punctuation)
         {
-            return new TextPipeline(CreateSafeRules(source));
+            TextPipeline pipeline = new TextPipeline(CreateSafeRules(source));
+            pipeline.SetPunctuationMode(punctuation);
+            return pipeline;
         }
     }
 
