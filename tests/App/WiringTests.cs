@@ -8202,7 +8202,7 @@ namespace Murmur.Tests.App
                     take.TypeQueued();
                     if (!part) continue;
                     parts++;
-                    Check(committer.CommittedEndMs > plan.WindowEndMs - 1500 && take.Text.Length > before.Length, "a part is typed after one decode (" + committer.CommittedEndMs + " of " + plan.WindowEndMs + ")");
+                    Check(committer.CommittedEndMs > plan.WindowEndMs - 2000 && take.Text.Length > before.Length, "a part is typed after one decode (" + committer.CommittedEndMs + " of " + plan.WindowEndMs + ")");
                 }
                 Check(parts >= 1, "a slow PC takes the gap in parts");
                 string[] typed = take.Text.Split(' ');

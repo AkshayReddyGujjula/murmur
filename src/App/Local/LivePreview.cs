@@ -100,6 +100,7 @@ namespace Murmur.App.Local
         public const int MaxErrorWaitMs = 2000;
         public const int UnseenStrideMs = 2000;
         private const int CatchUpDecodes = 4;
+        internal const int UnsettledLeadMs = 300;
         private const int CatchUpRunMs = 4000;   // how long one catch-up decode may take; it is given up after 8 s
         private const int LongestPartRunMs = 6500;   // or this, for a part of two windows: shorter ones hear too much twice
 
@@ -352,13 +353,15 @@ namespace Murmur.App.Local
             if (catchingUp)
             {
                 if (committedEndMs > catchUpCommittedMs) catchUpLeft = CatchUpDecodes;
+                // The words of the last part began too close to its end: the next one starts with them, not at the same place.
+                else if (HeardPart && UnsettledFromMs != Int64.MaxValue) catchUpFromMs = Math.Max(catchUpFromMs, UnsettledFromMs - UnsettledLeadMs);
                 if (totalAudioMs - committedEndMs <= currentWindowMs) catchUpLeft = 0;
             }
             if (catchUpLeft == 0 && lastTriggeredAudioMs > 0 && (totalAudioMs - heardMs > currentWindowMs - profile.OverlapMs
                 || (!late && totalAudioMs - heardMs > 2 * profile.StrideMs && totalAudioMs - committedEndMs > profile.MaxWindowMs)))
             {
                 catchUpLeft = CatchUpDecodes;
-                catchUpFromMs = Math.Max(0, Math.Min(heardMs - currentWindowMs, UnsettledFromMs - 300));
+                catchUpFromMs = Math.Max(0, Math.Min(heardMs - currentWindowMs, UnsettledFromMs - UnsettledLeadMs));
             }
             catchUpCommittedMs = committedEndMs;
             catchingUp = catchUpLeft > 0;
@@ -499,6 +502,7 @@ namespace Murmur.App.Local
     {
         public const int TailStabilityMarginMs = 300;
         public const long SeamToleranceMs = 50;
+        private const int PartMarginMs = 1000;
 
         private readonly List<AsrWord> committed = new List<AsrWord>();
         private readonly StringBuilder committedBuilder = new StringBuilder();
@@ -573,8 +577,27 @@ namespace Murmur.App.Local
                 rawWords != null && rawWords.Length > 0);
         }
 
-        public LiveAgreementUpdate Update(AsrWord[] rawWords, string fallbackText, long windowStartMs,
+        // A window that ends before the newest speech: a second decode of the same audio would say the same, so it counts
+        // twice at once. It may end within a word, and the next part hears its last second again: words there wait.
+        public LiveAgreementUpdate UpdatePart(AsrWord[] rawWords, string fallbackText, long windowStartMs,
             long windowEndMs, int maxWindowMs, bool pauseDetected, bool hasRealWordTimestamps)
+        {
+            string before = CommittedText;
+            Update(rawWords, fallbackText, windowStartMs, windowEndMs, maxWindowMs, pauseDetected, hasRealWordTimestamps, PartMarginMs);
+            LiveAgreementUpdate update = Update(rawWords, fallbackText, windowStartMs, windowEndMs, maxWindowMs, pauseDetected, hasRealWordTimestamps, PartMarginMs);
+            // Nothing is settled and the next part could not start later: rather a cut word than the same part again.
+            if (update.CommittedText == before && TentativeStartMs - LivePreviewScheduler.UnsettledLeadMs <= windowStartMs)
+                update = Update(rawWords, fallbackText, windowStartMs, windowEndMs, maxWindowMs, pauseDetected, hasRealWordTimestamps);
+            if (update.CommittedText != before)
+            {
+                update.CommittedChanged = true;
+                update.NewlyCommittedText = update.CommittedText;   // only looked at for being empty
+            }
+            return update;
+        }
+
+        public LiveAgreementUpdate Update(AsrWord[] rawWords, string fallbackText, long windowStartMs,
+            long windowEndMs, int maxWindowMs, bool pauseDetected, bool hasRealWordTimestamps, int marginMs = 0)
         {
             bool usedRawWords;
             List<AsrWord> hypothesis = PrepareWords(rawWords, fallbackText, windowStartMs, windowEndMs, out usedRawWords);
@@ -587,7 +610,7 @@ namespace Murmur.App.Local
             // Exclude trailing words that end within the stability margin of the live audio edge
             // from being committed yet; they remain visible in the tentative span.
             int committableCount = uncommitted.Count;
-            long stableCutoffMs = windowEndMs - tailStabilityMarginMs;
+            long stableCutoffMs = windowEndMs - Math.Max(marginMs, tailStabilityMarginMs);
             while (committableCount > 0 && uncommitted[committableCount - 1].EndMs > stableCutoffMs)
                 committableCount--;
 

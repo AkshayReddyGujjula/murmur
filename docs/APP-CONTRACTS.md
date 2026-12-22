@@ -1724,8 +1724,10 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   went by since then (engine late, busy, slow or gone), or decodes were refused and a normal window would begin behind
   the committed text, windows begin at the first word that is not committed, at most one window before `heardMs`, and no
   word is settled by force. That ends when the rest fits a normal window, or after four decodes without a new word. A
-  part is as long as a decode of about 4 s allows at the last speed (at least two windows, at most 30 s). A part that ends before the
-  newest speech (`HeardPart`) counts as heard twice, because a second decode of the same audio would say the same.
+  part is as long as a decode of about 4 s allows at the last speed (two windows if they take at most 6.5 s, at least one
+  window, at most 30 s). A part that ends before the newest speech (`HeardPart`) counts as heard twice, because a second
+  decode of the same audio would say the same (`UpdatePart`). It may end within a word, so words that end in its last
+  second wait for the next part, which begins with them. Only when that would be the same part again are they settled at once.
   Lost-model errors
   (`NotLoaded`/`MemoryLimit`/`WorkerCrashed`) on a preview or stream result kick a rate-limited reload
   (`NoteWorkerModelUnloaded()`, at most one per 5 s, per 10 and 15 s after the second and third crash in a row), also when the memory

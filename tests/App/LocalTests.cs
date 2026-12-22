@@ -74,6 +74,7 @@ namespace Murmur.Tests.App
                 TestPreviewErrorStreak();
                 TestLivePreviewUnderLoad();
                 TestVerySlowCatchUp();
+                TestWordsAtTheEndOfAPart();
                 TestRecycleAfterResume();
                 TestNoteWorkerModelUnloaded();
                 TestPreviewDropRepliesCancelled();
@@ -3032,9 +3033,7 @@ namespace Murmur.Tests.App
                     now += (int)(runMs / 30) * 30;
                     busyMs += runMs;
                     scheduler.RecordObservation(runMs, audioMs, true, false);
-                    if (scheduler.HeardPart) committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
-                    committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
-                    scheduler.UnsettledFromMs = committer.TentativeStartMs;
+                    Hear(scheduler, committer, plan, heard);
                     if (now > to && ++decodesAfter == 5)
                         Check(now - committer.CommittedEndMs < 4000 && scheduler.CurrentStrideMs < 900, "it has caught up five decodes after the load: " + (now - committer.CommittedEndMs) + " ms behind" + about);
                 }
@@ -3042,6 +3041,60 @@ namespace Murmur.Tests.App
                 string[] got = committer.LatestHypothesisText.Split(' ');
                 for (int i = 0; i < got.Length; i++) Check(got[i] == name(i), "word " + i + " is " + got[i] + about);
                 Check(got.Length > (loadMs == 60000 && factor > 3 ? 60 : 130), "live words go on: " + got.Length + about);
+            }
+        }
+
+        // As OnLivePreviewResult does it.
+        private static void Hear(LivePreviewScheduler scheduler, LocalAgreementCommitter committer, PreviewWindowPlan plan, List<AsrWord> heard)
+        {
+            if (scheduler.HeardPart) committer.UpdatePart(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs, false, true);
+            else committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+            scheduler.UnsettledFromMs = committer.TentativeStartMs;
+        }
+
+        // A part of the audio ends within a word, and the recognizer puts the half word earlier than it was said.
+        private static void TestWordsAtTheEndOfAPart()
+        {
+            LocalAgreementCommitter committer = new LocalAgreementCommitter();
+            LiveAgreementUpdate update = committer.UpdatePart(new[] { Word(500, 900, "an"), Word(3000, 3400, "inter") }, null, 0, 4000, 30000, false, true);
+            Check(update.CommittedText == "an" && update.CommittedChanged && update.NewlyCommittedText.Length > 0 && update.TentativeText == "inter", "a half word at the cut waits: " + update.CommittedText);
+            update = committer.UpdatePart(new[] { Word(500, 900, "an"), Word(3000, 4300, "international"), Word(4400, 4800, "team"), Word(5000, 5400, "met") }, null, 0, 6500, 30000, false, true);
+            Check(update.CommittedText == "an international team met", "the next part has all of it: " + update.CommittedText);
+
+            // After 27 s unheard: everything in the first part is said in its last second, or it is one long word.
+            foreach (int first in new[] { 0, 600, 5000, 7900, 8100, 8600 })
+            foreach (int length in new[] { 350, 3000, 8300 })
+            {
+                string reason, about = " (first word at " + first + " ms, " + length + " ms long)";
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, 6000, false, out reason);
+                committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int parts = 0, same = 0;
+                long start = -1;
+                for (int now = 750; now <= 90000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    if (now > 3000 && now < 30000) { scheduler.RecordObservation(0, 0, false, true); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs;
+                    scheduler.RecordObservation(audioMs * 0.7, audioMs, true, false);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; first + i * (length + 50) < plan.WindowEndMs - 100; i++)
+                    {
+                        int from = first + i * (length + 50), to = from + length;
+                        if (to > plan.WindowStartMs + 100) heard.Add(Word((int)Math.Max(from, plan.WindowStartMs), (int)Math.Min(to, plan.WindowEndMs), "w" + (char)('a' + i / 26) + (char)('a' + i % 26)));
+                    }
+                    if (scheduler.HeardPart)
+                    {
+                        parts++;
+                        same = plan.WindowStartMs == start ? same + 1 : 0;
+                        start = plan.WindowStartMs;
+                        Check(same < 2, "the same part is not heard again and again" + about);
+                    }
+                    Hear(scheduler, committer, plan, heard);
+                    now += (int)(audioMs * 0.7);
+                }
+                Check(parts > 1 && committer.CommittedEndMs > 20000, "it goes on: " + parts + " parts, to " + committer.CommittedEndMs + about);
             }
         }
 
@@ -3074,9 +3127,7 @@ namespace Murmur.Tests.App
                     List<AsrWord> heard = new List<AsrWord>();
                     for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
                         if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, "w" + (char)('a' + i / 26) + (char)('a' + i % 26)));
-                    if (scheduler.HeardPart) committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
-                    committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
-                    scheduler.UnsettledFromMs = committer.TentativeStartMs;
+                    Hear(scheduler, committer, plan, heard);
                 }
                 Check(late <= 3 && committer.CommittedEndMs > gapEnd + 20000, "the same audio is not decoded for ever: " + late + " decodes given up, words from " + gapEnd + " to " + committer.CommittedEndMs + " (" + cost + ")");
             }

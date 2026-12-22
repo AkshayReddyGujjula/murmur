@@ -1215,20 +1215,13 @@ namespace Murmur.App
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
-            // A second decode of the same audio would say the same: a part that is not the newest speech counts twice at once.
-            string wordsBefore = _liveCommitter.CommittedText;
-            if (_liveScheduler.HeardPart)
-                _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
-                    _livePauseDetected, result.Words != null && result.Words.Length > 0);
-            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
-                _livePauseDetected, result.Words != null && result.Words.Length > 0);
+            int maxWindowMs = _liveScheduler.MaxWindowMs + (int)result.LeftOutMs;
+            bool realTimes = result.Words != null && result.Words.Length > 0;
+            LiveAgreementUpdate update = _liveScheduler.HeardPart
+                ? _liveCommitter.UpdatePart(result.Words, result.Text, windowStartMs, windowEndMs, maxWindowMs, _livePauseDetected, realTimes)
+                : _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, maxWindowMs, _livePauseDetected, realTimes);
             _liveScheduler.UnsettledFromMs = _liveCommitter.TentativeStartMs;
             update.HeardMs = windowEndMs;
-            if (_liveScheduler.HeardPart && update.CommittedText != wordsBefore)
-            {
-                update.CommittedChanged = true;
-                update.NewlyCommittedText = update.CommittedText;   // only looked at for being empty
-            }
             if (update.CommittedChanged)
             {
                 _liveCommitCount++;
