@@ -128,6 +128,8 @@ namespace Murmur.App
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
         private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
+        private LateTailRead _liveLateRead;       // a read of the box that is still waiting for its answer, or has one to use
+        private long _liveTailWrongSinceMs;       // since when the box has not ended with the typed text; 0: it does
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
         private Func<long> _livePauseClockOverride;
@@ -1616,19 +1618,23 @@ namespace Murmur.App
             if (patch.Backspaces > 0 && _liveTargetTier == LiveTargetTier.TierA_Verified)
             {
                 string typedText = _liveTypedBuilder.ToString();
-                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                    _liveTarget.WindowHandle, _liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
+                UiaTextTailResult tail = ReadTailOrLater(_liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
                 bool tailVerified;
                 bool tailDiverged;
                 int verifiedChars;
                 VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out verifiedChars);
+                if (tailVerified) _liveTailWrongSinceMs = 0;
                 if (tailDiverged)
                 {
                     // A click or window switch that is not classified yet explains the mismatch.
                     if (DeferLiveSendForForeignInput() || PauseIfLiveTargetLeft()) return;
+                    // So does a busy app that has not shown the last words yet: only what stays wrong is wrong.
+                    if (_liveTailWrongSinceMs == 0) _liveTailWrongSinceMs = PauseClockMs();
+                    string problem = CaretProblem(tail, _liveTarget.EditorRuntimeId);
+                    if ((problem == "OtherText" || problem == "EmptyBox") && PauseClockMs() - _liveTailWrongSinceMs < LiveTailWrongMs) return;
                     _liveTypingDiverged = true;
                     StopLiveTypeTimer();
-                    NoteLiveTypingStopped(CaretProblem(tail, _liveTarget.EditorRuntimeId), "the box no longer ends with the typed text.");
+                    NoteLiveTypingStopped(problem, "the box no longer ends with the typed text.");
                     return;
                 }
                 if (!tailVerified)
@@ -1678,6 +1684,57 @@ namespace Murmur.App
             }
             if (HandleLiveSendInterrupted(result)) return;
             StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
+        }
+
+        private const int LiveTailWrongMs = 3000;
+        private const int LateReadMs = 2500;
+
+        private sealed class LateTailRead
+        {
+            public IntPtr Focus;
+            public string Typed;
+            public int Chars;
+            public bool WithTextAfter;
+            public long Generation;
+            public bool Answered;
+            public UiaTextTailResult Tail;
+        }
+
+        // Waits for the box no longer than timeoutMs. A slow one (a busy PC) answers later, and the next call gets that
+        // answer, if nothing was typed, pressed or clicked since the question. Until then every call says TimedOut at once.
+        private UiaTextTailResult ReadTailOrLater(IntPtr focus, int tailChars, int timeoutMs, bool withTextAfter)
+        {
+            string typed = _liveTypedBuilder.ToString();
+            long generation = CurrentForeignGeneration();
+            LateTailRead late = _liveLateRead;
+            if (late != null && !late.Answered) return new UiaTextTailResult(false, false, "", true);
+            _liveLateRead = null;
+            if (late != null && late.Generation == generation && late.Focus == focus && late.Chars == tailChars
+                && late.WithTextAfter == withTextAfter && late.Typed == typed) return late.Tail;
+
+            LateTailRead read = new LateTailRead();
+            read.Focus = focus;
+            read.Typed = typed;
+            read.Chars = tailChars;
+            read.WithTextAfter = withTextAfter;
+            read.Generation = generation;
+            bool answersLater;
+            UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, timeoutMs, false, withTextAfter,
+                LateReadMs, delegate(UiaTextTailResult answer) { Post(delegate { OnLateTailRead(read, answer); }); }, out answersLater);
+            if (answersLater) _liveLateRead = read;
+            return tail;
+        }
+
+        // The words that waited for this answer go out now, not with the next words that are recognized.
+        private void OnLateTailRead(LateTailRead read, UiaTextTailResult answer)
+        {
+            if (_liveLateRead != read) return; // another take
+            read.Answered = true;
+            read.Tail = answer;
+            if (answer.TimedOut) _liveLateRead = null;
+            else if (PauseGate.IsPaused) PauseGate.VerifySoon();
+            else if (!_stopping && !_liveCatchUpFlushing && _liveUseSpeculative && _livePatcher != null && _liveHasLatestUpdate && IsLiveTypingUsable() && !HasForeignInputNow())
+                ApplySpeculativeUpdate(_liveLastCleanCommitted, _liveLastCleanTentative);
         }
 
         // SendInput failed, or the target refused: never retried here, as that could duplicate text.
@@ -2473,6 +2530,11 @@ namespace Murmur.App
             }
 
             LivePauseResumeGate gate = PauseGate;
+            if (_liveLateRead != null && !_liveLateRead.Answered)
+            {
+                gate.OnVerifyTimedOutOrUnsupported(); // nothing to ask before the box has answered the last question
+                return;
+            }
             // Read before any wait below: input during a check must count as new.
             long candidateGen = CurrentForeignGeneration();
             IntPtr focus = currentFocus != IntPtr.Zero ? currentFocus : _liveTarget.FocusHandle;
@@ -2590,8 +2652,9 @@ namespace Murmur.App
         // at the end of the take there is no next check, so it waits (patient).
         private UiaTextTailResult ReadLiveTail(IntPtr focus, int tailChars, bool withTextAfter, bool patient)
         {
+            if (!patient) return ReadTailOrLater(focus, tailChars, 60, withTextAfter);
             UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, 60, false, withTextAfter);
-            return patient && tail.TimedOut
+            return tail.TimedOut
                 ? UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, PatientReadMs, false, withTextAfter) : tail;
         }
 
@@ -3311,8 +3374,7 @@ namespace Murmur.App
         private int ReadVerifiedLiveTailChars()
         {
             string typedText = _liveTypedBuilder.ToString();
-            UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, _liveTarget.FocusHandle,
-                TailProbeChars(typedText), 40, false);
+            UiaTextTailResult tail = ReadTailOrLater(_liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
             bool verified;
             bool diverged;
             int verifiedChars;
@@ -3943,6 +4005,8 @@ namespace Murmur.App
             _liveCaretLeadingSpacePending = false;
             _liveStopReasonsLogged = 0;
             _liveTailUnverifiedLogged = false;
+            _liveLateRead = null;
+            _liveTailWrongSinceMs = 0;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
             _liveStreamingWanted = false;

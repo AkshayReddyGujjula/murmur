@@ -407,6 +407,12 @@ namespace Murmur.App.Core
             State = LivePauseState.PausedAway;
         }
 
+        // The box has answered after all: no need to wait for the next retry.
+        public void VerifySoon()
+        {
+            verifyRetryDelayMs = 0;
+        }
+
         private void ResetReturnTracking()
         {
             focusReturnedAtMs = -1;

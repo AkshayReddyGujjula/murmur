@@ -317,6 +317,7 @@ namespace Murmur.App.Core
             public CaretMove Moved;
             public bool Completed;
             public UiaTextTailResult Result;
+            public bool Started;                          // the worker has taken it
 
             public TailRequest(IntPtr window, IntPtr focus, int maxChars, bool withTextAfter, Func<IntPtr, IntPtr, int, UiaTextTailResult> customProbe)
             {
@@ -628,6 +629,7 @@ namespace Murmur.App.Core
                     if (elapsed.ElapsedMilliseconds >= wait) return false;
                     EnsureTailWorkerLocked();
                     activeTailRequest = request;
+                    request.Started = true;
                     tailWorkerBusy = true;
                     WakeTailWorker.Set();
                 }
@@ -648,12 +650,37 @@ namespace Murmur.App.Core
         internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
             bool lowPriority, bool withTextAfter = false)
         {
+            bool answersLater;
+            return TryReadTailBeforeCaret(window, focus, maxChars, timeoutMs, lowPriority, withTextAfter, 0, null, out answersLater);
+        }
+
+        // For callers that cannot wait: an answer that takes longer than timeoutMs, but no more than lateMs after that,
+        // goes to late on a pool thread. Asking again instead would get a slow box no further, as each question starts
+        // at the beginning. answersLater: late will be called, exactly once, also when no answer came (TimedOut).
+        internal static UiaTextTailResult TryReadTailBeforeCaret(IntPtr window, IntPtr focus, int maxChars, int timeoutMs,
+            bool lowPriority, bool withTextAfter, int lateMs, Action<UiaTextTailResult> late, out bool answersLater)
+        {
+            answersLater = false;
             if (window == IntPtr.Zero) return UnsupportedTail();
             if (maxChars <= 0) return UnsupportedTail();
             int boundedMax = maxChars > MaxTailChars ? MaxTailChars : maxChars;
             int wait = timeoutMs > 0 ? timeoutMs : DefaultTailTimeoutMilliseconds;
             TailRequest request = new TailRequest(window, focus, boundedMax, withTextAfter, TailProbeOverride);
-            if (!RunOnTailWorker(request, wait, lowPriority)) return TimedOutTail();
+            if (RunOnTailWorker(request, wait, lowPriority)) return CheckedTail(request, boundedMax, withTextAfter);
+            if (late != null)
+            {
+                answersLater = true;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    bool answered = request.Started ? request.Wait(lateMs) : RunOnTailWorker(request, lateMs, false);
+                    late(answered ? CheckedTail(request, boundedMax, withTextAfter) : TimedOutTail());
+                });
+            }
+            return TimedOutTail();
+        }
+
+        private static UiaTextTailResult CheckedTail(TailRequest request, int boundedMax, bool withTextAfter)
+        {
             UiaTextTailResult result = request.Result;
             if (result.ElementRuntimeId == null) result.ElementRuntimeId = "";
             LiveTargetEditableState editable = LiveTypingGuard.EvaluateEditable(result, null, null);

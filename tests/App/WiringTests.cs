@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -70,6 +71,7 @@ namespace Murmur.Tests.App
                 SpokenCorrectionsTypeCorrected();
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
+                SlowBoxKeepsTyping();
                 ThinkingPauses();
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
@@ -407,6 +409,7 @@ namespace Murmur.Tests.App
             public long Now = 1000;
             public int TailReads;
             public int SlowReads;           // this many reads time out first
+            public int ReadMs;              // how long the box needs for each answer
             public LiveSendResult? FailNextSend;
             public int PartialInputs = -1;  // the next send gets only this many events through
             public Action AfterSend;
@@ -453,7 +456,8 @@ namespace Murmur.Tests.App
                 {
                     TailReads++;
                     if (TailTimesOut || SlowReads-- > 0) return new UiaTextTailResult(false, false, "", true);
-                    string text = Document.ToString();
+                    if (ReadMs > 0) Thread.Sleep(ReadMs);
+                    string text = Text;
                     if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
                     UiaTextTailResult result = new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
                     result.TextAfter = After == null || After.Length <= UiaPasswordCheck.MaxTextAfterChars ? After : After.Substring(0, UiaPasswordCheck.MaxTextAfterChars);
@@ -533,8 +537,11 @@ namespace Murmur.Tests.App
                     PartialInputs = -1;
                     return LiveSendResult.InputFailed;
                 }
-                Document.Length -= backspaces;
-                Document.Append(text);
+                lock (Document)
+                {
+                    Document.Length -= backspaces;
+                    Document.Append(text);
+                }
                 Sent.Add(backspaces + "|" + text);
                 Action after = AfterSend;
                 AfterSend = null;
@@ -553,7 +560,7 @@ namespace Murmur.Tests.App
                 }
             }
 
-            public string Text { get { return Document.ToString(); } }
+            public string Text { get { lock (Document) return Document.ToString(); } }
             public string Recorded { get { return Get<StringBuilder>(App, "_liveTypedBuilder").ToString(); } }
             public LivePauseResumeGate Gate { get { return (LivePauseResumeGate)typeof(TrayApp).GetProperty("PauseGate", Private).GetValue(App, null); } }
             public bool Paused { get { return Gate.IsPaused; } }
@@ -674,6 +681,120 @@ namespace Murmur.Tests.App
                 ui.Dispose();
                 ResetLiveSeams();
                 try { File.Delete(logPath); } catch (IOException) { }
+            }
+        }
+
+        private const string SlowWords = "we walked along the river until the evening and then the others came back with bread and cheese for all of us";
+
+        // Speech at an even pace into a box that needs readMs for each answer; every third word is first heard wrong.
+        // Real time. Reports the longest time in which nothing was typed, the longest time the UI thread was held up,
+        // and the words missing when the last one was heard.
+        private static void SpeakIntoSlowBox(AwayHarness take, int readMs, int strideMs, string[] words, out long still, out long held, out int missing)
+        {
+            take.ReadMs = readMs;
+            Stopwatch time = Stopwatch.StartNew(), call = new Stopwatch();
+            long lastSent = 0;
+            int sends = 0;
+            still = held = 0;
+            for (int i = 1; i <= words.Length; i++)
+            {
+                string tentative = words[i - 1] + (i % 3 == 0 && i < words.Length ? "ly" : "");
+                call.Restart();
+                take.Now = 1000 + time.ElapsedMilliseconds;
+                take.Say(String.Join(" ", words, 0, i - 1), tentative);
+                held = Math.Max(held, call.ElapsedMilliseconds);
+                while (time.ElapsedMilliseconds < i * strideMs)
+                {
+                    call.Restart();
+                    Application.DoEvents();
+                    take.Now = 1000 + time.ElapsedMilliseconds;
+                    Call(take.App, "PollLiveTypingPauseResume");
+                    held = Math.Max(held, call.ElapsedMilliseconds);
+                    if (take.Sent.Count > sends)
+                    {
+                        sends = take.Sent.Count;
+                        lastSent = time.ElapsedMilliseconds;
+                    }
+                    still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                    Thread.Sleep(10);
+                }
+            }
+            missing = words.Length - take.Text.Split(' ').Length;
+        }
+
+        private static void SlowBoxKeepsTyping()
+        {
+            string measure = Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS"); // one longer case, with numbers
+            foreach (int readMs in measure != null ? new[] { Int32.Parse(measure) } : new[] { 60, 300 })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    long still, held;
+                    int missing;
+                    string[] words = SlowWords.Split(' ');
+                    if (measure == null) Array.Resize(ref words, 11);
+                    SpeakIntoSlowBox(take, readMs, measure == null ? 100 : 200, words, out still, out held, out missing);
+                    if (measure != null)
+                        Console.WriteLine("  box answers in {0} ms: nothing typed for {1} ms, UI held up {2} ms, {3} words missing, {4} sends, {5} reads{6}",
+                            readMs, still, held, missing, take.Sent.Count, take.TailReads, take.Flag("_liveTypingDiverged") ? ", STOPPED" : take.Paused ? ", paused" : "");
+                    // Nobody says anything more: the answer alone brings the words that waited for it.
+                    for (int i = 0; i < 300 && take.Text != String.Join(" ", words); i++)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(10);
+                    }
+                    Check(take.Text == String.Join(" ", words) || measure != null, "a box that answers in " + readMs + " ms gets every word (" + take.Text + ")");
+                }
+            }
+            // An answer that comes after a key says nothing about the text any more.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                take.ReadMs = 100;
+                take.Say("hello world", "abc");
+                int sends = take.Sent.Count;
+                take.HoldInput = true;
+                take.Key(0x41);
+                Pump(300);
+                Check(take.Sent.Count == sends && take.TailReads == 1, "nothing is removed after a key");
+            }
+            // The app has not shown the last words yet: that is no edit, and typing goes on when it has.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                string all = take.Text;
+                take.Edit("hello wor");
+                take.Say("hello world", "abc");
+                Settle(take);
+                Check(take.Sent.Count == 1 && !take.Flag("_liveTypingDiverged"), "a box that lags behind is no stop");
+                take.Edit(all);
+                take.Now += 1000;
+                take.Say("hello world", "abc");
+                Settle(take);
+                Check(take.Text == "hello world abc", "it goes on when the box has caught up (" + take.Text + ")");
+                take.Edit("something else entirely");
+                take.Say("hello world", "def");
+                Settle(take);
+                take.Now += 3100;
+                take.Say("hello world", "def");
+                Settle(take);
+                Check(take.Text == "something else entirely" && take.Flag("_liveTypingDiverged"), "a text that stays different ends live typing");
+            }
+        }
+
+        // A busy PC may need more than the 40 ms for a read.
+        private static void Settle(AwayHarness take)
+        {
+            for (int i = 0; i < 200 && typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(take.App) != null; i++) Pump(10);
+        }
+
+        private static void Pump(int ms)
+        {
+            Stopwatch time = Stopwatch.StartNew();
+            while (time.ElapsedMilliseconds < ms)
+            {
+                Application.DoEvents();
+                Thread.Sleep(5);
             }
         }
 
@@ -5644,6 +5765,14 @@ namespace Murmur.Tests.App
         // Findings #4/#10: strict UIA tail verification gates every TierA backspace patch.
         // Mismatch and a 1-char tail diverge; unsupported/unverified skips without diverging
         // and a later verified read sends the same patch.
+        // A busy app may show the last words later, so only a box that stays different ends live typing.
+        private static void AgainAfterTheWait(TrayApp app, LiveAgreementUpdate update)
+        {
+            Check(!Get<bool>(app, "_liveTypingDiverged"), "one different read is no stop yet");
+            Set(app, "_livePauseClockOverride", new Func<long>(delegate { return Int64.MaxValue / 2; }));
+            Call(app, "ApplyLivePreviewUpdate", update);
+        }
+
         private static void UiaTailMismatchBlocksBackspaces()
         {
             const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -5671,6 +5800,9 @@ namespace Murmur.Tests.App
                     apply.Invoke(app, new object[] { LiveUpdate("hello world", "abc", "", false) });
                     if (captured.Count != 1)
                         throw new Exception("UIA tail mismatch must block destructive backspaces");
+                    AgainAfterTheWait(app, LiveUpdate("hello world", "abc", "", false));
+                    if (captured.Count != 1)
+                        throw new Exception("UIA tail mismatch must go on blocking them");
                     if (!(bool)type.GetField("_liveTypingDiverged", fields).GetValue(app))
                         throw new Exception("UIA tail mismatch must mark live typing diverged");
                 }
@@ -5690,6 +5822,7 @@ namespace Murmur.Tests.App
                         return new UiaTextTailResult(true, false, "z", false, false, true);
                     };
                     apply.Invoke(shortApp, new object[] { LiveUpdate("hello world", "abc", "", false) });
+                    AgainAfterTheWait(shortApp, LiveUpdate("hello world", "abc", "", false));
                     if (shortCaptured.Count != 1
                         || !(bool)type.GetField("_liveTypingDiverged", fields).GetValue(shortApp))
                         throw new Exception("a 1-char UIA tail must block backspaces and diverge");
