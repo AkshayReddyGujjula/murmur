@@ -114,11 +114,14 @@ namespace Murmur.App.Local
         }
 
         // Streamed path: copy each emitted segment through the shared 64 KiB scratch buffer.
-        internal static void StreamSegments(Int16SegmentWriter writer, int declaredCount, Stream stream, byte[] scratch)
+        // False: the writer gave up (OperationCanceledException, its take is over). The header has
+        // already promised declaredCount samples, so silence fills the rest and the pipe stays in
+        // step; the caller must drop the reply.
+        internal static bool StreamSegments(Int16SegmentWriter writer, int declaredCount, Stream stream, byte[] scratch)
         {
             long emitted = 0;
             int samplesPerCopy = scratch.Length / 2;
-            writer(delegate(short[] segment, int offset, int count)
+            Action<short[], int, int> emit = delegate(short[] segment, int offset, int count)
             {
                 // Reject an out-of-range or over-emitting segment BEFORE any of its bytes
                 // reach the pipe: excess bytes would desync the frame the worker is reading.
@@ -134,9 +137,18 @@ namespace Murmur.App.Local
                     done += batch;
                 }
                 emitted += count;
-            });
+            };
+            try { writer(emit); }
+            catch (OperationCanceledException)
+            {
+                Array.Clear(scratch, 0, scratch.Length);
+                for (long left = declaredCount - emitted; left > 0; left -= samplesPerCopy)
+                    stream.Write(scratch, 0, (int)Math.Min(samplesPerCopy, left) * 2);
+                return false;
+            }
             if (emitted != declaredCount)
                 throw new ProtocolException("Int16 segment writer emitted " + emitted + " samples; expected " + declaredCount + ".");
+            return true;
         }
 
         internal static void StreamSlice(short[] pcm16, int offset, int count, Stream stream, byte[] scratch)
@@ -460,6 +472,7 @@ namespace Murmur.App.Local
         public int Pcm16Offset;
         public int Pcm16Count;
         public Int16SegmentWriter Pcm16Segments;
+        internal bool Superseded;                 // set by WriteTo: the segment writer's take ended while the frame was going out
         public int Pcm16SegmentSampleCount;
         public string[] Vocabulary;
         // Per-run overrides (worker and client are the same binary): when HasOverrides is set the
@@ -566,7 +579,7 @@ namespace Murmur.App.Local
 
             if (Pcm16Segments != null)
             {
-                Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
+                Superseded = !Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
             }
             else if (Pcm16 != null)
             {
@@ -736,6 +749,7 @@ namespace Murmur.App.Local
         public int Pcm16Offset;
         public int Pcm16Count;
         public Int16SegmentWriter Pcm16Segments;
+        internal bool Superseded;                 // set by WriteTo: the segment writer's take ended while the frame was going out
         public int Pcm16SegmentSampleCount;
         public string[] Vocabulary;
         // Trailing wire fields (absent on legacy payloads = false / 0): BypassVad forces a real
@@ -832,7 +846,7 @@ namespace Murmur.App.Local
 
             if (Pcm16Segments != null)
             {
-                Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
+                Superseded = !Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
             }
             else if (Pcm16 != null)
             {
@@ -1053,6 +1067,7 @@ namespace Murmur.App.Local
         public int Pcm16Offset;
         public int Pcm16Count;
         public Int16SegmentWriter Pcm16Segments;
+        internal bool Superseded;                 // set by WriteTo: the segment writer's take ended while the frame was going out
         public int Pcm16SegmentSampleCount;
 
         internal int WireSampleCount()
@@ -1125,7 +1140,7 @@ namespace Murmur.App.Local
 
             if (Pcm16Segments != null)
             {
-                Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
+                Superseded = !Int16PcmWire.StreamSegments(Pcm16Segments, count, stream, buf);
             }
             else if (Pcm16 != null)
             {

@@ -88,8 +88,10 @@ namespace Murmur.Tests.App
                 TestVadFastSkipMargins();
                 TestHardeningBucketA();
                 TestSegmentWriterFailureRetiresWorker();
+                TestSupersededWriterKeepsPipeInStep();
                 TestStreamDeltaInvalidation();
                 TestSystemPressurePolicy();
+                TestWorkUnderSystemPressure();
                 Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process, client policies and live preview.");
             }
             catch (Exception error)
@@ -1264,13 +1266,13 @@ namespace Murmur.Tests.App
 
         private static string fakeModel;
 
-        private static AsrClient Fake(string mode, string extra = null)
+        private static AsrClient Fake(string mode, string extra = null, int transcribeTimeoutMs = 1500)
         {
             AsrClientOptions options = new AsrClientOptions();
             options.WorkerPath = self;
             options.WorkerArguments = extra == null ? new[] { "--fake-worker", mode } : new[] { "--fake-worker", mode, extra };
             options.RuntimeDirectory = "fake-runtime";
-            options.MinTranscribeTimeoutMs = 1500;
+            options.MinTranscribeTimeoutMs = transcribeTimeoutMs;
             options.TranscribeTimeoutPerAudioSecond = 0.01;
             options.ConnectTimeoutMs = 10000;
             return new AsrClient(options);
@@ -1319,6 +1321,14 @@ namespace Murmur.Tests.App
                 client.Prewarm(LoadFor(AsrBackend.Cpu));
                 Check(client.Transcribe(new float[16000], null).Ok, "transcribe after prewarm");
                 Check(client.WorkerProcessId == pid, "prewarm with the same model reuses the worker");
+                using (Process worker = Process.GetProcessById(pid))
+                {
+                    int raised = 0;
+                    foreach (ProcessThread thread in worker.Threads)
+                        if (thread.PriorityLevel == ThreadPriorityLevel.AboveNormal) raised++;
+                    Check(worker.PriorityClass == ProcessPriorityClass.Normal && raised == 2,
+                        "only the two request threads run above normal: " + worker.PriorityClass + ", " + raised);
+                }
                 Check(client.Unload() == AsrError.Ok, "unload");
                 AsrTranscription reload = client.Transcribe(new float[16000], null);
                 Check(reload.Ok, "transcribe after unload reloads the last model");
@@ -3815,6 +3825,43 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A take can end after the frame header went out, or between the two pieces of a window with a
+        // pause cut out. The frame is completed, so the same worker goes on serving.
+        private static void TestSupersededWriterKeepsPipeInStep()
+        {
+            short[] speech = FloatsToInt16(LoudSpeech(48000));
+            foreach (int firstPiece in new[] { 0, 9000 })
+            {
+                Int16SegmentWriter superseded = delegate(Action<short[], int, int> emit)
+                {
+                    if (firstPiece > 0) emit(speech, 0, firstPiece);
+                    throw new OperationCanceledException("Take superseded.");
+                };
+                PreviewRequest request = new PreviewRequest { Id = 7, Pcm16Segments = superseded, Pcm16SegmentSampleCount = speech.Length, Vocabulary = new[] { "murmur" } };
+                MemoryStream wire = new MemoryStream();
+                request.WriteTo(wire);
+                wire.Position = 0;
+                PreviewRequest decoded = PreviewRequest.Decode(FrameIo.Read(wire));
+                Check(request.Superseded && wire.Position == wire.Length && decoded.Pcm.Length == speech.Length && decoded.Vocabulary.Length == 1,
+                    "superseded frame is complete");
+                Check(decoded.Pcm.Skip(firstPiece).All(v => v == 0f), "the missing part is silence");
+
+                using (AsrClient client = Fake("stream-evolve"))
+                {
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "superseded load");
+                    int pid = client.WorkerProcessId;
+                    AsrPreviewResult preview = client.PreviewInt16(superseded, speech.Length, 0, 1, null, 5000);
+                    Check(preview.Error == AsrError.Cancelled, "superseded preview is cancelled: " + preview.Error);
+                    Check(client.PreviewInt16(speech, 0, speech.Length, 0, 2, null, 5000).Ok, "the next preview gets its own reply");
+                    Check(client.Transcribe(superseded, speech.Length, null).Error == AsrError.Cancelled, "superseded transcription is cancelled");
+                    Check(client.StreamBegin(new StreamBeginRequest()).Ok, "stream begins after a superseded transcription");
+                    Check(client.StreamFeed(superseded, speech.Length).Error == AsrError.Cancelled, "superseded feed is cancelled");
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "the next transcription gets its own reply");
+                    Check(client.WorkerProcessId == pid, "no superseded request costs a worker restart");
+                }
+            }
+        }
+
         // P1 #3: a delta-base mismatch invalidates the reconstructed stream; further feeds are
         // rejected client-side until a fresh StreamBegin/StreamReset resyncs the base.
         private static void TestStreamDeltaInvalidation()
@@ -3866,37 +3913,63 @@ namespace Murmur.Tests.App
             }
         }
 
-        // P1 #7: system RAM pressure policy - idle unload at >= 93%, 5 s busy escalation,
-        // and recovery below 90% only while idle and under the private cap.
+        // System RAM pressure policy: work goes on, an unused model is unloaded at >= 93%, a run is
+        // stopped only at >= 97% for 5 s, and recovery needs an idle worker under the private cap.
         private static void TestSystemPressurePolicy()
         {
-            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 0) == AsrWorker.SystemPressureAction.UnloadIdle,
-                "idle model at 93% system RAM unloads immediately");
-            Check(AsrWorker.EvaluateSystemPressure(100, false, true, 6000) == AsrWorker.SystemPressureAction.UnloadIdle,
-                "idle unload does not wait out the busy grace period");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 0) == AsrWorker.SystemPressureAction.TripAndWait,
-                "busy decode at 93% trips the abort flag first");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 4999) == AsrWorker.SystemPressureAction.TripAndWait,
-                "busy decode still trips (not exits) just before 5 s");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 5000) == AsrWorker.SystemPressureAction.ExitBusy,
-                "busy decode at 93% for 5 continuous seconds escalates to exit");
-            Check(AsrWorker.EvaluateSystemPressure(92, true, true, 60000) == AsrWorker.SystemPressureAction.None,
-                "92% system RAM is below the critical threshold");
-            Check(AsrWorker.EvaluateSystemPressure(95, false, false, 0) == AsrWorker.SystemPressureAction.None,
-                "no loaded model means nothing to unload or trip");
-            Check(AsrWorker.EvaluateSystemPressure(95, true, false, 60000) == AsrWorker.SystemPressureAction.None,
-                "no loaded model never escalates");
+            Check(!AsrWorker.HoldsSystemRam(null) && AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Cpu }), "a CPU model takes system RAM");
+            Check(AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan, IntegratedGpu = true }), "so does a model on a graphics chip that shares it");
+            Check(!AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan }), "a model on a graphics card with its own memory stays loaded");
+            const AsrWorker.SystemPressureAction none = AsrWorker.SystemPressureAction.None, unload = AsrWorker.SystemPressureAction.UnloadIdle;
+            Check(AsrWorker.EvaluateSystemPressure(96, true, true, 0, 0) == none, "a run goes on while RAM is nearly full");
+            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 59999, 0) == none, "a model used in the last minute stays loaded");
+            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 60000, 0) == unload, "an unused model is unloaded at 93%");
+            Check(AsrWorker.EvaluateSystemPressure(92, false, true, 600000, 0) == none, "92% is no pressure");
+            Check(AsrWorker.EvaluateSystemPressure(100, true, true, 0, 4999) == none, "a spike to 100% stops nothing");
+            Check(AsrWorker.EvaluateSystemPressure(97, false, true, 0, 5000) == unload, "RAM running out unloads the model at once");
+            Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 5000) == AsrWorker.SystemPressureAction.TripAndWait, "and asks a run to stop");
+            Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 10000) == AsrWorker.SystemPressureAction.ExitBusy, "and ends one that does not");
+            Check(AsrWorker.EvaluateSystemPressure(100, false, false, 600000, 60000) == none, "no model in RAM means nothing to do");
 
-            Check(AsrWorker.ShouldRecoverFromSystemPressure(89, false, 100, 1000),
-                "idle below 90% under the private cap recovers");
-            Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0),
-                "idle with no cap set recovers");
-            Check(!AsrWorker.ShouldRecoverFromSystemPressure(90, false, 100, 1000),
-                "90% is not below the recovery threshold");
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(92, false, 100, 1000), "idle below 93% under the private cap recovers");
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0), "idle with no cap set recovers");
+            Check(!AsrWorker.ShouldRecoverFromSystemPressure(93, false, 100, 1000), "no recovery while RAM is nearly full");
             Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, true, 100, 1000),
                 "no recovery while a run is active");
             Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, false, 2000, 1000),
                 "no recovery while private bytes exceed the cap");
+        }
+
+        // The same through a real worker process whose memory reading comes from a file.
+        private static void TestWorkUnderSystemPressure()
+        {
+            string percent = Path.Combine(Path.GetTempPath(), "murmur-pressure-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(percent, "95");
+            try
+            {
+                using (AsrClient client = Fake("pressure", percent, 15000))
+                {
+                    short[] speech = FloatsToInt16(LoudSpeech(16000));
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "pressure load");
+                    int pid = client.WorkerProcessId;
+                    for (int i = 0; i < 5; i++)
+                    {
+                        Thread.Sleep(300);
+                        AsrPreviewResult live = client.PreviewInt16(speech, 0, speech.Length, 0, (ulong)i + 1, null, 5000);
+                        Check(live.Ok, "live decodes go on at 95%: " + live.Error);
+                    }
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "a final decode works at 95%");
+                    File.WriteAllText(percent, "98");
+                    Stopwatch clock = Stopwatch.StartNew();
+                    AsrTranscription stopped = client.Transcribe(new short[17 * 16000], 0, 17 * 16000, null);
+                    Check(stopped.Error == AsrError.MemoryLimit && clock.ElapsedMilliseconds >= 4500 && clock.ElapsedMilliseconds < 9000,
+                        "98% for 5 s stops a run: " + stopped.Error + " after " + clock.ElapsedMilliseconds + " ms");
+                    File.WriteAllText(percent, "80");
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "the next run reloads the model once RAM is back");
+                    Check(client.WorkerProcessId == pid, "the worker lived through it");
+                }
+            }
+            finally { File.Delete(percent); }
         }
 
         private static void TestSpeechPauseDetector()
@@ -4205,6 +4278,8 @@ namespace Murmur.Tests.App
         {
             mode = args[1];
             marker = args.Length > 3 ? args[2] : null;
+            if (mode == "pressure")
+                AsrWorker.SystemLoadPercent = delegate { try { return Int32.Parse(File.ReadAllText(marker)); } catch (IOException) { return 0; } catch (FormatException) { return 0; } };
         }
 
         public bool Loaded { get; private set; }
@@ -4262,7 +4337,7 @@ namespace Murmur.Tests.App
                 for (int i = 0; i < hog.Length; i += 4096) hog[i] = 1;
                 if (mode == "hog-hang") Thread.Sleep(Timeout.Infinite);
             }
-            if (mode == "slow" || mode == "hog-slow")
+            if (mode == "slow" || mode == "hog-slow" || (mode == "pressure" && count > 16 * 16000))
             {
                 for (int i = 0; i < 200; i++)
                 {

@@ -24,6 +24,7 @@ namespace Murmur.App.Local
         public const uint SmallModelPrivateCapMB = 2304;       // strict CPU worker budget for models <= 1.6 GiB
         public const uint SmallModelVulkanPrivateCapMB = 3328; // Vulkan WDDM private-commit cap (measured Q4_K_M peak 2780 MiB priv / 2092 MiB WS)
         public const int CriticalSystemMemoryPercent = 93;
+        public const int ExhaustedSystemMemoryPercent = 97;
 
         private const long LoadOverheadBytes = 384L * 1024 * 1024;
 
