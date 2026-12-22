@@ -333,6 +333,12 @@ a listed component must also keep its spelling. If two terms qualify for the sam
 best normalized distance must lead by at least 0.05. Each transcript gets up to three fuzzy
 rewrites. Explicit sounds-like entries and exact vocabulary casing work with short terms.
 
+The name Claude is often misheard as "Cloud". When Claude, or a term that begins with it, is enabled in
+the vocabulary, a capital "Cloud" inside a sentence becomes "Claude" unless the words beside it name a
+product or a person ("Google Cloud", "Cloud Storage"); "claud" and "cloud" before Opus, Sonnet or Haiku
+always do. Entries of the user with the word go first. Live typing holds a last "cloud" back until the
+next word. Without the name in the vocabulary, and in Verbatim, nothing changes.
+
 Vocabulary uses the configured display form even at sentence start. Exact matches retain a
 possessive apostrophe and suffix, and regular plurals formed with a simple trailing `s` keep that
 suffix. URLs, email addresses, paths, bare filenames such as `config.cs`, single- and double-dash

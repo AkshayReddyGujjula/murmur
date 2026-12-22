@@ -1566,9 +1566,9 @@ namespace Murmur.App
         }
 
         // Holds back what the next word decides: trailing words that may still become a voice command, counted over
-        // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, fillers the
-        // clean-up drops then, and the stop or comma before them. In a pause to think nobody knows yet whether the
-        // sentence is over. At the end of the take the final pass adds it.
+        // the combined hypothesis so a prefix split across the seam ("scratch" + "that") is seen too, a word that may
+        // be a misheard name, fillers the clean-up drops then, and the stop or comma before them. In a pause to think
+        // nobody knows yet whether the sentence is over. At the end of the take the final pass adds it.
         internal static void HoldBackEnd(LiveTypingCommandGuard guard, ref string committed, ref string tentative)
         {
             if (guard != null)
@@ -1576,6 +1576,7 @@ namespace Murmur.App
                 string[] words = LiveSpeculativePatcher.JoinParts(committed, tentative)
                     .Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 int fillers = guard.TrailingFillerWordCount(words), hold = Math.Max(guard.TrailingCommandPrefixWordCount(words), fillers);
+                if (guard.EndsWithOpenName(words, hold)) hold++;
                 int tentativeWords = (tentative ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
                 tentative = TrimTrailingWords(tentative, Math.Min(hold, tentativeWords));
                 if (hold > tentativeWords) committed = TrimTrailingWords(committed, hold - tentativeWords);
