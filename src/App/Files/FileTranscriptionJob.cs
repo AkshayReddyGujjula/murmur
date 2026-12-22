@@ -65,6 +65,7 @@ namespace Murmur.App.Files
         public string Message = "";
         public string ModelId = "";
         public double RunMs;
+        public TranscriptWord[] Words;
     }
 
     // The offline transcription seam. Production uses LocalFileTranscriber (the configured local
@@ -90,7 +91,7 @@ namespace Murmur.App.Files
 
         public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
         {
-            LocalOutcome outcome = local.Transcribe(pcm16k, vocabulary);
+            LocalOutcome outcome = local.Transcribe(pcm16k, vocabulary, AsrTimestamps.Word);
             FileTranscribeOutcome mapped = new FileTranscribeOutcome();
             if (outcome == null)
             {
@@ -104,6 +105,7 @@ namespace Murmur.App.Files
             mapped.Message = outcome.Message ?? "";
             mapped.ModelId = outcome.ModelId ?? "";
             mapped.RunMs = outcome.RunMs;
+            mapped.Words = LocalMeetingTranscriber.Words(outcome);
             return mapped;
         }
 
@@ -312,7 +314,8 @@ namespace Murmur.App.Files
                         if (text.Length > 0)
                         {
                             previousText = text;
-                            result.Segments.Add(new TranscriptSegment("You", spec.StartMs, spec.EndMs, text));
+                            result.Segments.AddRange(TranscriptLines.Split(new TranscriptSegment("You", spec.StartMs, spec.EndMs, text), outcome.Words,
+                                spec.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate, false));
                         }
                         double fraction = 0.25 + 0.75 * (totalSamples > 0 ? (double)spec.CoreEndSample / totalSamples : 0);
                         Report(progress, "Transcribing", fraction, Eta(clock, fraction), i + 1, specs.Count);

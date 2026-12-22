@@ -405,7 +405,7 @@ namespace Murmur.App.Meetings
         {
             if (spec == null || spec.ReadSampleCount <= 0) return true;
             float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, spec.ReadStartSample, spec.ReadSampleCount);
-            if (pcm.Length == 0 || !MeetingSession.HasSound(pcm)) return true;
+            if (pcm.Length == 0) return true;
 
             MeetingTranscribeOutcome outcome = transcriber.Transcribe(pcm, vocab);
             if (outcome == null || !outcome.Ok)
@@ -435,7 +435,9 @@ namespace Murmur.App.Meetings
             }
             if (text.Length == 0) return true;
             lastText = text;
-            MeetingTranscriptStore.AppendSegment(jsonlPath, new TranscriptSegment(spec.Track, spec.StartMs, spec.EndMs, text));
+            foreach (TranscriptSegment line in TranscriptLines.Split(new TranscriptSegment(spec.Track, spec.StartMs, spec.EndMs, text), outcome.Words,
+                spec.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate, false))
+                MeetingTranscriptStore.AppendSegment(jsonlPath, line);
             return true;
         }
     }

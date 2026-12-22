@@ -3620,7 +3620,7 @@ namespace Murmur.App
             if (!ConfigureMeetingCapture(options)) return;
 
             MeetingDiarization.Configure(options, _settings, local, delegate(string line) { _log.Info(line); });
-            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null, options.LabelSpeakers != null));
+            MeetingSession session = new MeetingSession(options, new LocalMeetingTranscriber(local, null));
             session.Diagnostic += delegate(string line) { _log.Info(line); };
             session.LevelsUpdated += delegate(float you, float them) { if (!_overlayFailed) _overlay.PushMeetingLevels(you, them); };
             session.Warning += delegate(string warning)

@@ -2164,9 +2164,13 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   one invalid LAST line (a crash mid-append, including a torn UTF-8 sequence): it is skipped and logged.
   Any other invalid row fails the action.
 - **Chunking, queue & local ASR.** Per-track `MeetingChunker` tracks 100 ms frame RMS only (no PCM held
-  in RAM), cutting at natural pauses (~6–12 s) and hard-capped at 30 s at the lowest-energy window in the
-  last 5 s with 0.25 s read padding; a chunker resumed at a sample offset keeps its frame boundaries
-  aligned to the original track by the sub-frame remainder. `DiskBackedChunkQueue` keeps at most 128
+  in RAM). Pieces are long, because the engine punctuates like dictation only with context: a piece ends after
+  6 s of silence, or at 30 s in the middle of the longest quiet stretch of its last 15 s (the quietest frame if
+  there is none), with 0.25 s read padding. A frame is speech from 3 times the tracked noise floor, at least
+  0.0012 and at most 0.008 RMS, so quiet voices count. A chunker resumed at a sample offset keeps its frame boundaries
+  aligned to the original track by the sub-frame remainder. Every piece is decoded with word times, and
+  `TranscriptLines.Split` writes it as shorter segments: a new one after a pause of 1.5 s, and after a sentence
+  end once the segment is 6 s long. `DiskBackedChunkQueue` keeps at most 128
   lightweight offset descriptors in memory and spills overflow to `pending-chunks.jsonl` on disk; the single serialized
   worker reads PCM directly back from the WAV by sample offset and calls the shared `LocalTranscriber`
   (never Claude, regardless of `Transcriber`). A chunk transcription repeats once in place on a transient
@@ -2182,7 +2186,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   next append and is still exported. When the exports cannot be written (3 tries) `ExportFailed` is set, the
   tray says so instead of "Meeting saved", and the manifest stays `recording` for the next startup recovery.
   Text post-processing applies a faithful `TextPipeline`
-  copy (replacements + vocabulary enabled; snippets, filler removal, and self-corrections disabled).
+  copy (replacements + vocabulary and the `PunctuationMode` setting; snippets, filler removal, and self-corrections
+  disabled).
 - **Echo/bleed dedup.** Before rendering outputs, `EchoDeduplicator` (when `MeetingEchoDedup` is on)
   drops any `You` segment with ≥ 3 normalized words whose ordered LCS containment in overlapping `Them`
   segment(s) within ±2 s is ≥ 80%; 1- and 2-word backchannels are always kept.
@@ -2423,11 +2428,12 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   drive rather than `%TEMP%` on C:; the WAV and the emptied folder are deleted when the run ends). Each
   run first sweeps `murmur-file-*.wav` older than 1 hour from its scratch folder and from the legacy
   `%TEMP%\murmur-files`; tray startup sweeps the legacy folder too (crash/kill leftovers) while feeding
-  `MeetingChunker` (quiet-point cuts, 30 s hard cap, 0.25 s read padding). If the VAD hears no
+  `MeetingChunker` (same pieces and lines as a meeting). The file is read on its own thread (`SourceReader`), and
+  pieces are transcribed while the rest is still being read. If the chunker hears no
   speech at all, the file is tiled at 25 s chunks so an explicit request still reaches the engine.
   Each chunk is read back from the WAV by sample offset and transcribed one at a time through
   `IFileTranscriber` (`LocalFileTranscriber` adapts `LocalTranscriber`); chunk text gets the
-  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on,
+  faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on, `PunctuationMode` followed,
   snippets/fillers/self-corrections off) via the caller's post-processor, and contiguous chunks
   drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). A chunk that failed for a passing
   reason (`MayWorkLater`: short memory, or a crash not already repeated on CPU) is tried again at once and after

@@ -421,15 +421,14 @@ namespace Murmur.Tests.App
 
         private static void TestJobWithFakeTranscriber()
         {
-            // 4 s tone, 2 s pause at second 4... build: 7s tone + 2s silence + 7s tone = 16 s file
-            // with a natural pause cut between two speech chunks.
+            // 7 s of tone, 8 s of silence and 7 s of tone: the long pause makes two chunks.
             string dir = Path.Combine(scratch, "job");
             Directory.CreateDirectory(dir);
             string wav = Path.Combine(dir, "meeting.wav");
             using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav))
             {
                 WriteSeconds(writer, 7, true);
-                WriteSeconds(writer, 2, false);
+                WriteSeconds(writer, 8, false);
                 WriteSeconds(writer, 7, true);
             }
 
@@ -445,9 +444,11 @@ namespace Murmur.Tests.App
             Check(result.OutputPaths.Count == 4, "all four formats written");
             for (int i = 0; i < result.OutputPaths.Count; i++)
                 Check(File.Exists(result.OutputPaths[i]), "output exists: " + result.OutputPaths[i]);
-            Check(result.Segments[0].StartMs >= 0 && result.Segments[result.Segments.Count - 1].EndMs <= 16500,
+            Check(result.Segments[0].StartMs >= 0 && result.Segments[result.Segments.Count - 1].EndMs <= 22500,
                 "segment timestamps inside the file");
             Check(seen.Count > 0 && seen[seen.Count - 1].Fraction >= 0.99, "progress reaches the end");
+            for (int i = 1; i < seen.Count; i++)
+                Check(seen[i].Fraction >= seen[i - 1].Fraction && seen[i].Fraction <= 1, "progress never goes back (" + seen[i - 1].Fraction + " then " + seen[i].Fraction + ")");
 
             string txt = File.ReadAllText(result.OutputPaths[0]);
             Check(txt.Contains("chunk speech"), "txt output contains transcribed text");

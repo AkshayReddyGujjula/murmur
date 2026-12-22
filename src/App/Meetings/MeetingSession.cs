@@ -774,7 +774,6 @@ namespace Murmur.App.Meetings
                 Log("Meeting chunk could not be read (" + job.Track + " " + job.StartMs + " ms).");
                 return false;
             }
-            if (!HasSound(pcm)) return true;
 
             string[] vocab = null;
             if (options.VocabularyProvider != null)
@@ -819,10 +818,8 @@ namespace Murmur.App.Meetings
                 else lastThemText = text;
             }
 
-            TranscriptSegment seg = new TranscriptSegment(job.Track, job.StartMs, job.EndMs, text);
-            if (!isYou && options.LabelSpeakers != null)
-                seg.Words = DiarizationAssignment.AlignWords(seg, outcome.Words, job.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate);
-            unsaved.Add(seg);
+            unsaved.AddRange(TranscriptLines.Split(new TranscriptSegment(job.Track, job.StartMs, job.EndMs, text), outcome.Words,
+                job.ReadStartSample * 1000L / CrashSafeWavWriter.SampleRate, !isYou && options.LabelSpeakers != null));
             SaveSegments();
             return true;
         }
@@ -992,26 +989,6 @@ namespace Murmur.App.Meetings
             if (micWav != null) { micWav.Dispose(); micWav = null; }
             if (systemWav != null) { systemWav.Dispose(); systemWav = null; }
             if (queue != null) { queue.Dispose(); queue = null; }
-        }
-
-        internal static bool HasSound(float[] pcm)
-        {
-            if (pcm == null || pcm.Length == 0) return false;
-            const double ThresholdSq = 0.0056 * 0.0056; // ~-45 dBFS
-            int step = 1600; // 100 ms window
-            for (int start = 0; start < pcm.Length; start += step)
-            {
-                int count = Math.Min(step, pcm.Length - start);
-                double sumSq = 0.0;
-                int end = start + count;
-                for (int i = start; i < end; i++)
-                {
-                    double v = pcm[i];
-                    sumSq += v * v;
-                }
-                if (sumSq >= ThresholdSq * count) return true;
-            }
-            return false;
         }
 
         private void RaiseWarning(string message)

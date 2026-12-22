@@ -12,14 +12,12 @@ namespace Murmur.App
     {
         private readonly LocalTranscriber local;
         private readonly Action ensureConfigured;
-        private readonly AsrTimestamps timestamps;
 
-        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured, bool wordTimestamps = false)
+        public LocalMeetingTranscriber(LocalTranscriber local, Action ensureConfigured)
         {
             if (local == null) throw new ArgumentNullException("local");
             this.local = local;
             this.ensureConfigured = ensureConfigured;
-            timestamps = wordTimestamps ? AsrTimestamps.Word : AsrTimestamps.None;
         }
 
         public bool IsReady(out string reason)
@@ -31,14 +29,14 @@ namespace Murmur.App
         public void Prewarm()
         {
             if (ensureConfigured != null) ensureConfigured();
-            local.Prewarm(timestamps);
+            local.Prewarm(AsrTimestamps.Word);
         }
 
         public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
         {
             if (ensureConfigured != null) ensureConfigured();
             LocalOutcome result = MeetingRetry.Once<LocalOutcome>(
-                delegate { return local.Transcribe(pcm16k, vocabulary, timestamps); },
+                delegate { return local.Transcribe(pcm16k, vocabulary, AsrTimestamps.Word); },
                 IsTransientFailure);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;
@@ -46,16 +44,17 @@ namespace Murmur.App
             outcome.ModelId = result == null ? "" : (result.ModelId ?? "");
             outcome.MayWorkLater = MayWorkLater(result);
             outcome.ErrorMessage = result == null ? "Local transcription returned no result." : (result.Message ?? "");
-            if (result != null && result.Words.Length > 0)
-            {
-                outcome.Words = new TranscriptWord[result.Words.Length];
-                for (int i = 0; i < outcome.Words.Length; i++)
-                {
-                    AsrWord word = result.Words[i];
-                    outcome.Words[i] = new TranscriptWord { StartMs = word.StartMs, EndMs = word.EndMs, Text = word.Text };
-                }
-            }
+            outcome.Words = Words(result);
             return outcome;
+        }
+
+        internal static TranscriptWord[] Words(LocalOutcome result)
+        {
+            if (result == null) return null;
+            return Array.ConvertAll(result.Words, delegate(AsrWord word)
+            {
+                return new TranscriptWord { StartMs = word.StartMs, EndMs = word.EndMs, Text = word.Text };
+            });
         }
 
         // Worth another try after a wait. Short memory never counts against the GPU, so those tries are free;

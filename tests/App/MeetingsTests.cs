@@ -33,6 +33,7 @@ namespace Murmur.Tests.App
                 CheckPromotedWavWriterAndBackup();
                 CheckManifestRoundTrip();
                 CheckChunkerBoundaries();
+                CheckTranscriptLines();
                 CheckChunkerResumeSeam();
                 CheckTransientRetry();
                 CheckJsonlAndExportRendering();
@@ -516,7 +517,7 @@ namespace Murmur.Tests.App
             short[] silence1s = new short[16000];
             short[] speech1s = MakeTone(16000, 300.0, 0.2);
 
-            // 1) Silence skipped, then 7 s speech + 1 s silence -> cuts around 7-8 s.
+            // 1) Silence skipped, then 7 s of speech. A short pause stays inside the piece, a long one ends it.
             MeetingChunker chunker = new MeetingChunker("You");
             Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "leading silence emits nothing");
             Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "more silence emits nothing");
@@ -527,8 +528,10 @@ namespace Murmur.Tests.App
                 if (res != null) emitted.AddRange(res);
             }
             Check(emitted.Count == 0, "continuous 7s speech hasn't cut yet");
+            for (int i = 0; i < 5; i++)
+                Check(chunker.Feed(silence1s, 0, silence1s.Length) == null, "a pause of " + (i + 1) + " s does not cut");
             List<MeetingChunkSpec> afterPause = chunker.Feed(silence1s, 0, silence1s.Length);
-            Check(afterPause != null && afterPause.Count == 1, "1s pause after 7s speech cuts chunk");
+            Check(afterPause != null && afterPause.Count == 1, "a 6 s pause cuts");
             double chunkSec = (afterPause[0].CoreEndSample - afterPause[0].CoreStartSample) / 16000.0;
             Check(chunkSec >= 6.5 && chunkSec <= 8.5, "natural chunk duration in range (" + chunkSec + "s)");
             Check(afterPause[0].ReadStartSample <= afterPause[0].CoreStartSample, "read window includes lead padding");
@@ -560,6 +563,53 @@ namespace Murmur.Tests.App
             Check(capEndSec >= 27.4 && capEndSec <= 27.8, "hard cap cut at lowest-energy point at 27.5s (got " + capEndSec + "s)");
             MeetingChunkSpec flushed = capChunker.Flush();
             Check(flushed != null && flushed.ContiguousWithPrevious, "flush emits remaining tail marked contiguous");
+
+            // 3) At the cap the longest pause of the last 15 s wins over a shorter, later one.
+            MeetingChunker pauses = new MeetingChunker("You");
+            List<MeetingChunkSpec> cut = new List<MeetingChunkSpec>();
+            for (int tenth = 0; tenth < 310; tenth++)
+            {
+                bool quiet = (tenth >= 200 && tenth < 210) || (tenth >= 280 && tenth < 284);
+                List<MeetingChunkSpec> r = pauses.Feed(quiet ? silence1s : speech1s, 0, 1600);
+                if (r != null) cut.AddRange(r);
+            }
+            Check(cut.Count == 1 && cut[0].CoreEndSample == 205 * 1600, "cut in the middle of the longest pause (" + (cut.Count == 0 ? -1 : cut[0].CoreEndSample / 1600) + ")");
+
+            // 4) Quiet speech is heard over a quiet room, a steady fan just as loud is not.
+            MeetingChunker far = new MeetingChunker("You"), fan = new MeetingChunker("You");
+            List<MeetingChunkSpec> heard = new List<MeetingChunkSpec>();
+            short[] room = MakeTone(16000, 300.0, 0.0005), quietTone = MakeTone(16000, 300.0, 0.006);
+            for (int i = 0; i < 20; i++)
+            {
+                heard.AddRange(far.Feed(i < 10 || i > 12 ? room : quietTone, 0, 16000) ?? new List<MeetingChunkSpec>());
+                Check(fan.Feed(quietTone, 0, 16000) == null, "a steady fan is not speech");
+            }
+            Check(heard.Count == 1 && heard[0].CoreStartSample <= 160000 && heard[0].CoreEndSample >= 208000, "quiet speech is transcribed whole");
+            Check(fan.Flush() == null, "a steady fan leaves nothing to transcribe");
+        }
+
+        private static void CheckTranscriptLines()
+        {
+            // "One two. Three four? five six" at one word a second, with a 2 s gap before "five".
+            var piece = new TranscriptSegment("Them", 10000, 24000, "One, two. Three four? \u201cfive 6\u201d");
+            long[] starts = { 300, 1300, 2300, 7000, 10000, 11000 };
+            string[] heard = { "One", "two.", "Three", "four?", "five", "six" };
+            TranscriptWord[] words = heard.Select((w, i) => new TranscriptWord { Text = w, StartMs = starts[i], EndMs = starts[i] + 600 }).ToArray();
+            List<TranscriptSegment> lines = TranscriptLines.Split(piece, words, 10000, true);
+            Check(String.Join("|", lines.Select(l => l.Text)) == "One, two. Three|four?|\u201cfive 6\u201d",
+                "new lines at pauses and after sentences (" + String.Join("|", lines.Select(l => l.Text)) + ")");
+            Check(lines[0].StartMs == 10000 && lines[0].EndMs == 12900 && lines[1].StartMs == 17000 && lines[2].StartMs == 20000 && lines[2].EndMs == 24000,
+                "each line has its own times");
+            Check(lines[1].Words.Length == 1 && lines[1].Words[0].TextOffset == 0 && lines[1].Words[0].StartMs == 17000, "word times move with their line");
+
+            // A sentence end starts a new line only once the line is long enough.
+            for (int i = 0; i < 6; i++) starts[i] = 300 + i * 1000;
+            for (int i = 0; i < 6; i++) words[i] = new TranscriptWord { Text = heard[i], StartMs = starts[i], EndMs = starts[i] + 900 };
+            Check(TranscriptLines.Split(piece, words, 10000, false).Count == 1, "short sentences stay together");
+            for (int i = 0; i < 6; i++) words[i] = new TranscriptWord { Text = heard[i], StartMs = i * 1900, EndMs = i * 1900 + 1800 };
+            lines = TranscriptLines.Split(piece, words, 10000, false);
+            Check(lines.Count == 2 && lines[0].Text == "One, two. Three four?" && lines[0].Words == null, "a long line ends with its sentence");
+            Check(TranscriptLines.Split(piece, null, 10000, true).Single().Text == piece.Text, "without word times the piece is one line");
         }
 
         // Feeds silence, 2 s of speech, then silence from a resume offset and returns the
@@ -570,7 +620,7 @@ namespace Murmur.Tests.App
             int quietSamples = quietFrames * MeetingChunker.FrameSamples;
             chunker.Feed(new short[quietSamples], 0, quietSamples);
             chunker.Feed(MakeTone(32000, 300.0, 0.2), 0, 32000);
-            List<MeetingChunkSpec> chunks = chunker.Feed(new short[32000], 0, 32000);
+            List<MeetingChunkSpec> chunks = chunker.Feed(new short[96000], 0, 96000);
             Check(chunks != null && chunks.Count == 1, "resumed chunker emits one chunk");
             return chunks[0];
         }
@@ -1092,7 +1142,7 @@ namespace Murmur.Tests.App
                 {
                     FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
                     for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320); // 2 s speech
-                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320); // 2 s silence
                     Interlocked.Decrement(ref micPacketsLeft);
                     return b;
                 };
@@ -1100,7 +1150,7 @@ namespace Murmur.Tests.App
                 {
                     FakeStreamBackend b = new FakeStreamBackend("Fake Speakers", false);
                     for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 10000 : -10000), 320); // 2 s speech
-                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320); // 2 s silence
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320); // 2 s silence
                     return b;
                 };
 
@@ -1292,7 +1342,7 @@ namespace Murmur.Tests.App
                 for (int part = 0; part < 3; part++)
                 {
                     for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320);
-                    for (int i = 0; i < 100; i++) b.QueuePacket(0, 320);
+                    for (int i = 0; i < 350; i++) b.QueuePacket(0, 320);
                 }
                 return b;
             };
@@ -1301,7 +1351,7 @@ namespace Murmur.Tests.App
             session.FinalRetryDelaysMs = new[] { 0, 1, 1, 1 };
             if (prepare != null) prepare(session);
             session.Start();
-            WaitForAudio(session, "micChunker", 3 * 64000);
+            WaitForAudio(session, "micChunker", 3 * 144000);
             Check(session.StopAndWait(20000), "scripted meeting finishes");
             return session.FolderPath;
         }
