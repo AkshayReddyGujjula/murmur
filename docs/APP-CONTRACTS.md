@@ -1498,12 +1498,14 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   the abort callback between decode steps, unloads model and VAD, and replies `MemoryLimit`;
   if still over after 5 s continuous (`GuardGraceMs = 5000`, e.g. stuck in the encoder) the
   worker kills itself (exit 86, which the client reports as `MemoryLimit`).
-- **System RAM watchdog:** the guard thread also reads `GlobalMemoryStatusEx` every 200 ms while
-  a model is loaded. At continuous ≥ 93% system RAM (`CriticalSystemMemoryPercent = 93`), an
-  idle loaded model is queued for immediate unload so RAM returns to Windows; a busy run trips
-  the abort flag at once and escalates to exit 86 only after 5 continuous seconds at ≥ 93%. A
-  transient external spike recovers: once below 90% while idle and private bytes are under the
-  cap the trip flag clears without poisoning later runs; Load/Unload reset it too.
+- **System RAM watchdog:** the guard thread also reads `GlobalMemoryStatusEx` every 200 ms. It acts
+  only on a model that takes system RAM (CPU, or Vulkan with `integratedGpu`); on a graphics card
+  with its own memory an unload would free about 0.2 GB. At ≥ 93% (`CriticalSystemMemoryPercent`)
+  a model with no request for 60 s is unloaded, so a take or meeting in progress goes on, however
+  long the pressure lasts. At ≥ 97% (`ExhaustedSystemMemoryPercent`) for 5 s without a break an idle
+  model is unloaded and a busy run is stopped (`MemoryLimit`); a run still going 5 s later ends in
+  exit 86. The trip flag clears below 93% while idle with private bytes under the cap; Load/Unload
+  reset it too. The guard's own unload sends no reply.
 - **Idle exit:** no request for `idleExitSeconds` (worker default 1800; client sends
   idle-unload + 60 s) → unloads model/VAD and exits 5.
 - Cohere models get `language = "en"`; style is set only when the model supports it;

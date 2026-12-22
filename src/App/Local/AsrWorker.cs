@@ -44,10 +44,13 @@ namespace Murmur.App.Local
         private const double MaxChunkSeconds = AudioChunker.DefaultMaxSeconds;
         private const uint DefaultIdleExitSeconds = 1800;
         private const int GuardGraceMs = 5000;
+        private const int PressureIdleMs = 60000;
         private const double VadNoSpeechPeakDbfs = -44.0;   // aligned with HasSound so quiet one-word takes survive
         // Silero VAD pin, local to this module (the Local module must not reference VadModelPin.cs).
         internal const long VadModelSizeBytes = 1241056;
         internal const string VadModelSha256 = "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6";
+
+        private static readonly Frame PressureUnload = SimpleRequest.Empty(MessageType.Unload);   // queued by the memory guard
 
         private readonly Stream pipe;
         private readonly IAsrEngine engine;
@@ -197,7 +200,9 @@ namespace Murmur.App.Local
                     loaded = null;
                     limitBytes = 0;
                     memoryTripped = false;
-                    Reply(ResultReply.Encode(MessageType.UnloadReply, AsrError.Ok, ""));
+                    // Nobody asked for the guard's own unload: a reply would reach the client as the
+                    // answer to its next request.
+                    if (frame != PressureUnload) Reply(ResultReply.Encode(MessageType.UnloadReply, AsrError.Ok, ""));
                     break;
                 default:
                     Reply(ResultReply.Encode(MessageType.ErrorReply, AsrError.Protocol, "Unknown request type."));
@@ -1190,30 +1195,49 @@ namespace Murmur.App.Local
             return status;
         }
 
-        // What the guard should do about critical (>= 93%) system RAM load.
+        // True when the model's weights take system RAM: always, except on a graphics card with memory
+        // of its own. There the whole worker holds about 0.2 GB of RAM, so dropping the model under RAM
+        // pressure frees next to nothing, stops the live text of the take, and the reload has to pass
+        // the RAM gate again.
+        internal static bool HoldsSystemRam(AsrLoadRequest model)
+        {
+            return model != null && (model.Backend != AsrBackend.Vulkan || model.IntegratedGpu);
+        }
+
+        // What the guard should do about system RAM pressure.
         internal enum SystemPressureAction { None = 0, TripAndWait = 1, UnloadIdle = 2, ExitBusy = 3 }
 
-        // Pure policy for the system-pressure guard, split out so tests can drive every branch
-        // without filling the machine's RAM: idle models unload immediately, busy decodes trip
-        // the abort flag and only escalate to a hard exit after 5 continuous seconds at >= 93%.
-        internal static SystemPressureAction EvaluateSystemPressure(int systemPercent, bool isBusy, bool isLoaded, long pressureMs)
+        // Pure policy, split out so tests can drive every branch without filling the machine's RAM.
+        // Other programs cause most of the pressure, and stopping a run gives little back, so work goes on:
+        // - RAM is nearly full (>= 93%): only a model nobody has used for a minute is unloaded, which no
+        //   take or meeting in progress reaches.
+        // - RAM is running out (>= 97% for 5 s, exhaustedMs): the model goes, used or not. A run is asked
+        //   to stop, and the worker exits if it has not after 5 more seconds.
+        internal static SystemPressureAction EvaluateSystemPressure(int systemPercent, bool isBusy, bool holdsRam, long idleMs, long exhaustedMs)
         {
-            if (!isLoaded || !MemoryGate.IsCriticalSystemLoad(systemPercent)) return SystemPressureAction.None;
-            if (!isBusy) return SystemPressureAction.UnloadIdle;
-            return pressureMs >= GuardGraceMs ? SystemPressureAction.ExitBusy : SystemPressureAction.TripAndWait;
+            if (!holdsRam) return SystemPressureAction.None;
+            if (exhaustedMs >= GuardGraceMs)
+            {
+                if (!isBusy) return SystemPressureAction.UnloadIdle;
+                return exhaustedMs >= 2 * GuardGraceMs ? SystemPressureAction.ExitBusy : SystemPressureAction.TripAndWait;
+            }
+            return !isBusy && idleMs >= PressureIdleMs && MemoryGate.IsCriticalSystemLoad(systemPercent)
+                ? SystemPressureAction.UnloadIdle : SystemPressureAction.None;
         }
 
-        // Recovery: a transient external spike must not poison future runs. Once pressure falls
-        // below 90% while idle and private bytes are back under the cap, clear the trip flag.
+        // Recovery: a passed spike must not poison future runs. Once RAM is below 93% while idle and
+        // private bytes are back under the cap, clear the trip flag.
         internal static bool ShouldRecoverFromSystemPressure(int systemPercent, bool isBusy, long privateBytes, long limit)
         {
-            return !isBusy && systemPercent < 90 && (limit <= 0 || privateBytes <= limit);
+            return !isBusy && !MemoryGate.IsCriticalSystemLoad(systemPercent) && (limit <= 0 || privateBytes <= limit);
         }
+
+        internal static Func<int> SystemLoadPercent = LocalMemory.SystemMemoryLoadPercent;   // tests fake the reading
 
         private void GuardLoop()
         {
             Stopwatch over = new Stopwatch();
-            Stopwatch systemPressure = new Stopwatch();   // continuous time at >= 93% with a model loaded
+            Stopwatch exhausted = new Stopwatch();   // continuous time at >= 97% with a model in RAM
             bool idleUnloadPosted = false;
             while (true)
             {
@@ -1221,14 +1245,11 @@ namespace Murmur.App.Local
                 long peak = Interlocked.Read(ref peakPrivate);
                 if (current > peak) Interlocked.Exchange(ref peakPrivate, current);
                 long limit = limitBytes;
-                int systemPercent = LocalMemory.SystemMemoryLoadPercent();
-                bool isLoaded = loaded != null;
-                if (isLoaded && MemoryGate.IsCriticalSystemLoad(systemPercent) && !systemPressure.IsRunning)
-                    systemPressure.Start();
-                if (!isLoaded || !MemoryGate.IsCriticalSystemLoad(systemPercent))
-                    systemPressure.Reset();
-                long pressureMs = systemPressure.IsRunning ? systemPressure.ElapsedMilliseconds : 0;
-                SystemPressureAction action = EvaluateSystemPressure(systemPercent, busy, isLoaded, pressureMs);
+                int systemPercent = SystemLoadPercent();
+                bool holdsRam = HoldsSystemRam(loaded);
+                if (!holdsRam || systemPercent < MemoryGate.ExhaustedSystemMemoryPercent) exhausted.Reset();
+                else exhausted.Start();
+                SystemPressureAction action = EvaluateSystemPressure(systemPercent, busy, holdsRam, idle.ElapsedMilliseconds, exhausted.ElapsedMilliseconds);
                 if (action == SystemPressureAction.UnloadIdle)
                 {
                     // Prompt relief: hand the unload to the work queue (the guard thread must
@@ -1239,7 +1260,7 @@ namespace Murmur.App.Local
                         idleUnloadPosted = true;
                         lock (workLock)
                         {
-                            work.Enqueue(SimpleRequest.Empty(MessageType.Unload));
+                            work.Enqueue(PressureUnload);
                             Monitor.Pulse(workLock);
                         }
                     }
@@ -1257,10 +1278,9 @@ namespace Murmur.App.Local
                 if (ShouldRecoverFromSystemPressure(systemPercent, busy, current, limit))
                 {
                     memoryTripped = false;
-                    systemPressure.Reset();
                     idleUnloadPosted = false;
                 }
-                if (!isLoaded)
+                if (!holdsRam)
                     idleUnloadPosted = false;
                 if (limit > 0 && current > limit)
                 {
