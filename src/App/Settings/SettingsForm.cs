@@ -229,9 +229,11 @@ namespace Murmur.App.Settings
                 pane.AccessibleName = PaneNames[index] + " settings";
                 _content.Controls.Add(pane);
                 Loading = true;
+                pane.Stack.SuspendLayout(); // laid out once, not again for every control
                 try { pane.Build(); pane.Reload(); }
                 finally { Loading = false; }
                 Theme.StyleTree(pane);
+                pane.Stack.ResumeLayout(true);
                 pane.KeepRowsReachable();
                 _panes[index] = pane;
             }
