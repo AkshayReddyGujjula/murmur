@@ -78,9 +78,9 @@ namespace Murmur.App.Ui
 
         // DWM window attributes (Windows 11 build 22000+ understands 34/35/36; older
         // builds ignore them and the immersive dark caption above still applies).
-        internal const int DwmTextColorAttribute = 34;    // DWMWA_TEXT_COLOR
+        internal const int DwmBorderColorAttribute = 34;  // DWMWA_BORDER_COLOR
         internal const int DwmCaptionColorAttribute = 35; // DWMWA_CAPTION_COLOR
-        internal const int DwmBorderColorAttribute = 36;  // DWMWA_BORDER_COLOR
+        internal const int DwmTextColorAttribute = 36;    // DWMWA_TEXT_COLOR
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);

@@ -282,7 +282,7 @@ namespace Murmur.Tests.App
             string error;
             Check(teacher.Run(audio, out error) == "cooper net ease" && error == null && calls == 1, "heard text is normalised");
             Check(audio.All(x => x == 0f), "audio is cleared after transcription");
-            Check(teacher.Run(new float[16000], out error) == null && error.StartsWith("Nothing heard") && calls == 1, "silence never reaches the engine");
+            Check(teacher.Run(new float[16000], out error) == null && error.StartsWith("Murmur did not hear anything") && calls == 1, "silence never reaches the engine");
             Check(teacher.Run(null, out error) == null && error.Contains("microphone"), "no audio from the microphone");
             for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
             ok = false;
@@ -290,7 +290,7 @@ namespace Murmur.Tests.App
             ok = true;
             reply = " ... ";
             for (int i = 0; i < audio.Length; i++) audio[i] = (float)(0.2 * Math.Sin(i * 0.1));
-            Check(teacher.Run(audio, out error) == null && error.StartsWith("Nothing heard"), "empty transcript");
+            Check(teacher.Run(audio, out error) == null && error.StartsWith("Murmur did not hear anything"), "empty transcript");
             Check(WordTeacher.Describe("Kubernetes", "kubernetes").Contains("already right") && WordTeacher.Describe("Kubernetes", "cooper net ease") == "cooper net ease",
                 "attempts equal to the word are marked");
         }

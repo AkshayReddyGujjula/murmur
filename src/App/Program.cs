@@ -27,7 +27,7 @@ namespace Murmur.App
             if (StartupArguments.IsAsrWorker(args)) return AsrWorkerMain.Run(args);
             if (StartupArguments.IsHardwareFacts(args)) return PrintHardwareFacts();
             // The settings window is its own process: no tray mutex or self-install.
-            if (StartupArguments.IsSettings(args)) return Murmur.App.Settings.SettingsProgram.Run();
+            if (StartupArguments.IsSettings(args)) return Murmur.App.Settings.SettingsProgram.RunPane(args.Length > 1 ? args[1] : null);
             if (StartupArguments.IsSetup(args)) return Murmur.App.Setup.SetupProgram.Run();
             if (StartupArguments.IsSettingsFiles(args)) return Murmur.App.Settings.SettingsProgram.RunPane("Files");
             if (StartupArguments.IsHardwareSummary(args)) return Murmur.App.Settings.SettingsProgram.HardwareSummary();
@@ -1286,10 +1286,12 @@ namespace Murmur.App
                     return true;
                 };
                 // Posted: the Settings process is waiting for this message to return.
-                _messages.OpenTeachWord = delegate { Post(delegate { ShowTeachWordDialog(); }); };
+                _messages.OpenTeachWord = delegate { Post(delegate { OpenSettings(Murmur.App.SettingsUi.SettingsPages.TeachWord); }); };
                 _messages.OpenTeachWordPrefill = delegate(string term) { Post(delegate { ShowTeachWordDialog(term); }); };
                 _messages.OpenCorrectionReview = delegate { Post(ShowCorrectionReviewDialog); };
                 _messages.OpenBackupRecovery = delegate { Post(ShowBackupRecoveryDialog); };
+                _messages.PrepareSpeech = PrepareSpeechForSettings;
+                _messages.Transcribe = TranscribeForSettings;
                 _messages.PowerSuspended = delegate { OnPowerSuspended(); };
                 _messages.PowerResumed = delegate { OnPowerResumed(); };
             }
@@ -1316,11 +1318,14 @@ namespace Murmur.App
             }
         }
 
-        private void OpenSettings()
+        private void OpenSettings() { OpenSettings(null); }
+
+        // place: a name of SettingsPages, or null for the first page.
+        private void OpenSettings(string place)
         {
             try
             {
-                ProcessStartInfo info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, StartupArguments.SettingsSwitch);
+                ProcessStartInfo info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, StartupArguments.SettingsSwitch + (place == null ? "" : " " + place));
                 info.UseShellExecute = false;
                 info.WorkingDirectory = _dataDir;
                 using (Process.Start(info)) { }
@@ -3542,6 +3547,35 @@ namespace Murmur.App
         }
 
         // initialTerm is the user's text: never logged.
+        // The Settings window teaches words and tests the microphone with the model that is already loaded
+        // here, so there is never a second one in memory.
+        private bool PrepareSpeechForSettings()
+        {
+            LocalTranscriber local;
+            if (_disposed || !PrepareLocalForExtraWork(out local)) return false;
+            local.Prewarm();
+            return true;
+        }
+
+        private void TranscribeForSettings(IntPtr window, int number, short[] pcm)
+        {
+            LocalTranscriber local;
+            bool ready = PrepareLocalForExtraWork(out local);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                LocalOutcome outcome = !ready ? FailedOutcome(AsrError.NotLoaded, "No speech model is installed")
+                    : RunExtraTranscription(local, delegate(long epoch)
+                    {
+                        float[] samples = new float[pcm.Length];
+                        for (int i = 0; i < pcm.Length; i++) samples[i] = pcm[i] / 32768f;
+                        try { return local.Transcribe(samples, null, epoch); }
+                        finally { Array.Clear(samples, 0, samples.Length); }
+                    });
+                Array.Clear(pcm, 0, pcm.Length);
+                Murmur.App.Settings.SettingsIpc.SendSpeechReply(window, number, outcome.Ok, outcome.Ok ? outcome.Text : outcome.Message);
+            });
+        }
+
         private void ShowTeachWordDialog(string initialTerm = null)
         {
             if (_disposed || ActivateTrayDialog()) return;
@@ -3922,7 +3956,7 @@ namespace Murmur.App
             if (_takeId != 0) menu.Add(Item("Cancel dictation", OnCancel));
             menu.Add(Item(IsMeetingRecording ? "Stop meeting recording" : "Start meeting recording", ToggleMeeting));
             menu.Add(Item("Transcribe a file…", OpenTranscribeFiles));
-            menu.Add(Item("Teach a word…", delegate { ShowTeachWordDialog(); }));
+            menu.Add(Item("Teach a word…", delegate { OpenSettings(Murmur.App.SettingsUi.SettingsPages.TeachWord); }));
             int readyCorrections = _correctionLearner == null ? 0 : _correctionLearner.ReadySuggestionCount;
             if (readyCorrections > 0) menu.Add(Item("Review suggested words (" + readyCorrections + ")…", ShowCorrectionReviewDialog));
             if (_lastFailedBackup != null) menu.Add(Item("Retry last take", RetryLastTake));

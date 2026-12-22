@@ -24,12 +24,13 @@ namespace Murmur.App
         }
 
         // The settings window: its own short-lived process, outside the tray's single-instance
-        // mutex, self-install and startup checks. Exact and case-sensitive like --background.
+        // mutex, self-install and startup checks. Exact and case-sensitive like --background. A page name may follow.
         internal const string SettingsSwitch = "--settings";
 
         public static bool IsSettings(string[] args)
         {
-            return args != null && args.Length == 1 && args[0] == SettingsSwitch;
+            return args != null && args.Length >= 1 && args[0] == SettingsSwitch
+                && (args.Length == 1 || (args.Length == 2 && Murmur.App.SettingsUi.SettingsPages.Find(args[1]) >= 0));
         }
 
         // The first-run setup wizard: its own short-lived process, like --settings.

@@ -23,11 +23,13 @@ const args = process.argv.slice(2);
 let outDir = 'D:\\murmur-dev\\ui-audit\\before';
 let scratch = 'D:\\murmur-dev\\tmp\\ui-shots';
 let overlayOnly = false;
+let settings = null; // --settings [part]: only the WPF Settings window
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--out' && args[i + 1]) outDir = resolve(args[++i]);
   else if (args[i] === '--scratch' && args[i + 1]) scratch = resolve(args[++i]);
   else if (args[i] === '--overlay-only') overlayOnly = true;
-  else throw new Error('Usage: node scripts/ui-shots.mjs [--out <folder>] [--scratch <folder>] [--overlay-only]');
+  else if (args[i] === '--settings') settings = args[i + 1] && !args[i + 1].startsWith('--') ? [args[++i]] : [];
+  else throw new Error('Usage: node scripts/ui-shots.mjs [--settings [part]] [--out <folder>] [--scratch <folder>] [--overlay-only]');
 }
 if (!/^d:[\\/]/i.test(scratch)) throw new Error(`Scratch folder must be on D: (got ${scratch}). C: is nearly full.`);
 const tmpRoot = join(scratch, '..');
@@ -53,15 +55,17 @@ function sources(folder) {
   return readdirSync(join(root, folder), { withFileTypes: true }).flatMap(entry =>
     entry.isDirectory() ? sources(join(folder, entry.name)) : entry.name.endsWith('.cs') ? [join(folder, entry.name)] : []);
 }
-const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll'];
+const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll',
+  `/lib:${join(dirname(compiler), 'WPF')}`, ...['PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml', 'UIAutomationTypes', 'UIAutomationProvider'].map(name => `/reference:${name}.dll`),
+  `/resource:${join(root, 'src/App/SettingsUi/Styles.xaml')},Murmur.Styles`, `/resource:${join(root, 'src/App/SettingsUi/Texts.txt')},Murmur.Texts`];
 const exe = join(scratch, 'UiShots.exe');
 for (const stale of ['UiShots.exe', 'data']) rmSync(join(scratch, stale), { recursive: true, force: true });
 mkdirSync(join(scratch, 'data', 'app'), { recursive: true });
-const compileArgs = ['/nologo', '/platform:x64', '/codepage:65001', '/warnaserror+', '/optimize+', '/target:winexe',
-  `/out:${exe}`, '/main:Murmur.UiShots.UiShotProgram', ...winRefs,
+const compileArgs = ['/nologo', '/platform:x64', '/codepage:65001', '/warnaserror+', '/optimize+', settings ? '/target:exe' : '/target:winexe',
+  `/out:${exe}`, `/main:Murmur.UiShots.${settings ? 'SettingsShotProgram' : 'UiShotProgram'}`, ...winRefs,
   ...(existsSync(join(root, 'assets', 'murmur.ico')) ? [`/win32icon:${join(root, 'assets', 'murmur.ico')}`] : []),
   ...(existsSync(join(root, 'VERSION')) ? [`/resource:${join(root, 'VERSION')},Murmur.VERSION`] : []),
-  ...[...sources('src/App'), 'tools/ui-shots/UiShots.cs'].map(file => join(root, file))];
+  ...[...sources('src/App'), settings ? 'tools/ui-shots/SettingsShots.cs' : 'tools/ui-shots/UiShots.cs'].map(file => join(root, file))];
 const compiled = spawnSync(compiler, compileArgs, { cwd: root, stdio: 'inherit', windowsHide: true, shell: false });
 if (compiled.error) throw compiled.error;
 if (compiled.status !== 0) process.exit(compiled.status || 1);
@@ -73,6 +77,11 @@ const env = {
   TMP: tmpRoot,
   MURMUR_SETUP_ISOLATED: '1',
 };
+if (settings) {
+  const shots = spawnSync(exe, [outDir, ...settings], { cwd: scratch, stdio: 'inherit', windowsHide: true, shell: false, env, timeout: 120000 });
+  if (shots.error) throw shots.error;
+  process.exit(shots.status || 0);
+}
 for (const name of readdirSync(outDir)) {
   if (/\.png$/i.test(name) || name === 'index.md' || name === 'harness.log') rmSync(join(outDir, name), { force: true });
 }

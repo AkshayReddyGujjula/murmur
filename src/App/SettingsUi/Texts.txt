@@ -1,0 +1,919 @@
+; Every text of the Settings window, in one place. [id] starts a setting: label, hint, what, good, bad, tip
+; and option.<value>. The part after [say] holds single texts: key = text. {x} is filled in by the code.
+
+; Home / Status
+[home-ready-state]
+label = Murmur is ready
+hint = Microphone works. Speech model is installed.
+what = Shows whether your microphone and offline speech model are ready to use.
+good = Lets you spot a missing model or blocked microphone at a glance.
+tip = Shown automatically. If something is missing, follow the message shown here.
+
+; Home / Status
+[home-try-it-now]
+label = Try it now
+what = Starts a quick test dictation right here so you can check your microphone and speech model.
+good = Helps you confirm everything works before dictating into another app.
+tip = Use this after changing your microphone or speech model.
+
+; Home / Everyday settings
+[home-shortcut]
+label = Your shortcut
+hint = Press it, speak, press it again.
+what = Sets the keys you press to start and stop speaking.
+good = Pick a key combination that feels comfortable and does not clash with other apps.
+bad = A shortcut used by another app can stop one of them from working.
+tip = The default, Ctrl+Space, works well for most people.
+
+; Home / Everyday settings
+[home-type-while-speaking]
+label = Type words while I speak
+what = Types your words straight into your app as you talk, instead of waiting until you finish.
+good = Feels instant as your text appears.
+bad = Words may briefly change as Murmur hears the rest.
+tip = Off by default (words show on the pill). Turn on if you like live typing.
+
+; Home / Everyday settings
+[home-paste-when-finished]
+label = Paste for me when I finish
+what = Pastes your finished text into your app automatically, instead of only copying it.
+good = Saves you from pressing Ctrl+V after every dictation.
+bad = Can paste into the wrong place if you click somewhere else without noticing.
+tip = Off by default. Turn this on if you want hands-free dictation.
+
+; Home / Everyday settings
+[home-start-with-windows]
+label = Start with Windows
+what = Opens Murmur quietly in the background whenever you sign in to Windows.
+good = Your dictation shortcut is ready straight away without opening the app.
+bad = Adds a small background app when your PC starts.
+tip = Off until you turn it on. Turn it on if you dictate every day.
+
+; Home / Words
+[home-teach-word]
+label = Does Murmur get a word wrong?
+hint = Teach it once and Murmur remembers it.
+what = Opens a short guided tool where you type and say a word Murmur often gets wrong.
+good = Helps Murmur spell names, brands and special terms the way you want.
+tip = Use this whenever Murmur keeps misspelling a word you say often.
+
+; Dictation / Shortcuts
+[dictation-shortcut]
+label = Dictation shortcut
+hint = Click and press your keys, or pick a preset.
+what = Sets the key or key combination that starts and stops dictation. A single key like Right Ctrl works too.
+good = Lets you choose a shortcut that never clashes with your other apps.
+bad = Unusual shortcuts can be harder to remember.
+tip = The default, Ctrl+Space, is best for most people.
+
+; Dictation / Shortcuts
+[shortcut-preset]
+label = Shortcut preset
+what = Picks a ready-made dictation shortcut without recording keys yourself.
+good = Quick way to switch to a tested shortcut.
+tip = The default, Ctrl + Space, is best unless another app already uses it.
+option.Ctrl+Space = Ctrl + Space
+option.Ctrl+Shift+Space = Ctrl + Shift + Space
+option.Ctrl+Alt+Space = Ctrl + Alt + Space
+option.Alt+Shift+Space = Alt + Shift + Space
+option.RCtrl = Right Ctrl
+option.RAlt = Right Alt
+option.Custom = Custom
+
+; Dictation / Shortcuts
+[shortcut-mode]
+label = How the shortcut works
+what = Controls whether you tap the shortcut to start and stop, hold it while speaking, or use either.
+good = Tap mode is easier for long notes; hold mode is fast for short replies.
+bad = Holding keys gets tiring during long sentences.
+tip = The default, tap or hold, gives you both styles automatically.
+option.Hybrid = Tap to start and stop, or hold to speak
+option.Hold = Hold while speaking
+option.Toggle = Press once to start, press again to stop
+
+; Dictation / Shortcuts
+[hold-threshold]
+label = Hold time in milliseconds
+hint = A press longer than this counts as holding.
+what = Sets how long you must hold the shortcut before Murmur treats it as hold-to-speak instead of a tap.
+good = Lets you tune the timing if taps sometimes stop too early.
+bad = Too short turns slow taps into holds; too long makes short holds keep recording.
+tip = The default, 300 ms, suits most people.
+
+; Dictation / Shortcuts
+[mouse-side-button]
+label = Mouse side button
+what = Lets you start and stop dictation using a side button on your mouse.
+good = Handy if your hand is already on the mouse.
+bad = That mouse button will no longer go back or forward in browsers.
+tip = Off by default. Turn on if you prefer a mouse button over the keyboard.
+option.None = Off
+option.XButton1 = Back button
+option.XButton2 = Forward button
+
+; Dictation / Shortcuts
+[escape-cancels]
+label = Esc cancels a recording
+what = Lets you press the Esc key while recording to throw away what you said.
+good = Easy way to stop if you change your mind or get interrupted.
+bad = Pressing Esc by accident cancels the recording and deletes its backup.
+tip = On by default, which is best for most people.
+
+; Dictation / Shortcuts
+[paste-last-shortcut]
+label = Paste last dictation
+hint = Press Backspace while recording to turn off.
+what = Sets a shortcut to paste your most recent dictation into the active window again.
+good = Useful if you forgot to click a text box before speaking.
+bad = Can clash with another app if both use the same keys.
+tip = The default, Ctrl+Alt+V, works well for most people.
+
+; Dictation / Shortcuts
+[meeting-shortcut]
+label = Start or stop a meeting
+hint = Press Backspace while recording to turn off.
+what = Sets a shortcut to start or stop recording a local meeting from anywhere.
+good = Starts meeting recording in one press without opening Murmur.
+bad = Can start a recording by mistake if you hit the keys accidentally.
+tip = The default, Ctrl+Alt+M, is safe and easy to reach.
+
+; Dictation / Live typing
+[live-preview]
+label = Show words while I speak
+what = Chooses where Murmur shows your words as you talk, before you finish recording.
+good = Lets you check that Murmur hears you clearly while you speak.
+bad = Typing straight into apps can look jumpy while words update.
+tip = The default, On the recording pill, keeps your text box tidy.
+option.Off = Off
+option.CaptionPill = On the recording pill
+option.TypeLive = Type straight into the app
+option.Both = On the pill and in the app
+
+; Dictation / Live typing
+[live-fix-in-place]
+label = Fix live words in place
+hint = Used when typing straight into the app.
+what = Types early guesses as you speak, then edits them in place as the sentence becomes clearer.
+good = Words appear faster while you talk.
+bad = Some apps or editors may not handle live edits cleanly.
+tip = On by default. Turn off if text jumps around in an app you use.
+
+; Dictation / Pasting
+[auto-paste]
+label = Paste automatically
+hint = Never pastes into detected password boxes.
+what = Pastes your finished text into the target app right away, instead of only copying it.
+good = Faster and hands-free when writing messages or notes.
+bad = In administrator apps, Windows blocks pasting so Murmur copies the text instead.
+tip = Off by default. Turn on if you want Murmur to paste for you.
+
+; Dictation / Pasting
+[paste-when-switching]
+label = If I switch windows while Murmur finishes
+what = Chooses what happens if you click another window before Murmur finishes turning your speech into text.
+good = Prevents your words from landing in the wrong chat or document.
+bad = Switching back briefly brings your original window to the front.
+tip = The default, Paste where I started, is safest for multitasking.
+option.OriginalWindow = Paste where I started
+option.CurrentWindow = Paste where I am now
+option.CopyOnly = Just copy
+
+; Dictation / Pasting
+[return-to-window]
+label = Return me to the window I was in
+what = After switching back to paste where you started, Murmur brings you back to the window you moved to.
+good = Lets you keep working in the new window without clicking back.
+bad = Brief window flicker while Murmur switches back and forth.
+tip = On by default, which is best when Paste where I started is chosen.
+
+; Dictation / Pasting
+[restore-minimised-window]
+label = Also switch back to a minimised window
+what = Reopens the window you started in if you minimised it while Murmur was finishing.
+good = Ensures your text still pastes even if you minimised the app.
+bad = Can pop a window back up when you meant to put it away.
+tip = Off by default. Turn on only if you often minimise apps right after speaking.
+
+; Dictation / Pasting
+[press-enter-after-paste]
+label = Press Enter after pasting
+hint = Never sent in terminals.
+what = Presses the Enter key right after Murmur pastes your text.
+good = Sends chat messages straight away without touching the keyboard.
+bad = Sends messages before you can proofread them.
+tip = Off by default. Turn on only if you want every dictation sent immediately.
+
+; Dictation / Pasting
+[restore-clipboard]
+label = Restore my clipboard after pasting
+what = Puts back whatever you had copied before Murmur pasted your dictation.
+good = Keeps your copied links or snippets safe while you dictate.
+bad = You cannot press Ctrl+V again to paste the same dictation a second time.
+tip = On by default, which is best for most people.
+
+; Dictation / Pasting
+[private-clipboard]
+label = Keep transcripts out of clipboard history
+what = Marks dictated text as private so Windows leaves it out of Win+V clipboard history and cloud sync.
+good = Protects private notes and keeps your clipboard history tidy.
+bad = You cannot pick older dictations from Windows clipboard history.
+tip = On by default. Keep this on for better privacy.
+
+; Dictation / Recording pill
+[pill-position]
+label = Where the recording pill appears
+what = Chooses whether the small recording bar floats near the bottom or top of your screen.
+good = Lets you move it out of the way of your taskbar or browser tabs.
+tip = The default, Bottom of the screen, works well for most layouts.
+option.BottomCenter = Bottom of the screen
+option.TopCenter = Top of the screen
+
+; Dictation / Recording pill
+[pill-alerts]
+label = Show problems on the recording pill
+what = Expands the recording pill to explain what went wrong and what to do if a recording fails.
+good = Shows clear fixes right away instead of just a red cross.
+bad = Takes a bit more screen space for a moment when an error happens.
+tip = On by default, which is best for most people.
+
+; Dictation / Writing and punctuation
+[punctuation-mode]
+label = Punctuation style
+what = Controls how often Murmur splits your speech with full stops instead of commas.
+good = Lets you match casual chat style or standard writing.
+bad = Minimal punctuation can produce long run-on sentences.
+tip = The default, Fewer full stops, keeps spoken thoughts flowing naturally.
+option.FewerBreaks = Fewer full stops (flowing sentences)
+option.Balanced = Balanced (standard full stops)
+option.Minimal = Minimal (mostly commas and questions)
+
+; Dictation / Writing and punctuation
+[smart-spacing]
+label = Smart spacing and capitals at the cursor
+what = Looks at the text right before your cursor to add a space and match the right capitalisation.
+good = Makes dictating in the middle of a sentence feel natural.
+bad = Occasionally guesses wrong in apps that do not share cursor text.
+tip = On by default, which is best for most people.
+
+; Dictation / Writing and punctuation
+[verbatim-mode]
+label = Keep exact words heard
+hint = Skips clean-up, word rules and voice commands.
+what = Writes exactly what the speech model hears, turning off filler removal, formatting, word rules and voice commands.
+good = Useful when you want raw speech with no automatic changes.
+bad = Turns off your custom words, replacements and clean-up rules.
+tip = Off by default. Turn on only when you need exact transcripts.
+
+; Dictation / Writing and punctuation
+[remove-fillers]
+label = Remove um, uh and repeated words
+what = Strips out spoken fillers like um and uh, plus accidental repeated words.
+good = Makes your writing cleaner without editing by hand.
+bad = Can remove an intentional repeated word.
+tip = On by default, which is best for everyday writing.
+
+; Dictation / Writing and punctuation
+[format-technical-text]
+label = Format web addresses and emails
+what = Turns spoken technical phrases like localhost 3000 or email addresses into proper written format.
+good = Saves time when dictating links, addresses or technical notes.
+bad = Could reformat an ordinary phrase that sounds like an address.
+tip = On by default. Keep on if you dictate emails or technical terms.
+
+; My words / Teach and fix
+[teach-word]
+label = Teach a word
+hint = Say a word three times so Murmur learns it.
+what = Guides you through typing a word and saying it so Murmur learns how it mishears you.
+good = Fixes stubborn names and terms without guessing how Murmur spells them.
+tip = Use this whenever a word keeps coming out wrong.
+
+; My words / Teach and fix
+[fix-last-word]
+label = Fix a word from my last dictation
+hint = Click the wrong word and type the right one.
+what = Shows your last dictation so you can click a wrong word and type the right spelling.
+good = Fastest way to fix a mistake without recording your voice again.
+bad = Only works when history is turned on and you have a recent dictation.
+tip = Use this right after you spot a mistake.
+
+; My words / Teach and fix
+[auto-learn-words]
+label = Suggest words I fix by hand
+what = Notices when you fix the same dictated word more than once, then offers to save it for your review.
+good = Learns your vocabulary over time without you adding words manually.
+bad = Nothing is saved automatically; you still need to approve each suggestion.
+tip = On by default, which is best for most people.
+
+; My words / Teach and fix
+[review-suggested-words]
+label = Review suggested words
+what = Opens the list of repeated manual fixes Murmur spotted so you can pick which ones to save.
+good = Gives you full control before any new rule is added.
+tip = Check this when Murmur lets you know it has suggestions.
+
+; My words / Teach and fix
+[context-vocabulary]
+label = Use nearby text to spot special words
+hint = Stays on this PC.
+what = Reads words from your active window title and nearby text to help recognise names and technical terms.
+good = Improves accuracy for project names and jargon without adding them by hand.
+bad = Only uses the text briefly for that dictation and never saves it.
+tip = On by default, which is best for work and technical writing.
+
+; My words / Teach and fix
+[fuzzy-vocabulary]
+label = Match similar-sounding words
+what = Matches words that sound close to entries in your vocabulary list, even if not an exact match.
+good = Catches small spelling variations without listing every possible mishearing.
+bad = Can occasionally change a normal word that sounds very close to a saved term.
+tip = On by default. Turn off if normal words get changed by mistake.
+
+; My words / Word lists
+[vocabulary-list]
+label = Vocabulary
+hint = Names and terms spelled your way, plus how they sound.
+what = Your personal list of names and terms, with optional sounds-like spellings. You can add, remove, import or export.
+good = Helps Murmur write unusual names and terms accurately every time.
+bad = Adding a common word as a sounds-like spelling replaces it everywhere.
+tip = Add names of people, companies and tools you mention often.
+
+; My words / Word lists
+[replacements-list]
+label = Replacements
+hint = Swap one heard phrase for your own text.
+what = Replaces a specific heard word or phrase with the exact text you choose.
+good = Great for fixing a repeated phrase mistake or expanding short labels.
+bad = Applies everywhere that phrase appears, so keep triggers specific.
+tip = Use this for exact swaps; use Vocabulary for names and terms.
+
+; My words / Word lists
+[snippets-list]
+label = Snippets
+hint = Say a short trigger to paste longer saved text.
+what = Pastes saved text like an email signature when you say a trigger phrase on its own.
+good = Saves typing repeated replies. Tick Mid-dictation to use inside longer speech.
+bad = Everyday phrases can fire by accident if Mid-dictation is on.
+tip = Use clear two-word triggers like my address.
+
+; My words / Word lists
+[test-word-rules]
+label = Test your word rules
+what = Lets you type sample text and see what Murmur would write after applying your rules and punctuation.
+good = Lets you check a new rule straight away without dictating.
+tip = Try this after adding a replacement, snippet or voice command.
+
+; My words / Word lists
+[open-rules-file]
+label = Open rules file
+what = Opens your saved word rules file in Notepad so you can back it up or edit it directly.
+good = Helpful for copying your rules to another PC or fixing a broken file.
+bad = A formatting mistake in the file can stop rules from loading.
+tip = Most people can edit rules in the tables above instead.
+
+; My words / Voice commands
+[use-voice-commands]
+label = Use voice commands
+hint = Act on phrases like new line or scratch that.
+what = Lets you say commands like new line, new paragraph, scratch that or send as their own sentence.
+good = Lets you format text and undo your last sentence by voice.
+bad = If you say a command phrase on its own, Murmur acts on it instead of typing it.
+tip = Off by default. Turn on if you like editing while you speak.
+
+; My words / Voice commands
+[fix-self-corrections]
+label = Fix spoken self-corrections
+hint = Turns on Tuesday, no, Wednesday into on Wednesday.
+what = Removes the part you took back when you correct yourself mid-sentence. Works when voice commands are on.
+good = Lets you fix slips naturally without stopping.
+bad = Can trim text if you genuinely meant to say the word no.
+tip = On by default whenever voice commands are turned on.
+
+; My words / Voice commands
+[voice-commands-list]
+label = Command phrases
+hint = Change what you say for each command, or turn any off.
+what = Lists the phrases that trigger each voice command, with switches to turn individual commands on or off.
+good = Lets you disable risky commands like send, or reset back to defaults.
+bad = Choosing common words as triggers can cause accidental actions.
+tip = Defaults are best; untick send if you never want voice to press Enter.
+
+; Meetings / Storage
+[meetings-folder]
+label = Meetings folder
+hint = Pick a drive with plenty of free space.
+what = Sets where Murmur saves meeting recordings and transcripts on this PC. Audio uses about 115 MB per hour per track.
+good = Lets you store large meeting files on a bigger drive.
+bad = Changing the folder does not move older meetings automatically.
+tip = The default, Documents\Murmur Meetings, is best for most people.
+
+; Meetings / Recording
+[meetings-shortcut]
+label = Start or stop a meeting
+hint = Press Backspace while recording to turn off.
+what = Sets the shortcut that starts and stops recording a meeting. Meetings always stay on this PC.
+good = Starts a recording quickly from any call window.
+bad = May clash with another app if both use the same keys.
+tip = The default, Ctrl+Alt+M, is best for most people.
+
+; Meetings / Recording
+[meeting-audio-days]
+label = Keep meeting audio for (days)
+hint = 0 keeps audio forever. Transcripts are always kept.
+what = Deletes old meeting audio files after this many days while keeping the written transcripts.
+good = Frees up disk space automatically after you no longer need the audio.
+bad = Once audio is deleted, you cannot re-label speakers for that meeting.
+tip = The default, 7 days, gives you a week to check each meeting.
+
+; Meetings / Recording
+[meeting-echo-filter]
+label = Filter speaker echo from your mic
+what = Removes words from your microphone track when they are just echo coming from your speakers.
+good = Stops the other side's voice from appearing twice in your transcript.
+bad = Could drop a word if you say the exact same thing at the exact same moment.
+tip = On by default. Keep on when using speakers; headphones rarely need it.
+
+; Meetings / Other side's audio
+[meeting-audio-source]
+label = Record other side from
+what = Chooses whether meetings record all sound your PC plays, or only the sound from one chosen app.
+good = Recording one app leaves out music, videos and notification sounds.
+bad = Needs Windows 10 version 2004 or later, and the Teams desktop app can be silent.
+tip = The default, All computer sound, is the most reliable choice.
+option.false = All computer sound
+option.true = Only one app
+
+; Meetings / Other side's audio
+[meeting-audio-app]
+label = App to record
+what = Picks which single app's sound to record for the other side of a meeting.
+good = Keeps other apps quiet in your recording. For browsers, all tabs are recorded together.
+bad = If you switch to a different call app later, you need to pick it here.
+tip = Use Refresh if your call app does not appear yet.
+
+; Meetings / Meeting detection
+[meeting-detection]
+label = Ask to record when a meeting starts
+hint = Murmur asks first and never records on its own.
+what = Watches for chosen call apps using your microphone and asks if you want to start recording.
+good = Reminds you to record so you do not forget to press the shortcut.
+bad = Shows a prompt whenever one of those apps opens your microphone.
+tip = Off by default. Turn on if you often forget to start meeting recordings.
+
+; Meetings / Meeting detection
+[meeting-detection-apps]
+label = Apps that trigger the reminder
+what = Chooses which call apps and browsers trigger the meeting reminder. Browsers only count on Meet, Teams, Zoom or Webex.
+good = Lets you turn off reminders for apps you use for casual chats.
+tip = All listed apps are on by default once meeting detection is enabled.
+
+; Meetings / Speaker labels
+[meeting-speaker-model]
+label = Download speaker labels model
+hint = Extra 104 MB download, stays on this PC.
+what = Downloads the extra offline model Murmur uses to tell different voices apart on the other side of a call.
+good = Needed once so Murmur can label voices as Them 1, Them 2 and so on.
+bad = Uses about 104 MB of disk space.
+tip = Download this if you want separate labels for different speakers in group calls.
+
+; Meetings / Speaker labels
+[meeting-speaker-labels]
+label = Label speakers after meetings
+what = After a meeting ends, labels up to eight voices on the other side as Them 1, Them 2 and so on.
+good = Makes group meeting transcripts much easier to follow. Labels stay anonymous on this PC.
+bad = Takes a little extra processing time after each meeting finishes.
+tip = Off by default. Turn on after downloading the speaker labels model.
+
+; Meetings / Claude Code access
+[meeting-claude-access]
+label = Allow Claude to access meetings
+hint = Read-only skill on this PC. Remove access any time.
+what = Adds a local Murmur skill to Claude Code so it can read your saved meeting transcripts when you ask.
+good = Lets you ask Claude Code to summarise meetings or find action items.
+bad = Shares meeting transcripts with Claude Code when you ask about them.
+tip = Off by default. Turn on only if you use Claude Code and want it to read meetings.
+
+; Meetings / Past meetings
+[past-meetings]
+label = Past meetings
+hint = Open transcripts, open folders, label speakers or delete.
+what = Shows your saved meetings with date, length and status so you can open, label speakers or send them to the Recycle Bin.
+good = Keeps all your local meeting notes in one place.
+tip = Double-click a meeting to open its transcript right away.
+
+; Files / Ready check
+[files-model-status]
+label = Offline speech model status
+what = Checks whether your offline speech model and engine are installed so Murmur can transcribe audio and video files.
+good = Shows right away if you need to download a model first. Files never leave this PC.
+tip = If no model is installed, use the button here to open Advanced and download one.
+
+; Files / Files to transcribe
+[files-queue]
+label = Audio and video files
+hint = Drop files here or choose Browse. Transcribed one at a time.
+what = Holds the audio or video files waiting to be turned into text. Long files are processed in short chunks.
+good = You can queue several files and leave Murmur to work through them.
+bad = Long recordings take time and use your processor or graphics card while running.
+tip = Drop files anywhere on this page or click Browse to add them.
+
+; Files / Output
+[files-save-next-to-source]
+label = Save transcripts next to each file
+what = Saves each finished transcript in the same folder as the original audio or video file.
+good = Easy to find each transcript alongside its recording.
+bad = Transcripts end up spread across different folders if your recordings are.
+tip = On by default, which is best for most people.
+
+; Files / Output
+[files-output-folder]
+label = Output folder
+hint = Used when saving all transcripts in one place.
+what = Picks one folder where all file transcripts will be saved when you turn off saving next to each file.
+good = Keeps all your file transcripts collected in a single folder.
+tip = Choose a folder here only if you turn off Save transcripts next to each file.
+
+; Files / Output
+[files-output-formats]
+label = Output formats
+hint = Choose plain text, Markdown, or subtitle files.
+what = Chooses which file types Murmur creates for each recording: plain text (.txt), Markdown (.md) or subtitles (.srt, .vtt).
+good = Lets you create notes and video captions in a single run.
+bad = Ticking extra formats creates extra files in your folder.
+tip = Plain text and Markdown are ticked by default. Add subtitles only for videos.
+
+; Files / Transcribe
+[files-transcribe-action]
+label = Transcribe files
+what = Starts turning every queued file into text offline, with buttons to cancel or open the finished transcript.
+good = Shows progress and time left for each file as it runs.
+tip = Add at least one file and one format before clicking Transcribe files.
+
+; History / History settings
+[keep-history]
+label = Remember my recent dictations
+hint = Encrypted, only on this PC.
+what = Saves your recent dictations in an encrypted file on this PC so you can copy them again or fix words.
+good = Lets you recover lost text and fix misheard words quickly.
+bad = Turning this off deletes all saved dictations right away.
+tip = On by default, which is best for most people.
+
+; History / History settings
+[history-limit]
+label = How many dictations to keep
+what = Sets the maximum number of recent dictations Murmur keeps before dropping the oldest ones (1 to 200).
+good = A higher number lets you look further back.
+bad = Keeps more of your older text stored on this PC.
+tip = The default, 25 dictations, is enough for most people.
+
+; History / History settings
+[clear-history]
+label = Delete all history
+what = Permanently deletes every saved dictation from your history.
+good = Quickly wipes your saved transcripts when you want a clean slate.
+bad = Cannot be undone once deleted.
+tip = Use this if you dictated private details you do not want kept.
+
+; History / Recent dictations
+[recent-transcripts]
+label = Recent dictations
+hint = Search, copy, delete, or select a wrong word to teach it.
+what = Lists your saved dictations with search, preview, copy, delete and shortcuts to add or teach a misheard word.
+good = Lets you copy an older take or teach Murmur a mistake right from the text.
+tip = Highlight a wrong word in the preview, then click Teach a word.
+
+; History / Usage stats
+[keep-stats]
+label = Keep usage counts
+hint = Only word and time totals, never your text.
+what = Counts how many words you dictate and how fast you speak, stored only on this PC.
+good = Shows your daily progress and estimated time saved without storing any text.
+tip = On by default. Turn off if you do not want usage totals tracked.
+
+; History / Usage stats
+[usage-summary]
+label = Words dictated and 30-day chart
+what = Shows words today, this week, all time, average speaking speed, total dictations and a 30-day bar chart.
+good = Gives a quick view of how much you use dictation.
+tip = Updates automatically after each dictation while usage counts are on.
+
+; History / Usage stats
+[typing-speed]
+label = Your typing speed (words per minute)
+hint = Used to estimate time saved.
+what = Sets your usual keyboard typing speed so Murmur can estimate how much time speaking saved you.
+good = Makes the time saved estimate match your real typing speed.
+tip = The default, 40 words per minute, is close to average typing speed.
+
+; History / Usage stats
+[reset-stats]
+label = Reset usage counts
+what = Deletes all saved word counts, dictation totals and chart history on this PC.
+good = Lets you start fresh from zero.
+bad = Cannot be undone once reset.
+tip = Use this only if you want to clear your totals.
+
+; Advanced / Speech models
+[model-choice]
+label = Speech model choice
+what = Chooses whether Murmur picks the best installed model for your PC automatically, favours speed or accuracy, or uses one specific model.
+good = Automatic balances speed and accuracy for your hardware.
+bad = Best accuracy needs more memory and can feel slower on older PCs.
+tip = The default, Automatic, is best for most people.
+option.Auto = Automatic (recommended)
+option.Fastest = Fastest (instant streaming)
+option.BestQuality = Best accuracy
+option.Specific = Pick a specific model
+
+; Advanced / Speech models
+[specific-model]
+label = Specific model
+what = Pins Murmur to one installed speech model when Speech model choice is set to Pick a specific model.
+good = Gives you exact control if you installed more than one model.
+bad = Murmur will not switch to a better fit if you install another model later.
+tip = Leave Speech model choice on Automatic unless you want to test a specific model.
+
+; Advanced / Speech models
+[models-folder]
+label = Models folder
+hint = Models can be 0.5 to 2.5 GB each.
+what = Sets where Murmur stores downloaded speech models. Changing the folder does not move models you already downloaded.
+good = Lets you keep large model files on a drive with more free space.
+bad = Moving to an empty folder means downloading or importing models again.
+tip = The default folder is fine unless your main drive is low on space.
+
+; Advanced / Speech models
+[installed-models]
+label = Installed models
+hint = View disk space, import a model file or delete old ones.
+what = Lists installed speech models with size and date, with buttons to import a .gguf file or delete models.
+good = Frees gigabytes when you remove models you do not use.
+bad = Deleting your only model stops dictation until you download another.
+tip = Keep the model you use and delete any extras.
+
+; Advanced / Speech models
+[download-models]
+label = Download speech models
+hint = Download the recommended model or browse the full list.
+what = Downloads the best speech model for your PC, or lets you browse all models, including speech detection (VAD).
+good = Checks every file before installing and sets up the engine.
+bad = Large downloads can take a few minutes.
+tip = Use Download recommended model unless you know which one you want.
+
+; Advanced / Engine and hardware
+[hardware-choice]
+label = Run speech model on
+what = Chooses whether the speech backend runs on your graphics card (Vulkan) or processor.
+good = Graphics cards are usually faster; the processor works on any PC.
+bad = Forcing the graphics card fails if video memory is too small.
+tip = The default, Automatic, picks the fastest safe option.
+option.Auto = Automatic
+option.Vulkan = Graphics card
+option.Cpu = Processor
+
+; Advanced / Engine and hardware
+[engine-style]
+label = Speech engine style
+what = Tells the offline speech engine whether to tidy fillers and false starts or keep exact words.
+good = Clean style gives tidier text straight from the model.
+bad = Turning on Keep exact words heard in Dictation overrides this setting.
+tip = The default, Clean, is best for everyday dictation.
+option.Clean = Clean (drops um, uh and false starts)
+option.Verbatim = Exact words heard
+
+; Advanced / Engine and hardware
+[mic-cleanup]
+label = Clean up microphone sound
+what = Uses built-in audio processing (DSP) to cut low rumble and level out quiet or loud voices.
+good = Helps Murmur hear you clearly on quiet laptops or noisy desks.
+bad = Can occasionally clash with strong microphone effects from another audio app.
+tip = On by default. Turn off only if your microphone already has its own processing.
+
+; Advanced / Engine and hardware
+[engine-sleep-minutes]
+label = Unload engine after (minutes idle)
+hint = Frees memory when you stop dictating.
+what = Closes the background speech engine after this many idle minutes (1 to 240) and returns its memory to Windows.
+good = Saves memory when you are not speaking.
+bad = The first dictation after unloading takes a few seconds to load again.
+tip = The default, 5 minutes, balances quick starts and memory use.
+
+; Advanced / Engine and hardware
+[runtime-folder]
+label = Speech engine folder
+what = Sets the folder holding the offline speech engine files. For safety, Murmur refuses folders other Windows users can edit.
+good = Lets advanced users point Murmur to a custom engine build.
+bad = Picking a folder without the required engine file stops offline dictation.
+tip = Leave on the default folder unless you manage your own engine files.
+
+; Advanced / Engine and hardware
+[test-local-engine]
+label = Test speech engine
+hint = Checks loading and speed without using your microphone.
+what = Loads your speech model and runs a one-second test tone to check speed and whether it uses your graphics card or processor.
+good = Confirms your model and engine work without recording your voice.
+tip = Run this if dictation fails or feels slow.
+
+; Advanced / Engine and hardware
+[hardware-summary]
+label = This PC
+what = Shows your processor, memory and graphics card details detected by Murmur.
+good = Helps you see why Murmur chose a model and whether Vulkan graphics support is available.
+tip = Useful to check before downloading a larger speech model.
+
+; Advanced / Backup recordings
+[backup-recordings]
+label = Save backup recordings
+what = Saves temporary audio copies of dictations in a private folder on this PC so you can recover lost takes.
+good = Prevents losing long dictations if something fails. Cancelling with Esc deletes that backup.
+bad = Stores unencrypted audio files for your account until they expire.
+tip = The default, Keep all dictations, gives the best safety net.
+option.ArchiveAll = Keep all dictations for a few days
+option.FailuresOnly = Failed and interrupted takes only
+option.Off = Off (memory only)
+
+; Advanced / Backup recordings
+[backup-days]
+label = Keep backups for (days)
+hint = Older backups are deleted permanently.
+what = Sets how many days (1 to 30) Murmur keeps backup recordings before deleting them for good.
+good = Keeps disk usage small without you cleaning files by hand.
+bad = Deleted backups do not go to the Recycle Bin.
+tip = The default, 3 days, is plenty for most people.
+
+; Advanced / Backup recordings
+[recover-backups]
+label = Recover backup recordings
+what = Opens the recovery tool (or the backups folder) so you can listen to or re-transcribe a saved recording.
+good = Lets you rescue a dictation that failed or got cut short.
+tip = Use this if a dictation did not finish and you want to recover it.
+
+; Advanced / Troubleshooting
+[recent-problems]
+label = Recent problems
+hint = Never contains what you said.
+what = Lists recent errors with timestamps, plus buttons to copy them or clear the list.
+good = Makes it easy to see what went wrong or share details when asking for help.
+tip = Copy this list if you report a bug. Your spoken words are never logged.
+
+; Advanced / Troubleshooting
+[open-logs-folder]
+label = Open logs folder
+what = Opens the folder containing Murmur's log files and settings. Logs never include what you said.
+good = Makes it easy to find log files when troubleshooting.
+tip = Use this if you need to check or share a log file.
+
+; Advanced / Troubleshooting
+[run-setup-again]
+label = Run setup again
+what = Opens the first-time setup guide again so you can re-check your microphone, shortcut and speech model.
+good = Simple way to set up Murmur again after changing hardware.
+tip = Use this if you want a guided walk-through from the start.
+
+; Advanced / Updates and about
+[auto-check-updates]
+label = Check for updates once a day
+what = Checks once a day whether a newer version of Murmur is available.
+good = Helps you get bug fixes and improvements without checking by hand.
+bad = Makes one brief internet check per day.
+tip = On by default, which is best for most people.
+
+; Advanced / Updates and about
+[update-now]
+label = Check for updates
+what = Checks for a newer version of Murmur right now and shows the result near the clock.
+good = Lets you update whenever you like. Settings closes if a new version installs.
+tip = Click this if you want to check for a new release right away.
+
+; Advanced / Updates and about
+[about-and-licences]
+label = Version, help and licences
+what = Shows your Murmur version, a link to the help guide, and licence details for Windows, .NET and downloaded speech models.
+good = Quickly check which version you have or open the help page.
+tip = Speech models you download or import keep their own licences.
+
+[say]
+teach.windowTitle = Teach a word
+teach.steps.1 = 1. Type it
+teach.steps.2 = 2. Say it
+teach.steps.3 = 3. Check it
+teach.step1.title = Which word does Murmur get wrong?
+teach.step1.hint = Type it the way it should be written.
+teach.step1.inputLabel = Word or phrase
+teach.step1.placeholder = For example: Claude
+teach.step1.nextButton = Next
+teach.step1.cancelButton = Cancel
+teach.step1.emptyError = No word was typed. Type the word or phrase you want to teach, then click Next.
+teach.step2.title = Say "{word}"
+teach.step2.doneTitle = Great, that is enough
+teach.step2.hintInitial = Press the button and say it normally. 3 times.
+teach.step2.hintNext = Once more. {remaining} to go.
+teach.step2.hintDone = Press Next to check how Murmur will fix it.
+teach.step2.recordButton = Record
+teach.step2.stopButton = Stop recording
+teach.step2.backButton = Back
+teach.step2.nextButton = Next
+teach.step2.startingMic = Starting your microphone...
+teach.step2.listening = Listening...
+teach.step2.checking = Checking what I heard...
+teach.step2.checkingFirstLoad = Checking what I heard... Loading the speech model can take a few seconds the first time.
+teach.step2.slotEmpty = {number}
+teach.step2.slotHeardRight = Heard right
+teach.step2.slotHeardOther = Heard "{heard}"
+teach.step2.heardRightEveryTime = Murmur heard "{word}" right every time. You can still save the spelling, or type a mishearing you have seen before.
+teach.step2.manualVariantLabel = Add a mishearing by typing
+teach.step2.manualVariantPlaceholder = For example: claud
+teach.step2.manualVariantButton = Add mishearing
+teach.step2.removeMishearingButton = Remove
+teach.step3.title = Murmur will now fix it
+teach.step3.hint = Turn off any mishearing you do not want saved.
+teach.step3.youSayLabel = You say
+teach.step3.beforeLabel = Before
+teach.step3.afterLabel = From now on
+teach.step3.exampleSentence = Can you ask {word} about it?
+teach.step3.testSentenceButton = Try it in a sentence
+teach.step3.testSentenceStopButton = Stop test
+teach.step3.testSentenceHint = Say a short sentence with "{word}" in it to check the fix.
+teach.step3.testRawLabel = Heard
+teach.step3.testWrittenLabel = Murmur will write
+teach.step3.testComplete = Check what Murmur heard against what it will write, then click Save word.
+teach.step3.backButton = Back
+teach.step3.saveButton = Save word
+teach.step3.commonWordInlineWarning = This is a normal word. Turn it on only if you never say "{heard}", because Murmur will change it everywhere.
+teach.step3.commonWordConfirmTitle = Normal word warning
+teach.step3.commonWordConfirmMessage = "{heard}" is a normal word. If you save it, Murmur will change "{heard}" to "{word}" everywhere you dictate. Save it anyway?
+teach.step3.commonWordConfirmYes = Save anyway
+teach.step3.commonWordConfirmNo = Leave it off
+teach.saved.title = Murmur knows "{word}" now
+teach.saved.hint = You can view or change it under My words.
+teach.saved.spellingOnlyDetail = Saved the spelling "{word}".
+teach.saved.variantsDetail = Saved "{word}" with {count} sounds-like spellings.
+teach.saved.teachAnotherButton = Teach another word
+teach.saved.closeButton = Close
+teach.errors.nothingHeard = Murmur did not hear anything. Speak a little louder or closer to your microphone, then try again.
+teach.errors.micBlocked = Windows blocked access to your microphone. Allow microphone access for desktop apps in Windows Privacy settings, then try again.
+teach.errors.micUnavailable = Murmur could not start your microphone. Check that your microphone is plugged in and not muted, then try again.
+teach.errors.modelMissing = No offline speech model is installed yet. Open Advanced to download a speech model, then come back here.
+teach.errors.modelMissingButton = Open Advanced
+teach.errors.modelLoading = The speech model is still loading. Wait a few seconds and press Record again.
+teach.errors.engineUnavailable = The offline speech engine is not ready right now. Open Advanced and click Test speech engine to check what is missing.
+teach.errors.transcriptionFailed = Murmur could not turn that recording into text. Try saying the word again, or test the speech engine in Advanced.
+teach.errors.duplicateVariant = "{heard}" is already in the list. Record another try or click Next.
+teach.errors.sameAsWord = "{heard}" is already spelled right. Type a different mishearing or click Next.
+teach.errors.listFull = This word already has the maximum number of sounds-like spellings. Remove one under My words before adding more.
+teach.errors.rulesUnreadable = Your word rules file could not be read, so nothing was saved. Open the rules file under My words to fix it or delete it to start over.
+teach.errors.saveFailed = Murmur could not save this word because the rules file could not be written. Close any app editing the file and click Save word again.
+fix.windowTitle = Fix a word
+fix.title = Which word is wrong?
+fix.hint = Your last dictation. Click the word Murmur got wrong.
+fix.correctionPrompt = What should it say?
+fix.correctionLabel = Correct word
+fix.fixButton = Save fix
+fix.teachInsteadButton = Teach by voice instead
+fix.closeButton = Close
+fix.commonWordWarningTitle = Normal word warning
+fix.commonWordWarningMessage = "{wrong}" is a normal word. If you save this fix, Murmur will change "{wrong}" to "{right}" everywhere you dictate. Save it anyway?
+fix.commonWordConfirmYes = Save anyway
+fix.commonWordConfirmNo = Cancel
+fix.saved = Saved. From now on, Murmur will write "{right}" instead of "{wrong}".
+fix.errors.noRecentDictation = There is no recent dictation to fix yet. Dictate something first, or use Teach a word instead.
+fix.errors.historyOff = History is turned off, so Murmur does not remember your last dictation. Turn on Remember my recent dictations in History, or use Teach a word instead.
+fix.errors.turnOnHistoryButton = Open History
+fix.errors.emptyCorrection = No replacement word was typed. Type the right spelling, then click Save fix.
+fix.errors.sameWord = The new spelling matches the word you clicked. Type the right spelling, or click a different word.
+fix.errors.rulesUnreadable = Your word rules file could not be read, so nothing was saved. Open the rules file under My words to fix it or delete it to start over.
+fix.errors.saveFailed = Murmur could not save this fix because the rules file could not be written. Close any app editing the file and click Save fix again.
+teach.step2.phraseTitle = Say "{phrase}"
+teach.step2.hintMore = Say it once more.
+teach.step2.moreButton = Say it once more
+teach.step2.skipButton = Skip
+teach.step2.phraseSwitch = Say it in a short phrase
+teach.step2.phraseLabel = The phrase to say. It must contain the word.
+teach.step3.titleSpelling = Murmur will write "{word}"
+teach.step3.hintSpelling = Only the spelling is saved. If you know what Murmur writes instead, add it below.
+teach.step3.typeButton = Type a mishearing
+teach.step3.replaceSwitch = Change "{heard}" to "{word}"
+teach.saved.oneVariantDetail = Saved "{word}" with one sounds-like spelling.
+teach.errors.emptyVariant = Type what Murmur writes instead of the word first.
+fix.teachButton = Teach a word
+fix.doneButton = Done
+fix.picked = "{wrong}" is marked. Click a word beside it to mark that one too.
+home.checking = Checking Murmur
+home.checkingDetail = Looking for your microphone and the speech model.
+home.readyDetail = Speech model installed. Microphone: {microphone}
+home.readyDetailNoName = Speech model installed. Microphone found.
+home.noModel = One thing is missing
+home.noModelDetail = Murmur needs a speech model to turn your voice into text. It is downloaded once and then works offline.
+home.noModelButton = Get the model
+home.noMicrophone = No microphone found
+home.noMicrophoneDetail = Plug one in, or choose one in the Windows sound settings.
+home.noMicrophoneButton = Open sound settings
+home.notRunning = Murmur is not running
+home.notRunningDetail = Your shortcut works again once it is started.
+home.notRunningButton = Start Murmur
+home.starting = Starting Murmur
+home.fixButton = Fix a word
+home.teachButton = Teach a word
+home.tryHint = Press the button and say a sentence. It stops by itself.
+home.tryAgain = That works. Press the button to try again.
+home.tryResult = Murmur wrote

@@ -7,6 +7,7 @@ using System.Windows.Forms;
 using Murmur.App.Audio;
 using Murmur.App.Core;
 using Murmur.App.Local;
+using Murmur.App.SettingsUi;
 using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
@@ -60,16 +61,16 @@ namespace Murmur.App.Settings
             try
             {
                 error = null;
-                if (pcm16k == null || pcm16k.Length == 0) { error = "Couldn't record from the microphone."; return null; }
-                if (!TranscriberPolicy.HasSound(pcm16k)) { error = "Nothing heard. Speak a little louder or closer to the microphone."; return null; }
+                if (pcm16k == null || pcm16k.Length == 0) { error = UiText.Say("teach.errors.micUnavailable"); return null; }
+                if (!TranscriberPolicy.HasSound(pcm16k)) { error = UiText.Say("teach.errors.nothingHeard"); return null; }
                 LocalOutcome outcome = transcribe(pcm16k);
                 if (outcome == null || !outcome.Ok)
                 {
-                    error = "Couldn't transcribe: " + (outcome == null || String.IsNullOrEmpty(outcome.Message) ? "the local engine gave no result." : outcome.Message);
+                    error = outcome == null || String.IsNullOrEmpty(outcome.Message) ? UiText.Say("teach.errors.transcriptionFailed") : outcome.Message.TrimEnd('.') + ".";
                     return null;
                 }
                 string heard = VocabularyTeaching.NormalizeHeard(outcome.Text);
-                if (heard.Length == 0) { error = "Nothing heard. Try again."; return null; }
+                if (heard.Length == 0) { error = UiText.Say("teach.errors.nothingHeard"); return null; }
                 return heard;
             }
             finally { if (pcm16k != null) Array.Clear(pcm16k, 0, pcm16k.Length); }
@@ -81,16 +82,16 @@ namespace Murmur.App.Settings
             try
             {
                 error = null;
-                if (pcm16k == null || pcm16k.Length == 0) { error = "Couldn't record from the microphone."; return null; }
-                if (!TranscriberPolicy.HasSound(pcm16k)) { error = "Nothing heard. Speak a little louder or closer to the microphone."; return null; }
+                if (pcm16k == null || pcm16k.Length == 0) { error = UiText.Say("teach.errors.micUnavailable"); return null; }
+                if (!TranscriberPolicy.HasSound(pcm16k)) { error = UiText.Say("teach.errors.nothingHeard"); return null; }
                 LocalOutcome outcome = transcribe(pcm16k);
                 if (outcome == null || !outcome.Ok)
                 {
-                    error = "Couldn't transcribe: " + (outcome == null || String.IsNullOrEmpty(outcome.Message) ? "the local engine gave no result." : outcome.Message);
+                    error = outcome == null || String.IsNullOrEmpty(outcome.Message) ? UiText.Say("teach.errors.transcriptionFailed") : outcome.Message.TrimEnd('.') + ".";
                     return null;
                 }
                 string raw = outcome.Text == null ? "" : outcome.Text.Trim();
-                if (raw.Length == 0) { error = "Nothing heard. Try again."; return null; }
+                if (raw.Length == 0) { error = UiText.Say("teach.errors.nothingHeard"); return null; }
                 return raw;
             }
             finally { if (pcm16k != null) Array.Clear(pcm16k, 0, pcm16k.Length); }

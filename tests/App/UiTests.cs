@@ -1010,9 +1010,9 @@ namespace Murmur.Tests.App
             Check(Theme.ContrastRatio(Theme.LineStrong, Theme.Card) > Theme.ContrastRatio(Theme.DisabledBorder, Theme.Card), "enabled border stronger than disabled border on Card");
             Check(Theme.ContrastRatio(Theme.Text, Theme.Window) >= 7.0, "caption text vs Window >= 7:1");
             // Windows 11 DWM caption attributes: 34 text, 35 caption, 36 border.
-            Check(Theme.DwmTextColorAttribute == 34, "DWM text colour attribute is 34");
+            Check(Theme.DwmTextColorAttribute == 36, "DWM text colour attribute is 36");
             Check(Theme.DwmCaptionColorAttribute == 35, "DWM caption colour attribute is 35");
-            Check(Theme.DwmBorderColorAttribute == 36, "DWM border colour attribute is 36");
+            Check(Theme.DwmBorderColorAttribute == 34, "DWM border colour attribute is 34");
 
             using (Panel panel = new Panel())
             {

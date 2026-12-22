@@ -19,7 +19,10 @@ function sources(folder) {
   return readdirSync(join(root, folder), { withFileTypes: true }).flatMap(entry =>
     entry.isDirectory() ? sources(join(folder, entry.name)) : entry.name.endsWith('.cs') ? [join(folder, entry.name)] : []);
 }
-const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll'];
+const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll',
+  // WPF, for the Settings window only: the tray never loads it.
+  `/lib:${join(dirname(compiler), 'WPF')}`, ...['PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml', 'UIAutomationTypes', 'UIAutomationProvider'].map(name => `/reference:${name}.dll`),
+  `/resource:${join(root, 'src/App/SettingsUi/Styles.xaml')},Murmur.Styles`, `/resource:${join(root, 'src/App/SettingsUi/Texts.txt')},Murmur.Texts`];
 function compile(destination, files, extra = []) {
   mkdirSync(dirname(destination), { recursive: true });
   for (const file of files) if (!existsSync(join(root, file))) throw new Error(`Missing source: ${file}`);
@@ -42,6 +45,7 @@ const appGroups = {
   Startup: () => sources('src/App'),
   Wiring: () => sources('src/App'),
   Settings: () => sources('src/App'),
+  SettingsUi: () => sources('src/App'),
   Setup: () => sources('src/App'),
   Update: () => sources('src/App'),
 };

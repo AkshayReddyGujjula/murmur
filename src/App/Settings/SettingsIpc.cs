@@ -9,8 +9,9 @@ namespace Murmur.App.Settings
     // The settings process and the tray talk through registered window messages sent to a
     // message-only window the tray owns. Settings themselves travel through settings.ini and
     // text-rules.json (atomic writes); the messages only say "reload" or ask for one action.
-    // The one exception is WM_COPYDATA, which carries the starting word for Teach a Word. That
-    // term is the user's text: it is never logged or written to disk here.
+    // The one exception is WM_COPYDATA, which carries the starting word for Teach a Word, and a short
+    // recording to the tray's loaded speech model and its text back. Those are the user's words: they
+    // are never logged or written to disk here.
     internal static class SettingsIpc
     {
         internal const string SettingsChanged = "Murmur.SettingsChanged";
@@ -23,6 +24,9 @@ namespace Murmur.App.Settings
         internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
         internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
         internal const string UpdateNow = "Murmur.UpdateNow";                 // the same as clicking Update Murmur in the tray menu
+        internal const string PrepareSpeech = "Murmur.PrepareSpeech";         // loads the speech model; 0 = there is none
+        internal const string ShowPlace = "Murmur.ShowSettingsPlace";         // to the Settings window: wParam = SettingsPages number
+        internal const string BusyProperty = "Murmur.Busy";                   // set on the Settings window while it asks something
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
         internal const int SuspendTimeoutMs = 60000;   // the tray resumes on its own after this
         private const int SendTimeoutMs = 3000;
@@ -30,6 +34,10 @@ namespace Murmur.App.Settings
         private const int WM_COPYDATA = 0x004A;
         private const int MaxTeachPrefillBytes = TextRules.MaxPhraseLength * 2; // UTF-16
         private static readonly UIntPtr TeachPrefillMagic = new UIntPtr(0x4D525731u); // "MRW1"
+        private static readonly UIntPtr SpeechMagic = new UIntPtr(0x4D525732u);      // "MRW2": number, then 16 kHz 16-bit audio
+        private static readonly UIntPtr SpeechReplyMagic = new UIntPtr(0x4D525733u); // "MRW3": number, 1 = text or 0 = problem, then UTF-16
+        internal const int MaxSpeechBytes = 4 + 2 * 16000 * 30;
+        internal static Func<IntPtr> TrayOverride = null;   // tests: never talk to a Murmur that is really running
         private static readonly IntPtr MessageParent = new IntPtr(-3);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -61,6 +69,7 @@ namespace Murmur.App.Settings
 
         internal static IntPtr FindTray()
         {
+            if (TrayOverride != null) return TrayOverride();
             return FindWindowEx(MessageParent, IntPtr.Zero, null, TrayWindowTitle);
         }
 
@@ -70,6 +79,17 @@ namespace Murmur.App.Settings
             IntPtr tray = FindTray();
             uint id = Id(name);
             return tray != IntPtr.Zero && id != 0 && PostMessage(tray, id, wParam, IntPtr.Zero);
+        }
+
+        // True when the tray's speech model is there (and loads now), false when it has none, null when
+        // no tray answered or it does not know the question.
+        internal static bool? AskPrepareSpeech()
+        {
+            IntPtr tray = FindTray(), result;
+            uint id = Id(PrepareSpeech);
+            if (tray == IntPtr.Zero || id == 0) return null;
+            if (SendMessageTimeout(tray, id, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero || result == IntPtr.Zero) return null;
+            return result == new IntPtr(1);
         }
 
         // Waits for the tray to finish (bounded). Null when no tray answered.
@@ -98,7 +118,70 @@ namespace Murmur.App.Settings
         }
 
         // Test seam: the raw send, so malformed payloads can take the real message path.
-        internal static bool SendCopyData(IntPtr targetHwnd, UIntPtr magic, byte[] bytes)
+        internal static bool SendCopyData(IntPtr targetHwnd, UIntPtr magic, byte[] bytes) { return SendCopyData(targetHwnd, IntPtr.Zero, magic, bytes); }
+
+        // A recording for the tray's speech model. The text comes back as SendSpeechReply to replyTo.
+        internal static bool SendSpeech(IntPtr tray, IntPtr replyTo, int number, short[] pcm)
+        {
+            byte[] bytes = new byte[4 + 2 * pcm.Length];
+            BitConverter.GetBytes(number).CopyTo(bytes, 0);
+            Buffer.BlockCopy(pcm, 0, bytes, 4, 2 * pcm.Length);
+            try { return bytes.Length <= MaxSpeechBytes && SendCopyData(tray, replyTo, SpeechMagic, bytes); }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
+        }
+
+        internal static bool SendSpeechReply(IntPtr window, int number, bool ok, string text)
+        {
+            byte[] words = Encoding.Unicode.GetBytes(text ?? "");
+            byte[] bytes = new byte[8 + words.Length];
+            BitConverter.GetBytes(number).CopyTo(bytes, 0);
+            BitConverter.GetBytes(ok ? 1 : 0).CopyTo(bytes, 4);
+            words.CopyTo(bytes, 8);
+            return SendCopyData(window, IntPtr.Zero, SpeechReplyMagic, bytes);
+        }
+
+        internal static bool ReadSpeech(IntPtr lParam, out int number, out short[] pcm)
+        {
+            number = 0; pcm = null;
+            byte[] bytes = Payload(lParam, SpeechMagic, 6, MaxSpeechBytes);
+            if (bytes == null) return false;
+            number = BitConverter.ToInt32(bytes, 0);
+            pcm = new short[(bytes.Length - 4) / 2];
+            Buffer.BlockCopy(bytes, 4, pcm, 0, 2 * pcm.Length);
+            return true;
+        }
+
+        internal static bool ReadSpeechReply(IntPtr lParam, out int number, out bool ok, out string text)
+        {
+            number = 0; ok = false; text = null;
+            byte[] bytes = Payload(lParam, SpeechReplyMagic, 8, 1 << 20);
+            if (bytes == null) return false;
+            number = BitConverter.ToInt32(bytes, 0);
+            ok = BitConverter.ToInt32(bytes, 4) == 1;
+            text = Encoding.Unicode.GetString(bytes, 8, bytes.Length - 8);
+            return true;
+        }
+
+        private static byte[] Payload(IntPtr lParam, UIntPtr magic, int least, int most)
+        {
+            if (lParam == IntPtr.Zero) return null;
+            COPYDATASTRUCT cds = (COPYDATASTRUCT)Marshal.PtrToStructure(lParam, typeof(COPYDATASTRUCT));
+            if (cds.dwData != magic || cds.lpData == IntPtr.Zero || cds.cbData < least || cds.cbData > most || cds.cbData % 2 != 0) return null;
+            byte[] bytes = new byte[cds.cbData];
+            Marshal.Copy(cds.lpData, bytes, 0, bytes.Length);
+            return bytes;
+        }
+
+        // The window belongs to another process of this same Murmur.exe.
+        internal static bool IsOurWindow(IntPtr window)
+        {
+            uint processId;
+            return window != IntPtr.Zero && GetWindowThreadProcessId(window, out processId) != 0 && IpcPeer.IsSiblingProcess(unchecked((int)processId));
+        }
+
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        private static bool SendCopyData(IntPtr targetHwnd, IntPtr from, UIntPtr magic, byte[] bytes)
         {
             if (targetHwnd == IntPtr.Zero || bytes == null) return false;
             COPYDATASTRUCT cds = new COPYDATASTRUCT();
@@ -111,7 +194,7 @@ namespace Murmur.App.Settings
                 Marshal.Copy(bytes, 0, cds.lpData, bytes.Length);
                 IntPtr result;
                 release = false;
-                bool ok = SendMessageTimeout(targetHwnd, WM_COPYDATA, IntPtr.Zero, ref cds, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) != IntPtr.Zero;
+                bool ok = SendMessageTimeout(targetHwnd, WM_COPYDATA, from, ref cds, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) != IntPtr.Zero;
                 release = ok;
                 return ok && result != IntPtr.Zero;
             }
@@ -164,7 +247,7 @@ namespace Murmur.App.Settings
 
         private IntPtr _powerRegistration;
         private readonly uint _changed, _suspend, _resume, _delete, _clear, _statsReset;
-        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery, _updateNow;
+        private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery, _updateNow, _prepareSpeech;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
@@ -175,6 +258,8 @@ namespace Murmur.App.Settings
         public Action OpenCorrectionReview;
         public Action OpenBackupRecovery;
         public Action UpdateNow;
+        public Func<bool> PrepareSpeech;                  // false when no speech model is installed
+        public Action<IntPtr, int, short[]> Transcribe;   // window to answer, number, audio; answers later
         // Starting word for Teach a Word. The sender waits for the reply, so a handler that shows
         // a dialog must post it instead of opening it here.
         public Action<string> OpenTeachWordPrefill = null;
@@ -193,6 +278,7 @@ namespace Murmur.App.Settings
             _openCorrectionReview = SettingsIpc.Id(SettingsIpc.OpenCorrectionReview);
             _openBackupRecovery = SettingsIpc.Id(SettingsIpc.OpenBackupRecovery);
             _updateNow = SettingsIpc.Id(SettingsIpc.UpdateNow);
+            _prepareSpeech = SettingsIpc.Id(SettingsIpc.PrepareSpeech);
             CreateParams cp = new CreateParams();
             cp.Caption = SettingsIpc.TrayWindowTitle;
             cp.Parent = new IntPtr(-3); // HWND_MESSAGE: never visible, never activated
@@ -226,6 +312,15 @@ namespace Murmur.App.Settings
             {
                 // Zero tells the sender nothing was opened, so it falls back to the plain dialog.
                 m.Result = IntPtr.Zero;
+                int number;
+                short[] pcm;
+                if (Transcribe != null && SettingsIpc.ReadSpeech(m.LParam, out number, out pcm))
+                {
+                    if (!SettingsIpc.IsOurWindow(m.WParam)) return;
+                    Transcribe(m.WParam, number, pcm);
+                    m.Result = new IntPtr(1);
+                    return;
+                }
                 string term = OpenTeachWordPrefill == null ? null : SettingsIpc.ReadTeachPrefill(ref m);
                 if (term == null) return;
                 OpenTeachWordPrefill(term);
@@ -244,6 +339,7 @@ namespace Murmur.App.Settings
                 if (msg == _openTeachWord) { if (OpenTeachWord != null) OpenTeachWord(); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
                 if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
+                if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech != null && PrepareSpeech() ? 1 : 2); return; }
                 if (msg == _updateNow) { if (UpdateNow != null) UpdateNow(); return; }
             }
             base.WndProc(ref m);

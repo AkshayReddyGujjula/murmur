@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Murmur.App.SettingsUi;
 using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
@@ -24,6 +25,7 @@ namespace Murmur.App.Settings
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
         [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr window, string name);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -48,13 +50,16 @@ namespace Murmur.App.Settings
                 {
                     if (!owned)
                     {
-                        FocusExisting(WindowTitle);
+                        IntPtr open = FocusExisting(WindowTitle);
+                        int wanted = SettingsPages.Find(paneName);
+                        if (open != IntPtr.Zero && wanted >= 0) PostMessage(open, SettingsIpc.Id(SettingsIpc.ShowPlace), new IntPtr(wanted), IntPtr.Zero);
                         return 0;
                     }
                     // .NET keeps the names of the methods this window needs and prepares them on another core next time.
                     System.Runtime.ProfileOptimization.SetProfileRoot(dataDirectory);
                     System.Runtime.ProfileOptimization.StartProfile("settings.jit");
                     EnableDpiAwareness();
+                    if (SettingsPages.IsNew(paneName)) { RunNew(dataDirectory, paneName); return 0; }
                     Theme.EnableProcessDarkMode();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
@@ -76,6 +81,17 @@ namespace Murmur.App.Settings
                 StartupFailure.ShowMessage(StartupFailure.FormatMessage(error, report, "Murmur Settings could not open."));
                 return 2;
             }
+        }
+
+        // Not inlined: the tray uses this class too and must not load WPF.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void RunNew(string dataDirectory, string place)
+        {
+            SettingsUiProgram.Run(dataDirectory, SettingsPages.Find(place), delegate(Exception error)
+            {
+                string report = StartupFailure.WriteReport(dataDirectory, StartupFailure.FallbackDirectory(), error, "settings window", DateTime.UtcNow);
+                StartupFailure.ShowMessage(StartupFailure.FormatMessage(error, report, "Murmur Settings closed unexpectedly."));
+            });
         }
 
         // Murmur.exe --hardware-summary: one short child process per Models pane visit.
@@ -109,7 +125,7 @@ namespace Murmur.App.Settings
 
         // The first instance may still be starting: look for its window for up to two seconds.
         // The setup wizard uses this too, with its own title.
-        internal static void FocusExisting(string windowTitle)
+        internal static IntPtr FocusExisting(string windowTitle)
         {
             for (int attempt = 0; attempt < 20; attempt++)
             {
@@ -118,10 +134,11 @@ namespace Murmur.App.Settings
                 {
                     if (IsIconic(found)) ShowWindow(found, 9); // SW_RESTORE
                     SetForegroundWindow(found);
-                    return;
+                    return found;
                 }
                 Thread.Sleep(100);
             }
+            return IntPtr.Zero;
         }
 
         private static IntPtr FindExisting(string windowTitle)
@@ -161,7 +178,7 @@ namespace Murmur.App.Settings
                 IntPtr window = asked ? IntPtr.Zero : FindExisting(windowTitle);
                 if (window != IntPtr.Zero)
                 {
-                    if (!IsWindowEnabled(window)) return false;
+                    if (!IsWindowEnabled(window) || GetProp(window, SettingsIpc.BusyProperty) != IntPtr.Zero) return false;
                     asked = PostMessage(window, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
                 }
                 Thread.Sleep(100);

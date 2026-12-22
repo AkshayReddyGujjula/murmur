@@ -151,6 +151,9 @@ namespace Murmur.Tests.App
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
+                // Everything above ran the tray's own code. The Settings window is the only part that uses WPF.
+                foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+                    Check(Array.IndexOf(new string[] { "PresentationFramework", "PresentationCore", "WindowsBase", "System.Xaml" }, loaded.GetName().Name) < 0, "the tray never loads " + loaded.GetName().Name);
                 Console.WriteLine("PASS: cancelled, superseded and invalid transcript callbacks have no side effects; paste-last always pastes; speculative patching, queue draining, atomic speculative pause, foreign-input and UIA tail guards wired; Wave-3 Int16, activity, long-stream recovery and adopt-deadline checks passed.");
                 Console.WriteLine("PASS: live typing pauses while the target is away, resumes after a verified return, catches up exactly once and still refuses edits, passwords and moved carets.");
                 Console.WriteLine("PASS: locking, sleeping and the 15-minute cap keep what was said; the next take waits for the last one to settle; worker hiccups are retried; only editable elements get live typing.");
