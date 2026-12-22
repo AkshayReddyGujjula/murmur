@@ -85,6 +85,7 @@ namespace Murmur.Tests.App
                 TestVadFastSkipMargins();
                 TestHardeningBucketA();
                 TestSegmentWriterFailureRetiresWorker();
+                TestSupersededWriterKeepsPipeInStep();
                 TestStreamDeltaInvalidation();
                 TestSystemPressurePolicy();
                 Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process, client policies and live preview.");
@@ -3726,6 +3727,43 @@ namespace Murmur.Tests.App
                 AsrTranscription next = client.Transcribe(SegmentWriterOf(speech16, 0, speech16.Length, new[] { 4096, 17 }), speech16.Length, null);
                 Check(next.Ok, "next call restarts cleanly without pipe desync: " + next.Error + " " + next.Message);
                 Check(client.WorkerGeneration > generationBefore, "restarted worker has a fresh generation");
+            }
+        }
+
+        // A take can end after the frame header went out, or between the two pieces of a window with a
+        // pause cut out. The frame is completed, so the same worker goes on serving.
+        private static void TestSupersededWriterKeepsPipeInStep()
+        {
+            short[] speech = FloatsToInt16(LoudSpeech(48000));
+            foreach (int firstPiece in new[] { 0, 9000 })
+            {
+                Int16SegmentWriter superseded = delegate(Action<short[], int, int> emit)
+                {
+                    if (firstPiece > 0) emit(speech, 0, firstPiece);
+                    throw new OperationCanceledException("Take superseded.");
+                };
+                PreviewRequest request = new PreviewRequest { Id = 7, Pcm16Segments = superseded, Pcm16SegmentSampleCount = speech.Length, Vocabulary = new[] { "murmur" } };
+                MemoryStream wire = new MemoryStream();
+                request.WriteTo(wire);
+                wire.Position = 0;
+                PreviewRequest decoded = PreviewRequest.Decode(FrameIo.Read(wire));
+                Check(request.Superseded && wire.Position == wire.Length && decoded.Pcm.Length == speech.Length && decoded.Vocabulary.Length == 1,
+                    "superseded frame is complete");
+                Check(decoded.Pcm.Skip(firstPiece).All(v => v == 0f), "the missing part is silence");
+
+                using (AsrClient client = Fake("stream-evolve"))
+                {
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "superseded load");
+                    int pid = client.WorkerProcessId;
+                    AsrPreviewResult preview = client.PreviewInt16(superseded, speech.Length, 0, 1, null, 5000);
+                    Check(preview.Error == AsrError.Cancelled, "superseded preview is cancelled: " + preview.Error);
+                    Check(client.PreviewInt16(speech, 0, speech.Length, 0, 2, null, 5000).Ok, "the next preview gets its own reply");
+                    Check(client.Transcribe(superseded, speech.Length, null).Error == AsrError.Cancelled, "superseded transcription is cancelled");
+                    Check(client.StreamBegin(new StreamBeginRequest()).Ok, "stream begins after a superseded transcription");
+                    Check(client.StreamFeed(superseded, speech.Length).Error == AsrError.Cancelled, "superseded feed is cancelled");
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "the next transcription gets its own reply");
+                    Check(client.WorkerProcessId == pid, "no superseded request costs a worker restart");
+                }
             }
         }
 
