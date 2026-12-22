@@ -3438,7 +3438,7 @@ namespace Murmur.App
             // can read may still be reconciled in place, when the user is back already.
             bool pausedAway = PauseGate.IsPaused;
             bool focusLost = _liveTypingFocusLost || (pausedAway && !CanVerifyLiveCaret);
-            bool targetValid = false;
+            bool targetValid = false, passwordCheckSlow = false;
             bool targetPassword = _liveTypingPasswordDetected;
             bool inputDiverged = _liveTypingDiverged || _liveMenuOpen;
             if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = "NotChecked";
@@ -3446,7 +3446,9 @@ namespace Murmur.App
             {
                 string reason;
                 LiveSendResult liveCheck = CheckLiveTarget(_liveTarget, false, false, out reason);
-                if (liveCheck == LiveSendResult.Sent) targetValid = true;
+                passwordCheckSlow = liveCheck == LiveSendResult.UiaTimeout;
+                // Then the read below decides: it asks the same box, and waits longer.
+                if (liveCheck == LiveSendResult.Sent || (passwordCheckSlow && typedText.Length > 0)) targetValid = true;
                 else if (liveCheck == LiveSendResult.PasswordField) targetPassword = true;
                 else if (liveCheck == LiveSendResult.FocusLost || liveCheck == LiveSendResult.TargetChanged) focusLost = true;
                 if (liveCheck != LiveSendResult.Sent) _liveCaretProblem = liveCheck.ToString();
@@ -3482,6 +3484,7 @@ namespace Murmur.App
                     if (lost || DropLostWords(tail, true)) return PlanLiveReconciliation(_liveTypedBuilder.ToString(), final);
                     VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                 }
+                if (tail.IsPassword) targetPassword = true;
                 // Also a control that turned read-only or a button that has the focus now.
                 bool editable = LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName) != LiveTargetEditableState.NotEditable;
                 // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
@@ -3503,6 +3506,7 @@ namespace Murmur.App
             }
             if (!tailVerifiedByUia)
             {
+                if (passwordCheckSlow) targetValid = false;
                 // The rest must not be pasted at a caret the user moved inside the target.
                 if (_liveCaretUnverified && typedText.Length > 0) inputDiverged = true;
                 if (pausedAway)
@@ -3707,6 +3711,8 @@ namespace Murmur.App
             patchTimer.Interval = 25;
             Stopwatch elapsed = Stopwatch.StartNew();
             TailPatchDelivery delivery = new TailPatchDelivery();
+            bool asked = false, slowPasswordCheck = false;
+            UiaTextTailResult? read = null;
 
             EventHandler attempt = delegate
             {
@@ -3719,13 +3725,21 @@ namespace Murmur.App
                 if (shouldAbort()) abortError = "Foreign input during final tail patch.";
                 else if (plan.Backspaces > 0 && target != null)
                 {
-                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        target.WindowHandle, target.FocusHandle,
-                        Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40);
+                    // One question, however long the answer takes; any input since then has changed the generation.
+                    if (!asked)
+                    {
+                        asked = true;
+                        bool answersLater;
+                        UiaTextTailResult now = UiaPasswordCheck.TryReadTailBeforeCaret(target.WindowHandle, target.FocusHandle,
+                            Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40, false, false, LateReadMs,
+                            delegate(UiaTextTailResult answer) { Post(delegate { read = answer; elapsed.Restart(); }); }, out answersLater);
+                        if (!answersLater) read = now;
+                    }
+                    if (read == null) return; // the next tick looks again
+                    UiaTextTailResult tail = read.Value;
                     bool tailVerified;
                     bool tailDiverged;
                     int tailVerifiedChars;
-                    if (tail.TimedOut && elapsed.ElapsedMilliseconds < TailPatchDelivery.DeadlineMilliseconds) return; // the next tick tries again
                     VerifyLiveTail(typedText, tail, editorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                     if (tailDiverged) abortError = "UIA tail mismatch during final tail patch.";
                     else if (!tailVerified) abortError = "UIA tail unverified during final tail patch.";
@@ -3747,7 +3761,11 @@ namespace Murmur.App
                 TailPatchProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
                     delegate(out string message)
                     {
-                        return UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message, shouldAbort);
+                        // An answer that came too late for the last try is kept, and counts now.
+                        LiveSendResult sent = UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, slowPasswordCheck,
+                            out partialInsert, out message, shouldAbort);
+                        slowPasswordCheck = sent == LiveSendResult.UiaTimeout;
+                        return sent;
                     },
                     out sendResult, out patchError);
                 string onScreen = partialInsert

@@ -2582,8 +2582,15 @@ namespace Murmur.Tests.App
                 last = d.Attempt(t, send, out res, out error);
             Check(last == TailPatchProgress.Failed && t <= TailPatchDelivery.DeadlineMilliseconds + 50, "tail patch times out after ~1 s");
 
-            // Non-modifier failures stop immediately without retrying.
-            foreach (LiveSendResult fatal in new[] { LiveSendResult.FocusLost, LiveSendResult.PasswordField, LiveSendResult.UiaTimeout, LiveSendResult.InputFailed })
+            // A password check that is too slow is asked again, within the same second.
+            d = new TailPatchDelivery();
+            calls = 0;
+            TailPatchSender slow = delegate(out string msg) { msg = null; return ++calls < 3 ? LiveSendResult.UiaTimeout : LiveSendResult.Sent; };
+            Check(d.Attempt(0, slow, out res, out error) == TailPatchProgress.WaitingForKeys && d.Attempt(150, slow, out res, out error) == TailPatchProgress.WaitingForKeys
+                && d.Attempt(300, slow, out res, out error) == TailPatchProgress.Sent, "a slow password check delays the tail patch only");
+
+            // Other failures stop immediately without retrying.
+            foreach (LiveSendResult fatal in new[] { LiveSendResult.FocusLost, LiveSendResult.PasswordField, LiveSendResult.InputFailed })
             {
                 d = new TailPatchDelivery();
                 LiveSendResult current = fatal;

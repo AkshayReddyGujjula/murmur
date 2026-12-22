@@ -132,6 +132,7 @@ namespace Murmur.Tests.App
                 PillAlertWordsMatchTheApp();
                 PillAlertWordsMatchTheSource();
                 InterruptedTailPatchKeepsTheText();
+                SlowBoxGetsTheFinalCorrection();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
                 TakeStartChecksTheFocusedElement();
@@ -4782,7 +4783,7 @@ namespace Murmur.Tests.App
         // Back in the original window, the rest must never reach Deliver: it would paste at once.
         private static void UnconfirmedCaretGetsNoRemainder()
         {
-            foreach (string fault in new[] { "timeout", "editor", "selection", "caret", "check" })
+            foreach (string fault in new[] { "timeout", "editor", "selection", "caret", "check", "check and box" })
             {
                 foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierC_CommittedOnly })
                 {
@@ -4798,7 +4799,16 @@ namespace Murmur.Tests.App
                         else if (fault == "caret") take.Document.Append(" moved");
                         else Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
                             delegate { return LiveSendResult.UiaTimeout; }));
+                        if (fault == "check and box") take.TailTimesOut = true;
                         ReconcilePlan plan = take.Finish("hello world again");
+                        if (fault == "check")
+                        {
+                            // The box has shown the typed text and that it takes no password; that is asked again before typing.
+                            Check(plan.Action == ReconcileAction.TailPatch && plan.Backspaces == 0 && plan.TypeText == " again", tier + ": the rest is typed (got " + plan.Action + ")");
+                            take.PasswordTail = true;
+                            Check(take.Finish("hello world again").Action == ReconcileAction.RefusePassword, tier + ": never into a password box");
+                            continue;
+                        }
                         Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == " again",
                             tier + "/" + fault + ": the rest is left to copy (got " + plan.Action + ")");
                     }
@@ -7487,6 +7497,37 @@ namespace Murmur.Tests.App
         }
 
         // Whatever interrupts a tail patch that still waits for keys, its text is not lost.
+        // The final text replaces "typed" with "types" in a box that needs a while for the read before it.
+        private static void SlowBoxGetsTheFinalCorrection()
+        {
+            LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "421.7");
+            foreach (int readMs in new[] { 0, 60, 300 })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    int inputs = 0, reads = 0;
+                    UiaPasswordCheck.TailProbeOverride = delegate
+                    {
+                        reads++;
+                        Thread.Sleep(readMs);
+                        return new UiaTextTailResult(true, false, "he typed", false, false, true, "421.7");
+                    };
+                    UnicodeTextInjector.ModifierHeldOverride = delegate { return false; };
+                    UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                    ReconcilePlan plan = AppendPlan("s");
+                    plan.Backspaces = 1;
+                    Stopwatch time = Stopwatch.StartNew();
+                    Call(take.App, "EndTakeUi", false, true);
+                    Call(take.App, "BeginLiveTailPatch", 5, target, plan, "he typed", "he types", null, "", false, false, null, take.Hook.ForeignInputGeneration);
+                    for (int i = 0; i < 400 && Get<Timer>(take.App, "_livePatchTimer") != null; i++) Pump(5);
+                    if (Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS") != null)
+                        Console.WriteLine("  final correction, box answers in {0} ms: {1} after {2} ms, {3} reads", readMs, inputs == 4 ? "typed" : "NOT TYPED", time.ElapsedMilliseconds, reads);
+                    else Check(inputs == 4 && reads == 1 && Count(take.Log, "aborted") == 0, "a box that answers in " + readMs + " ms gets the correction");
+                }
+            }
+            UiaPasswordCheck.TailProbeOverride = null;
+        }
+
         private static void InterruptedTailPatchKeepsTheText()
         {
             LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "421.7");

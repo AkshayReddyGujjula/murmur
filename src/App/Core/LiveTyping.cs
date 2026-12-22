@@ -97,7 +97,7 @@ namespace Murmur.App.Core
                 finished = true;
                 return TailPatchProgress.Sent;
             }
-            if (result == LiveSendResult.ModifierHeld)
+            if (result == LiveSendResult.ModifierHeld || result == LiveSendResult.UiaTimeout) // a slow app may answer yet
                 return TailPatchProgress.WaitingForKeys;
             finished = true;
             return TailPatchProgress.Failed;
