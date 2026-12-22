@@ -1,0 +1,110 @@
+{
+  "teachWord": {
+    "windowTitle": "Teach a word",
+    "steps": [
+      "1. Type it",
+      "2. Say it",
+      "3. Check it"
+    ],
+    "step1": {
+      "title": "Which word does Murmur get wrong?",
+      "hint": "Type it the way it should be written.",
+      "inputLabel": "Word or phrase",
+      "placeholder": "For example: Claude",
+      "nextButton": "Next",
+      "cancelButton": "Cancel",
+      "emptyError": "No word was typed. Type the word or phrase you want to teach, then click Next."
+    },
+    "step2": {
+      "title": "Say \"{word}\"",
+      "doneTitle": "Great, that is enough",
+      "hintInitial": "Press the button and say it normally. 3 times.",
+      "hintNext": "Once more. {remaining} to go.",
+      "hintDone": "Press Next to check how Murmur will fix it.",
+      "recordButton": "Record",
+      "stopButton": "Stop recording",
+      "backButton": "Back",
+      "nextButton": "Next",
+      "startingMic": "Starting your microphone...",
+      "listening": "Listening...",
+      "checking": "Checking what I heard...",
+      "checkingFirstLoad": "Checking what I heard... Loading the speech model can take a few seconds the first time.",
+      "slotEmpty": "{number}",
+      "slotHeardRight": "Heard right",
+      "slotHeardOther": "Heard \"{heard}\"",
+      "heardRightEveryTime": "Murmur heard \"{word}\" right every time. You can still save the spelling, or type a mishearing you have seen before.",
+      "manualVariantLabel": "Add a mishearing by typing",
+      "manualVariantPlaceholder": "For example: claud",
+      "manualVariantButton": "Add mishearing",
+      "removeMishearingButton": "Remove"
+    },
+    "step3": {
+      "title": "Murmur will now fix it",
+      "hint": "Turn off any mishearing you do not want saved.",
+      "youSayLabel": "You say",
+      "beforeLabel": "Before",
+      "afterLabel": "From now on",
+      "exampleSentence": "Can you ask {word} about it?",
+      "testSentenceButton": "Try it in a sentence",
+      "testSentenceStopButton": "Stop test",
+      "testSentenceHint": "Say a short sentence with \"{word}\" in it to check the fix.",
+      "testRawLabel": "Heard",
+      "testWrittenLabel": "Murmur will write",
+      "testComplete": "Check what Murmur heard against what it will write, then click Save word.",
+      "backButton": "Back",
+      "saveButton": "Save word",
+      "commonWordInlineWarning": "This is a normal word. Turn it on only if you never say \"{heard}\", because Murmur will change it everywhere.",
+      "commonWordConfirmTitle": "Normal word warning",
+      "commonWordConfirmMessage": "\"{heard}\" is a normal word. If you save it, Murmur will change \"{heard}\" to \"{word}\" everywhere you dictate. Save it anyway?",
+      "commonWordConfirmYes": "Save anyway",
+      "commonWordConfirmNo": "Leave it off"
+    },
+    "saved": {
+      "title": "Murmur knows \"{word}\" now",
+      "hint": "You can view or change it under My words.",
+      "spellingOnlyDetail": "Saved the spelling \"{word}\".",
+      "variantsDetail": "Saved \"{word}\" with {count} sounds-like spellings.",
+      "teachAnotherButton": "Teach another word",
+      "closeButton": "Close"
+    },
+    "errors": {
+      "nothingHeard": "Murmur did not hear anything. Speak a little louder or closer to your microphone, then try again.",
+      "micBlocked": "Windows blocked access to your microphone. Allow microphone access for desktop apps in Windows Privacy settings, then try again.",
+      "micUnavailable": "Murmur could not start your microphone. Check that your microphone is plugged in and not muted, then try again.",
+      "modelMissing": "No offline speech model is installed yet. Open Advanced to download a speech model, then come back here.",
+      "modelMissingButton": "Open Advanced",
+      "modelLoading": "The speech model is still loading. Wait a few seconds and press Record again.",
+      "engineUnavailable": "The offline speech engine is not ready right now. Open Advanced and click Test speech engine to check what is missing.",
+      "transcriptionFailed": "Murmur could not turn that recording into text. Try saying the word again, or test the speech engine in Advanced.",
+      "duplicateVariant": "\"{heard}\" is already in the list. Record another try or click Next.",
+      "sameAsWord": "\"{heard}\" is already spelled right. Type a different mishearing or click Next.",
+      "listFull": "This word already has the maximum number of sounds-like spellings. Remove one under My words before adding more.",
+      "rulesUnreadable": "Your word rules file could not be read, so nothing was saved. Open the rules file under My words to fix it or delete it to start over.",
+      "saveFailed": "Murmur could not save this word because the rules file could not be written. Close any app editing the file and click Save word again."
+    }
+  },
+  "fixWrongWord": {
+    "windowTitle": "Fix a word",
+    "title": "Which word is wrong?",
+    "hint": "Your last dictation. Click the word Murmur got wrong.",
+    "correctionPrompt": "What should it say?",
+    "correctionLabel": "Correct word",
+    "fixButton": "Save fix",
+    "teachInsteadButton": "Teach by voice instead",
+    "closeButton": "Close",
+    "commonWordWarningTitle": "Normal word warning",
+    "commonWordWarningMessage": "\"{wrong}\" is a normal word. If you save this fix, Murmur will change \"{wrong}\" to \"{right}\" everywhere you dictate. Save it anyway?",
+    "commonWordConfirmYes": "Save anyway",
+    "commonWordConfirmNo": "Cancel",
+    "saved": "Saved. From now on, Murmur will write \"{right}\" instead of \"{wrong}\".",
+    "errors": {
+      "noRecentDictation": "There is no recent dictation to fix yet. Dictate something first, or use Teach a word instead.",
+      "historyOff": "History is turned off, so Murmur does not remember your last dictation. Turn on Remember my recent dictations in History, or use Teach a word instead.",
+      "turnOnHistoryButton": "Open History",
+      "emptyCorrection": "No replacement word was typed. Type the right spelling, then click Save fix.",
+      "sameWord": "The new spelling matches the word you clicked. Type the right spelling, or click a different word.",
+      "rulesUnreadable": "Your word rules file could not be read, so nothing was saved. Open the rules file under My words to fix it or delete it to start over.",
+      "saveFailed": "Murmur could not save this fix because the rules file could not be written. Close any app editing the file and click Save fix again."
+    }
+  }
+}

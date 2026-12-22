@@ -1,0 +1,1375 @@
+[
+  {
+    "page": "Home",
+    "group": "Status",
+    "id": "home-ready-state",
+    "existing": "new",
+    "kind": "status",
+    "label": "Murmur is ready",
+    "hint": "Microphone works. Speech model is installed.",
+    "info": {
+      "what": "Shows whether your microphone and offline speech model are ready to use.",
+      "good": "Lets you spot a missing model or blocked microphone at a glance.",
+      "tip": "Shown automatically. If something is missing, follow the message shown here."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Status",
+    "id": "home-try-it-now",
+    "existing": "new",
+    "kind": "button",
+    "label": "Try it now",
+    "info": {
+      "what": "Starts a quick test dictation right here so you can check your microphone and speech model.",
+      "good": "Helps you confirm everything works before dictating into another app.",
+      "tip": "Use this after changing your microphone or speech model."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Everyday settings",
+    "id": "home-shortcut",
+    "existing": "AppSettings.DictationShortcut",
+    "kind": "button",
+    "label": "Your shortcut",
+    "hint": "Press it, speak, press it again.",
+    "info": {
+      "what": "Sets the keys you press to start and stop speaking.",
+      "good": "Pick a key combination that feels comfortable and does not clash with other apps.",
+      "bad": "A shortcut used by another app can stop one of them from working.",
+      "tip": "The default, Ctrl+Space, works well for most people."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Everyday settings",
+    "id": "home-type-while-speaking",
+    "existing": "AppSettings.LivePreview",
+    "kind": "switch",
+    "label": "Type words while I speak",
+    "info": {
+      "what": "Types your words straight into your app as you talk, instead of waiting until you finish.",
+      "good": "Feels instant as your text appears.",
+      "bad": "Words may briefly change as Murmur hears the rest.",
+      "tip": "Off by default (words show on the pill). Turn on if you like live typing."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Everyday settings",
+    "id": "home-paste-when-finished",
+    "existing": "AppSettings.AutoPaste",
+    "kind": "switch",
+    "label": "Paste for me when I finish",
+    "info": {
+      "what": "Pastes your finished text into your app automatically, instead of only copying it.",
+      "good": "Saves you from pressing Ctrl+V after every dictation.",
+      "bad": "Can paste into the wrong place if you click somewhere else without noticing.",
+      "tip": "Off by default. Turn this on if you want hands-free dictation."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Everyday settings",
+    "id": "home-start-with-windows",
+    "existing": "Autostart",
+    "kind": "switch",
+    "label": "Start with Windows",
+    "info": {
+      "what": "Opens Murmur quietly in the background whenever you sign in to Windows.",
+      "good": "Your dictation shortcut is ready straight away without opening the app.",
+      "bad": "Adds a small background app when your PC starts.",
+      "tip": "Off until you turn it on. Turn it on if you dictate every day."
+    }
+  },
+  {
+    "page": "Home",
+    "group": "Words",
+    "id": "home-teach-word",
+    "existing": "TextPane.TeachWord",
+    "kind": "button",
+    "label": "Teach a word",
+    "hint": "Teach a word once and Murmur remembers it.",
+    "info": {
+      "what": "Opens a short guided tool where you type and say a word Murmur often gets wrong.",
+      "good": "Helps Murmur spell names, brands and special terms the way you want.",
+      "tip": "Use this whenever Murmur keeps misspelling a word you say often."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "dictation-shortcut",
+    "existing": "AppSettings.DictationShortcut",
+    "kind": "button",
+    "label": "Dictation shortcut",
+    "hint": "Click and press your keys, or pick a preset.",
+    "info": {
+      "what": "Sets the key or key combination that starts and stops dictation. A single key like Right Ctrl works too.",
+      "good": "Lets you choose a shortcut that never clashes with your other apps.",
+      "bad": "Unusual shortcuts can be harder to remember.",
+      "tip": "The default, Ctrl+Space, is best for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "shortcut-preset",
+    "existing": "ShortcutsPane.Presets",
+    "kind": "choice",
+    "label": "Shortcut preset",
+    "options": [
+      { "value": "Ctrl+Space", "label": "Ctrl + Space" },
+      { "value": "Ctrl+Shift+Space", "label": "Ctrl + Shift + Space" },
+      { "value": "Ctrl+Alt+Space", "label": "Ctrl + Alt + Space" },
+      { "value": "Alt+Shift+Space", "label": "Alt + Shift + Space" },
+      { "value": "RCtrl", "label": "Right Ctrl" },
+      { "value": "RAlt", "label": "Right Alt" },
+      { "value": "Custom", "label": "Custom" }
+    ],
+    "info": {
+      "what": "Picks a ready-made dictation shortcut without recording keys yourself.",
+      "good": "Quick way to switch to a tested shortcut.",
+      "tip": "The default, Ctrl + Space, is best unless another app already uses it."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "shortcut-mode",
+    "existing": "AppSettings.ShortcutMode",
+    "kind": "choice",
+    "label": "How the shortcut works",
+    "options": [
+      { "value": "Hybrid", "label": "Tap to start and stop, or hold to speak" },
+      { "value": "Hold", "label": "Hold while speaking" },
+      { "value": "Toggle", "label": "Press once to start, press again to stop" }
+    ],
+    "info": {
+      "what": "Controls whether you tap the shortcut to start and stop, hold it while speaking, or use either.",
+      "good": "Tap mode is easier for long notes; hold mode is fast for short replies.",
+      "bad": "Holding keys gets tiring during long sentences.",
+      "tip": "The default, tap or hold, gives you both styles automatically."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "hold-threshold",
+    "existing": "AppSettings.HoldThresholdMs",
+    "kind": "number",
+    "label": "Hold time in milliseconds",
+    "hint": "A press longer than this counts as holding.",
+    "info": {
+      "what": "Sets how long you must hold the shortcut before Murmur treats it as hold-to-speak instead of a tap.",
+      "good": "Lets you tune the timing if taps sometimes stop too early.",
+      "bad": "Too short turns slow taps into holds; too long makes short holds keep recording.",
+      "tip": "The default, 300 ms, suits most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "mouse-side-button",
+    "existing": "AppSettings.MouseTrigger",
+    "kind": "choice",
+    "label": "Mouse side button",
+    "options": [
+      { "value": "None", "label": "Off" },
+      { "value": "XButton1", "label": "Back button" },
+      { "value": "XButton2", "label": "Forward button" }
+    ],
+    "info": {
+      "what": "Lets you start and stop dictation using a side button on your mouse.",
+      "good": "Handy if your hand is already on the mouse.",
+      "bad": "That mouse button will no longer go back or forward in browsers.",
+      "tip": "Off by default. Turn on if you prefer a mouse button over the keyboard."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "escape-cancels",
+    "existing": "AppSettings.EscapeCancels",
+    "kind": "switch",
+    "label": "Esc cancels a recording",
+    "info": {
+      "what": "Lets you press the Esc key while recording to throw away what you said.",
+      "good": "Easy way to stop if you change your mind or get interrupted.",
+      "bad": "Pressing Esc by accident cancels the recording and deletes its backup.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "paste-last-shortcut",
+    "existing": "AppSettings.PasteLastShortcut",
+    "kind": "button",
+    "label": "Paste last dictation",
+    "hint": "Press Backspace while recording to turn off.",
+    "info": {
+      "what": "Sets a shortcut to paste your most recent dictation into the active window again.",
+      "good": "Useful if you forgot to click a text box before speaking.",
+      "bad": "Can clash with another app if both use the same keys.",
+      "tip": "The default, Ctrl+Alt+V, works well for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Shortcuts",
+    "id": "meeting-shortcut",
+    "existing": "AppSettings.MeetingShortcut",
+    "kind": "button",
+    "label": "Start or stop a meeting",
+    "hint": "Press Backspace while recording to turn off.",
+    "info": {
+      "what": "Sets a shortcut to start or stop recording a local meeting from anywhere.",
+      "good": "Starts meeting recording in one press without opening Murmur.",
+      "bad": "Can start a recording by mistake if you hit the keys accidentally.",
+      "tip": "The default, Ctrl+Alt+M, is safe and easy to reach."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Live typing",
+    "id": "live-preview",
+    "existing": "AppSettings.LivePreview",
+    "kind": "choice",
+    "label": "Show words while I speak",
+    "options": [
+      { "value": "Off", "label": "Off" },
+      { "value": "CaptionPill", "label": "On the recording pill" },
+      { "value": "TypeLive", "label": "Type straight into the app" },
+      { "value": "Both", "label": "On the pill and in the app" }
+    ],
+    "info": {
+      "what": "Chooses where Murmur shows your words as you talk, before you finish recording.",
+      "good": "Lets you check that Murmur hears you clearly while you speak.",
+      "bad": "Typing straight into apps can look jumpy while words update.",
+      "tip": "The default, On the recording pill, keeps your text box tidy."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Live typing",
+    "id": "live-fix-in-place",
+    "existing": "AppSettings.LiveSpeculativeTyping",
+    "kind": "switch",
+    "label": "Fix live words in place",
+    "hint": "Used when typing straight into the app.",
+    "info": {
+      "what": "Types early guesses as you speak, then edits them in place as the sentence becomes clearer.",
+      "good": "Words appear faster while you talk.",
+      "bad": "Some apps or editors may not handle live edits cleanly.",
+      "tip": "On by default. Turn off if text jumps around in an app you use."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "auto-paste",
+    "existing": "AppSettings.AutoPaste",
+    "kind": "switch",
+    "label": "Paste automatically",
+    "hint": "Never pastes into detected password boxes.",
+    "info": {
+      "what": "Pastes your finished text into the target app right away, instead of only copying it.",
+      "good": "Faster and hands-free when writing messages or notes.",
+      "bad": "In administrator apps, Windows blocks pasting so Murmur copies the text instead.",
+      "tip": "Off by default. Turn on if you want Murmur to paste for you."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "paste-when-switching",
+    "existing": "AppSettings.PasteInto",
+    "kind": "choice",
+    "label": "If I switch windows while Murmur finishes",
+    "options": [
+      { "value": "OriginalWindow", "label": "Paste where I started" },
+      { "value": "CurrentWindow", "label": "Paste where I am now" },
+      { "value": "CopyOnly", "label": "Just copy" }
+    ],
+    "info": {
+      "what": "Chooses what happens if you click another window before Murmur finishes turning your speech into text.",
+      "good": "Prevents your words from landing in the wrong chat or document.",
+      "bad": "Switching back briefly brings your original window to the front.",
+      "tip": "The default, Paste where I started, is safest for multitasking."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "return-to-window",
+    "existing": "AppSettings.ReturnToPreviousWindow",
+    "kind": "switch",
+    "label": "Return me to the window I was in",
+    "info": {
+      "what": "After switching back to paste where you started, Murmur brings you back to the window you moved to.",
+      "good": "Lets you keep working in the new window without clicking back.",
+      "bad": "Brief window flicker while Murmur switches back and forth.",
+      "tip": "On by default, which is best when Paste where I started is chosen."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "restore-minimised-window",
+    "existing": "AppSettings.RestoreMinimizedTarget",
+    "kind": "switch",
+    "label": "Also switch back to a minimised window",
+    "info": {
+      "what": "Reopens the window you started in if you minimised it while Murmur was finishing.",
+      "good": "Ensures your text still pastes even if you minimised the app.",
+      "bad": "Can pop a window back up when you meant to put it away.",
+      "tip": "Off by default. Turn on only if you often minimise apps right after speaking."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "press-enter-after-paste",
+    "existing": "AppSettings.SendEnterAfterPaste",
+    "kind": "switch",
+    "label": "Press Enter after pasting",
+    "hint": "Never sent in terminals.",
+    "info": {
+      "what": "Presses the Enter key right after Murmur pastes your text.",
+      "good": "Sends chat messages straight away without touching the keyboard.",
+      "bad": "Sends messages before you can proofread them.",
+      "tip": "Off by default. Turn on only if you want every dictation sent immediately."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "restore-clipboard",
+    "existing": "AppSettings.RestoreClipboardAfterPaste",
+    "kind": "switch",
+    "label": "Restore my clipboard after pasting",
+    "info": {
+      "what": "Puts back whatever you had copied before Murmur pasted your dictation.",
+      "good": "Keeps your copied links or snippets safe while you dictate.",
+      "bad": "You cannot press Ctrl+V again to paste the same dictation a second time.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Pasting",
+    "id": "private-clipboard",
+    "existing": "AppSettings.PrivateClipboard",
+    "kind": "switch",
+    "label": "Keep transcripts out of clipboard history",
+    "info": {
+      "what": "Marks dictated text as private so Windows leaves it out of Win+V clipboard history and cloud sync.",
+      "good": "Protects private notes and keeps your clipboard history tidy.",
+      "bad": "You cannot pick older dictations from Windows clipboard history.",
+      "tip": "On by default. Keep this on for better privacy."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Recording pill",
+    "id": "pill-position",
+    "existing": "AppSettings.Placement",
+    "kind": "choice",
+    "label": "Where the recording pill appears",
+    "options": [
+      { "value": "BottomCenter", "label": "Bottom of the screen" },
+      { "value": "TopCenter", "label": "Top of the screen" }
+    ],
+    "info": {
+      "what": "Chooses whether the small recording bar floats near the bottom or top of your screen.",
+      "good": "Lets you move it out of the way of your taskbar or browser tabs.",
+      "tip": "The default, Bottom of the screen, works well for most layouts."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Recording pill",
+    "id": "pill-alerts",
+    "existing": "AppSettings.PillAlerts",
+    "kind": "switch",
+    "label": "Show problems on the recording pill",
+    "info": {
+      "what": "Expands the recording pill to explain what went wrong and what to do if a recording fails.",
+      "good": "Shows clear fixes right away instead of just a red cross.",
+      "bad": "Takes a bit more screen space for a moment when an error happens.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Writing and punctuation",
+    "id": "punctuation-mode",
+    "existing": "AppSettings.PunctuationMode",
+    "kind": "choice",
+    "label": "Punctuation style",
+    "options": [
+      { "value": "FewerBreaks", "label": "Fewer full stops (flowing sentences)" },
+      { "value": "Balanced", "label": "Balanced (standard full stops)" },
+      { "value": "Minimal", "label": "Minimal (mostly commas and questions)" }
+    ],
+    "info": {
+      "what": "Controls how often Murmur splits your speech with full stops instead of commas.",
+      "good": "Lets you match casual chat style or standard writing.",
+      "bad": "Minimal punctuation can produce long run-on sentences.",
+      "tip": "The default, Fewer full stops, keeps spoken thoughts flowing naturally."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Writing and punctuation",
+    "id": "smart-spacing",
+    "existing": "AppSettings.CaretAwareInsertion",
+    "kind": "switch",
+    "label": "Smart spacing and capitals at the cursor",
+    "info": {
+      "what": "Looks at the text right before your cursor to add a space and match the right capitalisation.",
+      "good": "Makes dictating in the middle of a sentence feel natural.",
+      "bad": "Occasionally guesses wrong in apps that do not share cursor text.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Writing and punctuation",
+    "id": "verbatim-mode",
+    "existing": "TextRules.Verbatim",
+    "kind": "switch",
+    "label": "Keep exact words heard",
+    "hint": "Skips clean-up, word rules and voice commands.",
+    "info": {
+      "what": "Writes exactly what the speech model hears, turning off filler removal, formatting, word rules and voice commands.",
+      "good": "Useful when you want raw speech with no automatic changes.",
+      "bad": "Turns off your custom words, replacements and clean-up rules.",
+      "tip": "Off by default. Turn on only when you need exact transcripts."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Writing and punctuation",
+    "id": "remove-fillers",
+    "existing": "TextRules.RemoveFillers",
+    "kind": "switch",
+    "label": "Remove um, uh and repeated words",
+    "info": {
+      "what": "Strips out spoken fillers like um and uh, plus accidental repeated words.",
+      "good": "Makes your writing cleaner without editing by hand.",
+      "bad": "Can remove an intentional repeated word.",
+      "tip": "On by default, which is best for everyday writing."
+    }
+  },
+  {
+    "page": "Dictation",
+    "group": "Writing and punctuation",
+    "id": "format-technical-text",
+    "existing": "TextRules.FormatTechnicalText",
+    "kind": "switch",
+    "label": "Format web addresses and emails",
+    "info": {
+      "what": "Turns spoken technical phrases like localhost 3000 or email addresses into proper written format.",
+      "good": "Saves time when dictating links, addresses or technical notes.",
+      "bad": "Could reformat an ordinary phrase that sounds like an address.",
+      "tip": "On by default. Keep on if you dictate emails or technical terms."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "teach-word",
+    "existing": "TextPane.TeachWord",
+    "kind": "button",
+    "label": "Teach a word",
+    "hint": "Say a word three times so Murmur learns it.",
+    "info": {
+      "what": "Guides you through typing a word and saying it so Murmur learns how it mishears you.",
+      "good": "Fixes stubborn names and terms without guessing how Murmur spells them.",
+      "tip": "Use this whenever a word keeps coming out wrong."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "fix-last-word",
+    "existing": "new",
+    "kind": "button",
+    "label": "Fix a word from my last dictation",
+    "hint": "Click the wrong word and type the right one.",
+    "info": {
+      "what": "Shows your last dictation so you can click a wrong word and type the right spelling.",
+      "good": "Fastest way to fix a mistake without recording your voice again.",
+      "bad": "Only works when history is turned on and you have a recent dictation.",
+      "tip": "Use this right after you spot a mistake."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "auto-learn-words",
+    "existing": "AppSettings.AutoLearnCorrections",
+    "kind": "switch",
+    "label": "Suggest words I fix by hand",
+    "info": {
+      "what": "Notices when you fix the same dictated word more than once, then offers to save it for your review.",
+      "good": "Learns your vocabulary over time without you adding words manually.",
+      "bad": "Nothing is saved automatically; you still need to approve each suggestion.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "review-suggested-words",
+    "existing": "SettingsIpc.OpenCorrectionReview",
+    "kind": "button",
+    "label": "Review suggested words",
+    "info": {
+      "what": "Opens the list of repeated manual fixes Murmur spotted so you can pick which ones to save.",
+      "good": "Gives you full control before any new rule is added.",
+      "tip": "Check this when Murmur lets you know it has suggestions."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "context-vocabulary",
+    "existing": "AppSettings.ContextVocabulary",
+    "kind": "switch",
+    "label": "Use nearby text to spot special words",
+    "hint": "Stays on this PC.",
+    "info": {
+      "what": "Reads words from your active window title and nearby text to help recognise names and technical terms.",
+      "good": "Improves accuracy for project names and jargon without adding them by hand.",
+      "bad": "Only uses the text briefly for that dictation and never saves it.",
+      "tip": "On by default, which is best for work and technical writing."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Teach and fix",
+    "id": "fuzzy-vocabulary",
+    "existing": "TextRules.FuzzyVocabulary",
+    "kind": "switch",
+    "label": "Match similar-sounding words",
+    "info": {
+      "what": "Matches words that sound close to entries in your vocabulary list, even if not an exact match.",
+      "good": "Catches small spelling variations without listing every possible mishearing.",
+      "bad": "Can occasionally change a normal word that sounds very close to a saved term.",
+      "tip": "On by default. Turn off if normal words get changed by mistake."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Word lists",
+    "id": "vocabulary-list",
+    "existing": "TextRules.Vocabulary",
+    "kind": "list",
+    "label": "Vocabulary",
+    "hint": "Names and terms spelled your way, plus how they sound.",
+    "info": {
+      "what": "Your personal list of names and terms, with optional sounds-like spellings. You can add, remove, import or export.",
+      "good": "Helps Murmur write unusual names and terms accurately every time.",
+      "bad": "Adding a common word as a sounds-like spelling replaces it everywhere.",
+      "tip": "Add names of people, companies and tools you mention often."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Word lists",
+    "id": "replacements-list",
+    "existing": "TextRules.Replacements",
+    "kind": "list",
+    "label": "Replacements",
+    "hint": "Swap one heard phrase for your own text.",
+    "info": {
+      "what": "Replaces a specific heard word or phrase with the exact text you choose.",
+      "good": "Great for fixing a repeated phrase mistake or expanding short labels.",
+      "bad": "Applies everywhere that phrase appears, so keep triggers specific.",
+      "tip": "Use this for exact swaps; use Vocabulary for names and terms."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Word lists",
+    "id": "snippets-list",
+    "existing": "TextRules.Snippets",
+    "kind": "list",
+    "label": "Snippets",
+    "hint": "Say a short trigger to paste longer saved text.",
+    "info": {
+      "what": "Pastes saved text like an email signature when you say a trigger phrase on its own.",
+      "good": "Saves typing repeated replies. Tick Mid-dictation to use inside longer speech.",
+      "bad": "Everyday phrases can fire by accident if Mid-dictation is on.",
+      "tip": "Use clear two-word triggers like my address."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Word lists",
+    "id": "test-word-rules",
+    "existing": "TextPane.TestPage",
+    "kind": "button",
+    "label": "Test your word rules",
+    "info": {
+      "what": "Lets you type sample text and see what Murmur would write after applying your rules and punctuation.",
+      "good": "Lets you check a new rule straight away without dictating.",
+      "tip": "Try this after adding a replacement, snippet or voice command."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Word lists",
+    "id": "open-rules-file",
+    "existing": "TextPane.OpenRulesFile",
+    "kind": "button",
+    "label": "Open rules file",
+    "info": {
+      "what": "Opens your saved word rules file in Notepad so you can back it up or edit it directly.",
+      "good": "Helpful for copying your rules to another PC or fixing a broken file.",
+      "bad": "A formatting mistake in the file can stop rules from loading.",
+      "tip": "Most people can edit rules in the tables above instead."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Voice commands",
+    "id": "use-voice-commands",
+    "existing": "TextRules.UseVoiceCommands",
+    "kind": "switch",
+    "label": "Use voice commands",
+    "hint": "Act on phrases like new line or scratch that.",
+    "info": {
+      "what": "Lets you say commands like new line, new paragraph, scratch that or send as their own sentence.",
+      "good": "Lets you format text and undo your last sentence by voice.",
+      "bad": "If you say a command phrase on its own, Murmur acts on it instead of typing it.",
+      "tip": "Off by default. Turn on if you like editing while you speak."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Voice commands",
+    "id": "fix-self-corrections",
+    "existing": "TextRules.FixSelfCorrections",
+    "kind": "switch",
+    "label": "Fix spoken self-corrections",
+    "hint": "Turns on Tuesday, no, Wednesday into on Wednesday.",
+    "info": {
+      "what": "Removes the part you took back when you correct yourself mid-sentence. Works when voice commands are on.",
+      "good": "Lets you fix slips naturally without stopping.",
+      "bad": "Can trim text if you genuinely meant to say the word no.",
+      "tip": "On by default whenever voice commands are turned on."
+    }
+  },
+  {
+    "page": "My words",
+    "group": "Voice commands",
+    "id": "voice-commands-list",
+    "existing": "TextRules.VoiceCommands",
+    "kind": "list",
+    "label": "Command phrases",
+    "hint": "Change what you say for each command, or turn any off.",
+    "info": {
+      "what": "Lists the phrases that trigger each voice command, with switches to turn individual commands on or off.",
+      "good": "Lets you disable risky commands like send, or reset back to defaults.",
+      "bad": "Choosing common words as triggers can cause accidental actions.",
+      "tip": "Defaults are best; untick send if you never want voice to press Enter."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Storage",
+    "id": "meetings-folder",
+    "existing": "AppSettings.MeetingsDirectory",
+    "kind": "folder",
+    "label": "Meetings folder",
+    "hint": "Pick a drive with plenty of free space.",
+    "info": {
+      "what": "Sets where Murmur saves meeting recordings and transcripts on this PC. Audio uses about 115 MB per hour per track.",
+      "good": "Lets you store large meeting files on a bigger drive.",
+      "bad": "Changing the folder does not move older meetings automatically.",
+      "tip": "The default, Documents\\Murmur Meetings, is best for most people."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Recording",
+    "id": "meetings-shortcut",
+    "existing": "AppSettings.MeetingShortcut",
+    "kind": "button",
+    "label": "Start or stop a meeting",
+    "hint": "Press Backspace while recording to turn off.",
+    "info": {
+      "what": "Sets the shortcut that starts and stops recording a meeting. Meetings always stay on this PC.",
+      "good": "Starts a recording quickly from any call window.",
+      "bad": "May clash with another app if both use the same keys.",
+      "tip": "The default, Ctrl+Alt+M, is best for most people."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Recording",
+    "id": "meeting-audio-days",
+    "existing": "AppSettings.MeetingAudioRetentionDays",
+    "kind": "number",
+    "label": "Keep meeting audio for (days)",
+    "hint": "0 keeps audio forever. Transcripts are always kept.",
+    "info": {
+      "what": "Deletes old meeting audio files after this many days while keeping the written transcripts.",
+      "good": "Frees up disk space automatically after you no longer need the audio.",
+      "bad": "Once audio is deleted, you cannot re-label speakers for that meeting.",
+      "tip": "The default, 7 days, gives you a week to check each meeting."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Recording",
+    "id": "meeting-echo-filter",
+    "existing": "AppSettings.MeetingEchoDedup",
+    "kind": "switch",
+    "label": "Filter speaker echo from your mic",
+    "info": {
+      "what": "Removes words from your microphone track when they are just echo coming from your speakers.",
+      "good": "Stops the other side's voice from appearing twice in your transcript.",
+      "bad": "Could drop a word if you say the exact same thing at the exact same moment.",
+      "tip": "On by default. Keep on when using speakers; headphones rarely need it."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Other side's audio",
+    "id": "meeting-audio-source",
+    "existing": "AppSettings.MeetingCaptureAppOnly",
+    "kind": "choice",
+    "label": "Record other side from",
+    "options": [
+      { "value": "false", "label": "All computer sound" },
+      { "value": "true", "label": "Only one app" }
+    ],
+    "info": {
+      "what": "Chooses whether meetings record all sound your PC plays, or only the sound from one chosen app.",
+      "good": "Recording one app leaves out music, videos and notification sounds.",
+      "bad": "Needs Windows 10 version 2004 or later, and the Teams desktop app can be silent.",
+      "tip": "The default, All computer sound, is the most reliable choice."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Other side's audio",
+    "id": "meeting-audio-app",
+    "existing": "AppSettings.MeetingCaptureApp",
+    "kind": "choice",
+    "label": "App to record",
+    "options": [
+      { "value": "", "label": "Choose a running meeting app" }
+    ],
+    "info": {
+      "what": "Picks which single app's sound to record for the other side of a meeting.",
+      "good": "Keeps other apps quiet in your recording. For browsers, all tabs are recorded together.",
+      "bad": "If you switch to a different call app later, you need to pick it here.",
+      "tip": "Use Refresh if your call app does not appear yet."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Meeting detection",
+    "id": "meeting-detection",
+    "existing": "AppSettings.MeetingDetection",
+    "kind": "switch",
+    "label": "Ask to record when a meeting starts",
+    "hint": "Murmur asks first and never records on its own.",
+    "info": {
+      "what": "Watches for chosen call apps using your microphone and asks if you want to start recording.",
+      "good": "Reminds you to record so you do not forget to press the shortcut.",
+      "bad": "Shows a prompt whenever one of those apps opens your microphone.",
+      "tip": "Off by default. Turn on if you often forget to start meeting recordings."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Meeting detection",
+    "id": "meeting-detection-apps",
+    "existing": "AppSettings.MeetingDetectionOffApps",
+    "kind": "list",
+    "label": "Apps that trigger the reminder",
+    "info": {
+      "what": "Chooses which call apps and browsers trigger the meeting reminder. Browsers only count on Meet, Teams, Zoom or Webex.",
+      "good": "Lets you turn off reminders for apps you use for casual chats.",
+      "tip": "All listed apps are on by default once meeting detection is enabled."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Speaker labels",
+    "id": "meeting-speaker-model",
+    "existing": "MeetingsPaneDiarization.DownloadSpeakerModel",
+    "kind": "button",
+    "label": "Download speaker labels model",
+    "hint": "Extra 104 MB download, stays on this PC.",
+    "info": {
+      "what": "Downloads the extra offline model Murmur uses to tell different voices apart on the other side of a call.",
+      "good": "Needed once so Murmur can label voices as Them 1, Them 2 and so on.",
+      "bad": "Uses about 104 MB of disk space.",
+      "tip": "Download this if you want separate labels for different speakers in group calls."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Speaker labels",
+    "id": "meeting-speaker-labels",
+    "existing": "AppSettings.MeetingSpeakerLabels",
+    "kind": "switch",
+    "label": "Label speakers after meetings",
+    "info": {
+      "what": "After a meeting ends, labels up to eight voices on the other side as Them 1, Them 2 and so on.",
+      "good": "Makes group meeting transcripts much easier to follow. Labels stay anonymous on this PC.",
+      "bad": "Takes a little extra processing time after each meeting finishes.",
+      "tip": "Off by default. Turn on after downloading the speaker labels model."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Claude Code access",
+    "id": "meeting-claude-access",
+    "existing": "MeetingsPane.AllowClaude",
+    "kind": "button",
+    "label": "Allow Claude to access meetings",
+    "hint": "Read-only skill on this PC. Remove access any time.",
+    "info": {
+      "what": "Adds a local Murmur skill to Claude Code so it can read your saved meeting transcripts when you ask.",
+      "good": "Lets you ask Claude Code to summarise meetings or find action items.",
+      "bad": "Shares meeting transcripts with Claude Code when you ask about them.",
+      "tip": "Off by default. Turn on only if you use Claude Code and want it to read meetings."
+    }
+  },
+  {
+    "page": "Meetings",
+    "group": "Past meetings",
+    "id": "past-meetings",
+    "existing": "MeetingsPane._list",
+    "kind": "list",
+    "label": "Past meetings",
+    "hint": "Open transcripts, open folders, label speakers or delete.",
+    "info": {
+      "what": "Shows your saved meetings with date, length and status so you can open, label speakers or send them to the Recycle Bin.",
+      "good": "Keeps all your local meeting notes in one place.",
+      "tip": "Double-click a meeting to open its transcript right away."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Ready check",
+    "id": "files-model-status",
+    "existing": "FilesPane._modelStatus",
+    "kind": "status",
+    "label": "Offline speech model status",
+    "info": {
+      "what": "Checks whether your offline speech model and engine are installed so Murmur can transcribe audio and video files.",
+      "good": "Shows right away if you need to download a model first. Files never leave this PC.",
+      "tip": "If no model is installed, use the button here to open Advanced and download one."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Files to transcribe",
+    "id": "files-queue",
+    "existing": "FilesPane._queue",
+    "kind": "list",
+    "label": "Audio and video files",
+    "hint": "Drop files here or choose Browse. Transcribed one at a time.",
+    "info": {
+      "what": "Holds the audio or video files waiting to be turned into text. Long files are processed in short chunks.",
+      "good": "You can queue several files and leave Murmur to work through them.",
+      "bad": "Long recordings take time and use your processor or graphics card while running.",
+      "tip": "Drop files anywhere on this page or click Browse to add them."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Output",
+    "id": "files-save-next-to-source",
+    "existing": "FilesPane._nextToSource",
+    "kind": "switch",
+    "label": "Save transcripts next to each file",
+    "info": {
+      "what": "Saves each finished transcript in the same folder as the original audio or video file.",
+      "good": "Easy to find each transcript alongside its recording.",
+      "bad": "Transcripts end up spread across different folders if your recordings are.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Output",
+    "id": "files-output-folder",
+    "existing": "FilesPane._outputFolder",
+    "kind": "folder",
+    "label": "Output folder",
+    "hint": "Used when saving all transcripts in one place.",
+    "info": {
+      "what": "Picks one folder where all file transcripts will be saved when you turn off saving next to each file.",
+      "good": "Keeps all your file transcripts collected in a single folder.",
+      "tip": "Choose a folder here only if you turn off Save transcripts next to each file."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Output",
+    "id": "files-output-formats",
+    "existing": "FilesPane.DefaultFormats",
+    "kind": "list",
+    "label": "Output formats",
+    "hint": "Choose plain text, Markdown, or subtitle files.",
+    "info": {
+      "what": "Chooses which file types Murmur creates for each recording: plain text (.txt), Markdown (.md) or subtitles (.srt, .vtt).",
+      "good": "Lets you create notes and video captions in a single run.",
+      "bad": "Ticking extra formats creates extra files in your folder.",
+      "tip": "Plain text and Markdown are ticked by default. Add subtitles only for videos."
+    }
+  },
+  {
+    "page": "Files",
+    "group": "Transcribe",
+    "id": "files-transcribe-action",
+    "existing": "FilesPane._start",
+    "kind": "button",
+    "label": "Transcribe files",
+    "info": {
+      "what": "Starts turning every queued file into text offline, with buttons to cancel or open the finished transcript.",
+      "good": "Shows progress and time left for each file as it runs.",
+      "tip": "Add at least one file and one format before clicking Transcribe files."
+    }
+  },
+  {
+    "page": "History",
+    "group": "History settings",
+    "id": "keep-history",
+    "existing": "AppSettings.KeepHistory",
+    "kind": "switch",
+    "label": "Remember my recent dictations",
+    "hint": "Encrypted, only on this PC.",
+    "info": {
+      "what": "Saves your recent dictations in an encrypted file on this PC so you can copy them again or fix words.",
+      "good": "Lets you recover lost text and fix misheard words quickly.",
+      "bad": "Turning this off deletes all saved dictations right away.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "History",
+    "group": "History settings",
+    "id": "history-limit",
+    "existing": "AppSettings.HistoryLimit",
+    "kind": "number",
+    "label": "How many dictations to keep",
+    "info": {
+      "what": "Sets the maximum number of recent dictations Murmur keeps before dropping the oldest ones (1 to 200).",
+      "good": "A higher number lets you look further back.",
+      "bad": "Keeps more of your older text stored on this PC.",
+      "tip": "The default, 25 dictations, is enough for most people."
+    }
+  },
+  {
+    "page": "History",
+    "group": "History settings",
+    "id": "clear-history",
+    "existing": "HistoryOps.Clear",
+    "kind": "button",
+    "label": "Delete all history",
+    "info": {
+      "what": "Permanently deletes every saved dictation from your history.",
+      "good": "Quickly wipes your saved transcripts when you want a clean slate.",
+      "bad": "Cannot be undone once deleted.",
+      "tip": "Use this if you dictated private details you do not want kept."
+    }
+  },
+  {
+    "page": "History",
+    "group": "Recent dictations",
+    "id": "recent-transcripts",
+    "existing": "HistoryPane._list",
+    "kind": "list",
+    "label": "Recent dictations",
+    "hint": "Search, copy, delete, or select a wrong word to teach it.",
+    "info": {
+      "what": "Lists your saved dictations with search, preview, copy, delete and shortcuts to add or teach a misheard word.",
+      "good": "Lets you copy an older take or teach Murmur a mistake right from the text.",
+      "tip": "Highlight a wrong word in the preview, then click Teach a word."
+    }
+  },
+  {
+    "page": "History",
+    "group": "Usage stats",
+    "id": "keep-stats",
+    "existing": "AppSettings.KeepStats",
+    "kind": "switch",
+    "label": "Keep usage counts",
+    "hint": "Only word and time totals, never your text.",
+    "info": {
+      "what": "Counts how many words you dictate and how fast you speak, stored only on this PC.",
+      "good": "Shows your daily progress and estimated time saved without storing any text.",
+      "tip": "On by default. Turn off if you do not want usage totals tracked."
+    }
+  },
+  {
+    "page": "History",
+    "group": "Usage stats",
+    "id": "usage-summary",
+    "existing": "StatsPane._chart",
+    "kind": "status",
+    "label": "Words dictated and 30-day chart",
+    "info": {
+      "what": "Shows words today, this week, all time, average speaking speed, total dictations and a 30-day bar chart.",
+      "good": "Gives a quick view of how much you use dictation.",
+      "tip": "Updates automatically after each dictation while usage counts are on."
+    }
+  },
+  {
+    "page": "History",
+    "group": "Usage stats",
+    "id": "typing-speed",
+    "existing": "AppSettings.StatsTypingWpm",
+    "kind": "number",
+    "label": "Your typing speed (words per minute)",
+    "hint": "Used to estimate time saved.",
+    "info": {
+      "what": "Sets your usual keyboard typing speed so Murmur can estimate how much time speaking saved you.",
+      "good": "Makes the time saved estimate match your real typing speed.",
+      "tip": "The default, 40 words per minute, is close to average typing speed."
+    }
+  },
+  {
+    "page": "History",
+    "group": "Usage stats",
+    "id": "reset-stats",
+    "existing": "SettingsIpc.StatsReset",
+    "kind": "button",
+    "label": "Reset usage counts",
+    "info": {
+      "what": "Deletes all saved word counts, dictation totals and chart history on this PC.",
+      "good": "Lets you start fresh from zero.",
+      "bad": "Cannot be undone once reset.",
+      "tip": "Use this only if you want to clear your totals."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Speech models",
+    "id": "model-choice",
+    "existing": "AppSettings.LocalModelMode",
+    "kind": "choice",
+    "label": "Speech model choice",
+    "options": [
+      { "value": "Auto", "label": "Automatic (recommended)" },
+      { "value": "Fastest", "label": "Fastest (instant streaming)" },
+      { "value": "BestQuality", "label": "Best accuracy" },
+      { "value": "Specific", "label": "Pick a specific model" }
+    ],
+    "info": {
+      "what": "Chooses whether Murmur picks the best installed model for your PC automatically, favours speed or accuracy, or uses one specific model.",
+      "good": "Automatic balances speed and accuracy for your hardware.",
+      "bad": "Best accuracy needs more memory and can feel slower on older PCs.",
+      "tip": "The default, Automatic, is best for most people."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Speech models",
+    "id": "specific-model",
+    "existing": "AppSettings.LocalModelId",
+    "kind": "choice",
+    "label": "Specific model",
+    "options": [
+      { "value": "", "label": "Recommended installed model" }
+    ],
+    "info": {
+      "what": "Pins Murmur to one installed speech model when Speech model choice is set to Pick a specific model.",
+      "good": "Gives you exact control if you installed more than one model.",
+      "bad": "Murmur will not switch to a better fit if you install another model later.",
+      "tip": "Leave Speech model choice on Automatic unless you want to test a specific model."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Speech models",
+    "id": "models-folder",
+    "existing": "AppSettings.ModelsDirectory",
+    "kind": "folder",
+    "label": "Models folder",
+    "hint": "Models can be 0.5 to 2.5 GB each.",
+    "info": {
+      "what": "Sets where Murmur stores downloaded speech models. Changing the folder does not move models you already downloaded.",
+      "good": "Lets you keep large model files on a drive with more free space.",
+      "bad": "Moving to an empty folder means downloading or importing models again.",
+      "tip": "The default folder is fine unless your main drive is low on space."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Speech models",
+    "id": "installed-models",
+    "existing": "ModelsPane._list",
+    "kind": "list",
+    "label": "Installed models",
+    "hint": "View disk space, import a model file or delete old ones.",
+    "info": {
+      "what": "Lists installed speech models with size and date, with buttons to import a .gguf file or delete models.",
+      "good": "Frees gigabytes when you remove models you do not use.",
+      "bad": "Deleting your only model stops dictation until you download another.",
+      "tip": "Keep the model you use and delete any extras."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Speech models",
+    "id": "download-models",
+    "existing": "ModelsPane._recommended",
+    "kind": "button",
+    "label": "Download speech models",
+    "hint": "Download the recommended model or browse the full list.",
+    "info": {
+      "what": "Downloads the best speech model for your PC, or lets you browse all models, including speech detection (VAD).",
+      "good": "Checks every file before installing and sets up the engine.",
+      "bad": "Large downloads can take a few minutes.",
+      "tip": "Use Download recommended model unless you know which one you want."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "hardware-choice",
+    "existing": "AppSettings.LocalBackend",
+    "kind": "choice",
+    "label": "Run speech model on",
+    "options": [
+      { "value": "Auto", "label": "Automatic" },
+      { "value": "Vulkan", "label": "Graphics card" },
+      { "value": "Cpu", "label": "Processor" }
+    ],
+    "info": {
+      "what": "Chooses whether the speech backend runs on your graphics card (Vulkan) or processor.",
+      "good": "Graphics cards are usually faster; the processor works on any PC.",
+      "bad": "Forcing the graphics card fails if video memory is too small.",
+      "tip": "The default, Automatic, picks the fastest safe option."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "engine-style",
+    "existing": "AppSettings.LocalStyle",
+    "kind": "choice",
+    "label": "Speech engine style",
+    "options": [
+      { "value": "Clean", "label": "Clean (drops um, uh and false starts)" },
+      { "value": "Verbatim", "label": "Exact words heard" }
+    ],
+    "info": {
+      "what": "Tells the offline speech engine whether to tidy fillers and false starts or keep exact words.",
+      "good": "Clean style gives tidier text straight from the model.",
+      "bad": "Turning on Keep exact words heard in Dictation overrides this setting.",
+      "tip": "The default, Clean, is best for everyday dictation."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "mic-cleanup",
+    "existing": "AppSettings.AdaptiveMicDsp",
+    "kind": "switch",
+    "label": "Clean up microphone sound",
+    "info": {
+      "what": "Uses built-in audio processing (DSP) to cut low rumble and level out quiet or loud voices.",
+      "good": "Helps Murmur hear you clearly on quiet laptops or noisy desks.",
+      "bad": "Can occasionally clash with strong microphone effects from another audio app.",
+      "tip": "On by default. Turn off only if your microphone already has its own processing."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "engine-sleep-minutes",
+    "existing": "AppSettings.LocalIdleMinutes",
+    "kind": "number",
+    "label": "Unload engine after (minutes idle)",
+    "hint": "Frees memory when you stop dictating.",
+    "info": {
+      "what": "Closes the background speech engine after this many idle minutes (1 to 240) and returns its memory to Windows.",
+      "good": "Saves memory when you are not speaking.",
+      "bad": "The first dictation after unloading takes a few seconds to load again.",
+      "tip": "The default, 5 minutes, balances quick starts and memory use."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "runtime-folder",
+    "existing": "AppSettings.RuntimeDirectory",
+    "kind": "folder",
+    "label": "Speech engine folder",
+    "info": {
+      "what": "Sets the folder holding the offline speech engine files. For safety, Murmur refuses folders other Windows users can edit.",
+      "good": "Lets advanced users point Murmur to a custom engine build.",
+      "bad": "Picking a folder without the required engine file stops offline dictation.",
+      "tip": "Leave on the default folder unless you manage your own engine files."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "test-local-engine",
+    "existing": "EnginePane._test",
+    "kind": "button",
+    "label": "Test speech engine",
+    "hint": "Checks loading and speed without using your microphone.",
+    "info": {
+      "what": "Loads your speech model and runs a one-second test tone to check speed and whether it uses your graphics card or processor.",
+      "good": "Confirms your model and engine work without recording your voice.",
+      "tip": "Run this if dictation fails or feels slow."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Engine and hardware",
+    "id": "hardware-summary",
+    "existing": "ModelsPane._hardware",
+    "kind": "status",
+    "label": "This PC",
+    "info": {
+      "what": "Shows your processor, memory and graphics card details detected by Murmur.",
+      "good": "Helps you see why Murmur chose a model and whether Vulkan graphics support is available.",
+      "tip": "Useful to check before downloading a larger speech model."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Backup recordings",
+    "id": "backup-recordings",
+    "existing": "AppSettings.TakeBackupPolicy",
+    "kind": "choice",
+    "label": "Save backup recordings",
+    "options": [
+      { "value": "ArchiveAll", "label": "Keep all dictations for a few days" },
+      { "value": "FailuresOnly", "label": "Failed and interrupted takes only" },
+      { "value": "Off", "label": "Off (memory only)" }
+    ],
+    "info": {
+      "what": "Saves temporary audio copies of dictations in a private folder on this PC so you can recover lost takes.",
+      "good": "Prevents losing long dictations if something fails. Cancelling with Esc deletes that backup.",
+      "bad": "Stores unencrypted audio files for your account until they expire.",
+      "tip": "The default, Keep all dictations, gives the best safety net."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Backup recordings",
+    "id": "backup-days",
+    "existing": "AppSettings.TakeBackupRetentionDays",
+    "kind": "number",
+    "label": "Keep backups for (days)",
+    "hint": "Older backups are deleted permanently.",
+    "info": {
+      "what": "Sets how many days (1 to 30) Murmur keeps backup recordings before deleting them for good.",
+      "good": "Keeps disk usage small without you cleaning files by hand.",
+      "bad": "Deleted backups do not go to the Recycle Bin.",
+      "tip": "The default, 3 days, is plenty for most people."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Backup recordings",
+    "id": "recover-backups",
+    "existing": "SettingsIpc.OpenBackupRecovery",
+    "kind": "button",
+    "label": "Recover backup recordings",
+    "info": {
+      "what": "Opens the recovery tool (or the backups folder) so you can listen to or re-transcribe a saved recording.",
+      "good": "Lets you rescue a dictation that failed or got cut short.",
+      "tip": "Use this if a dictation did not finish and you want to recover it."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Troubleshooting",
+    "id": "recent-problems",
+    "existing": "GeneralPane._problems",
+    "kind": "list",
+    "label": "Recent problems",
+    "hint": "Never contains what you said.",
+    "info": {
+      "what": "Lists recent errors with timestamps, plus buttons to copy them or clear the list.",
+      "good": "Makes it easy to see what went wrong or share details when asking for help.",
+      "tip": "Copy this list if you report a bug. Your spoken words are never logged."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Troubleshooting",
+    "id": "open-logs-folder",
+    "existing": "GeneralPane.OpenLogsFolder",
+    "kind": "button",
+    "label": "Open logs folder",
+    "info": {
+      "what": "Opens the folder containing Murmur's log files and settings. Logs never include what you said.",
+      "good": "Makes it easy to find log files when troubleshooting.",
+      "tip": "Use this if you need to check or share a log file."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Troubleshooting",
+    "id": "run-setup-again",
+    "existing": "GeneralPane.RunSetupAgain",
+    "kind": "button",
+    "label": "Run setup again",
+    "info": {
+      "what": "Opens the first-time setup guide again so you can re-check your microphone, shortcut and speech model.",
+      "good": "Simple way to set up Murmur again after changing hardware.",
+      "tip": "Use this if you want a guided walk-through from the start."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Updates and about",
+    "id": "auto-check-updates",
+    "existing": "UpdateState.AutoCheck",
+    "kind": "switch",
+    "label": "Check for updates once a day",
+    "info": {
+      "what": "Checks once a day whether a newer version of Murmur is available.",
+      "good": "Helps you get bug fixes and improvements without checking by hand.",
+      "bad": "Makes one brief internet check per day.",
+      "tip": "On by default, which is best for most people."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Updates and about",
+    "id": "update-now",
+    "existing": "SettingsIpc.UpdateNow",
+    "kind": "button",
+    "label": "Check for updates",
+    "info": {
+      "what": "Checks for a newer version of Murmur right now and shows the result near the clock.",
+      "good": "Lets you update whenever you like. Settings closes if a new version installs.",
+      "tip": "Click this if you want to check for a new release right away."
+    }
+  },
+  {
+    "page": "Advanced",
+    "group": "Updates and about",
+    "id": "about-and-licences",
+    "existing": "AboutPane",
+    "kind": "status",
+    "label": "Version, help and licences",
+    "info": {
+      "what": "Shows your Murmur version, a link to the help guide, and licence details for Windows, .NET and downloaded speech models.",
+      "good": "Quickly check which version you have or open the help page.",
+      "tip": "Speech models you download or import keep their own licences."
+    }
+  }
+]
