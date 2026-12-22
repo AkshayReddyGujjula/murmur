@@ -157,7 +157,8 @@ namespace Murmur.App.SettingsUi
         // Call on the UI thread first.
         internal virtual string Prepare()
         {
-            bool? tray = SettingsIpc.AskPrepareSpeech();
+            // Any program can name its window like the tray's; only another process of this Murmur.exe counts.
+            bool? tray = SettingsIpc.IsOurWindow(SettingsIpc.FindTray()) ? SettingsIpc.AskPrepareSpeech() : null;
             viaTray = tray == true;
             if (tray == true)
             {
@@ -203,7 +204,8 @@ namespace Murmur.App.SettingsUi
             for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)Math.Max(-32768, Math.Min(32767, Math.Round(sound[i] * 32768f)));
             int mine;
             lock (gate) { mine = ++number; answer = null; answered.Reset(); }
-            bool sent = SettingsIpc.SendSpeech(SettingsIpc.FindTray(), replies.Handle, mine, pcm);
+            IntPtr tray = SettingsIpc.FindTray();
+            bool sent = SettingsIpc.IsOurWindow(tray) && SettingsIpc.SendSpeech(tray, replies.Handle, mine, pcm);
             Array.Clear(pcm, 0, pcm.Length);
             // Loading a large model from a slow disk can take a minute.
             if (sent) answered.WaitOne(120000);

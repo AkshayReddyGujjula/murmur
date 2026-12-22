@@ -181,6 +181,8 @@ namespace Murmur.Tests.App
                 tray.Transcribe = delegate(IntPtr window, int number, short[] pcm) { calls++; };
                 Check(!SettingsIpc.IsOurWindow(here.Handle) && !SettingsIpc.IsOurWindow(IntPtr.Zero), "a window of this very process is not another Murmur");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, sound) && calls == 0, "audio is only taken from another Murmur process");
+                using (SpeechSource source = new SpeechSource(new SettingsStore(root)))
+                    Check(source.Prepare() == "teach.errors.modelMissing", "and only given to one: a window with the tray's title is not enough");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, new short[16000 * 31]), "too long a recording is not sent");
 
                 int gotNumber = 0; bool gotOk = false; string gotText = null; short[] gotSound = null;
