@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace Murmur.App.SettingsUi
 {
     // The names Murmur.exe --settings <name> accepts, and where each one leads. No WPF in here: the
-    // tray uses it too. The names of the pages before 0.5.0 still open the right place.
+    // tray uses it too. The names of the pages before 0.4.3 still open the right place.
     internal static class SettingsPages
     {
         internal static readonly string[] Titles = { "Home", "Dictation", "My words", "Meetings", "Files", "History", "Advanced" };

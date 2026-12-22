@@ -74,7 +74,7 @@ namespace Murmur.UiShots
                 if (++calls == 2) hold.WaitOne();
                 return stopped ? new FileTranscribeOutcome { Cancelled = true } : new FileTranscribeOutcome { Ok = true, Text = "This is an invented recording about nothing in particular.", RunMs = 200 };
             }
-            public void Cancel() { stopped = true; hold.Set(); }
+            public void Cancel() { stopped = true; }
         }
 
         [STAThread]
@@ -276,7 +276,7 @@ namespace Murmur.UiShots
             page.Work.Add(new[] { "Interview with Alex.wav", "Holiday.mp4", "Lecture 3.wav", "Voice note.wav" }.Select(delegate(string n) { return Path.Combine(folder, n); })); page.List.List.SelectedIndex = 0; Shot("files-ready");
             hold.Reset(); Press(Find("files.start")); Shot("files-preparing"); Pump(1500); Shot("files-working"); Shot("files-working", 1.5);
             hold.Set(); for (int i = 0; i < 100 && page.Work.Running; i++) Pump(100); Scroll("files-done"); Shot("files-done");
-            hold.Reset(); page.Work.Start(FileOutputFormats.Default, null); Pump(1000); page.Work.Cancel(); Shot("files-stopping"); for (int i = 0; i < 100 && page.Work.Running; i++) Pump(100); Shot("files-stopped"); hold.Set();
+            hold.Reset(); page.Work.Start(FileOutputFormats.Default, null); Pump(1000); page.Work.Cancel(); Shot("files-stopping"); hold.Set(); for (int i = 0; i < 100 && page.Work.Running; i++) Pump(100); Shot("files-stopped"); hold.Set();
             noMemory = true; page.Work.Start(FileOutputFormats.Default, null); Pump(500); Shot("files-no-memory"); noMemory = false;
             Size(700, 460); Shot("files-smallest");
         }
@@ -314,7 +314,7 @@ namespace Murmur.UiShots
             Pump(200); Shot("advanced-choosing"); window.Work.Report("Model \u00B7 612 MB of 1.42 GB \u00B7 23 MB/s", 421); Pump(200); Shot("advanced-download"); hold.Set(); Pump(500); Shot("advanced-ready");
             window.Work.Run("download-models", "x", "x", false, delegate { throw new IOException("There is not enough space on the disk: the model needs 1.42 GB and 0.80 GB is free."); }, ""); Pump(400); Shot("advanced-failed");
             hold.Reset(); window.Go(SettingsPages.Advanced, "engine"); Press(Find("engine.test")); Shot("advanced-testing"); tested = new LocalOutcome { Ok = true, ModelId = "example-model", Backend = "vulkan", LoadMs = 1240, RunMs = 86 }; hold.Set(); Pump(300); Shot("advanced-tested");
-            tested = new LocalOutcome { ModelId = "example-model", Message = "The graphics card has too little free memory." }; Press(Find("engine.test")); Pump(300); Shot("advanced-test-failed");
+            tested = new LocalOutcome { ModelId = "example-model", Error = AsrError.InsufficientMemory, Message = "The graphics card has too little free memory." }; Press(Find("engine.test")); Pump(300); Shot("advanced-test-failed");
             Size(700, 460); Top(); Shot("advanced-smallest");
         }
 
