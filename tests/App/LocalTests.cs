@@ -3896,6 +3896,16 @@ namespace Murmur.Tests.App
             Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 10000) == AsrWorker.SystemPressureAction.ExitBusy, "and ends one that does not");
             Check(AsrWorker.EvaluateSystemPressure(100, false, false, 600000, 60000) == none, "no model in RAM means nothing to do");
 
+            // Idle time starts when a run ends, not when its request came in.
+            const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+            AsrWorker worker = new AsrWorker(new MemoryStream(), new FakeEngine(new[] { "", "ok" }));
+            Stopwatch idle = (Stopwatch)typeof(AsrWorker).GetField("idle", hidden).GetValue(worker);
+            FieldInfo busy = typeof(AsrWorker).GetField("busy", hidden);
+            busy.SetValue(worker, true);
+            Thread.Sleep(300);
+            typeof(AsrWorker).GetMethod("EndRun", hidden).Invoke(worker, null);
+            Check(!(bool)busy.GetValue(worker) && idle.ElapsedMilliseconds < 250, "the end of a run starts the idle time: " + idle.ElapsedMilliseconds);
+
             Check(AsrWorker.ShouldRecoverFromSystemPressure(92, false, 100, 1000), "idle below 93% under the private cap recovers");
             Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0), "idle with no cap set recovers");
             Check(!AsrWorker.ShouldRecoverFromSystemPressure(93, false, 100, 1000), "no recovery while RAM is nearly full");
