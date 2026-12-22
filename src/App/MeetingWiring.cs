@@ -32,11 +32,11 @@ namespace Murmur.App
             local.Prewarm(AsrTimestamps.Word);
         }
 
-        public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
         {
             if (ensureConfigured != null) ensureConfigured();
             LocalOutcome result = MeetingRetry.Once<LocalOutcome>(
-                delegate { return local.Transcribe(pcm16k, vocabulary, AsrTimestamps.Word); },
+                delegate { return local.TranscribeInt16(pcm16k, 0, pcm16k.Length, vocabulary, null, AsrTimestamps.Word); },
                 IsTransientFailure);
             MeetingTranscribeOutcome outcome = new MeetingTranscribeOutcome();
             outcome.Ok = result != null && result.Ok;

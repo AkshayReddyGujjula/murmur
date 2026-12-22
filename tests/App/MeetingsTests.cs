@@ -770,7 +770,7 @@ namespace Murmur.Tests.App
             public bool IsReady(out string reason) { reason = null; return true; }
             public void Prewarm() { }
 
-            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 int cur = Interlocked.Increment(ref inFlight);
                 if (cur > MaxConcurrent) MaxConcurrent = cur;
@@ -1324,7 +1324,7 @@ namespace Murmur.Tests.App
             public int Calls;
             public bool IsReady(out string reason) { reason = Ready ? null : "none"; return Ready; }
             public void Prewarm() { }
-            public MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 string text = Reply(Interlocked.Increment(ref Calls));
                 return new MeetingTranscribeOutcome { Ok = text != null, Text = text ?? "", MayWorkLater = MayWorkLater, ErrorMessage = "scripted" };

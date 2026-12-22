@@ -384,7 +384,7 @@ namespace Murmur.Tests.App
                 return ready;
             }
 
-            public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+            public FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
             {
                 Calls++;
                 if (OnTranscribe != null) OnTranscribe();

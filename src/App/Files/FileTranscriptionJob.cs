@@ -75,7 +75,7 @@ namespace Murmur.App.Files
     public interface IFileTranscriber
     {
         bool IsReady(out string reason);
-        FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary);
+        FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary);
         void Cancel();
     }
 
@@ -91,9 +91,9 @@ namespace Murmur.App.Files
 
         public bool IsReady(out string reason) { return local.IsReady(out reason); }
 
-        public FileTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary)
+        public FileTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
         {
-            LocalOutcome outcome = local.Transcribe(pcm16k, vocabulary, AsrTimestamps.Word);
+            LocalOutcome outcome = local.TranscribeInt16(pcm16k, 0, pcm16k.Length, vocabulary, null, AsrTimestamps.Word);
             FileTranscribeOutcome mapped = new FileTranscribeOutcome();
             if (outcome == null)
             {
@@ -246,7 +246,7 @@ namespace Murmur.App.Files
                         }
                         // Keeps another job's SweepStaleScratch from taking this file for a leftover.
                         try { File.SetLastWriteTimeUtc(scratchWav, DateTime.UtcNow); } catch (Exception) { }
-                        float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
+                        short[] pcm = CrashSafeWavWriter.ReadSamplesAsInt16(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
                         if (pcm.Length == 0) continue;
                         FileTranscribeOutcome outcome = engine.Transcribe(pcm, options.Vocabulary);
                         for (int retry = 0; retry < RetryDelaysMs.Length && outcome != null && !outcome.Ok

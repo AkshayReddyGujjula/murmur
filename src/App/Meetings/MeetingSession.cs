@@ -23,7 +23,7 @@ namespace Murmur.App.Meetings
     {
         bool IsReady(out string reason);
         void Prewarm();
-        MeetingTranscribeOutcome Transcribe(float[] pcm16k, string[] vocabulary);
+        MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary);
     }
 
     public sealed class MeetingOptions
@@ -777,7 +777,7 @@ namespace Murmur.App.Meetings
                 else lastThemText = "";
             }
 
-            float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(job.WavPath, job.ReadStartSample, job.ReadSampleCount);
+            short[] pcm = CrashSafeWavWriter.ReadSamplesAsInt16(job.WavPath, job.ReadStartSample, job.ReadSampleCount);
             if (pcm.Length == 0)
             {
                 Log("Meeting chunk could not be read (" + job.Track + " " + job.StartMs + " ms).");

@@ -404,7 +404,7 @@ namespace Murmur.App.Meetings
             Action<string> log)
         {
             if (spec == null || spec.ReadSampleCount <= 0) return true;
-            float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(wavPath, spec.ReadStartSample, spec.ReadSampleCount);
+            short[] pcm = CrashSafeWavWriter.ReadSamplesAsInt16(wavPath, spec.ReadStartSample, spec.ReadSampleCount);
             if (pcm.Length == 0) return true;
 
             MeetingTranscribeOutcome outcome = transcriber.Transcribe(pcm, vocab);
