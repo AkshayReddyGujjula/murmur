@@ -1840,12 +1840,13 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   Windows 11 Notepad (focused class `RichEditD2DPT`) garbles such bursts, so after the same checks it gets the edit
   as `EM_SETSEL`/`EM_REPLACESEL` messages (`NotepadTyping.cs`). After no answer within 200 ms the caret
   tells whether the text landed; if it cannot, nothing is typed again and the text counts as missing. Input that
-  did not go in at all is tried again with the next words, for 5 s at most (`AppMayStillAnswer`).
+  did not go in at all is tried again with the next words, for 5 s of tries in a row (`AppMayStillAnswer`).
+  A selection left over from a failed edit is never replaced by added text.
   Reuses every `AutoPaste` guard including COM UIA password detection (fresh at take start and final
   reconciliation). Live sends use an answer of the last 5 s for the same window and control; `RenewTakeCache` asks
   again in the background when it is half as old, so words do not wait for it. No caller waits longer than 150 ms,
-  and an answer that comes later is kept, as old as its question. An app that was too slow at take start gets
-  live typing when it has answered, if nothing was pressed since (`CheckLiveTargetAgain`). Refuses terminals, password fields, elevated targets
+  and an answer that comes later is kept, as old as its question, but never into the next take (`ForgetTakeAnswers`). An app that was too slow at take start gets
+  live typing when it has answered, if nothing was pressed since (`CheckLiveTargetAgain`; asked again once a second). Refuses terminals, password fields, elevated targets
   and unknown-integrity targets; search/omnibox boxes are allowed. Types only into the start `TakeTarget`
   window and focused control. At take start, `LiveTypingGuard.EvaluateEditable` on the classifier's UIA tail
   read must not be known-not-editable: verified classes (Edit/RichEdit*/Notepad) pass as editable even when
@@ -1894,7 +1895,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   suffix; top-level window fallback is never identity-verified; password controls surface no text) and skips
   the patch without backspacing when verification fails or times out. A read that needs longer than 40 ms is not
   asked again: its answer comes through the message loop within 2.5 s (`ReadTailOrLater`), is used only if nothing
-  was typed, pressed or clicked since the question, and lets the waiting patch out at once. A box that does not end
+  was typed, pressed or clicked since the question and it came at most 500 ms ago, and lets the waiting patch out at once. A box that does not end
   with the typed text may only lag behind, so that ends live typing after 3 s of it; another editor or a selection
   does at once. A mid-take IME composition downgrades
   to Tier C and stops live typing. Every live send re-checks foreground window/focus immediately before
@@ -2051,7 +2052,7 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   combining marks or ZWJ in the deleted suffix. The final tail read also re-evaluates editability; a
   `NotEditable` control at that read counts as diverged. Patches retry on a bounded 25 ms timer via
   `TailPatchDelivery` (1 s deadline, 100 ms max step) while stop-shortcut modifiers are held; every attempt
-  re-checks foreign input and destructive patches re-verify the UIA tail, with one read that may take 2.5 s; a password
+  re-checks foreign input and destructive patches re-verify the UIA tail, with one read that may take 2.5 s (a new one for each try without the keyboard hook); a password
   check that is too slow is asked again within the same second; pure appends fall back to `Deliver`
   on failure; any other failed patch, also one superseded before it settles (the next take or a cancel takes
   over), leaves the missing part to the user. Pure append > 64 chars or
