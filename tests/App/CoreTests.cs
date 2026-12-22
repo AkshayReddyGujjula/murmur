@@ -50,6 +50,7 @@ namespace Murmur.Tests.App
                 TestTextLiveSafe();
                 TestTextPunctuation(baseDir);
                 TestVocabularyTeachingV2();
+                TestMisheardName();
                 TestTextRulesPersistence(baseDir);
                 TestParseTextRules();
                 TestTextPipelineEquivalence();
@@ -976,11 +977,81 @@ namespace Murmur.Tests.App
                 && parsed.PunctuationMode == PunctuationMode.FewerBreaks, "text rules parse punctuation mode");
         }
 
+        private static TextRules NameRules(params string[] terms)
+        {
+            TextRules rules = new TextRules();
+            foreach (string term in terms) rules.Vocabulary.Add(new VocabularyRule { Term = term });
+            return rules;
+        }
+
+        // A misheard Claude, only for users who have the name in their vocabulary. Without it nothing changes.
+        private static void TestMisheardName()
+        {
+            string[][] cases = {
+                // heard | with the name in the vocabulary
+                new[] { "I asked Cloud to water the plants.", "I asked Claude to water the plants." },
+                new[] { "Then Cloud, who was late, said no.", "Then Claude, who was late, said no." },
+                new[] { "We tried it with Cloud.", "We tried it with Claude." },
+                new[] { "We liked Cloud's answer.", "We liked Claude's answer." },
+                new[] { "After lunch, Cloud wrote the letter.", "After lunch, Claude wrote the letter." },
+                new[] { "Use Cloud Code for the garden plan.", "Use Claude Code for the garden plan." },
+                new[] { "We wrote it in Cloud Code and kept it in Cloud.", "We wrote it in Claude Code and kept it in Cloud." },
+                new[] { "My friend claud and Claud again.", "My friend Claude and Claude again." },
+                new[] { "Try cloud Opus, then cloud sonnet or Cloud Haiku.", "Try Claude Opus, then Claude sonnet or Claude Haiku." },
+                new[] { "Cloud Opus wrote it.", "Claude Opus wrote it." },
+                // Products, people, headings and the weather.
+                new[] { "Google Cloud was down, and Julia Cloud knew why.", null },
+                new[] { "We moved to Cloud Storage and Cloud Run.", null },
+                new[] { "They read Cloud Atlas and Cloud Weekly.", null },
+                new[] { "Cloud cover is low. Cloud drifts by.", null },
+                new[] { "The Cloud was grey and our Cloud bill was high.", null },
+                new[] { "A cloud hid the sun, so the cloud code waited.", null },
+                new[] { "Cloudy skies, a McCloud film and the CLOUD team in multi-Cloud.", null },
+                // Quoted text, paths and addresses.
+                new[] { "Type `ask Cloud now` and open C:\\Notes\\Cloud\\plan.txt please.", null },
+                new[] { "Open C:\\Notes\\a.txt with Cloud and `Cloud` and Cloud again.", "Open C:\\Notes\\a.txt with Claude and `Cloud` and Claude again." }
+            };
+            TextRules disabled = NameRules("Claude"), verbatim = NameRules("Claude");
+            disabled.Vocabulary[0].Enabled = false;
+            verbatim.Verbatim = true;
+            TextPipeline none = new TextPipeline(new TextRules()), notEnabled = new TextPipeline(disabled), other = new TextPipeline(NameRules("Claudette"));
+            TextPipeline exact = new TextPipeline(verbatim), name = new TextPipeline(NameRules("Claude")), longer = new TextPipeline(NameRules("Claude Code"));
+            foreach (string[] c in cases)
+            {
+                string expected = c[1] ?? c[0];
+                foreach (TextPipeline off in new[] { none, notEnabled, other })
+                    Check(off.Apply(c[0]) == none.Apply(c[0]) && off.ApplyLiveSafe(c[0]) == c[0], "without the name nothing changes [" + off.Apply(c[0]) + "]");
+                Check(exact.Apply(c[0]) == c[0] && exact.ApplyLiveSafe(c[0]) == c[0], "verbatim keeps [" + c[0] + "]");
+                foreach (TextPipeline on in new[] { name, longer })
+                {
+                    Check(on.Apply(c[0]) == expected, "misheard name [" + on.Apply(c[0]) + "]");
+                    // While typing live a last word is left as it is: the next one decides.
+                    Check(on.ApplyLiveSafe(c[0] + " Then we left.") == expected + " Then we left.", "misheard name, live [" + on.ApplyLiveSafe(c[0] + " Then we left.") + "]");
+                }
+            }
+            Check(name.ApplyLiveSafe("We tried it with Cloud") == "We tried it with Cloud" && name.ApplyLiveSafe("We tried it with Cloud.") == "We tried it with Cloud.",
+                "a last word is not decided while typing live");
+
+            // The user's own entries with the word decide for themselves.
+            TextRules own = NameRules("Claude", "Birch Cloud");
+            own.Replacements.Add(new ReplacementRule { From = "with cloud nine", To = "happy" });
+            TextPipeline ownPipe = new TextPipeline(own);
+            Check(ownPipe.Apply("We asked birch Cloud and Cloud.") == "We asked Birch Cloud and Claude.", "an own term with the word stays [" + ownPipe.Apply("We asked birch Cloud and Cloud.") + "]");
+            Check(ownPipe.Apply("I am with Cloud nine.") == "I am happy.", "an own replacement with the word stays");
+
+            // A longer term sounds like the ordinary words, too.
+            Check(longer.Apply("We changed the cloud code today.") == "We changed the cloud code today.", "the cloud code is no name");
+            Check(longer.Apply("We like cloud code today.") == "We like Claude Code today.", "without an article the longer term is still found");
+            Check(longer.Apply("We wrote it in cloud code today.") == "We wrote it in Claude Code today.", "a small word before the longer term changes nothing");
+            Check(longer.Apply("We wrote it with Google Cloud Code today.") == "We wrote it with Google Cloud Code today.", "a product keeps its name");
+        }
+
         private static void TestVocabularyTeachingV2()
         {
             Check(VocabularyTeaching.IsCommonWordWarningNeeded("mama"), "common word warning for mama");
             Check(VocabularyTeaching.IsCommonWordWarningNeeded("More"), "common word warning for more");
             Check(VocabularyTeaching.IsCommonWordWarningNeeded("order"), "common word warning for order");
+            Check(VocabularyTeaching.IsCommonWordWarningNeeded("cloud"), "common word warning for cloud");
             Check(!VocabularyTeaching.IsCommonWordWarningNeeded("momo"), "no common warning for momo");
             Check(!VocabularyTeaching.IsCommonWordWarningNeeded("murma"), "no common warning for murma");
             Check(!VocabularyTeaching.IsCommonWordWarningNeeded("open mama"), "phrase alias needs no common warning");
