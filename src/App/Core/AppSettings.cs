@@ -49,13 +49,6 @@ namespace Murmur.App.Core
         AltShiftSpace
     }
 
-    public enum EngineMode
-    {
-        AlwaysReady,
-        UnloadWhenIdle,
-        OnDemand
-    }
-
     public enum OverlayPlacement
     {
         BottomCenter,
@@ -67,17 +60,6 @@ namespace Murmur.App.Core
         CurrentWindow,
         OriginalWindow,   // switch back to the start window when the user moved on (TargetRestore)
         CopyOnly          // the user moved on: copy only
-    }
-
-    // Local is the default. Claude and Auto (Claude first, local engine when Claude is unavailable
-    // or a take fails) drive Claude Code's voice dictation with the user's Claude.ai account, which
-    // Anthropic's terms may not allow, so they are opt-in only: AppSettings.ClaudeOptIn must be set
-    // by an explicit confirmation before either takes effect.
-    public enum TranscriberMode
-    {
-        Auto,
-        Claude,
-        Local
     }
 
     public enum LocalBackendMode
@@ -134,8 +116,6 @@ namespace Murmur.App.Core
         public ShortcutBinding PasteLastShortcut = DefaultPasteLast;
         public ShortcutBinding MeetingShortcut = DefaultMeeting;
         public MouseTrigger MouseTrigger = MouseTrigger.None;
-        public EngineMode Engine = EngineMode.UnloadWhenIdle;
-        public int IdleUnloadMinutes = 60;
         public OverlayPlacement Placement = OverlayPlacement.BottomCenter;
         public bool PillAlerts = true;          // the recording pill stretches to show warnings and errors
         public bool KeepHistory = true;
@@ -149,9 +129,6 @@ namespace Murmur.App.Core
         public bool RestoreClipboardAfterPaste = true;
         public bool SendEnterAfterPaste = false;
         public string ModelsDirectory = null;   // null = the default model store under the data folder
-        public TranscriberMode Transcriber = TranscriberMode.Local;  // Claude/Auto need ClaudeOptIn (see Load)
-        public bool ClaudeOptIn = false;        // the user accepted the Claude terms warning (0.3+); never set by default
-        public bool LocalSwitchNotice = false;  // 0.3 moved this install off Claude: the tray owes a one-time notice
         public string LocalModelId = null;      // null = the recommended installed model
         public LocalModelMode LocalModelMode = LocalModelMode.Auto;
         public bool AdaptiveMicDsp = true;
@@ -206,13 +183,8 @@ namespace Murmur.App.Core
             try
             {
                 string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                // INI files from earlier releases can omit either engine setting.
-                result.Engine = EngineMode.AlwaysReady;
-                result.IdleUnloadMinutes = 15;
                 result.ShortcutMode = ShortcutMode.Toggle;
                 result.SetupCompleted = true;   // a settings file from before first-run setup existed
-                result.Transcriber = TranscriberMode.Auto;   // the pre-0.3 default; moved to Local below
-                bool claudeOptInSeen = false;   // files written by 0.3+ always carry ClaudeOptIn
                 bool localModelModeSeen = false;
                 ShortcutBinding dictation = null;
                 bool pasteTargetChosen = false;   // files written by 0.2+ carry PasteTargetChosen=True
@@ -279,22 +251,6 @@ namespace Murmur.App.Core
                         {
                             MouseTrigger parsedMouse = (MouseTrigger)Enum.Parse(typeof(MouseTrigger), value, true);
                             if (Enum.IsDefined(typeof(MouseTrigger), parsedMouse)) result.MouseTrigger = parsedMouse;
-                        }
-                        else if (string.Equals(key, "Engine", StringComparison.OrdinalIgnoreCase))
-                        {
-                            EngineMode parsedEngine = (EngineMode)Enum.Parse(typeof(EngineMode), value, true);
-                            if (Enum.IsDefined(typeof(EngineMode), parsedEngine))
-                            {
-                                result.Engine = parsedEngine;
-                            }
-                        }
-                        else if (string.Equals(key, "IdleUnloadMinutes", StringComparison.OrdinalIgnoreCase))
-                        {
-                            int parsedInt;
-                            if (int.TryParse(value, out parsedInt))
-                            {
-                                result.IdleUnloadMinutes = parsedInt;
-                            }
                         }
                         else if (string.Equals(key, "PillAlerts", StringComparison.OrdinalIgnoreCase))
                         {
@@ -383,11 +339,6 @@ namespace Murmur.App.Core
                         else if (string.Equals(key, "ModelsDirectory", StringComparison.OrdinalIgnoreCase))
                         {
                             result.ModelsDirectory = CleanDirectory(value);
-                        }
-                        else if (string.Equals(key, "Transcriber", StringComparison.OrdinalIgnoreCase))
-                        {
-                            TranscriberMode parsedTranscriber = (TranscriberMode)Enum.Parse(typeof(TranscriberMode), value, true);
-                            if (Enum.IsDefined(typeof(TranscriberMode), parsedTranscriber)) result.Transcriber = parsedTranscriber;
                         }
                         else if (string.Equals(key, "LocalModelId", StringComparison.OrdinalIgnoreCase))
                         {
@@ -530,29 +481,10 @@ namespace Murmur.App.Core
                             int parsedRetentionDays;
                             if (int.TryParse(value, out parsedRetentionDays)) result.TakeBackupRetentionDays = parsedRetentionDays;
                         }
-                        else if (string.Equals(key, "ClaudeOptIn", StringComparison.OrdinalIgnoreCase))
-                        {
-                            bool parsedOptIn;
-                            claudeOptInSeen = true;
-                            if (TryParseBool(value, out parsedOptIn)) result.ClaudeOptIn = parsedOptIn;
-                        }
-                        else if (string.Equals(key, "LocalSwitchNotice", StringComparison.OrdinalIgnoreCase))
-                        {
-                            bool parsedNotice;
-                            if (TryParseBool(value, out parsedNotice)) result.LocalSwitchNotice = parsedNotice;
-                        }
                     }
                     catch
                     {
                     }
-                }
-                // Claude is opt-in only. Claude or Auto without an explicit opt-in becomes Local. A file
-                // from before 0.3 (no ClaudeOptIn key) that was on Claude or Auto, including by default,
-                // also asks the tray for a one-time notice explaining the switch.
-                if (result.Transcriber != TranscriberMode.Local && !result.ClaudeOptIn)
-                {
-                    if (!claudeOptInSeen) result.LocalSwitchNotice = true;
-                    result.Transcriber = TranscriberMode.Local;
                 }
                 // One-time move to the 0.2 default: older Murmur always saved PasteInto=CurrentWindow, so a
                 // file without the 0.2 marker moves to "paste where I started". Once saved with the marker,
@@ -568,7 +500,6 @@ namespace Murmur.App.Core
                     result.LocalModelMode = LocalModelMode.Specific;
                 // DictationShortcut wins over the legacy Hotkey key wherever either appears.
                 if (dictation != null) result.DictationShortcut = dictation;
-                result.IdleUnloadMinutes = Clamp(result.IdleUnloadMinutes, 1, 240);
                 result.HistoryLimit = Clamp(result.HistoryLimit, 1, 200);
                 result.LocalIdleMinutes = Clamp(result.LocalIdleMinutes, 1, 240);
                 result.MeetingAudioRetentionDays = Clamp(result.MeetingAudioRetentionDays, 0, 3650);
@@ -582,13 +513,12 @@ namespace Murmur.App.Core
             catch (DirectoryNotFoundException) { return result; }
             catch
             {
-                return new AppSettings { Engine = EngineMode.AlwaysReady, IdleUnloadMinutes = 15, ShortcutMode = ShortcutMode.Toggle, SetupCompleted = true };
+                return new AppSettings { ShortcutMode = ShortcutMode.Toggle, SetupCompleted = true };
             }
         }
 
         public void Save(string path)
         {
-            IdleUnloadMinutes = Clamp(IdleUnloadMinutes, 1, 240);
             HistoryLimit = Clamp(HistoryLimit, 1, 200);
             LocalIdleMinutes = Clamp(LocalIdleMinutes, 1, 240);
             MeetingAudioRetentionDays = Clamp(MeetingAudioRetentionDays, 0, 3650);
@@ -606,8 +536,6 @@ namespace Murmur.App.Core
             lines.Add("PasteLastShortcut=" + PasteLastShortcut.ToString());
             lines.Add("MeetingShortcut=" + MeetingShortcut.ToString());
             lines.Add("MouseTrigger=" + MouseTrigger.ToString());
-            lines.Add("Engine=" + Engine.ToString());
-            lines.Add("IdleUnloadMinutes=" + IdleUnloadMinutes.ToString());
             lines.Add("Placement=" + Placement.ToString());
             lines.Add("PillAlerts=" + PillAlerts.ToString());
             lines.Add("KeepHistory=" + KeepHistory.ToString());
@@ -623,9 +551,6 @@ namespace Murmur.App.Core
             lines.Add("SendEnterAfterPaste=" + SendEnterAfterPaste.ToString());
             ModelsDirectory = CleanDirectory(ModelsDirectory);
             lines.Add("ModelsDirectory=" + (ModelsDirectory ?? ""));
-            lines.Add("Transcriber=" + Transcriber.ToString());
-            lines.Add("ClaudeOptIn=" + ClaudeOptIn.ToString());
-            lines.Add("LocalSwitchNotice=" + LocalSwitchNotice.ToString());
             LocalModelId = CleanModelId(LocalModelId);
             lines.Add("LocalModelId=" + (LocalModelId ?? ""));
             lines.Add("LocalModelMode=" + LocalModelMode.ToString());

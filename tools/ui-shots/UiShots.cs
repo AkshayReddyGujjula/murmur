@@ -230,7 +230,7 @@ namespace Murmur.UiShots
                     for (int take = 0; take < takes; take++)
                     {
                         int words = 20 + random.Next(180);
-                        stats.Record(when.AddMinutes(take * 37), words, words * 6, words * 900L, take % 3 == 0 ? StatsEngine.Local : StatsEngine.Claude);
+                        stats.Record(when.AddMinutes(take * 37), words, words * 6, words * 900L);
                     }
                 }
                 stats.Flush();
@@ -529,12 +529,6 @@ namespace Murmur.UiShots
                 items.Add(TrayEntry("Settings...", false, false));
                 items.Add(TrayEntry("Update Murmur", false, false));
                 items.Add(TrayEntry("Run setup...", false, false));
-                TrayItem account = TrayEntry("Account", false, false);
-                account.Children.Add(TrayEntry("Sign in to Claude...", false, false));
-                account.Children.Add(TrayEntry("Run Claude first-time setup...", false, false));
-                account.Children.Add(TraySeparator());
-                account.Children.Add(TrayEntry("Restart Claude engine", false, false));
-                items.Add(account);
                 items.Add(TraySeparator());
                 items.Add(TrayEntry("Quit Murmur", false, false));
 
@@ -636,18 +630,18 @@ namespace Murmur.UiShots
                 ShowOffscreen(form);
                 Pump(500);
                 Size normalClient = form.ClientSize;
-                string[] slugs = { "welcome", "transcriber", "microphone", "offline-model", "shortcuts", "meetings", "try-it", "finish" };
-                // Microphone (2) is captured last, built by hand: Go() would
+                string[] slugs = { "welcome", "microphone", "offline-model", "shortcuts", "meetings", "try-it", "finish" };
+                // Microphone (1) is captured last, built by hand: Go() would
                 // start the real MicLevelMeter, and the harness never opens
                 // the microphone.
-                int[] order = { 0, 1, 3, 4, 5, 6, 7 };
+                int[] order = { 0, 2, 3, 4, 5, 6 };
                 foreach (int index in order)
                 {
                     int step = index;
                     Step("setup page " + slugs[step], delegate
                     {
                         form.Go(step);
-                        Pump(step == SetupForm.OfflineModel ? 7000 : step == SetupForm.Transcriber ? 900 : 700);
+                        Pump(step == SetupForm.OfflineModel ? 7000 : 700);
                         Panel scrollable = GetSetupStepPanel(form, step);
                         if (step == SetupForm.Meetings)
                         {
@@ -741,7 +735,7 @@ namespace Murmur.UiShots
                 OverlayShot(overlay, presenter, OverlayMode.Done, "Copied", true, "overlay-done-copied.png", "Overlay pill: Done notice, compact check (\"Copied\")");
                 OverlayShot(overlay, presenter, OverlayMode.Done, "Copied - press Ctrl+V to paste", false, "overlay-notice-copied-paste.png", "Overlay pill: Done notice with guidance text");
                 OverlayShot(overlay, presenter, OverlayMode.Error, "No speech detected", false, "overlay-error-nospeech.png", "Overlay pill: Error notice (\"No speech detected\")");
-                OverlayShot(overlay, presenter, OverlayMode.Error, "Claude Code not found - open tray menu", false, "overlay-error-long.png", "Overlay pill: long Error notice (width fits text)");
+                OverlayShot(overlay, presenter, OverlayMode.Error, "Selected model isn't downloaded - open Settings", false, "overlay-error-long.png", "Overlay pill: long Error notice (width fits text)");
                 SetOverlayFloat(overlay, "smoothYouLevel", 0.75f);
                 SetOverlayFloat(overlay, "smoothThemLevel", 0.35f);
                 OverlayShot(overlay, presenter, OverlayMode.Meeting, "12:34", false, "overlay-meeting.png", "Overlay pill: Meeting recording (elapsed clock, You/Them dots)");
@@ -749,10 +743,10 @@ namespace Murmur.UiShots
                 // Offline live preview: the stock recording pill with the caption card under it
                 // (only when the caption is enabled). Rendered on a dark backdrop and on a mock
                 // work area so the position relative to the screen edge is visible.
-                Step("overlay claude recording", delegate
+                Step("overlay plain recording", delegate
                 {
                     LiveOverlayShot(overlay, presenter, true, null, null,
-                        "overlay-claude-recording.png", "Claude mode recording pill (reference for every live-preview mode)");
+                        "overlay-plain-recording.png", "Recording pill without a preview (reference for every live-preview mode)");
                 });
                 Step("overlay live caption", delegate
                 {

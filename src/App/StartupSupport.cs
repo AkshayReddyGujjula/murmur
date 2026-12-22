@@ -3,19 +3,11 @@ using System.Threading;
 
 namespace Murmur.App
 {
-    // Command-line boundaries are kept pure so the tests can prove --export-prompt stays an
-    // early, inert path and --background is the only quiet-launch switch.
+    // Command-line boundaries are kept pure so the tests can prove --background is the only
+    // quiet-launch switch.
     internal static class StartupArguments
     {
-        internal const string ExportPromptSwitch = "--export-prompt";
         internal const string BackgroundSwitch = "--background";
-
-        public static bool IsPromptExport(string[] args)
-        {
-            return args != null
-                && args.Length == 2
-                && String.Equals(args[0], ExportPromptSwitch, StringComparison.Ordinal);
-        }
 
         public static bool IsBackground(string[] args)
         {

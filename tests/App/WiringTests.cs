@@ -122,6 +122,7 @@ namespace Murmur.Tests.App
                 ResumeRecyclesTheWorkerOnce();
                 NextTakeWaitsForThisOne();
                 QueuedStartIsUsedOnce();
+                OldEngineSettingsRunLocally();
                 QueuedTakeReadsTheCaretLater();
                 SecondMeetingIsRefused();
                 PillAlertsReplaceTrayNotices();
@@ -4259,7 +4260,7 @@ namespace Murmur.Tests.App
                 take.Return();
                 Check(take.Paused && take.Sent.Count == 0, "a caret that is not where the take began gets nothing");
                 Set(take.App, "_stopping", true);
-                Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Hello world", null, false, false, false),
+                Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Hello world", null, false, false),
                     "nothing typed live: the normal delivery runs");
             }
             using (AwayHarness take = VerifiedTake())
@@ -4889,7 +4890,7 @@ namespace Murmur.Tests.App
                 int inputs = 0;
                 UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
                 Set(take.App, "_stopping", true);
-                Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world again", null, false, false, false), "the final patch is handled");
+                Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world again", null, false, false), "the final patch is handled");
                 Check(inputs == " again".Length * 2, "the final patch is sent (got " + inputs + " inputs)");
             }
         }
@@ -5120,13 +5121,15 @@ namespace Murmur.Tests.App
 
         private static void RejectLateTranscript(int current, int delivered, string scenario)
         {
-            // Deliberately leave every dependency null. A stale callback must return
+            // Deliberately leave every dependency but the log null. A stale callback must return
             // before touching the meter, history, clipboard, overlay, or engine.
-            // No real app, audio device, clipboard, or provider is created here.
+            // No real app, audio device or clipboard is created here.
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
             typeof(TrayApp).GetField("_takeId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, current);
-            MethodInfo callback = typeof(TrayApp).GetMethod("OnTakeTranscript", BindingFlags.Instance | BindingFlags.NonPublic);
-            try { callback.Invoke(app, new object[] { delivered, "late transcript" }); }
+            Set(app, "_takeLocal", current != 0);
+            Set(app, "_log", new AppLog(Path.Combine(Path.GetTempPath(), "murmur-late.log")));
+            MethodInfo callback = typeof(TrayApp).GetMethod("OnLocalResult", BindingFlags.Instance | BindingFlags.NonPublic);
+            try { callback.Invoke(app, new object[] { delivered, new LocalOutcome { Ok = true, Text = "late transcript" } }); }
             catch (TargetInvocationException error)
             {
                 throw new Exception(scenario + " reached side effects", error.InnerException);
@@ -5621,7 +5624,7 @@ namespace Murmur.Tests.App
                 if (queue.Count != 0 || typeTimer.Enabled)
                     throw new Exception("early foreign input stops queued live typing");
                 MethodInfo deliver = type.GetMethod("TryDeliverLiveTypedTake", fields);
-                object handled = deliver.Invoke(app, new object[] { 5, "final words", null, false, false, false });
+                object handled = deliver.Invoke(app, new object[] { 5, "final words", null, false, false });
                 if ((bool)handled)
                     throw new Exception("with nothing typed live, final delivery must run normally");
 
@@ -6269,7 +6272,7 @@ namespace Murmur.Tests.App
             MethodInfo schedule = typeof(TrayApp).GetMethod("ScheduleIdleCheck", BindingFlags.Instance | BindingFlags.NonPublic);
             FieldInfo timerField = typeof(TrayApp).GetField("_idleTimer", BindingFlags.Instance | BindingFlags.NonPublic);
 
-            // Completely idle (no Claude engine Ready, no rescue audio) -> no timer created/enabled.
+            // Completely idle (no rescue audio) -> no timer created/enabled.
             schedule.Invoke(app, null);
             Timer t = (Timer)timerField.GetValue(app);
             if (t != null && t.Enabled) throw new Exception("idle timer must stay stopped when nothing needs expiry");
@@ -6624,6 +6627,7 @@ namespace Murmur.Tests.App
             private readonly Murmur.App.Audio.MicLevelMeter mic;
             private readonly Control ui = new Control();
             private Murmur.App.Ui.OverlayWindow indicator;
+            private LocalTranscriber ready;
             private readonly string root = Path.Combine(Path.GetTempPath(), "murmur-take-" + Guid.NewGuid().ToString("N"));
 
             public TakeHarness(ShortcutMode mode)
@@ -6645,7 +6649,6 @@ namespace Murmur.Tests.App
                 Set(App, "_ui", ui);
                 Set(App, "_input", Hook);
                 Set(App, "_dedup", new ShortcutDeduper());
-                Set(App, "_claudeHealth", new ClaudeHealth());
                 Set(App, "_clipboardRestore", new ClipboardRestore());
                 Set(App, "_localLock", new object());
                 Set(App, "_cachedChunkLock", new object());
@@ -6700,14 +6703,16 @@ namespace Murmur.Tests.App
             }
 
             // From here on a new take gets past every check and then stops, because the voice
-            // indicator fails: the target is chosen, but no engine and no microphone is started.
+            // indicator fails: the target is chosen, but no worker and no microphone is started.
             public void LetTakesBegin()
             {
-                string claude = Path.Combine(root, "claude.exe");
-                File.WriteAllText(claude, "");
-                Settings.Transcriber = TranscriberMode.Claude;
-                Settings.ClaudeOptIn = true;
-                Set(App, "_claudePath", claude);
+                string models = WriteChunkTestModels(root, "parakeet-unified-en-0.6b-Q8_0.gguf");
+                ready = new LocalTranscriber(delegate { return LocalHardwareFacts.Unknown(); });
+                ready.Configure(new LocalEngineConfig { WorkerPath = "unused.exe", WorkerArguments = new[] { "--fake-worker" }, ModelsRoot = models });
+                string why;
+                Check(ready.IsReady(out why), "the test now has a speech model");
+                Set(App, "_local", ready);
+                Set(App, "_localConfigured", true);
                 indicator = new Murmur.App.Ui.OverlayWindow();
                 indicator.VisibleChanged += delegate { Set(App, "_overlayFailed", true); };
                 Set(App, "_overlay", indicator);
@@ -6744,6 +6749,7 @@ namespace Murmur.Tests.App
                 Hook.Dispose();
                 mic.Dispose();
                 Local.Dispose();
+                if (ready != null) ready.Dispose();
                 Overlay.Dispose();
                 if (indicator != null) indicator.Dispose();
                 ui.Dispose();
@@ -6920,6 +6926,38 @@ namespace Murmur.Tests.App
                 Call(take.App, "CancelPendingPaste");
                 Check(take.StartTried, "Hybrid: and starts hands-free");
             }
+        }
+
+        // Settings of Murmur up to 0.4.1 that name another engine: a press uses the local engine, and
+        // without a speech model it says so like on any other PC.
+        private static void OldEngineSettingsRunLocally()
+        {
+            string folder = TempFolder();
+            try
+            {
+                foreach (string choice in new[] { "Claude", "Auto" })
+                {
+                    string path = Path.Combine(folder, "settings.ini");
+                    File.WriteAllText(path, "ShortcutMode=Toggle\r\nEngine=OnDemand\r\nTranscriber=" + choice + "\r\nClaudeOptIn=True\r\nKeepHistory=False\r\nModelsDirectory=" + folder + "\r\n");
+                    foreach (bool model in new[] { false, true })
+                    {
+                        using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                        {
+                            Set(take.App, "_settings", AppSettings.Load(path));
+                            Set(take.App, "_takeId", 0);
+                            Set(take.App, "_takeLocal", false);
+                            take.Hook.SetTakeActive(false);
+                            if (model) take.LetTakesBegin();
+                            else Check((string)Call(take.App, "LaunchHint") == "No local model - open Settings", choice + ": the launch hint names the missing model");
+                            take.Shortcut(ShortcutAction.Start);
+                            if (model) Check(take.BegunTarget != null, choice + ": with a model the take begins");
+                            else Check(take.StartTried && Murmur.App.Ui.PillAlerts.ForMessage(false, take.Overlay.AccessibleName) != null, choice + ": without a model the pill says what is missing");
+                            Check(take.Log.IndexOf("ERROR", StringComparison.OrdinalIgnoreCase) < 0, choice + ": nothing fails");
+                        }
+                    }
+                }
+            }
+            finally { Directory.Delete(folder, true); }
         }
 
         private static void QueuedStartIsUsedOnce()
@@ -7168,8 +7206,7 @@ namespace Murmur.Tests.App
         // The sentences the app really uses must all reach an alert, also after someone rewords them.
         private static void PillAlertWordsMatchTheApp()
         {
-            foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
-                MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
+            foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
                 "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
             Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
@@ -7190,14 +7227,14 @@ namespace Murmur.Tests.App
             string[] normal = { "Copied", "Pasted", "Typed", "Ctrl+V" }; // the last one is CopiedNotice's shortcut
             System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
                 @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|public const string (" + LiveMessageNames() + @") =|"
-                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
             System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
             object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
             List<string> used = new List<string>();
             string wrong = "";
             int messages = 0;
             string root = Path.Combine(Environment.CurrentDirectory, "src", "App");
-            foreach (string folder in new[] { "", "Audio", "Core", "Engine", "Local" })
+            foreach (string folder in new[] { "", "Audio", "Core", "Local" })
                 foreach (string file in Directory.GetFiles(Path.Combine(root, folder), "*.cs"))
                     foreach (System.Text.RegularExpressions.Match statement in shown.Matches(File.ReadAllText(file, Encoding.UTF8)))
                         foreach (System.Text.RegularExpressions.Match match in literal.Matches(statement.Value))
@@ -7465,7 +7502,7 @@ namespace Murmur.Tests.App
                     Call(take.App, "CheckLiveTargetEditable", arguments);
                     Call(take.App, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "", "hello world", true));
                     Check(take.Flag("_liveShownCaption") && Get<StringBuilder>(take.App, "_liveTypedBuilder").Length == 0, "the caption still shows the words");
-                    Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world", null, false, false, false), "the final text is delivered normally");
+                    Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world", null, false, false), "the final text is delivered normally");
                     Check(take.Log.IndexOf("Live typing skipped for take 5: focused element is not editable.", StringComparison.Ordinal) > 0
                         && take.Log.IndexOf("hello", StringComparison.Ordinal) < 0, "the log says why, without any text");
                 }
@@ -8076,7 +8113,7 @@ namespace Murmur.Tests.App
                     Get<StringBuilder>(take.App, "_liveTypedBuilder").Append("we use wasapi");
                     Set(take.App, "_liveTypingDiverged", true);
                     Set(take.App, "_stopping", true);
-                    Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Today we use WASAPI here", null, false, false, false), "the diverged take is handled");
+                    Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Today we use WASAPI here", null, false, false), "the diverged take is handled");
                     Timer poll = Get<Timer>(take.App, "_correctionTimer");
                     if (poll != null) poll.Dispose();
                     if (editorId == null) Check(learner.PendingChecks.Count == 0, "an unknown editor is not watched");

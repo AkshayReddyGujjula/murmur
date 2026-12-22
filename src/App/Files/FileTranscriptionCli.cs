@@ -39,7 +39,7 @@ namespace Murmur.App.Files
             "Usage: Murmur.exe --transcribe <file> [--out <folder>] [--format txt|md|srt|vtt|all]\r\n" +
             "\r\n" +
             "Transcribes an audio or video file offline with the configured local speech model\r\n" +
-            "(never Claude) and writes the transcript next to the file, or into --out.\r\n" +
+            "and writes the transcript next to the file, or into --out.\r\n" +
             "  <file>          audio/video file Windows Media Foundation can decode (wav, mp3,\r\n" +
             "                  m4a/aac, flac, wma, mp4, mov, mkv/webm where codecs exist)\r\n" +
             "  --out <folder>  write transcripts into this folder instead of next to the file\r\n" +

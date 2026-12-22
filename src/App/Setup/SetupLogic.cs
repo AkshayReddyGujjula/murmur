@@ -5,52 +5,6 @@ using Murmur.App.Core;
 
 namespace Murmur.App.Setup
 {
-    // Window messages between the setup process and the tray. Requests go to the tray's
-    // message-only window (SettingsIpc.TrayWindowTitle); the Claude status comes back to the
-    // wizard's own top-level window.
-    internal static class SetupIpc
-    {
-        internal const string SetupRequest = "Murmur.SetupRequest";            // wParam = action, lParam = wizard window
-        internal const string ClaudeStatusReply = "Murmur.SetupClaudeStatus";  // wParam = ClaudeStatus
-        internal const int CheckClaude = 1, InstallClaude = 2, SignIn = 3, FirstTimeSetup = 4;
-
-        internal static bool IsKnownAction(int action)
-        {
-            return action >= CheckClaude && action <= FirstTimeSetup;
-        }
-
-        // What the tray does with a verified wizard request. Install and sign-in need Claude to be
-        // allowed (never in Local-only mode); an account window never cancels a take in progress.
-        internal static SetupRoute Route(int action, bool claudeAllowed, bool claudeInstalled, bool takeActive, bool accountBusy)
-        {
-            if (!IsKnownAction(action)) return SetupRoute.Ignore;
-            if (action == CheckClaude) return SetupRoute.Check;
-            if (!claudeAllowed) return SetupRoute.NotAllowed;
-            if (action == InstallClaude) return SetupRoute.Install;
-            if (!claudeInstalled) return SetupRoute.NotInstalled;
-            if (takeActive || accountBusy) return SetupRoute.Busy;
-            return SetupRoute.Account;
-        }
-    }
-
-    internal enum SetupRoute { Ignore, Check, Install, Account, NotInstalled, Busy, NotAllowed }
-
-    // What the tray found when the wizard asked about Claude Code.
-    internal enum ClaudeStatus { Unknown = 0, NotInstalled = 1, SignedOut = 2, SignedIn = 3, Busy = 4, Installing = 5 }
-
-    internal static class ClaudeAuth
-    {
-        // `claude auth status` prints JSON with "loggedIn" and exits 1 when signed out. Anything else
-        // (a timeout, a changed format) is Unknown: never claim a sign-in that was not reported.
-        public static ClaudeStatus Parse(int exitCode, string output)
-        {
-            string compact = (output ?? "").Replace(" ", "").Replace("\t", "");
-            if (exitCode != 0 && compact.IndexOf("\"loggedIn\":false", StringComparison.Ordinal) >= 0) return ClaudeStatus.SignedOut;
-            if (exitCode == 0 && compact.IndexOf("\"loggedIn\":true", StringComparison.Ordinal) >= 0) return ClaudeStatus.SignedIn;
-            return ClaudeStatus.Unknown;
-        }
-    }
-
     internal enum FirstRunAction { None, MarkCompleted, Offer }
 
     // What the tray does about setup when it starts.
@@ -339,8 +293,6 @@ namespace Murmur.App.Setup
     // settings.ini, so the Settings window or the tray menu can change other things meanwhile.
     internal sealed class SetupChoices
     {
-        public TranscriberMode Transcriber;
-        public bool ClaudeOptIn;   // set only by the user's yes to the Claude warning in this wizard (or earlier)
         public string ModelsDirectory, LocalModelId, RuntimeDirectory, MeetingsDirectory;
         public ShortcutBinding Dictation, PasteLast, Meeting;
         public ShortcutMode Mode;
@@ -359,8 +311,6 @@ namespace Murmur.App.Setup
         private static SetupChoices Copy(AppSettings s)
         {
             SetupChoices c = new SetupChoices();
-            c.Transcriber = s.Transcriber;
-            c.ClaudeOptIn = s.ClaudeOptIn;
             c.ModelsDirectory = s.ModelsDirectory;
             c.LocalModelId = s.LocalModelId;
             c.RuntimeDirectory = s.RuntimeDirectory;
@@ -379,8 +329,6 @@ namespace Murmur.App.Setup
         public void ApplyTo(AppSettings s)
         {
             SetupChoices b = _baseline ?? new SetupChoices();
-            if (ClaudeOptIn && !b.ClaudeOptIn) s.ClaudeOptIn = true;   // an opt-in is never withdrawn by the wizard
-            if (Transcriber != b.Transcriber) s.Transcriber = Transcriber;
             if (!SamePath(ModelsDirectory, b.ModelsDirectory)) s.ModelsDirectory = ModelsDirectory;
             if (!SamePath(LocalModelId, b.LocalModelId)) s.LocalModelId = LocalModelId;
             if (!SamePath(RuntimeDirectory, b.RuntimeDirectory)) s.RuntimeDirectory = RuntimeDirectory;

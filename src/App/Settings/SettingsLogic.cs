@@ -6,19 +6,18 @@ using Murmur.App.Core;
 namespace Murmur.App.Settings
 {
     // What the tray must re-apply after the settings window saved. Settings it reads live
-    // (paste options, idle minutes, private clipboard) need no action beyond the reload.
+    // (paste options, private clipboard) need no action beyond the reload.
     [Flags]
     internal enum SettingsChange
     {
         None = 0,
         Shortcuts = 1,      // hook configuration or RegisterHotKey fallback
-        Engine = 2,         // Claude lifetime mode
         Overlay = 4,        // overlay placement
         KeepHistory = 8,    // history on/off (off clears and deletes the file)
         HistoryLimit = 16,  // trim the in-memory history
         Paste = 32,         // auto paste or destination: cancel a pending paste
         Models = 64,        // models folder: reconfigure the local engine
-        Local = 128,        // transcriber or local engine options: reconfigure, apply Claude lifetime
+        Local = 128,        // local engine options: reconfigure
         Meetings = 256,     // meetings directory, retention, echo dedup, meeting detection
         Backups = 512       // dictation backup policy or retention days
     }
@@ -34,13 +33,12 @@ namespace Murmur.App.Settings
                 || !Equals(before.MeetingShortcut, after.MeetingShortcut) || before.MouseTrigger != after.MouseTrigger
                 || before.EscapeCancels != after.EscapeCancels)
                 change |= SettingsChange.Shortcuts;
-            if (before.Engine != after.Engine) change |= SettingsChange.Engine;
             if (before.Placement != after.Placement) change |= SettingsChange.Overlay;
             if (before.KeepHistory != after.KeepHistory) change |= SettingsChange.KeepHistory;
             if (before.HistoryLimit != after.HistoryLimit) change |= SettingsChange.HistoryLimit;
             if (before.AutoPaste != after.AutoPaste || before.PasteInto != after.PasteInto) change |= SettingsChange.Paste;
             if (!String.Equals(before.ModelsDirectory, after.ModelsDirectory, StringComparison.OrdinalIgnoreCase)) change |= SettingsChange.Models;
-            if (before.Transcriber != after.Transcriber || before.ClaudeOptIn != after.ClaudeOptIn || before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
+            if (before.LocalBackend != after.LocalBackend || before.LocalStyle != after.LocalStyle
                 || before.LocalIdleMinutes != after.LocalIdleMinutes
                 || before.LocalModelMode != after.LocalModelMode
                 || before.LivePreview != after.LivePreview

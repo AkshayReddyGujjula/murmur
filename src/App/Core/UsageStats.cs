@@ -7,21 +7,13 @@ using System.Threading;
 
 namespace Murmur.App.Core
 {
-    // Which engine produced a take. Auto rescues count as Local because the text really
-    // came from the local model.
-    public enum StatsEngine
-    {
-        Claude = 0,
-        Local = 1
-    }
-
     public sealed class UsageStatsTotals
     {
         public long Words;
         public long Characters;
         public long DurationMs;
         public long Takes;
-        public long ClaudeTakes;
+        public long OtherTakes;     // takes of older versions that did not run on the local engine
         public long LocalTakes;
 
         public double WordsPerMinute
@@ -42,7 +34,7 @@ namespace Murmur.App.Core
         public long Characters { get; internal set; }
         public long DurationMs { get; internal set; }
         public long Takes { get; internal set; }
-        public long ClaudeTakes { get; internal set; }
+        public long OtherTakes { get; internal set; }
         public long LocalTakes { get; internal set; }
 
         public double WordsPerMinute
@@ -133,12 +125,12 @@ namespace Murmur.App.Core
 
         // Called on the UI thread after a take. It only touches the in-memory totals and
         // arms the background writer; it never waits for the disk.
-        public void Record(int words, int characters, long durationMs, StatsEngine engine)
+        public void Record(int words, int characters, long durationMs)
         {
-            Record(_clock(), words, characters, durationMs, engine);
+            Record(_clock(), words, characters, durationMs);
         }
 
-        public void Record(DateTime localTime, int words, int characters, long durationMs, StatsEngine engine)
+        public void Record(DateTime localTime, int words, int characters, long durationMs)
         {
             if (!Enabled) return;
             if (words < 0) words = 0;
@@ -168,16 +160,8 @@ namespace Murmur.App.Core
                 _allTime.Characters += characters;
                 _allTime.DurationMs += durationMs;
                 _allTime.Takes++;
-                if (engine == StatsEngine.Local)
-                {
-                    entry.LocalTakes++;
-                    _allTime.LocalTakes++;
-                }
-                else
-                {
-                    entry.ClaudeTakes++;
-                    _allTime.ClaudeTakes++;
-                }
+                entry.LocalTakes++;
+                _allTime.LocalTakes++;
                 _dirty = true;
             }
             ArmTimer();
@@ -410,7 +394,7 @@ namespace Murmur.App.Core
             target.Characters += source.Characters;
             target.DurationMs += source.DurationMs;
             target.Takes += source.Takes;
-            target.ClaudeTakes += source.ClaudeTakes;
+            target.OtherTakes += source.OtherTakes;
             target.LocalTakes += source.LocalTakes;
         }
 
@@ -420,7 +404,7 @@ namespace Murmur.App.Core
             target.Characters += source.Characters;
             target.DurationMs += source.DurationMs;
             target.Takes += source.Takes;
-            target.ClaudeTakes += source.ClaudeTakes;
+            target.OtherTakes += source.OtherTakes;
             target.LocalTakes += source.LocalTakes;
         }
 
@@ -438,7 +422,7 @@ namespace Murmur.App.Core
             copy.Characters = source.Characters;
             copy.DurationMs = source.DurationMs;
             copy.Takes = source.Takes;
-            copy.ClaudeTakes = source.ClaudeTakes;
+            copy.OtherTakes = source.OtherTakes;
             copy.LocalTakes = source.LocalTakes;
             return copy;
         }
@@ -471,15 +455,15 @@ namespace Murmur.App.Core
                         string[] parts = line.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
                         if (parts.Length == 7 && parts[0] == "A")
                         {
-                            long words, characters, duration, takes, claude, local;
+                            long words, characters, duration, takes, other, local;
                             if (!TryReadLong(parts[1], out words) || !TryReadLong(parts[2], out characters)
                                 || !TryReadLong(parts[3], out duration) || !TryReadLong(parts[4], out takes)
-                                || !TryReadLong(parts[5], out claude) || !TryReadLong(parts[6], out local)) continue;
+                                || !TryReadLong(parts[5], out other) || !TryReadLong(parts[6], out local)) continue;
                             file.AllTime.Words = words;
                             file.AllTime.Characters = characters;
                             file.AllTime.DurationMs = duration;
                             file.AllTime.Takes = takes;
-                            file.AllTime.ClaudeTakes = claude;
+                            file.AllTime.OtherTakes = other;
                             file.AllTime.LocalTakes = local;
                             file.HasAllTime = true;
                         }
@@ -488,16 +472,16 @@ namespace Murmur.App.Core
                             DateTime day;
                             if (!DateTime.TryParseExact(parts[1], "yyyy-MM-dd", CultureInfo.InvariantCulture,
                                 DateTimeStyles.None, out day)) continue;
-                            long words, characters, duration, takes, claude, local;
+                            long words, characters, duration, takes, other, local;
                             if (!TryReadLong(parts[2], out words) || !TryReadLong(parts[3], out characters)
                                 || !TryReadLong(parts[4], out duration) || !TryReadLong(parts[5], out takes)
-                                || !TryReadLong(parts[6], out claude) || !TryReadLong(parts[7], out local)) continue;
+                                || !TryReadLong(parts[6], out other) || !TryReadLong(parts[7], out local)) continue;
                             UsageStatsDay entry = new UsageStatsDay(day);
                             entry.Words = words;
                             entry.Characters = characters;
                             entry.DurationMs = duration;
                             entry.Takes = takes;
-                            entry.ClaudeTakes = claude;
+                            entry.OtherTakes = other;
                             entry.LocalTakes = local;
                             file.Days[entry.Day] = entry;
                         }
@@ -524,10 +508,10 @@ namespace Murmur.App.Core
             days.Sort(delegate(UsageStatsDay left, UsageStatsDay right) { return left.Day.CompareTo(right.Day); });
             StringBuilder text = new StringBuilder();
             text.Append(Header).Append('\n');
-            AppendLine(text, "A", null, all.Words, all.Characters, all.DurationMs, all.Takes, all.ClaudeTakes, all.LocalTakes);
+            AppendLine(text, "A", null, all.Words, all.Characters, all.DurationMs, all.Takes, all.OtherTakes, all.LocalTakes);
             foreach (UsageStatsDay day in days)
                 AppendLine(text, "D", day.Day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    day.Words, day.Characters, day.DurationMs, day.Takes, day.ClaudeTakes, day.LocalTakes);
+                    day.Words, day.Characters, day.DurationMs, day.Takes, day.OtherTakes, day.LocalTakes);
             string temp = path + ".tmp";
             File.WriteAllText(temp, text.ToString(), new UTF8Encoding(false));
             try
@@ -543,7 +527,7 @@ namespace Murmur.App.Core
         }
 
         private static void AppendLine(StringBuilder text, string tag, string day,
-            long words, long characters, long durationMs, long takes, long claude, long local)
+            long words, long characters, long durationMs, long takes, long other, long local)
         {
             text.Append(tag);
             if (day != null) text.Append(' ').Append(day);
@@ -551,7 +535,7 @@ namespace Murmur.App.Core
             text.Append(' ').Append(characters.ToString(CultureInfo.InvariantCulture));
             text.Append(' ').Append(durationMs.ToString(CultureInfo.InvariantCulture));
             text.Append(' ').Append(takes.ToString(CultureInfo.InvariantCulture));
-            text.Append(' ').Append(claude.ToString(CultureInfo.InvariantCulture));
+            text.Append(' ').Append(other.ToString(CultureInfo.InvariantCulture));
             text.Append(' ').Append(local.ToString(CultureInfo.InvariantCulture));
             text.Append('\n');
         }

@@ -43,15 +43,13 @@ namespace Murmur.Tests.App
                 CheckChoices();
                 CheckLiveWords();
                 CheckMessages();
-                CheckSetupRoutes();
                 CheckIpcPeers();
-                CheckClaudeAuth();
                 CheckSpeechDetector();
                 CheckKeyTranslate();
                 CheckWizardButtons();
                 CheckWizardFitsTheScreen();
                 CheckSpeechModelKindFilter();
-                Console.WriteLine("PASS: setup first-run decision, sync folders, writable check, drive advice, settings round-trip, choices merge, messages, auth parsing, speech and key checks (" + checks + " checks).");
+                Console.WriteLine("PASS: setup first-run decision, sync folders, writable check, drive advice, settings round-trip, choices merge, messages, speech and key checks (" + checks + " checks).");
                 return 0;
             }
             catch (Exception error)
@@ -249,13 +247,12 @@ namespace Murmur.Tests.App
                 AppSettings s = new AppSettings();
                 s.SetupCompleted = true;
                 s.SetupPrompts = 2;
-                s.Transcriber = TranscriberMode.Local;
                 s.MeetingsDirectory = @"D:\Meetings";
                 s.ModelsDirectory = @"D:\Murmur\models";
                 s.MeetingConsentAcknowledged = true;
                 s.Save(path);
                 AppSettings back = AppSettings.Load(path);
-                Check(back.SetupCompleted && back.SetupPrompts == 2 && back.Transcriber == TranscriberMode.Local, "setup fields round-trip");
+                Check(back.SetupCompleted && back.SetupPrompts == 2, "setup fields round-trip");
                 Check(back.MeetingsDirectory == @"D:\Meetings" && back.ModelsDirectory == @"D:\Murmur\models" && back.MeetingConsentAcknowledged, "folders and consent round-trip");
                 Check(!File.Exists(path + ".tmp"), "atomic save leaves no temp file");
                 Check(SettingsDiff.Compare(s, back) == SettingsChange.None, "setup fields need no tray action");
@@ -276,7 +273,6 @@ namespace Murmur.Tests.App
             choices.ApplyTo(untouched);
             Check(untouched.AutoPaste && untouched.Placement == OverlayPlacement.TopCenter, "unchanged choices never overwrite other changes");
 
-            choices.Transcriber = TranscriberMode.Local;
             choices.Dictation = ShortcutBinding.Parse("RCtrl");
             choices.Mode = ShortcutMode.Hold;
             choices.ModelsDirectory = @"D:\Murmur\models";
@@ -286,32 +282,15 @@ namespace Murmur.Tests.App
             AppSettings target = new AppSettings();
             target.KeepHistory = false;
             choices.ApplyTo(target);
-            Check(target.Transcriber == TranscriberMode.Local && target.DictationShortcut.ToString() == "RCtrl" && target.ShortcutMode == ShortcutMode.Hold, "changed choices are written");
+            Check(target.DictationShortcut.ToString() == "RCtrl" && target.ShortcutMode == ShortcutMode.Hold, "changed choices are written");
             Check(target.ModelsDirectory == @"D:\Murmur\models" && target.LocalModelId == "cohere-transcribe-nano-Q8_0", "model choices are written");
             Check(target.MeetingConsentAcknowledged && target.MeetingsDirectory == @"D:\Meetings" && !target.KeepHistory, "meetings choices are written, others kept");
 
-            SetupChoices claudeChoices = SetupChoices.From(new AppSettings());
-            Check(claudeChoices.Transcriber == TranscriberMode.Local && !claudeChoices.ClaudeOptIn, "the wizard starts on Local, not opted in");
-            claudeChoices.Transcriber = TranscriberMode.Auto;
-            claudeChoices.ClaudeOptIn = true;   // the user said yes to the warning
-            AppSettings claudeTarget = new AppSettings();
-            claudeChoices.ApplyTo(claudeTarget);
-            Check(claudeTarget.Transcriber == TranscriberMode.Auto && claudeTarget.ClaudeOptIn, "an opted-in Claude choice is written with its opt-in");
-            AppSettings optedIn = new AppSettings();
-            optedIn.ClaudeOptIn = true;
-            SetupChoices keepOptIn = SetupChoices.From(optedIn);
-            Check(keepOptIn.ClaudeOptIn, "an earlier opt-in is known to the wizard");
-            keepOptIn.Transcriber = TranscriberMode.Local;
-            AppSettings stillOptedIn = new AppSettings();
-            stillOptedIn.ClaudeOptIn = true;
-            keepOptIn.ApplyTo(stillOptedIn);
-            Check(stillOptedIn.Transcriber == TranscriberMode.Local && stillOptedIn.ClaudeOptIn, "choosing Local keeps an earlier opt-in on record");
-
             choices.MarkSaved();
             AppSettings later = new AppSettings();
-            later.Transcriber = TranscriberMode.Claude;   // changed in Settings after the wizard saved
+            later.ShortcutMode = ShortcutMode.Toggle;   // changed in Settings after the wizard saved
             choices.ApplyTo(later);
-            Check(later.Transcriber == TranscriberMode.Claude, "after a save, only newer wizard changes are written");
+            Check(later.ShortcutMode == ShortcutMode.Toggle, "after a save, only newer wizard changes are written");
 
             AppSettings consented = new AppSettings();
             consented.MeetingConsentAcknowledged = true;
@@ -348,51 +327,25 @@ namespace Murmur.Tests.App
 
         private static void CheckMessages()
         {
-            Check(SetupIpc.SetupRequest == "Murmur.SetupRequest" && SetupIpc.ClaudeStatusReply == "Murmur.SetupClaudeStatus", "setup message names");
-            Check(SetupIpc.IsKnownAction(SetupIpc.CheckClaude) && SetupIpc.IsKnownAction(SetupIpc.InstallClaude)
-                && SetupIpc.IsKnownAction(SetupIpc.SignIn) && SetupIpc.IsKnownAction(SetupIpc.FirstTimeSetup), "known actions");
-            Check(!SetupIpc.IsKnownAction(0) && !SetupIpc.IsKnownAction(5) && !SetupIpc.IsKnownAction(-1), "unknown actions are ignored");
             HashSet<uint> ids = new HashSet<uint>();
             foreach (string name in new string[] { SettingsIpc.SettingsChanged, SettingsIpc.SuspendShortcuts, SettingsIpc.ResumeShortcuts,
-                SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear, SetupIpc.SetupRequest, SetupIpc.ClaudeStatusReply })
+                SettingsIpc.HistoryDelete, SettingsIpc.HistoryClear })
             {
                 uint id = SettingsIpc.Id(name);
                 Check(id >= 0xC000, "registered message " + name);
                 Check(ids.Add(id), "distinct message " + name);
             }
-            Check((int)ClaudeStatus.Unknown == 0 && (int)ClaudeStatus.SignedIn == 3, "status codes are stable on the wire");
-
-            // The tray's message window routes the request to its handler with action and window.
+            // The tray's message window routes the message to its handler.
             using (TrayMessageWindow window = new TrayMessageWindow())
             {
-                int action = 0;
-                IntPtr from = IntPtr.Zero;
-                window.SetupRequest = delegate(int a, IntPtr w) { action = a; from = w; };
-                SendTo(window, SetupIpc.SetupRequest, new IntPtr(SetupIpc.SignIn), new IntPtr(1234));
-                Check(action == SetupIpc.SignIn && from == new IntPtr(1234), "setup request reaches the tray handler");
                 bool changed = false;
                 window.SettingsChanged = delegate { changed = true; };
                 SendTo(window, SettingsIpc.SettingsChanged, IntPtr.Zero, IntPtr.Zero);
-                Check(changed, "settings changed still reaches the tray");
+                Check(changed, "settings changed reaches the tray");
             }
         }
 
-        // Regression: install / sign-in need Claude allowed, and an account request never cancels a take.
-        private static void CheckSetupRoutes()
-        {
-            Check(SetupIpc.Route(0, true, true, false, false) == SetupRoute.Ignore, "unknown action ignored");
-            Check(SetupIpc.Route(SetupIpc.CheckClaude, false, false, true, true) == SetupRoute.Check, "status check always answered");
-            Check(SetupIpc.Route(SetupIpc.InstallClaude, false, false, false, false) == SetupRoute.NotAllowed, "no install in Local only");
-            Check(SetupIpc.Route(SetupIpc.SignIn, false, true, false, false) == SetupRoute.NotAllowed, "no sign-in in Local only");
-            Check(SetupIpc.Route(SetupIpc.FirstTimeSetup, false, true, false, false) == SetupRoute.NotAllowed, "no first-time setup in Local only");
-            Check(SetupIpc.Route(SetupIpc.InstallClaude, true, false, true, false) == SetupRoute.Install, "install allowed");
-            Check(SetupIpc.Route(SetupIpc.SignIn, true, false, false, false) == SetupRoute.NotInstalled, "sign-in without claude.exe");
-            Check(SetupIpc.Route(SetupIpc.SignIn, true, true, true, false) == SetupRoute.Busy, "sign-in during a take is Busy, not a cancelled take");
-            Check(SetupIpc.Route(SetupIpc.FirstTimeSetup, true, true, false, true) == SetupRoute.Busy, "account window already open is Busy");
-            Check(SetupIpc.Route(SetupIpc.SignIn, true, true, false, false) == SetupRoute.Account, "sign-in proceeds when idle");
-        }
-
-        // Regression: SetupRequest / SuspendShortcuts trusted any process named like Murmur, including
+        // Regression: SuspendShortcuts trusted any process named like Murmur, including
         // the tray's own message window. Peers must be another process with the same image path.
         private static void CheckIpcPeers()
         {
@@ -405,23 +358,15 @@ namespace Murmur.Tests.App
             Check(!IpcPeer.IsSiblingProcess(selfPid), "IsSiblingProcess rejects the tray itself");
             Check(IpcPeer.ImagePath(selfPid) != null && String.Equals(IpcPeer.ImagePath(selfPid), self, StringComparison.OrdinalIgnoreCase), "image path query");
 
-            using (TrayMessageWindow tray = new TrayMessageWindow())
-                Check(!IpcPeer.IsSetupWindow(tray.Handle), "the tray's own message window is rejected");
-            Check(!IpcPeer.IsSetupWindow(IntPtr.Zero) && !IpcPeer.IsSetupWindow(new IntPtr(0x12345)), "missing windows rejected");
-
             using (System.Diagnostics.Process good = StartPeer(SetupProgram.WindowTitle))
-            using (System.Diagnostics.Process wrong = StartPeer("Not Murmur Setup"))
             {
                 try
                 {
                     Check(IpcPeer.IsSiblingProcess(good.Id), "a second process of the same exe is a peer");
-                    Check(IpcPeer.IsSetupWindow(PeerHandle(good)), "the setup window of a same-image process is accepted");
-                    Check(!IpcPeer.IsSetupWindow(PeerHandle(wrong)), "a same-image window with another title is rejected");
                 }
                 finally
                 {
-                    foreach (System.Diagnostics.Process peer in new[] { good, wrong })
-                        try { if (!peer.HasExited) { peer.Kill(); peer.WaitForExit(5000); } } catch (Exception) { }
+                    try { if (!good.HasExited) { good.Kill(); good.WaitForExit(5000); } } catch (Exception) { }
                 }
             }
         }
@@ -434,33 +379,6 @@ namespace Murmur.Tests.App
             info.CreateNoWindow = true;
             return System.Diagnostics.Process.Start(info);
         }
-
-        private static IntPtr PeerHandle(System.Diagnostics.Process peer)
-        {
-            System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < 15000)
-            {
-                IntPtr found = IntPtr.Zero;
-                EnumWindows(delegate(IntPtr window, IntPtr unused)
-                {
-                    uint pid;
-                    GetWindowThreadProcessId(window, out pid);
-                    if (pid == (uint)peer.Id && IsWindowVisible(window)) { found = window; return false; }
-                    return true;
-                }, IntPtr.Zero);
-                if (found != IntPtr.Zero) return found;
-                System.Threading.Thread.Sleep(50);
-            }
-            throw new Exception("peer window did not appear");
-        }
-
-        private delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool IsWindowVisible(IntPtr window);
 
         private sealed class QuietForm : System.Windows.Forms.Form
         {
@@ -491,14 +409,6 @@ namespace Murmur.Tests.App
         private static void SendTo(TrayMessageWindow window, string name, IntPtr wParam, IntPtr lParam)
         {
             SendMessage(window.Handle, SettingsIpc.Id(name), wParam, lParam);
-        }
-
-        private static void CheckClaudeAuth()
-        {
-            Check(ClaudeAuth.Parse(1, "{\n  \"loggedIn\": false\n}") == ClaudeStatus.SignedOut, "signed out");
-            Check(ClaudeAuth.Parse(0, "{ \"loggedIn\": true, \"authMethod\": \"claude.ai\" }") == ClaudeStatus.SignedIn, "signed in");
-            Check(ClaudeAuth.Parse(0, "{\"loggedIn\":false}") == ClaudeStatus.Unknown, "contradicting exit code is unknown");
-            Check(ClaudeAuth.Parse(1, "error: unknown command") == ClaudeStatus.Unknown && ClaudeAuth.Parse(0, null) == ClaudeStatus.Unknown, "other output is unknown");
         }
 
         // Wizard buttons by token, not by paint (no window is shown): secondaries are Card with a

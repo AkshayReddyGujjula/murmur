@@ -42,7 +42,6 @@ namespace Murmur.Tests.App
                 TestVocabularyAndContract();
                 TestBenchStore();
                 TestTranscriberPolicy();
-                TestClaudeHealth();
                 TestModelScanAndRuntime();
                 TestRuntimeSecurityOffline();
                 TestRuntimeCopyVerification();
@@ -582,21 +581,6 @@ namespace Murmur.Tests.App
 
         private static void TestTranscriberPolicy()
         {
-            // RouteAtStart(claudeAllowed, localAllowed, claudeUsable, localReady)
-            Check(TranscriberPolicy.RouteAtStart(true, true, true, true) == TakeRoute.Claude, "Auto + healthy Claude -> Claude");
-            Check(TranscriberPolicy.RouteAtStart(true, true, false, true) == TakeRoute.Local, "Auto + Claude missing/offline -> Local");
-            Check(TranscriberPolicy.RouteAtStart(true, true, false, false) == TakeRoute.Claude, "Auto + nothing local -> Claude reports its own problem");
-            Check(TranscriberPolicy.RouteAtStart(false, true, true, true) == TakeRoute.Local, "Local only never starts Claude");
-            Check(TranscriberPolicy.RouteAtStart(false, true, true, false) == TakeRoute.None, "Local only without a model -> None (not Claude)");
-            Check(TranscriberPolicy.RouteAtStart(true, false, false, true) == TakeRoute.Claude, "Claude only ignores a ready local engine");
-            Check(TranscriberPolicy.RouteAtStart(true, false, true, true) == TakeRoute.Claude, "Claude only + healthy -> Claude");
-            // ShouldRescue(localAllowed, localReady, cancelledByUser, audioSeconds, hasSound)
-            Check(TranscriberPolicy.ShouldRescue(true, true, false, 4, true), "Auto + failed take -> rescue");
-            Check(!TranscriberPolicy.ShouldRescue(false, true, false, 4, true), "Claude only -> no fallback");
-            Check(!TranscriberPolicy.ShouldRescue(true, false, false, 4, true), "no local model -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, true, 4, true), "user cancel -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 0.1, true), "a tap -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 4, false), "silence -> no rescue");
             float[] quiet = new float[16000];
             for (int i = 0; i < quiet.Length; i++) quiet[i] = 0.001f * (i % 2 == 0 ? 1 : -1);
             Check(!TranscriberPolicy.HasSound(quiet), "-60 dBFS is silence");
@@ -617,23 +601,6 @@ namespace Murmur.Tests.App
             clickOnly[0] = 0.9f; clickOnly[1] = -0.9f; clickOnly[2] = 0.9f;
             Check(!TranscriberPolicy.HasSpeechLevelSound(clickOnly), "a click alone is not speech-level");
             Check(!TranscriberPolicy.HasSpeechLevelSound(null) && TranscriberPolicy.SpeechLevelSoundMs(new float[0]) == 0, "no audio has no speech-level sound");
-        }
-
-        private static void TestClaudeHealth()
-        {
-            ClaudeHealth health = new ClaudeHealth();
-            DateTime now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
-            string why;
-            Check(health.IsUsable(now, out why) && why == null, "healthy by default");
-            health.Suspect("offline", now);
-            Check(!health.IsUsable(now.AddMinutes(1), out why) && why == "offline", "cooldown after a failed start");
-            Check(health.IsUsable(now + ClaudeHealth.Cooldown, out why), "cooldown expires");
-            health.Block("sign in");
-            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a block is sticky");
-            health.Suspect("offline", now);
-            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a cooldown never shortens a block");
-            health.Clear();
-            Check(health.IsUsable(now, out why), "clear restores Claude");
         }
 
         private static string LocalScratch()
@@ -958,8 +925,6 @@ namespace Murmur.Tests.App
                     bool ready = local.IsReady(out why);
                     Check(!ready && why != null && why.Contains(RuntimeSecurity.VerificationFailedMessage),
                         "LocalTranscriber marks local unavailable after verification failure: " + why);
-                    Check(TranscriberPolicy.RouteAtStart(true, true, false, ready) == TakeRoute.Claude,
-                        "Auto transcriber treats local as unavailable when verification failed");
                 }
                 File.WriteAllBytes(copyDll, originalDll);
 

@@ -177,8 +177,6 @@ namespace Murmur.Tests.App
             string path = Path.Combine(baseDir, "settings.ini");
             AppSettings settings = new AppSettings();
             settings.Hotkey = HotkeyChoice.CtrlAltSpace;
-            settings.Engine = EngineMode.OnDemand;
-            settings.IdleUnloadMinutes = 42;
             settings.Placement = OverlayPlacement.TopCenter;
             settings.KeepHistory = false;
             settings.HistoryLimit = 77;
@@ -195,8 +193,6 @@ namespace Murmur.Tests.App
                 "live preview battery and speculative typing keys saved");
             AppSettings loaded = AppSettings.Load(path);
             Check(loaded.Hotkey == HotkeyChoice.CtrlAltSpace, "settings hotkey roundtrip");
-            Check(loaded.Engine == EngineMode.OnDemand, "settings engine roundtrip");
-            Check(loaded.IdleUnloadMinutes == 42, "settings idle roundtrip");
             Check(loaded.Placement == OverlayPlacement.TopCenter, "settings placement roundtrip");
             Check(loaded.KeepHistory == false, "settings keephistory roundtrip");
             Check(loaded.HistoryLimit == 77, "settings historylimit roundtrip");
@@ -210,8 +206,6 @@ namespace Murmur.Tests.App
             Check(!defaults.AllowLivePreviewOnBattery, "live preview on battery defaults to off (AC-only)");
             Check(defaults.LiveSpeculativeTyping, "live speculative typing defaults to on");
             Check(defaults.Hotkey == HotkeyChoice.CtrlSpace, "settings default hotkey");
-            Check(defaults.Engine == EngineMode.UnloadWhenIdle, "settings default engine");
-            Check(defaults.IdleUnloadMinutes == 60, "settings default idle");
             Check(defaults.Placement == OverlayPlacement.BottomCenter, "settings default placement");
             Check(defaults.KeepHistory == true, "settings default keephistory");
             Check(defaults.HistoryLimit == 25, "settings default historylimit");
@@ -220,10 +214,9 @@ namespace Murmur.Tests.App
             Check(defaults.EscapeCancels == true, "settings default escape");
 
             string corruptPath = Path.Combine(baseDir, "corrupt.ini");
-            File.WriteAllText(corruptPath, "garbage line\nHotkey=!!!\nIdleUnloadMinutes=abc\nAllowLivePreviewOnBattery=maybe\nLiveSpeculativeTyping=nope\n", new UTF8Encoding(false));
+            File.WriteAllText(corruptPath, "garbage line\nHotkey=!!!\nAllowLivePreviewOnBattery=maybe\nLiveSpeculativeTyping=nope\n", new UTF8Encoding(false));
             AppSettings corrupt = AppSettings.Load(corruptPath);
             Check(corrupt.Hotkey == HotkeyChoice.CtrlSpace, "settings corrupt hotkey defaults");
-            Check(corrupt.IdleUnloadMinutes == 15, "settings corrupt idle defaults");
             Check(corrupt.HistoryLimit == 25, "settings corrupt limit defaults");
             Check(!corrupt.AllowLivePreviewOnBattery && corrupt.LiveSpeculativeTyping,
                 "invalid battery/speculative values keep defaults");
@@ -232,7 +225,6 @@ namespace Murmur.Tests.App
             AppSettings missing = AppSettings.Load(missingPath);
             Check(missing.Hotkey == HotkeyChoice.CtrlSpace, "settings missing defaults");
             Check(missing.HistoryLimit == 25, "settings missing limit defaults");
-            Check(missing.Engine == EngineMode.UnloadWhenIdle && missing.IdleUnloadMinutes == 60, "fresh install sleeps after 60 minutes");
 
             AppSettings nullLoad = AppSettings.Load(null);
             Check(nullLoad.Hotkey == HotkeyChoice.CtrlSpace, "settings null path defaults");
@@ -241,26 +233,19 @@ namespace Murmur.Tests.App
             File.WriteAllText(unknownPath, "UnknownKey=123\nHotkey=CtrlSpace\nSounds=true\nFutureKey=abc\n", new UTF8Encoding(false));
             AppSettings unknown = AppSettings.Load(unknownPath);
             Check(unknown.Hotkey == HotkeyChoice.CtrlSpace, "settings unknown keys ignored");
-            Check(unknown.Engine == EngineMode.AlwaysReady && unknown.IdleUnloadMinutes == 15, "existing INI keeps legacy defaults for missing keys");
             Check(!unknown.AllowLivePreviewOnBattery && unknown.LiveSpeculativeTyping,
                 "existing INI without new live settings keeps defaults");
             unknown.Save(unknownPath);
             Check(!File.ReadAllText(unknownPath).Contains("Sounds="), "legacy sound setting is ignored and removed on save");
 
             string clampPath = Path.Combine(baseDir, "clamp.ini");
-            File.WriteAllText(clampPath, "IdleUnloadMinutes=0\nHistoryLimit=9999\n", new UTF8Encoding(false));
+            File.WriteAllText(clampPath, "HistoryLimit=9999\n", new UTF8Encoding(false));
             AppSettings clamped = AppSettings.Load(clampPath);
-            Check(clamped.IdleUnloadMinutes == 1, "settings clamp low idle");
             Check(clamped.HistoryLimit == 200, "settings clamp high history");
 
-            File.WriteAllText(clampPath, "IdleUnloadMinutes=9999\nHistoryLimit=0\n", new UTF8Encoding(false));
+            File.WriteAllText(clampPath, "HistoryLimit=0\n", new UTF8Encoding(false));
             AppSettings clamped2 = AppSettings.Load(clampPath);
-            Check(clamped2.IdleUnloadMinutes == 240, "settings clamp high idle");
             Check(clamped2.HistoryLimit == 1, "settings clamp low history");
-
-            File.WriteAllText(clampPath, "Engine=UnloadWhenIdle\n", new UTF8Encoding(false));
-            AppSettings legacy = AppSettings.Load(clampPath);
-            Check(legacy.Engine == EngineMode.UnloadWhenIdle && legacy.IdleUnloadMinutes == 15, "existing partial engine settings retain legacy duration");
         }
 
         private static void TestWave2Settings(string baseDir)

@@ -239,134 +239,12 @@ namespace Murmur.App.Setup
             logo.Margin = new Padding(0, Host.Px(4), 0, Host.Px(10));
             Add(logo);
             Body("Press a shortcut, speak, and Murmur copies your words, ready to paste. It can also paste them for you if you turn that on.");
-            Body("It transcribes with an offline speech model on this PC. Claude transcription is optional and stays off unless you turn it on.");
+            Body("It transcribes with an offline speech model on this PC.");
             Section("Privacy");
             Body("With the offline model, your voice never leaves this PC. Meetings and file transcription always stay on this PC.");
             Section("What happens next");
-            Note("Choose how to transcribe, check your microphone, get the offline model, set your shortcut, and try it out. "
+            Note("Check your microphone, get the offline model, set your shortcut, and try it out. "
                 + "Every step can be skipped and changed later in Settings.");
-        }
-    }
-
-    internal sealed class TranscriberStep : SetupStep
-    {
-        private RadioButton _auto, _claude, _local;
-        private Label _installed, _signedIn, _suggest, _signInNote;
-        private Button _install, _signIn, _setup, _check, _useLocal, _startTray;
-        private Control _claudeSection;
-        private System.Windows.Forms.Timer _installPoll;
-
-        public TranscriberStep(SetupForm host) : base(host) { }
-        public override string Title { get { return "How should Murmur transcribe?"; } }
-        public override string Subtitle { get { return "Local is the default: your voice stays on this PC. Claude is opt-in."; } }
-
-        public override void Build()
-        {
-            _local = Radio("Local only: everything stays on this PC (recommended)", delegate { Choose(TranscriberMode.Local); });
-            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Local]);
-            _claude = Radio("Claude only (opt-in)", delegate { Choose(TranscriberMode.Claude); });
-            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Claude]);
-            _auto = Radio("Auto: Claude first, this PC as a fallback (opt-in)", delegate { Choose(TranscriberMode.Auto); });
-            Note(EnginePane.TranscriberNotes[(int)TranscriberMode.Auto]);
-
-            _claudeSection = Section("Claude Code");
-            _installed = Status();
-            _signedIn = Status();
-            _install = MakeButton("Install Claude Code", false, delegate { Host.AskTray(SetupIpc.InstallClaude); _installPoll.Start(); });
-            _signIn = MakeButton("Sign in to Claude", false, delegate { Host.AskTray(SetupIpc.SignIn); });
-            _setup = MakeButton("Run Claude first-time setup", false, delegate { Host.AskTray(SetupIpc.FirstTimeSetup); });
-            _check = MakeButton("Check again", false, delegate { Host.RequestClaudeStatus(); });
-            _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RequestClaudeStatus(); });
-            Buttons(_install, _signIn, _startTray, _check, _setup);
-            _signInNote = Note("Sign in opens a small window, and your browser asks you to sign in. If the browser shows a code, "
-                + "paste it into the small window (right-click) and press Enter. Murmur has its own sign-in, so your other Claude apps aren't affected. "
-                + "First-time setup asks a few questions: press Enter to accept, and choose \"Yes, I trust this folder\" if asked. Close the window when it shows an empty box.");
-            _suggest = MakeLabel("", SettingsForm.Warning);
-            Add(_suggest);
-            _useLocal = MakeButton("Use Local only", false, delegate { Choose(TranscriberMode.Local); RefreshView(); });
-            Buttons(_useLocal);
-
-            // The installer runs in its own window; notice claude.exe appearing.
-            _installPoll = new System.Windows.Forms.Timer { Interval = 3000 };
-            _installPoll.Tick += delegate
-            {
-                if (File.Exists(Host.ClaudePath) && !Host.ClaudeChecking) { _installPoll.Stop(); Host.RequestClaudeStatus(); }
-            };
-        }
-
-        // Claude and Auto are opt-in: the first pick of either asks for an explicit yes, and a no
-        // keeps the current choice (RefreshCurrent puts the radios back).
-        private void Choose(TranscriberMode mode)
-        {
-            if (mode != TranscriberMode.Local)
-            {
-                if (!EnginePane.ConfirmClaude(FindForm(), Host.Choices.ClaudeOptIn)) { Host.RefreshCurrent(); return; }
-                Host.Choices.ClaudeOptIn = true;
-            }
-            Host.Choices.Transcriber = mode;
-            if (mode != TranscriberMode.Local && !Host.ClaudeAsked) Host.RequestClaudeStatus();
-            Host.RefreshCurrent();
-        }
-
-        public override void OnEnter()
-        {
-            // Local only never asks about Claude (that would start Claude Code to check the sign-in).
-            if (!Host.ClaudeAsked && Host.Choices.Transcriber != TranscriberMode.Local) Host.RequestClaudeStatus();
-        }
-
-        public override void OnLeave() { _installPoll.Stop(); }
-
-        public override void RefreshView()
-        {
-            TranscriberMode mode = Host.Choices.Transcriber;
-            Loading(delegate
-            {
-                _auto.Checked = mode == TranscriberMode.Auto;
-                _claude.Checked = mode == TranscriberMode.Claude;
-                _local.Checked = mode == TranscriberMode.Local;
-            });
-            bool exists = File.Exists(Host.ClaudePath);
-            ClaudeStatus status = Host.Claude;
-            if (status == ClaudeStatus.Installing || status == ClaudeStatus.NotInstalled) { if (!exists) _installPoll.Start(); }
-
-            if (Host.NoTray && !exists) Show(_installed, StepResult.Problem, "Claude Code isn't installed. Start Murmur to install it from here.");
-            else if (status == ClaudeStatus.Installing) Show(_installed, StepResult.NotChecked, "Installing Claude Code… follow the installer window.");
-            else if (!exists) Show(_installed, StepResult.Problem, "Claude Code isn't installed.");
-            else Show(_installed, StepResult.Ok, "Claude Code is installed.");
-
-            if (Host.NoTray) Show(_signedIn, StepResult.Problem, "Murmur isn't running, so the sign-in can't be checked. Start Murmur, then check again.");
-            else if (!exists) Show(_signedIn, StepResult.NotChecked, "");
-            else if (Host.ClaudeChecking) Show(_signedIn, StepResult.NotChecked, "Checking your Claude sign-in…");
-            else if (status == ClaudeStatus.SignedIn) Show(_signedIn, StepResult.Ok, "Signed in to Claude.");
-            else if (status == ClaudeStatus.SignedOut) Show(_signedIn, StepResult.Problem, "Not signed in to Claude.");
-            else if (status == ClaudeStatus.Busy) Show(_signedIn, StepResult.NotChecked, "Finish the Claude window, then click Check again.");
-            else Show(_signedIn, StepResult.Problem, "Couldn't confirm the sign-in. Sign in, then click Check again.");
-
-            bool claudeShown = mode != TranscriberMode.Local;
-            _claudeSection.Visible = _installed.Visible = claudeShown;
-            _signedIn.Visible = claudeShown && _signedIn.Text.Length > 2;
-            _install.Visible = claudeShown && !exists && !Host.NoTray && status != ClaudeStatus.Installing;
-            _signIn.Visible = claudeShown && exists && !Host.NoTray && status != ClaudeStatus.SignedIn;
-            _setup.Visible = claudeShown && exists && !Host.NoTray;
-            _startTray.Visible = claudeShown && Host.NoTray;
-            _check.Visible = claudeShown;
-            _check.Enabled = !Host.ClaudeChecking;
-            _signInNote.Visible = claudeShown && exists && !Host.NoTray;
-
-            bool ready = Host.Claude == ClaudeStatus.SignedIn;
-            string advice = null;
-            if (!ready && !Host.ClaudeChecking && mode == TranscriberMode.Auto)
-                advice = "Claude isn't ready yet, so this PC will transcribe. Get the offline model in the Offline model step, or choose Local only.";
-            else if (!ready && !Host.ClaudeChecking && mode == TranscriberMode.Claude)
-                advice = "Claude only can't transcribe until Claude is ready. Local only works without Claude.";
-            Warn(_suggest, advice);
-            _useLocal.Visible = advice != null;
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && _installPoll != null) _installPoll.Dispose();
-            base.Dispose(disposing);
         }
     }
 
@@ -423,7 +301,7 @@ namespace Murmur.App.Setup
 
         public ModelStep(SetupForm host) : base(host) { }
         public override string Title { get { return "Offline speech model"; } }
-        public override string Subtitle { get { return "Needed for Local only, for Auto when Claude is unavailable, and for meetings."; } }
+        public override string Subtitle { get { return "Needed for dictation, meetings and files."; } }
 
         private string Root()
         {
@@ -633,9 +511,7 @@ namespace Murmur.App.Setup
         {
             ModelState m = Host.Model;
             string root = Root();
-            _need.Text = Host.Choices.Transcriber == TranscriberMode.Claude
-                ? "You chose Claude only, so you can skip this. Meetings still need it."
-                : "This PC can transcribe without Claude once the model is installed (about 0.5 to 2.5 GB).";
+            _need.Text = "This PC can transcribe once the model is installed (about 0.5 to 2.5 GB).";
             if (m.Checking || !m.Checked) Show(_result, StepResult.NotChecked, "Checking what's installed…");
             else if (m.Ready) Show(_result, StepResult.Ok, (m.InstalledName ?? "A model") + " and the speech runtime are installed and verified.");
             else Show(_result, StepResult.Problem, m.Problem ?? "No offline model installed yet.");
@@ -927,8 +803,7 @@ namespace Murmur.App.Setup
 
     internal sealed class TryItStep : SetupStep
     {
-        private Label _steps, _status, _pasteNote, _nothing, _intoCaption, _liveNote;
-        private Control _liveSection, _liveRow;
+        private Label _steps, _status, _pasteNote, _nothing, _intoCaption;
         private TextBox _box;
         private CheckBox _auto;
         private ComboBox _into, _live;
@@ -978,14 +853,14 @@ namespace Murmur.App.Setup
             _startTray = MakeButton("Start Murmur", false, delegate { Host.StartTray(); Host.RefreshCurrent(); });
             Buttons(_startTray);
 
-            _liveSection = Section("While you speak");
+            Section("While you speak");
             _live = Combo("Show my words", LiveWordChoices.For(Host.Choices.LivePreview), delegate(int index)
             {
                 Host.Choices.LivePreview = LiveWordChoices.At(index);
                 Host.SaveChoices(false);
             });
-            _liveRow = Row("Show my words", _live);
-            _liveNote = Note("");
+            Row("Show my words", _live);
+            Note("If this PC is too slow for it, the words come when you finish.");
 
             Section("When a transcript is ready");
             _auto = Check("Paste automatically", delegate(bool on) { Host.Choices.AutoPaste = on; Host.SaveChoices(false); Host.RefreshCurrent(); });
@@ -999,7 +874,7 @@ namespace Murmur.App.Setup
             Note("Murmur always copies the transcript too. Password fields are never pasted into.");
         }
 
-        // The tray must already use the shortcut, transcriber and model chosen so far.
+        // The tray must already use the shortcut and model chosen so far.
         public override void OnEnter()
         {
             Host.SaveChoices(false);
@@ -1021,10 +896,6 @@ namespace Murmur.App.Setup
                 int live = LiveWordChoices.IndexOf(c.LivePreview);
                 if (_live.SelectedIndex != live) _live.SelectedIndex = live;
             });
-            // Claude sends no words before the end, so the question is only for the offline engine.
-            _liveSection.Visible = _liveRow.Visible = _liveNote.Visible = c.Transcriber != TranscriberMode.Claude;
-            _liveNote.Text = c.Transcriber == TranscriberMode.Auto ? "Only when this PC transcribes. With Claude, the words come when you finish."
-                : "If this PC is too slow for it, the words come when you finish.";
             _into.Enabled = c.AutoPaste;
             // The caption belongs to the combo, so it dims with it (D-03).
             if (_intoCaption != null) _intoCaption.ForeColor = c.AutoPaste ? SettingsForm.Ink : Theme.DisabledText;
@@ -1034,10 +905,8 @@ namespace Murmur.App.Setup
             else if (Host.TextArrived) Show(_status, StepResult.Ok, "Text arrived. Murmur works.");
             else Show(_status, StepResult.NotChecked, "Waiting for your words…");
             _startTray.Visible = Host.NoTray;
-            bool claude = c.Transcriber != TranscriberMode.Local && Host.Claude == ClaudeStatus.SignedIn;
-            bool local = c.Transcriber != TranscriberMode.Claude && Host.Model.Ready;
-            Warn(_nothing, claude || local || Host.TextArrived || (!Host.ClaudeAsked && c.Transcriber != TranscriberMode.Local) ? null
-                : "Neither Claude nor the offline model is ready, so there is nothing to transcribe with yet. Go back to Transcriber or Offline model.");
+            Warn(_nothing, Host.Model.Ready || Host.TextArrived ? null
+                : "The offline model isn't ready, so there is nothing to transcribe with yet. Go back to Offline model.");
         }
     }
 
@@ -1073,17 +942,11 @@ namespace Murmur.App.Setup
         {
             List<Line> lines = new List<Line>();
             SetupChoices c = Host.Choices;
-            bool claude = Host.Claude == ClaudeStatus.SignedIn;
             bool local = Host.Model.Ready;
-            string mode = c.Transcriber == TranscriberMode.Auto ? "Auto" : c.Transcriber == TranscriberMode.Claude ? "Claude only" : "Local only";
-            bool works = c.Transcriber == TranscriberMode.Auto ? claude || local : c.Transcriber == TranscriberMode.Claude ? claude : local;
-            lines.Add(new Line { Step = SetupForm.Transcriber, Result = works ? StepResult.Ok : StepResult.Problem,
-                Text = mode + ": " + (works ? (c.Transcriber != TranscriberMode.Local && claude ? "Claude is ready" : "this PC transcribes")
-                    : c.Transcriber == TranscriberMode.Local ? "no offline model yet" : "Claude isn't ready" + (c.Transcriber == TranscriberMode.Auto ? " and no offline model" : "")) });
             lines.Add(new Line { Step = SetupForm.Microphone, Result = Host.MicVerified ? StepResult.Ok : StepResult.Problem,
                 Text = Host.MicVerified ? "Microphone works" + (String.IsNullOrEmpty(Host.MicName) ? "" : " (" + Host.MicName + ")") : "Microphone not confirmed" });
-            lines.Add(new Line { Step = SetupForm.OfflineModel, Result = local ? StepResult.Ok : c.Transcriber == TranscriberMode.Claude ? StepResult.Skipped : StepResult.Problem,
-                Text = local ? "Offline model installed and verified" : "No offline model" + (c.Transcriber == TranscriberMode.Claude ? " (not needed for Claude only)" : "") });
+            lines.Add(new Line { Step = SetupForm.OfflineModel, Result = local ? StepResult.Ok : StepResult.Problem,
+                Text = local ? "Offline model installed and verified" : "No offline model" });
             lines.Add(new Line { Step = SetupForm.Shortcuts, Result = Host.DictationTested ? StepResult.Ok : StepResult.Problem,
                 Text = c.Dictation.Label + (Host.DictationTested ? " works" : " not tested") + " · paste last: " + c.PasteLast.Label });
             bool meetingsOk = Host.MeetingsEnabled && Host.MeetingConsentTicked && Host.MeetingFolderChecked == true;

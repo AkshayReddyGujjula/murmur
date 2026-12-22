@@ -542,12 +542,11 @@ namespace Murmur.Tests.App
             Check(rig.Restarts == 1, "updates once Murmur is idle again");
 
             Func<string, bool> none = delegate { return false; };
-            Check(UpdateBusy.Describe(false, false, false, false, false, none) == null, "idle");
-            Check(UpdateBusy.Describe(true, false, false, false, false, none) == "Finish the dictation first", "dictation");
-            Check(UpdateBusy.Describe(false, true, false, false, false, none) == "Stop the meeting recording first", "meeting");
-            Check(UpdateBusy.Describe(false, false, true, false, false, none) == "Wait for the meeting transcript to finish", "meeting transcript");
-            Check(UpdateBusy.Describe(false, false, false, true, false, none) == "Finish setting up Claude first", "Claude setup");
-            Check(UpdateBusy.Describe(false, false, false, false, true, none) == "Close the open Murmur window first", "open dialog");
+            Check(UpdateBusy.Describe(false, false, false, false, none) == null, "idle");
+            Check(UpdateBusy.Describe(true, false, false, false, none) == "Finish the dictation first", "dictation");
+            Check(UpdateBusy.Describe(false, true, false, false, none) == "Stop the meeting recording first", "meeting");
+            Check(UpdateBusy.Describe(false, false, true, false, none) == "Wait for the meeting transcript to finish", "meeting transcript");
+            Check(UpdateBusy.Describe(false, false, false, true, none) == "Close the open Murmur window first", "open dialog");
             Check(Held("Murmur.Setup.") == "Finish or close Murmur Setup first", "setup window");
             Check(Held("Murmur.Busy.Models.") == "Wait for the model download to finish", "model download");
             Check(Held("Murmur.Busy.Files.") == "Wait for the file transcription to finish", "file transcription");
@@ -568,7 +567,7 @@ namespace Murmur.Tests.App
 
         private static string Held(string part)
         {
-            return UpdateBusy.Describe(false, false, false, false, false, delegate(string name) { return name.Contains(part); });
+            return UpdateBusy.Describe(false, false, false, false, delegate(string name) { return name.Contains(part); });
         }
 
         private static string TrayReason(string field, object value)

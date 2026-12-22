@@ -46,7 +46,7 @@ namespace Murmur.Tests.App
                 CheckReloadDiff();
                 CheckHistoryRemove();
                 CheckLocalSettings();
-                CheckClaudeOptIn();
+                CheckOldEngineSettings();
                 CheckHardwareMapping();
                 CheckTeachWord();
                 CheckWave2Settings();
@@ -543,7 +543,6 @@ namespace Murmur.Tests.App
             Check(!StartupArguments.IsSettings(new string[] { "--settings", "x" }), "settings rejects extra args");
             Check(!StartupArguments.IsSettings(new string[] { "--background" }), "background is not settings");
             Check(!StartupArguments.IsBackground(new string[] { "--settings" }), "settings is not a quiet tray launch");
-            Check(!StartupArguments.IsPromptExport(new string[] { "--settings" }), "settings is not a prompt export");
             // Main branches to the settings process before the tray's argument check.
             Check(!StartupArguments.IsValidLaunch(new string[] { "--settings" }), "settings never reaches tray startup");
             Check(StartupArguments.SettingsSwitch == "--settings", "switch text");
@@ -741,8 +740,6 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.MeetingShortcut = ShortcutBinding.Parse("Ctrl+Alt+N"); }, SettingsChange.Shortcuts, "meeting");
             Diff(delegate(AppSettings s) { s.MouseTrigger = MouseTrigger.XButton2; }, SettingsChange.Shortcuts, "mouse");
             Diff(delegate(AppSettings s) { s.EscapeCancels = false; }, SettingsChange.Shortcuts, "escape");
-            Diff(delegate(AppSettings s) { s.Engine = EngineMode.OnDemand; }, SettingsChange.Engine, "engine mode");
-            Diff(delegate(AppSettings s) { s.IdleUnloadMinutes = 5; }, SettingsChange.None, "idle minutes are read live");
             Diff(delegate(AppSettings s) { s.Placement = OverlayPlacement.TopCenter; }, SettingsChange.Overlay, "overlay");
             Diff(delegate(AppSettings s) { s.KeepHistory = false; }, SettingsChange.KeepHistory, "keep history");
             Diff(delegate(AppSettings s) { s.HistoryLimit = 10; }, SettingsChange.HistoryLimit, "history limit");
@@ -752,7 +749,6 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.PrivateClipboard = false; }, SettingsChange.None, "private clipboard is read live");
             Diff(delegate(AppSettings s) { s.SendEnterAfterPaste = true; }, SettingsChange.None, "enter after paste is read live");
             Diff(delegate(AppSettings s) { s.ModelsDirectory = @"D:\models"; }, SettingsChange.Models, "models folder");
-            Diff(delegate(AppSettings s) { s.Transcriber = TranscriberMode.Claude; s.ClaudeOptIn = true; }, SettingsChange.Local, "transcriber");
             Diff(delegate(AppSettings s) { s.LocalModelId = "cohere-transcribe-2.0-nano-Q8_0"; }, SettingsChange.Local, "local model");
             Diff(delegate(AppSettings s) { s.LocalBackend = LocalBackendMode.Cpu; }, SettingsChange.Local, "local backend");
             Diff(delegate(AppSettings s) { s.LocalStyle = LocalStyleMode.Verbatim; }, SettingsChange.Local, "local style");
@@ -765,8 +761,8 @@ namespace Murmur.Tests.App
             Diff(delegate(AppSettings s) { s.AutoLearnCorrections = false; }, SettingsChange.None, "auto-learn corrections is read live");
             Diff(delegate(AppSettings s) { s.LiveSpeculativeTyping = false; }, SettingsChange.Local, "live speculative typing");
             Diff(delegate(AppSettings s) { s.RuntimeDirectory = @"D:\rt"; }, SettingsChange.Local, "runtime folder");
-            Diff(delegate(AppSettings s) { s.Engine = EngineMode.AlwaysReady; s.Placement = OverlayPlacement.TopCenter; s.ShortcutMode = ShortcutMode.Hold; },
-                SettingsChange.Engine | SettingsChange.Overlay | SettingsChange.Shortcuts, "combined changes");
+            Diff(delegate(AppSettings s) { s.Placement = OverlayPlacement.TopCenter; s.ShortcutMode = ShortcutMode.Hold; },
+                SettingsChange.Overlay | SettingsChange.Shortcuts, "combined changes");
         }
 
         private static void CheckLocalSettings()
@@ -776,17 +772,15 @@ namespace Murmur.Tests.App
             try
             {
                 AppSettings fresh = new AppSettings();
-                Check(fresh.Transcriber == TranscriberMode.Local && !fresh.ClaudeOptIn && !fresh.LocalSwitchNotice && fresh.LocalModelId == null && fresh.LocalBackend == LocalBackendMode.Auto
+                Check(fresh.LocalModelId == null && fresh.LocalBackend == LocalBackendMode.Auto
                     && fresh.LocalIdleMinutes == 5 && fresh.LocalStyle == LocalStyleMode.Clean && fresh.RuntimeDirectory == null, "new-install local defaults");
                 string path = Path.Combine(folder, "settings.ini");
-                File.WriteAllText(path, "Engine=AlwaysReady\r\nAutoPaste=true\r\n");
+                File.WriteAllText(path, "AutoPaste=true\r\n");
                 AppSettings existing = AppSettings.Load(path);
-                Check(existing.Transcriber == TranscriberMode.Local && existing.LocalSwitchNotice && existing.LocalIdleMinutes == 5 && existing.LocalStyle == LocalStyleMode.Clean
-                    && existing.LocalModelId == null && existing.RuntimeDirectory == null, "pre-0.3 files without Transcriber (old default Auto) move to Local with the notice");
-                Check(AppSettings.Load(Path.Combine(folder, "missing.ini")).Transcriber == TranscriberMode.Local, "missing file -> Local");
+                Check(existing.LocalIdleMinutes == 5 && existing.LocalStyle == LocalStyleMode.Clean
+                    && existing.LocalModelId == null && existing.RuntimeDirectory == null, "an older file without the local keys gets the defaults");
 
                 AppSettings s = new AppSettings();
-                s.Transcriber = TranscriberMode.Local;
                 s.LocalModelId = "cohere-transcribe-2.0-nano-Q8_0";
                 s.LocalBackend = LocalBackendMode.Vulkan;
                 s.LocalIdleMinutes = 30;
@@ -795,19 +789,18 @@ namespace Murmur.Tests.App
                 s.RuntimeDirectory = @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0";
                 s.Save(path);
                 AppSettings loaded = AppSettings.Load(path);
-                Check(loaded.Transcriber == TranscriberMode.Local && loaded.LocalModelId == "cohere-transcribe-2.0-nano-Q8_0" && loaded.LocalBackend == LocalBackendMode.Vulkan
+                Check(loaded.LocalModelId == "cohere-transcribe-2.0-nano-Q8_0" && loaded.LocalBackend == LocalBackendMode.Vulkan
                     && loaded.LocalIdleMinutes == 30 && loaded.LocalStyle == LocalStyleMode.Verbatim && loaded.LivePreview == LivePreviewMode.Both && loaded.RuntimeDirectory == @"D:\murmur-dev\runtime\transcribe-cpp-0.6.0", "local settings round-trip");
                 Check(new AppSettings().LivePreview == LivePreviewMode.CaptionPill, "LivePreview defaults to CaptionPill");
                 Diff(delegate(AppSettings a) { a.LivePreview = LivePreviewMode.TypeLive; }, SettingsChange.Local, "live preview change");
 
-                File.WriteAllText(path, "Transcriber=Cloud\r\nLocalBackend=Cuda\r\nLocalStyle=Loud\r\nLivePreview=Invalid\r\nLocalIdleMinutes=0\r\nLocalModelId=..\\evil\r\nRuntimeDirectory=relative\r\n");
+                File.WriteAllText(path, "LocalBackend=Cuda\r\nLocalStyle=Loud\r\nLivePreview=Invalid\r\nLocalIdleMinutes=0\r\nLocalModelId=..\\evil\r\nRuntimeDirectory=relative\r\n");
                 AppSettings bad = AppSettings.Load(path);
-                Check(bad.Transcriber == TranscriberMode.Local && bad.LocalBackend == LocalBackendMode.Auto && bad.LocalStyle == LocalStyleMode.Clean && bad.LivePreview == LivePreviewMode.CaptionPill, "invalid enums keep defaults");
+                Check(bad.LocalBackend == LocalBackendMode.Auto && bad.LocalStyle == LocalStyleMode.Clean && bad.LivePreview == LivePreviewMode.CaptionPill, "invalid enums keep defaults");
                 Check(bad.LocalIdleMinutes == 1 && bad.LocalModelId == null && bad.RuntimeDirectory == null, "idle clamps to 1; path-like model ids and relative runtimes are ignored");
-                File.WriteAllText(path, "LocalIdleMinutes=999\r\ntranscriber=claude\r\nclaudeoptin=true\r\n");
+                File.WriteAllText(path, "localidleminutes=999\r\nlocalstyle=verbatim\r\n");
                 AppSettings high = AppSettings.Load(path);
-                Check(high.LocalIdleMinutes == 240 && high.Transcriber == TranscriberMode.Claude, "idle clamps to 240; keys and values are case-insensitive");
-                Check(EnginePane.TranscriberNotes.Length == 3, "one explanation per transcriber choice");
+                Check(high.LocalIdleMinutes == 240 && high.LocalStyle == LocalStyleMode.Verbatim, "idle clamps to 240; keys and values are case-insensitive");
                 Check(EnginePane.ModelModeLabels.Length == 4 && EnginePane.ModelModeOrder.Length == 4
                     && EnginePane.ModelModeOrder[0] == LocalModelMode.Auto && EnginePane.ModelModeOrder[3] == LocalModelMode.Specific, "three presets plus Specific");
                 Check(EnginePane.ToLocalModelPreset(LocalModelMode.Auto) == LocalModelPreset.Auto
@@ -821,66 +814,41 @@ namespace Murmur.Tests.App
             finally { Directory.Delete(folder, true); }
         }
 
-        // Claude is opt-in only (0.3): Local by default, Claude or Auto only with ClaudeOptIn, and
-        // pre-0.3 files that were on Claude or Auto move to Local with a one-time notice.
-        private static void CheckClaudeOptIn()
+        // Settings files of Murmur up to 0.4.1 could name another engine. Those keys mean nothing any
+        // more: the file loads, every other choice in it is kept, and the next save leaves them out.
+        private static void CheckOldEngineSettings()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "murmur-claude-optin-" + Guid.NewGuid().ToString("N"));
+            string folder = Path.Combine(Path.GetTempPath(), "murmur-old-settings-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             try
             {
                 string path = Path.Combine(folder, "settings.ini");
-                File.WriteAllText(path, "Engine=AlwaysReady\r\nTranscriber=Auto\r\n");
-                AppSettings auto = AppSettings.Load(path);
-                Check(auto.Transcriber == TranscriberMode.Local && auto.LocalSwitchNotice && !auto.ClaudeOptIn, "pre-0.3 Auto -> Local with the notice");
-                File.WriteAllText(path, "Transcriber=Claude\r\n");
-                AppSettings claude = AppSettings.Load(path);
-                Check(claude.Transcriber == TranscriberMode.Local && claude.LocalSwitchNotice && !claude.ClaudeOptIn, "pre-0.3 Claude only -> Local with the notice");
-                File.WriteAllText(path, "Transcriber=Local\r\n");
-                Check(!AppSettings.Load(path).LocalSwitchNotice, "pre-0.3 Local only needs no notice");
-                File.WriteAllText(path, "Transcriber=Claude\r\nClaudeOptIn=False\r\n");
-                AppSettings refused = AppSettings.Load(path);
-                Check(refused.Transcriber == TranscriberMode.Local && !refused.LocalSwitchNotice, "0.3 file: Claude without the opt-in -> Local, silently");
-                File.WriteAllText(path, "Transcriber=Auto\r\nClaudeOptIn=yes-please\r\n");
-                Check(AppSettings.Load(path).Transcriber == TranscriberMode.Local, "an unreadable opt-in is no opt-in");
-                File.WriteAllText(path, "Transcriber=Claude\r\nClaudeOptIn=True\r\n");
-                Check(AppSettings.Load(path).Transcriber == TranscriberMode.Claude, "an explicit opt-in keeps Claude");
-
-                // The migration is written back once, and the notice clears once shown.
-                auto.Save(path);
-                AppSettings saved = AppSettings.Load(path);
-                Check(saved.Transcriber == TranscriberMode.Local && saved.LocalSwitchNotice && !saved.ClaudeOptIn, "the migrated file keeps the pending notice");
-                saved.LocalSwitchNotice = false;
-                saved.Save(path);
-                Check(!AppSettings.Load(path).LocalSwitchNotice, "the notice is shown once");
-                AppSettings optedIn = AppSettings.Load(path);
-                optedIn.Transcriber = TranscriberMode.Auto;
-                optedIn.ClaudeOptIn = true;
-                optedIn.Save(path);
-                AppSettings back = AppSettings.Load(path);
-                Check(back.Transcriber == TranscriberMode.Auto && back.ClaudeOptIn && !back.LocalSwitchNotice, "opt-in round-trips");
-                AppSettings sneaky = new AppSettings();
-                sneaky.Transcriber = TranscriberMode.Claude;   // set without the user's yes
-                sneaky.Save(path);
-                Check(AppSettings.Load(path).Transcriber == TranscriberMode.Local, "Claude saved without the opt-in loads as Local");
-
-                AppSettings before = new AppSettings();
-                AppSettings after = new AppSettings();
-                after.ClaudeOptIn = true;
-                Check(SettingsDiff.Compare(before, after) == SettingsChange.Local, "an opt-in change reaches the tray");
-                AppSettings noticed = new AppSettings();
-                noticed.LocalSwitchNotice = true;
-                Check(SettingsDiff.Compare(before, noticed) == SettingsChange.None, "the notice flag needs no tray action");
-
-                Check(EnginePane.TranscriberOrder[0] == TranscriberMode.Local && EnginePane.TranscriberOrder.Length == 3
-                    && EnginePane.TranscriberLabels.Length == 3 && EnginePane.TranscriberLabels[0].StartsWith("Local"), "Local is listed first");
-                foreach (TranscriberMode mode in new TranscriberMode[] { TranscriberMode.Auto, TranscriberMode.Claude, TranscriberMode.Local })
-                    Check(EnginePane.TranscriberOrder[EnginePane.TranscriberIndex(mode)] == mode, "list index maps back to " + mode);
-                Check(EnginePane.TranscriberLabels[EnginePane.TranscriberIndex(TranscriberMode.Claude)].Contains("opt-in")
-                    && EnginePane.TranscriberLabels[EnginePane.TranscriberIndex(TranscriberMode.Auto)].Contains("opt-in"), "Claude choices are labelled opt-in");
-                Check(EnginePane.ClaudeOptInWarning.Contains("terms") && EnginePane.TranscriberNotes[(int)TranscriberMode.Claude].Contains("terms")
-                    && EnginePane.TranscriberNotes[(int)TranscriberMode.Auto].Contains("terms"), "the terms risk is stated");
-                Check(EnginePane.ConfirmClaude(null, true), "an existing opt-in is not asked again");
+                string[] oldKeys = { "Engine=", "IdleUnloadMinutes=", "Transcriber=", "ClaudeOptIn=", "LocalSwitchNotice=" };
+                foreach (string engine in new[] {
+                    "Engine=OnDemand\r\nIdleUnloadMinutes=20\r\nTranscriber=Claude\r\nClaudeOptIn=True\r\nLocalSwitchNotice=False\r\n",
+                    "Engine=UnloadWhenIdle\r\nIdleUnloadMinutes=60\r\nTranscriber=Auto\r\nClaudeOptIn=True\r\nLocalSwitchNotice=False\r\n",
+                    "Engine=AlwaysReady\r\nTranscriber=Auto\r\n",
+                    "Transcriber=Local\r\nClaudeOptIn=False\r\nLocalSwitchNotice=True\r\n",
+                    "Engine=\r\nIdleUnloadMinutes=many\r\nTranscriber=???\r\nClaudeOptIn=maybe\r\n" })
+                {
+                    File.WriteAllText(path, "DictationShortcut=RCtrl\r\nShortcutMode=Hold\r\n" + engine
+                        + "KeepHistory=False\r\nHistoryLimit=77\r\nAutoPaste=True\r\nModelsDirectory=D:\\Speech\r\nLocalStyle=Verbatim\r\nLocalIdleMinutes=30\r\nMeetingsDirectory=D:\\Talks\r\n");
+                    AppSettings loaded = AppSettings.Load(path);
+                    Action<AppSettings, string> kept = delegate(AppSettings s, string when)
+                    {
+                        Check(s.DictationShortcut.ToString() == "RCtrl" && s.ShortcutMode == ShortcutMode.Hold && !s.KeepHistory && s.HistoryLimit == 77 && s.AutoPaste
+                            && s.ModelsDirectory == @"D:\Speech" && s.LocalStyle == LocalStyleMode.Verbatim && s.LocalIdleMinutes == 30 && s.MeetingsDirectory == @"D:\Talks"
+                            && s.SetupCompleted, "every other setting is kept " + when + ": " + engine);
+                    };
+                    kept(loaded, "on load");
+                    loaded.Save(path);
+                    foreach (string line in File.ReadAllLines(path))
+                        foreach (string key in oldKeys)
+                            Check(!line.StartsWith(key, StringComparison.OrdinalIgnoreCase), "the next save leaves out " + key);
+                    AppSettings again = AppSettings.Load(path);
+                    kept(again, "after a save");
+                    Check(SettingsDiff.Compare(loaded, again) == SettingsChange.None, "and the tray has nothing to re-apply");
+                }
             }
             finally { Directory.Delete(folder, true); }
         }

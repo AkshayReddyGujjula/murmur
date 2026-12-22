@@ -17,7 +17,7 @@ namespace Murmur.App.Setup
     internal enum StepResult { NotChecked, Ok, Problem, Skipped }
 
     // Murmur.exe --setup: a short-lived window process, like --settings. No tray mutex, no
-    // self-install, no Claude: Claude steps are asked of the tray through window messages.
+    // self-install.
     internal static class SetupProgram
     {
         internal const string WindowTitle = "Murmur Setup";
@@ -65,19 +65,18 @@ namespace Murmur.App.Setup
     // All state lives here, so a step can be rebuilt (DPI change) without losing anything.
     internal sealed class SetupForm : ScaledForm
     {
-        internal static readonly string[] StepNames = { "Welcome", "Transcriber", "Microphone", "Offline model", "Shortcuts", "Meetings", "Try it", "Finish" };
-        internal const int Welcome = 0, Transcriber = 1, Microphone = 2, OfflineModel = 3, Shortcuts = 4, Meetings = 5, TryIt = 6, Finish = 7;
+        internal static readonly string[] StepNames = { "Welcome", "Microphone", "Offline model", "Shortcuts", "Meetings", "Try it", "Finish" };
+        internal const int Welcome = 0, Microphone = 1, OfflineModel = 2, Shortcuts = 3, Meetings = 4, TryIt = 5, Finish = 6;
 
         [DllImport("user32.dll", SetLastError = true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
-        internal readonly string DataDirectory, SettingsPath, ExecutablePath, ClaudePath;
+        internal readonly string DataDirectory, SettingsPath, ExecutablePath;
         internal readonly SetupChoices Choices;
         internal AppSettings Loaded;           // settings.ini when the wizard opened
         internal Font BodyFont, HeadingFont, SectionFont;
 
         // Step state (read by the step views).
-        internal ClaudeStatus Claude = ClaudeStatus.Unknown;
-        internal bool ClaudeChecking, ClaudeAsked, NoTray;
+        internal bool NoTray;
         internal string MicName, MicError;
         internal bool MicMissing, MicVerified, MicNameRead, MicHandsFree;
         internal float MicLevel;
@@ -98,7 +97,6 @@ namespace Murmur.App.Setup
         private readonly SetupStep[] _steps = new SetupStep[StepNames.Length];
         private readonly List<IDisposable> _fonts = new List<IDisposable>();
         private readonly System.Windows.Forms.Timer _suspendTimer, _meterTimer;
-        private readonly uint _claudeReply;
         private int _current = -1;
         private bool _suspended;
         private MicLevelMeter _meter;
@@ -109,12 +107,10 @@ namespace Murmur.App.Setup
             DataDirectory = dataDirectory;
             SettingsPath = Path.Combine(dataDirectory, "settings.ini");
             ExecutablePath = Assembly.GetExecutingAssembly().Location;
-            ClaudePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "claude.exe");
             Loaded = AppSettings.Load(SettingsPath);
             Choices = SetupChoices.From(Loaded);
             StartWithWindows = !Loaded.SetupCompleted || Autostart.IsEnabled();
             MeetingsEnabled = MeetingConsentTicked = Loaded.MeetingConsentAcknowledged;
-            _claudeReply = SettingsIpc.Id(SetupIpc.ClaudeStatusReply);
 
             Text = SetupProgram.WindowTitle;
             Icon = Logo.CreateIcon(32, false);
@@ -165,16 +161,6 @@ namespace Murmur.App.Setup
         internal int CurrentStep { get { return _current; } }
 
         protected override Size LeastClientSize { get { return new Size(560, 440); } }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (_claudeReply != 0 && (uint)m.Msg == _claudeReply)
-            {
-                OnClaudeStatus((ClaudeStatus)(int)m.WParam.ToInt64());
-                return;
-            }
-            base.WndProc(ref m);
-        }
 
         protected override void ApplyDpi(int dpi, bool rebuild)
         {
@@ -281,7 +267,6 @@ namespace Murmur.App.Setup
             switch (index)
             {
                 case Welcome: return new WelcomeStep(this);
-                case Transcriber: return new TranscriberStep(this);
                 case Microphone: return new MicrophoneStep(this);
                 case OfflineModel: return new ModelStep(this);
                 case Shortcuts: return new ShortcutsStep(this);
@@ -311,9 +296,6 @@ namespace Murmur.App.Setup
         {
             base.OnActivated(e);
             UpdateShortcutSuspension();
-            // Back from Claude's sign-in window or the installer: look again (at most every 5 s).
-            if (_current == Transcriber && ClaudeAsked && !ClaudeChecking && unchecked(Environment.TickCount - _claudeAskedTick) > 5000)
-                RequestClaudeStatus();
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -336,28 +318,6 @@ namespace Murmur.App.Setup
             IntPtr tray = Tray();
             uint id = SettingsIpc.Id(name);
             return tray != IntPtr.Zero && id != 0 && PostMessage(tray, id, wParam, lParam);
-        }
-
-        internal void RequestClaudeStatus() { AskTray(SetupIpc.CheckClaude); }
-
-        // Install / sign in / first-time setup / check. The reply arrives as ClaudeStatusReply.
-        private int _claudeAskedTick;
-        internal void AskTray(int action)
-        {
-            _claudeAskedTick = Environment.TickCount;
-            if (action != SetupIpc.CheckClaude) SaveClaudeChoice();
-            NoTray = !PostTray(SetupIpc.SetupRequest, new IntPtr(action), Handle);
-            ClaudeAsked = true;
-            ClaudeChecking = !NoTray;
-            if (NoTray) Claude = File.Exists(ClaudePath) ? ClaudeStatus.Unknown : ClaudeStatus.NotInstalled;
-            RefreshCurrent();
-        }
-
-        private void OnClaudeStatus(ClaudeStatus status)
-        {
-            ClaudeChecking = false;
-            Claude = status;
-            RefreshCurrent();
         }
 
         // The shortcut step listens for the shortcut itself, so the tray must not react to it.
@@ -460,25 +420,6 @@ namespace Murmur.App.Setup
         }
 
         // ---- Saving ----
-
-        // The tray refuses to install or sign in to Claude while settings.ini says Local only, so
-        // asking for that first saves a Claude-capable transcriber choice (the tray reloads it before
-        // the request, both being posted to its window in order). Other choices wait for Finish.
-        private void SaveClaudeChoice()
-        {
-            if (Choices.Transcriber == TranscriberMode.Local) return;
-            try
-            {
-                if (!Choices.ClaudeOptIn) return;   // Claude is opt-in: never saved without the user's yes
-                AppSettings fresh = AppSettings.Load(SettingsPath);
-                if (fresh.Transcriber != TranscriberMode.Local) return;
-                fresh.Transcriber = Choices.Transcriber;
-                fresh.ClaudeOptIn = true;   // without it, the next load would move this back to Local
-                fresh.Save(SettingsPath);
-            }
-            catch (Exception error) { ShowError("Couldn't save settings: " + error.Message); return; }
-            PostTray(SettingsIpc.SettingsChanged, IntPtr.Zero, IntPtr.Zero);
-        }
 
         // Re-reads settings.ini, writes the wizard's changed choices over it atomically and tells
         // the tray to reload. False (and why) when the file could not be written.

@@ -53,7 +53,6 @@ function sources(folder) {
   return readdirSync(join(root, folder), { withFileTypes: true }).flatMap(entry =>
     entry.isDirectory() ? sources(join(folder, entry.name)) : entry.name.endsWith('.cs') ? [join(folder, entry.name)] : []);
 }
-const backend = ['src/Transport/OwnedTerminal.cs', 'src/Handoff/PromptHandoff.cs', 'src/Probe/TerminalScreen.cs', 'src/Probe/IsolatedProfile.cs'];
 const winRefs = ['/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Management.dll'];
 const exe = join(scratch, 'UiShots.exe');
 for (const stale of ['UiShots.exe', 'data']) rmSync(join(scratch, stale), { recursive: true, force: true });
@@ -62,7 +61,7 @@ const compileArgs = ['/nologo', '/platform:x64', '/codepage:65001', '/warnaserro
   `/out:${exe}`, '/main:Murmur.UiShots.UiShotProgram', ...winRefs,
   ...(existsSync(join(root, 'assets', 'murmur.ico')) ? [`/win32icon:${join(root, 'assets', 'murmur.ico')}`] : []),
   ...(existsSync(join(root, 'VERSION')) ? [`/resource:${join(root, 'VERSION')},Murmur.VERSION`] : []),
-  ...[...sources('src/App'), ...backend, 'tools/ui-shots/UiShots.cs'].map(file => join(root, file))];
+  ...[...sources('src/App'), 'tools/ui-shots/UiShots.cs'].map(file => join(root, file))];
 const compiled = spawnSync(compiler, compileArgs, { cwd: root, stdio: 'inherit', windowsHide: true, shell: false });
 if (compiled.error) throw compiled.error;
 if (compiled.status !== 0) process.exit(compiled.status || 1);

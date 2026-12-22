@@ -11,7 +11,7 @@ if ($running) { throw 'Quit Murmur from its tray menu before installing or updat
 
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
 # Fresh bytes inherit the normal destination permissions, rather than a development
-# workspace's Low integrity label. Existing sign-in, settings and data are preserved.
+# workspace's Low integrity label. Existing settings and data are preserved.
 $stagingExe = Join-Path $installDirectory 'Murmur.next.exe'
 [IO.File]::WriteAllBytes($stagingExe, [IO.File]::ReadAllBytes($sourceExe))
 Move-Item -LiteralPath $stagingExe -Destination $installedExe -Force
