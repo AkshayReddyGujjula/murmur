@@ -3075,6 +3075,7 @@ namespace Murmur.App
                         {
                             try
                             {
+                                if (!DictationOrMeetingActive()) local.StartNewJob();
                                 if (MeetingRecovery.RecoverMeeting(pending[i], adapter, postProcess, delegate { return vocabSnapshot; }, echoDedup, delegate(string line) { _log.Info(line); }) != null)
                                     recovered++;
                             }
@@ -3195,16 +3196,7 @@ namespace Murmur.App
                 });
             };
             session.OtherSideSilent += delegate { Post(delegate { OnOtherSideSilent(session); }); };
-            session.Finishing += delegate(int remaining)
-            {
-                Post(delegate
-                {
-                    if (_meeting != session) return;
-                    StopMeetingUiTimer();
-                    if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Hidden, "");
-                    if (_tray != null) _tray.SetState(false, "Murmur - Finishing meeting transcript...");
-                });
-            };
+            session.Finishing += delegate { Post(delegate { OnMeetingFinishing(session); }); };
             session.Finished += delegate(MeetingManifest finishedManifest, string folder)
             {
                 Post(delegate
@@ -3320,6 +3312,16 @@ namespace Murmur.App
             _meetingPrompt = null;
             if (prompt == null) return;
             try { prompt.Dismiss(); prompt.Dispose(); } catch (Exception) { }
+        }
+
+        // Arrives up to some seconds after the stop, when a new take may own the pill and the tray.
+        private void OnMeetingFinishing(MeetingSession session)
+        {
+            if (_meeting != session) return;
+            StopMeetingUiTimer();
+            if (_takeId != 0) return;
+            if (!_overlayFailed) _overlay.ShowMode(OverlayMode.Hidden, "");
+            if (_tray != null) _tray.SetState(false, "Murmur - Finishing meeting transcript...");
         }
 
         private void StopMeeting()
@@ -3479,6 +3481,7 @@ namespace Murmur.App
             try
             {
                 if (DictationOrMeetingActive()) return FailedOutcome(AsrError.Cancelled, busy);
+                local.StartNewJob();
                 return run(epoch);
             }
             catch (Exception error) { return FailedOutcome(AsrError.RunFailed, error.GetType().Name); }
