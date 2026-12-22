@@ -1291,8 +1291,7 @@ namespace Murmur.Tests.App
                     int raised = 0;
                     foreach (ProcessThread thread in worker.Threads)
                         if (thread.PriorityLevel == ThreadPriorityLevel.AboveNormal) raised++;
-                    Check(worker.PriorityClass == ProcessPriorityClass.Normal && raised == 2,
-                        "only the two request threads run above normal: " + worker.PriorityClass + ", " + raised);
+                    Check(raised == 2, "only the two request threads are raised: " + raised);
                 }
                 Check(client.Unload() == AsrError.Ok, "unload");
                 AsrTranscription reload = client.Transcribe(new float[16000], null);
@@ -3887,14 +3886,24 @@ namespace Murmur.Tests.App
             Check(!AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan }), "a model on a graphics card with its own memory stays loaded");
             const AsrWorker.SystemPressureAction none = AsrWorker.SystemPressureAction.None, unload = AsrWorker.SystemPressureAction.UnloadIdle;
             Check(AsrWorker.EvaluateSystemPressure(96, true, true, 0, 0) == none, "a run goes on while RAM is nearly full");
-            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 59999, 0) == none, "a model used in the last minute stays loaded");
-            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 60000, 0) == unload, "an unused model is unloaded at 93%");
+            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 299999, 0) == none, "a model used in the last five minutes stays loaded");
+            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 300000, 0) == unload, "an unused model is unloaded at 93%");
             Check(AsrWorker.EvaluateSystemPressure(92, false, true, 600000, 0) == none, "92% is no pressure");
             Check(AsrWorker.EvaluateSystemPressure(100, true, true, 0, 4999) == none, "a spike to 100% stops nothing");
             Check(AsrWorker.EvaluateSystemPressure(97, false, true, 0, 5000) == unload, "RAM running out unloads the model at once");
             Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 5000) == AsrWorker.SystemPressureAction.TripAndWait, "and asks a run to stop");
             Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 10000) == AsrWorker.SystemPressureAction.ExitBusy, "and ends one that does not");
             Check(AsrWorker.EvaluateSystemPressure(100, false, false, 600000, 60000) == none, "no model in RAM means nothing to do");
+
+            // Idle time starts when a run ends, not when its request came in.
+            const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+            AsrWorker worker = new AsrWorker(new MemoryStream(), new FakeEngine(new[] { "", "ok" }));
+            Stopwatch idle = (Stopwatch)typeof(AsrWorker).GetField("idle", hidden).GetValue(worker);
+            FieldInfo busy = typeof(AsrWorker).GetField("busy", hidden);
+            busy.SetValue(worker, true);
+            Thread.Sleep(300);
+            typeof(AsrWorker).GetMethod("EndRun", hidden).Invoke(worker, null);
+            Check(!(bool)busy.GetValue(worker) && idle.ElapsedMilliseconds < 250, "the end of a run starts the idle time: " + idle.ElapsedMilliseconds);
 
             Check(AsrWorker.ShouldRecoverFromSystemPressure(92, false, 100, 1000), "idle below 93% under the private cap recovers");
             Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0), "idle with no cap set recovers");

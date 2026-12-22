@@ -8197,10 +8197,14 @@ namespace Murmur.Tests.App
                     fail(error);
                     return LoadedKey(take.Local) == null;
                 };
-                for (int i = 0; i < 4; i++) Check(reloads(AsrError.NotLoaded, 5), "while memory is short a load is tried every 5 s");
-                fail(AsrError.WorkerCrashed);
-                fail(AsrError.WorkerCrashed);
-                Check(!reloads(AsrError.WorkerCrashed, 10) && !reloads(AsrError.NotLoaded, 10) && reloads(AsrError.NotLoaded, 15), "a worker that keeps crashing is loaded less often");
+                foreach (AsrError broken in new[] { AsrError.WorkerCrashed, AsrError.MemoryLimit })
+                {
+                    Set(take.App, "_liveCrashes", 0);
+                    for (int i = 0; i < 4; i++) Check(reloads(AsrError.NotLoaded, 5), "while memory is short a load is tried every 5 s");
+                    fail(broken);
+                    fail(broken);
+                    Check(!reloads(broken, 10) && !reloads(AsrError.NotLoaded, 10) && reloads(AsrError.NotLoaded, 15), "a worker that keeps failing is loaded less often: " + broken);
+                }
                 Call(take.App, "ClearLiveTakeState");
                 Call(take.App, "KickLocalReloadAfterWorkerError", take.Local);
                 Check(LoadedKey(take.Local) == null, "the next take may reload at once");

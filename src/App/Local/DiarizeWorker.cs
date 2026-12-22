@@ -44,7 +44,7 @@ namespace Murmur.App.Local
             }
             finally
             {
-                busy = false;
+                EndRun();
                 limitBytes = 0;
                 memoryTripped = false;
                 lock (cancelled) { hasCurrent = false; cancelled.Remove(request.Id); }
