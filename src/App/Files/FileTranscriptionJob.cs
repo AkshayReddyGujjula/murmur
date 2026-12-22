@@ -66,7 +66,7 @@ namespace Murmur.App.Files
     }
 
     // The offline transcription seam. Production uses LocalFileTranscriber (the configured local
-    // model through LocalTranscriber/AsrClient); tests use a fake. This feature never uses Claude.
+    // model through LocalTranscriber/AsrClient); tests use a fake.
     public interface IFileTranscriber
     {
         bool IsReady(out string reason);

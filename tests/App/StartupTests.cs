@@ -60,11 +60,10 @@ namespace Murmur.Tests.App
         // The pill says "Recording" only after the microphone delivered audio for this very take.
         private static void CheckMicReadiness()
         {
-            Check(MicReadiness.PromoteToRecording(4, 4, true, false), "captured audio promotes the local take");
-            Check(!MicReadiness.PromoteToRecording(3, 4, true, false), "audio of an older take promotes nothing");
-            Check(!MicReadiness.PromoteToRecording(0, 0, true, false), "audio without a take promotes nothing");
-            Check(!MicReadiness.PromoteToRecording(4, 4, false, false), "a Claude take waits for Claude to listen");
-            Check(!MicReadiness.PromoteToRecording(4, 4, true, true), "a take that is finishing stays in Working");
+            Check(MicReadiness.PromoteToRecording(4, 4, false), "captured audio promotes the local take");
+            Check(!MicReadiness.PromoteToRecording(3, 4, false), "audio of an older take promotes nothing");
+            Check(!MicReadiness.PromoteToRecording(0, 0, false), "audio without a take promotes nothing");
+            Check(!MicReadiness.PromoteToRecording(4, 4, true), "a take that is finishing stays in Working");
 
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
             using (OverlayWindow overlay = new OverlayWindow())
@@ -290,13 +289,6 @@ namespace Murmur.Tests.App
                     Check((string)Value(app, "_resultNote") == null && !audio.HasRescueAudio, "no empty audio is transcribed or kept");
                     Check(backups.WaitIdle(8000) && FilesIn(Path.Combine(root, "backups")) == files, "and no empty recording is left");
 
-                    // Claude records with its own microphone.
-                    Set(app, "_takeId", 7);
-                    Set(app, "_takeLocal", false);
-                    audio.Begin(7);
-                    failed.Invoke(app, new object[] { 7, "Microphone could not be opened." });
-                    Check((int)Value(app, "_takeId") == 7 && !(bool)Value(app, "_stopping"), "a Claude take goes on without Murmur's own microphone");
-
                     System.Windows.Forms.Timer idle = (System.Windows.Forms.Timer)Value(app, "_idleTimer");
                     if (idle != null) idle.Dispose();
                 }
@@ -366,24 +358,15 @@ namespace Murmur.Tests.App
 
         private static void CheckArguments()
         {
-            Check(!StartupArguments.IsPromptExport(null), "prompt export rejects null args");
-            Check(!StartupArguments.IsPromptExport(new string[0]), "prompt export rejects no args");
-            Check(!StartupArguments.IsPromptExport(new string[] { "--export-prompt" }), "prompt export needs a path");
-            Check(StartupArguments.IsPromptExport(new string[] { "--export-prompt", "C:\\session\\prompt.txt" }), "prompt export accepts switch and path");
-            Check(StartupArguments.IsPromptExport(new string[] { "--export-prompt", "--background" }), "prompt export accepts a flag-looking path");
-            Check(!StartupArguments.IsPromptExport(new string[] { "--export-prompt", "a", "b" }), "prompt export rejects extra args");
-            Check(!StartupArguments.IsPromptExport(new string[] { "x", "--export-prompt" }), "prompt export switch must be first");
-
             Check(!StartupArguments.IsBackground(null), "background rejects null args");
             Check(!StartupArguments.IsBackground(new string[0]), "background is off with no args");
             Check(StartupArguments.IsBackground(new string[] { "--background" }), "background switch is recognized");
             Check(!StartupArguments.IsBackground(new string[] { "--other", "--background", "x" }), "background rejects unrelated arguments");
             Check(!StartupArguments.IsBackground(new string[] { "--Background" }), "background is case-sensitive");
-            Check(!StartupArguments.IsPromptExport(new string[] { "--background", "--export-prompt", "x" }), "prompt export stays inert when not first");
             Check(StartupArguments.IsValidLaunch(new string[0]), "explicit launch accepted");
             Check(StartupArguments.IsValidLaunch(new string[] { "--background" }), "quiet launch accepted");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--other" }), "unknown switches rejected before startup");
-            Check(!StartupArguments.IsValidLaunch(new string[] { "--export-prompt" }), "malformed export cannot launch app");
+            Check(!StartupArguments.IsValidLaunch(new string[] { "--no-such-switch" }), "an unknown switch cannot launch the app");
 
             // --asr-worker <pipe>: handled first in Main, never reaches the tray.
             Check(StartupArguments.IsAsrWorker(new string[] { "--asr-worker", "murmur-asr-0123abcd" }), "worker switch with a pipe name");
@@ -394,7 +377,7 @@ namespace Murmur.Tests.App
             Check(!StartupArguments.IsAsrWorker(new string[] { "--ASR-worker", "pipe" }), "worker switch is case-sensitive");
             Check(!StartupArguments.IsAsrWorker(new string[] { "pipe", "--asr-worker" }), "worker switch must be first");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--asr-worker", "pipe" }), "worker never starts the tray");
-            Check(!StartupArguments.IsPromptExport(new string[] { "--asr-worker", "pipe" }) && !StartupArguments.IsSettings(new string[] { "--asr-worker" }), "worker is distinct from the other switches");
+            Check(!StartupArguments.IsSettings(new string[] { "--asr-worker" }), "worker is distinct from the other switches");
             Check(StartupArguments.IsHardwareFacts(new string[] { "--hardware-facts" }), "hardware facts child switch");
             Check(!StartupArguments.IsHardwareFacts(new string[] { "--hardware-facts", "x" }) && !StartupArguments.IsHardwareFacts(new string[] { "--hardware-summary" }), "hardware facts is exact");
             Check(!StartupArguments.IsValidLaunch(new string[] { "--hardware-facts" }), "hardware facts never starts the tray");

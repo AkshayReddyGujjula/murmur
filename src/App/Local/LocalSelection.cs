@@ -426,32 +426,13 @@ namespace Murmur.App.Local
         }
     }
 
-    public enum TakeRoute { None, Claude, Local }
-
-    // Which engine runs a take, and whether a failed Claude take is re-run locally. The tray maps
-    // its Transcriber setting to (claudeAllowed, localAllowed): Auto = both, Claude only = Claude,
-    // Local only = local.
+    // Whether a recording holds sound or speech at all.
     public static class TranscriberPolicy
     {
-        public const double MinRescueSeconds = 0.3;
         public const double SoundThresholdRms = 0.0056;   // about -45 dBFS over a 100 ms window
         public const double SpeechLevelThresholdRms = 0.0158;   // about -36 dBFS over a 100 ms window
         public const int SpeechLevelMinMs = 200;
         public const int SpeechLevelWindowMs = 100;
-
-        public static TakeRoute RouteAtStart(bool claudeAllowed, bool localAllowed, bool claudeUsable, bool localReady)
-        {
-            if (claudeAllowed && claudeUsable) return TakeRoute.Claude;
-            if (localAllowed && localReady) return TakeRoute.Local;
-            // Nothing better: Claude reports its own problem (not installed, sign-in needed).
-            return claudeAllowed ? TakeRoute.Claude : TakeRoute.None;
-        }
-
-        // A Claude take that failed, timed out, never started or came back empty.
-        public static bool ShouldRescue(bool localAllowed, bool localReady, bool cancelledByUser, double audioSeconds, bool hasSound)
-        {
-            return localAllowed && localReady && !cancelledByUser && audioSeconds >= MinRescueSeconds && hasSound;
-        }
 
         // True when any 100 ms window is louder than about -45 dBFS, so silence never reaches the model.
         public static bool HasSound(float[] pcm16k)
@@ -490,32 +471,6 @@ namespace Murmur.App.Local
         public static bool HasSpeechLevelSound(float[] pcm16k)
         {
             return SpeechLevelSoundMs(pcm16k) >= SpeechLevelMinMs;
-        }
-    }
-
-    // Whether Claude can be tried at take start. Sign-in or setup problems block it until the
-    // account window closes or a Claude take succeeds; a take whose engine never started
-    // listening blocks it for a short cooldown (offline, crashed child).
-    public sealed class ClaudeHealth
-    {
-        public static readonly TimeSpan Cooldown = TimeSpan.FromMinutes(3);
-        private string reason;
-        private DateTime? until;   // null with a reason = until Clear
-
-        public void Block(string why) { reason = why ?? "unavailable"; until = null; }
-        public void Suspect(string why, DateTime nowUtc)
-        {
-            if (reason != null && until == null) return;   // a block outranks a cooldown
-            reason = why ?? "unavailable";
-            until = nowUtc + Cooldown;
-        }
-        public void Clear() { reason = null; until = null; }
-
-        public bool IsUsable(DateTime nowUtc, out string why)
-        {
-            if (reason != null && until.HasValue && nowUtc >= until.Value) { reason = null; until = null; }
-            why = reason;
-            return reason == null;
         }
     }
 }

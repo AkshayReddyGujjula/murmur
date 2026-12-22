@@ -9,8 +9,8 @@ using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
-    // Murmur.exe --settings: a short-lived window process. It never takes the tray's mutex,
-    // never self-installs and never starts Claude. One per user session: a second launch
+    // Murmur.exe --settings: a short-lived window process. It never takes the tray's mutex
+    // and never self-installs. One per user session: a second launch
     // brings the open window forward and exits.
     internal static class SettingsProgram
     {

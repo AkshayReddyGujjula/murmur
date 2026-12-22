@@ -3555,7 +3555,7 @@ namespace Murmur.App
         // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
         // remainder, empty-take erase/notice, or clipboard fallback). Returns false when nothing was
         // typed live so Deliver() runs normally.
-        private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool rescued, bool pressEnter, bool hasLineBreakCommand)
+        private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool pressEnter, bool hasLineBreakCommand)
         {
             if (id != _livePreviewTakeId) return false;
             // Final delivery owns the caret now: no queued run may interleave with reconciliation.
@@ -3579,15 +3579,7 @@ namespace Murmur.App
             if (plan.ClipboardText != null && !CanResumeAfterEdit) plan.ClipboardText = WithoutLeadingStop(plan.ClipboardText);
             string ending = _liveTypingDiverged ? "Stopped" : PauseGate.IsPaused ? "Paused" : HasForeignInputNow() ? "LateInput" : "NotConfirmed";
 
-            string note = rescued ? " · transcribed locally" : "";
-            string pendingNote = _resultNote;
-            if (!String.IsNullOrEmpty(pendingNote))
-            {
-                string suffix = pendingNote;
-                if (rescued && suffix.StartsWith(" · transcribed locally", StringComparison.Ordinal))
-                    suffix = suffix.Substring(" · transcribed locally".Length);
-                note += suffix;
-            }
+            string note = _resultNote ?? "";
             LiveTypingTarget target = _liveTarget;
             string finalCaption = HasLiveCaptionForTake(id) ? final : null;
             // Foreign-input detection must not have a gap: the delivery watch goes on BEFORE
@@ -3595,7 +3587,6 @@ namespace Murmur.App
             bool tailPatch = plan.Action == ReconcileAction.TailPatch;
             if (tailPatch && _input != null) _input.SetDeliveryWatch(true);
             EndTakeUi(false, tailPatch);
-            if (rescued && final.Length > 0) NoteRescue();
             string transcript = _takeWholeText ?? final;
             if (!_settings.KeepHistory && transcript.Length > 0) _lastTranscript = transcript;
 
@@ -3669,7 +3660,6 @@ namespace Murmur.App
                 _takeAudio.Discard();
                 _rescueExpiresUtc = null;
             }
-            UnloadIfOnDemand();
             ScheduleIdleCheck();
             return true;
         }

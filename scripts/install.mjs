@@ -27,9 +27,7 @@ writeFileSync(stagedExe, readFileSync(source));
 try { renameSync(stagedExe, join(destination, 'Murmur.exe')); }
 catch (error) { throw new Error('Quit the installed Murmur before updating it. ' + error.message); }
 
-// Keep the existing owned data at its original path. Claude's completed workspace
-// setup is tied to that path; relocating it would require user setup again.
-// No credentials/history are copied, merged, printed or edited by installation.
+// Keep the existing owned data at its original path. No history is copied, merged, printed or edited by installation.
 const oldData = join(root, 'build', 'data');
 const location = join(destination, 'data-location.txt');
 if (!existsSync(location) && existsSync(oldData)) writeFileSync(location, oldData, { flag: 'wx' });
