@@ -1720,6 +1720,7 @@ namespace Murmur.App
 
         private const int LiveTailWrongMs = 3000;
         private const int LateReadMs = 2500;
+        private const int LateReadKeptMs = 500;   // the box may change without a key or a click
 
         private sealed class LateTailRead
         {
@@ -1729,11 +1730,12 @@ namespace Murmur.App
             public bool WithTextAfter;
             public long Generation;
             public bool Answered;
+            public long AnsweredAtMs;
             public UiaTextTailResult Tail;
         }
 
         // Waits for the box no longer than timeoutMs. A slow one (a busy PC) answers later, and the next call gets that
-        // answer, if nothing was typed, pressed or clicked since the question. Until then every call says TimedOut at once.
+        // answer, if it is new and nothing was typed, pressed or clicked since the question. Until then every call says TimedOut at once.
         private UiaTextTailResult ReadTailOrLater(IntPtr focus, int tailChars, int timeoutMs, bool withTextAfter)
         {
             string typed = _liveTypedBuilder.ToString();
@@ -1741,7 +1743,7 @@ namespace Murmur.App
             LateTailRead late = _liveLateRead;
             if (late != null && !late.Answered) return new UiaTextTailResult(false, false, "", true);
             _liveLateRead = null;
-            if (late != null && late.Generation == generation && late.Focus == focus && late.Chars == tailChars
+            if (late != null && PauseClockMs() - late.AnsweredAtMs < LateReadKeptMs && late.Generation == generation && late.Focus == focus && late.Chars == tailChars
                 && late.WithTextAfter == withTextAfter && late.Typed == typed) return late.Tail;
 
             LateTailRead read = new LateTailRead();
@@ -1762,6 +1764,7 @@ namespace Murmur.App
         {
             if (_liveLateRead != read) return; // another take
             read.Answered = true;
+            read.AnsweredAtMs = PauseClockMs();
             read.Tail = answer;
             if (answer.TimedOut) _liveLateRead = null;
             else if (PauseGate.IsPaused) PauseGate.VerifySoon();

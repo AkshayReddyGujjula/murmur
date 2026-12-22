@@ -779,6 +779,21 @@ namespace Murmur.Tests.App
                 Pump(300);
                 Check(take.Sent.Count == sends && take.TailReads == 1, "nothing is removed after a key");
             }
+            // An answer nobody needed when it came is not kept: half a minute later the box may say something else.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                take.ReadMs = 100;
+                take.Say("hello world", "abc");
+                take.Say("hello world", "xyz");
+                Settle(take);
+                Check(take.Sent.Count == 1 && take.TailReads == 1, "the answer came when there was nothing to correct");
+                take.ReadMs = 0;
+                take.Now += 30000;
+                take.Edit("hello world, my own");
+                take.Say("hello world", "abc");
+                Check(take.Text == "hello world, my own" && take.TailReads == 2, "an old answer removes nothing (" + take.Text + ")");
+            }
             // The app has not shown the last words yet: that is no edit, and typing goes on when it has.
             using (AwayHarness take = VerifiedTake())
             {
