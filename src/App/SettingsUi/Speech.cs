@@ -57,8 +57,6 @@ namespace Murmur.App.SettingsUi
             running = true; flowing = false;
             peak = 0;
             buffer.Begin(++number);
-            // A shortcut pressed by accident would start a dictation into this window.
-            SettingsIpc.Post(SettingsIpc.SuspendShortcuts, new IntPtr(Process.GetCurrentProcess().Id));
             mic.Start();
             timer.Start();
         }
@@ -97,7 +95,7 @@ namespace Murmur.App.SettingsUi
             buffer.End();
             float[] sound = buffer.IsAvailable ? buffer.SnapshotFloat32() : new float[0];
             buffer.Discard();
-            SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);
+            SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);   // SpeechSource.Prepare paused them
             return sound;
         }
 
@@ -127,16 +125,22 @@ namespace Murmur.App.SettingsUi
     internal class SpeechSource : IDisposable
     {
         private readonly SettingsStore store;
-        private readonly object gate = new object();
+        private readonly object gate = new object(), asking = new object();
         private readonly ManualResetEvent answered = new ManualResetEvent(false);
-        private HwndSource replies;
+        private readonly HwndSource replies;
         private LocalTranscriber own;
         private LocalHardwareFacts facts;
         private int number;
         private LocalOutcome answer;
         private bool viaTray, disposed;
 
-        internal SpeechSource(SettingsStore store) { this.store = store; }
+        // On the window's thread: the tray's answers arrive there.
+        internal SpeechSource(SettingsStore store)
+        {
+            this.store = store;
+            replies = new HwndSource(new HwndSourceParameters("Murmur.SettingsReplies") { ParentWindow = new IntPtr(-3), WindowStyle = 0 });
+            replies.AddHook(OnReply);
+        }
 
         // Both look without opening the microphone or loading anything; call them from a background thread.
         internal virtual string Microphone(out bool missing)
@@ -154,28 +158,29 @@ namespace Murmur.App.SettingsUi
         internal virtual ITake NewTake() { return new MicTake(store.Current.AdaptiveMicDsp); }
 
         // Null when a model is there; it loads in the background from now on. Otherwise a key of Texts.txt.
-        // Call on the UI thread first.
-        internal virtual string Prepare()
+        // record: a recording starts right after this, so the tray starts no dictation and no meeting until
+        // ResumeShortcuts. Blocks for up to three seconds: call it from a background thread.
+        internal virtual string Prepare(bool record)
         {
-            // Any program can name its window like the tray's; only another process of this Murmur.exe counts.
-            bool? tray = SettingsIpc.IsOurWindow(SettingsIpc.FindTray()) ? SettingsIpc.AskPrepareSpeech() : null;
-            viaTray = tray == true;
-            if (tray == true)
+            lock (asking)
             {
-                if (replies == null)
+                if (disposed) return "teach.errors.noAnswer";
+                // Any program can name its window like the tray's; only another process of this Murmur.exe counts.
+                viaTray = SettingsIpc.IsOurWindow(SettingsIpc.FindTray());
+                if (viaTray)
                 {
-                    replies = new HwndSource(new HwndSourceParameters("Murmur.SettingsReplies") { ParentWindow = new IntPtr(-3), WindowStyle = 0 });
-                    replies.AddHook(OnReply);
+                    int answer = SettingsIpc.AskPrepareSpeech(record ? Process.GetCurrentProcess().Id : 0);
+                    // A silent tray is busy. An own model beside its model would fill the memory.
+                    return answer == SettingsIpc.SpeechReady ? null : answer == SettingsIpc.SpeechMissing ? "teach.errors.modelMissing"
+                        : answer == SettingsIpc.SpeechBusy ? "teach.errors.busy" : "teach.errors.noAnswer";
                 }
+                if (own == null) own = new LocalTranscriber(delegate { lock (gate) return facts ?? (facts = HardwareFactsMapping.ProbeChild(store.ExecutablePath, store.DataDirectory)); });
+                own.Configure(OwnEngine(store));
+                string reason;
+                if (!own.IsReady(out reason)) return "teach.errors.modelMissing";
+                own.Prewarm();
                 return null;
             }
-            if (tray == false) return "teach.errors.modelMissing";
-            if (own == null) own = new LocalTranscriber(delegate { lock (gate) return facts ?? (facts = HardwareFactsMapping.ProbeChild(store.ExecutablePath, store.DataDirectory)); });
-            own.Configure(OwnEngine(store));
-            string reason;
-            if (!own.IsReady(out reason)) return "teach.errors.modelMissing";
-            own.Prewarm();
-            return null;
         }
 
         // The engine as the settings describe it, for this process.
@@ -233,7 +238,7 @@ namespace Murmur.App.SettingsUi
             if (disposed) return;
             disposed = true;
             answered.Set();
-            if (replies != null) replies.Dispose();
+            replies.Dispose();
             LocalTranscriber local = own;
             if (local != null) local.Dispose();
         }

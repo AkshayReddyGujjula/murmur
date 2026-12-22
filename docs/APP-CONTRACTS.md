@@ -981,7 +981,7 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateNow` | PostMessage | the same as clicking Update Murmur in the tray menu (see Updates); the tray shows the result |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
-| `Murmur.PrepareSpeech` | SendMessageTimeout | loads the speech model for Teach a word and Try it; 0 when none is installed |
+| `Murmur.PrepareSpeech` | SendMessageTimeout (3 s, from a background thread), wParam = settings PID right before a recording, else 0 | loads the speech model for Teach a word and Try it. 1 = ready, 2 = no model installed, 3 = busy with a dictation or meeting. With a PID it also pauses the shortcuts like `SuspendShortcuts` and refuses new takes and meetings until `ResumeShortcuts`, the end of that process or 60 s. No answer from a running tray counts as busy: Settings never loads a second model beside it |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
 | `Murmur.OpenBackupRecovery` | PostMessage | opens the tray-hosted `BackupRecoveryDialog` for manual backup recovery/copy |
 
@@ -1020,7 +1020,7 @@ backups, troubleshooting, updates and about). Each page derives from `Page`, who
 bubble fails the tests, and so does one that is on no page. Plain British English, no em dashes, no exclamation marks.
 
 **Long work.** `ModelWork` (one download, import or delete at a time) and `FileWork` (the file queue) belong to the
-window, not to a page, so they go on while another page is shown. Closing the window asks first.
+window, not to a page, so they go on while another page is shown. Closing the window cancels them without a question.
 
 **Animation.** 150 to 250 ms through `Look`; none when Windows has animations switched off.
 

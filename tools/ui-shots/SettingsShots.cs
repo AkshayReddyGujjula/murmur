@@ -48,7 +48,7 @@ namespace Murmur.UiShots
         internal override string Microphone(out bool missing) { Look.WaitOne(); missing = NoMic; return Mic; }
         internal override bool HasModel() { return Model; }
         internal override ITake NewTake() { return Take = new FakeTake { Fail = Fail }; }
-        internal override string Prepare() { return Missing; }
+        internal override string Prepare(bool record) { return Missing; }
         internal override LocalOutcome Transcribe(float[] sound) { Go.WaitOne(); return new LocalOutcome { Ok = Answer != null, Text = Answer ?? "", Message = Answer == null ? UiText.Say("teach.errors.transcriptionFailed") : "" }; }
         public override void Dispose() { }
     }
@@ -131,6 +131,7 @@ namespace Murmur.UiShots
             speech.Model = true; speech.NoMic = true; window.CurrentPage.Reload(); Pump(200); Shot("home-no-microphone");
             speech.NoMic = false;
             SettingsIpc.TrayOverride = delegate { return IntPtr.Zero; }; window.CurrentPage.Reload(); Pump(200); Shot("home-not-running");
+            HomePage.Patience = 1; ((HomePage)window.CurrentPage).WaitForMurmur(); Shot("home-starting"); Pump(1300); Shot("home-not-started"); HomePage.Patience = 25;
             SettingsIpc.TrayOverride = delegate { return new IntPtr(-1); }; window.CurrentPage.Reload(); Pump(200);
             window.Saved(); Shot("home-saved");
             window.Alert("That was not saved", "Couldn't save settings: the disk is full."); Shot("home-alert"); window.CloseOverlay();
@@ -161,7 +162,7 @@ namespace Murmur.UiShots
             foreach (Button button in All<Button>(window)) if ((button.Content as string) == UiText.Say("teach.step3.typeButton")) { Press(button); break; }
             Pump(100); Shot("teach-3-type");
             foreach (Button button in All<Button>(window)) if ((button.Content as string) == UiText.Say("teach.step3.testSentenceButton")) { Press(button); break; }
-            Pump(100); speech.Answer = "Can you ask more about it"; view.Speak.Press(); speech.Take.Flow(); view.Speak.Press(); Pump(400); Shot("teach-3-tested");
+            Pump(100); speech.Answer = "Can you ask more about it"; Begin(view.Speak); view.Speak.Press(); Pump(400); Shot("teach-3-tested");
             foreach (Button button in All<Button>(window)) if ((button.Content as string) == UiText.Say("teach.step3.saveButton")) { Press(button); break; }
             Shot("teach-3-warning"); Press(All<Button>(window).Find(delegate(Button b) { return (b.Content as string) == UiText.Say("teach.step3.commonWordConfirmNo"); }));
             view.Model.Spellings[0].On = false; TeachSave(view); Shot("teach-saved");
@@ -169,6 +170,7 @@ namespace Murmur.UiShots
             view = TeachView.Open(window, "Murmur"); speech.Answer = "Murmur"; for (int i = 0; i < 3; i++) Say(view); Shot("teach-2-always-right"); view.Draw(2); Shot("teach-3-spelling-only"); window.CloseOverlay();
             view = TeachView.Open(window, "Kubernetes"); view.Model.Phrase = "open Kubernetes"; view.Draw(1); Shot("teach-2-phrase"); window.CloseOverlay();
             speech.Missing = "teach.errors.modelMissing"; view = TeachView.Open(window, "Claude"); Pump(100); Shot("teach-2-no-model"); window.CloseOverlay(); speech.Missing = null;
+            speech.Missing = "teach.errors.busy"; view = TeachView.Open(window, "Claude"); Pump(100); Shot("teach-2-busy"); window.CloseOverlay(); speech.Missing = null;
             speech.Fail = "teach.errors.micBlocked"; view = TeachView.Open(window, "Donaudampfschifffahrtsgesellschaft and a very long company name"); Pump(100); view.Speak.Press(); Shot("teach-2-microphone-blocked");
             Size(700, 460); Shot("teach-2-smallest"); window.CloseOverlay();
         }
@@ -179,7 +181,10 @@ namespace Murmur.UiShots
             foreach (Button button in All<Button>(window)) if ((button.Content as string) == UiText.Say("teach.step3.saveButton")) { Press(button); return; }
         }
 
-        private static void Say(TeachView view) { view.Speak.Press(); speech.Take.Flow(); view.Speak.Press(); Pump(350); }
+        private static void Say(TeachView view) { Begin(view.Speak); view.Speak.Press(); Pump(350); }
+
+        // The panel asks Murmur first whether it may record.
+        private static void Begin(SpeakPanel panel) { panel.Press(); Pump(80); speech.Take.Flow(); }
 
         private static void Fix()
         {
@@ -200,7 +205,7 @@ namespace Murmur.UiShots
         {
             Go("Home");
             SpeakPanel panel = TryItView.Open(window); Shot("try-start");
-            speech.Answer = "This is a short test and it works fine."; panel.Press(); speech.Take.Flow(); Shot("try-listening"); panel.Press(); Pump(400); Shot("try-result"); window.CloseOverlay();
+            speech.Answer = "This is a short test and it works fine."; Begin(panel); Shot("try-listening"); panel.Press(); Pump(400); Shot("try-result"); window.CloseOverlay();
         }
 
         private static void Dictation()
@@ -256,7 +261,7 @@ namespace Murmur.UiShots
             Press(Find("meetings.delete")); Shot("meetings-delete"); window.CloseOverlay();
             Size(700, 460); Shot("meetings-smallest"); Size(980, 690);
             store.Update(delegate(AppSettings s) { s.ModelsDirectory = Models(false); }); window.CurrentPage.Reload(); Pump(400);
-            window.Work.Run("meeting-speaker-model", "Starting the download", "The speaker labels model is checked and installed.", true, delegate(CancellationToken token) { window.Work.Report("Model \u00B7 71 MB of 199 MB \u00B7 11 MB/s", 357); WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle }); token.ThrowIfCancellationRequested(); return null; }, UiText.Say("work.cancelled"));
+            window.Work.Run("meeting-speaker-model", "Starting the download", "The speaker labels model is checked and installed.", true, delegate(CancellationToken token) { window.Work.Report(new ModelDownloadProgress(DiarizationModelPin.Id, "", 71000000, 199000000, 11000000)); WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle }); token.ThrowIfCancellationRequested(); return null; }, UiText.Say("work.cancelled"));
             Pump(500); window.Go(SettingsPages.Meetings, "speakers"); Shot("meetings-download"); window.Go(SettingsPages.Home); Shot("home-download"); window.Go(SettingsPages.Meetings, "speakers");
             window.Work.Cancel(); Pump(500); Shot("meetings-download-stopped");
         }
@@ -311,7 +316,7 @@ namespace Murmur.UiShots
             Press(Find("models.showAll")); Size(980, 1000); Top(); Shot("advanced-all-models"); Size(980, 690);
             Press(Find("models.delete")); Shot("advanced-delete"); window.CloseOverlay(); Press(Find("models.hideAll"));
             hold.Reset(); window.Work.Run("download-models", UiText.Say("models.choosing"), UiText.Say("models.readyToUse"), true, delegate(CancellationToken token) { hold.WaitOne(); return new ModelInstall.ModelActivation { Id = "example-model", Root = store.Current.ModelsDirectory }; }, "");
-            Pump(200); Shot("advanced-choosing"); window.Work.Report("Model \u00B7 612 MB of 1.42 GB \u00B7 23 MB/s", 421); Pump(200); Shot("advanced-download"); hold.Set(); Pump(500); Shot("advanced-ready");
+            Pump(200); Shot("advanced-choosing"); window.Work.Report(new ModelDownloadProgress(EmbeddedModelCatalog.Create().Entries.First(delegate(ModelEntry e) { return e.Kind == "model"; }).Id, "", 612000000, 1420000000, 23000000)); Pump(200); Shot("advanced-download"); hold.Set(); Pump(500); Shot("advanced-ready");
             window.Work.Run("download-models", "x", "x", false, delegate { throw new IOException("There is not enough space on the disk: the model needs 1.42 GB and 0.80 GB is free."); }, ""); Pump(400); Shot("advanced-failed");
             hold.Reset(); window.Go(SettingsPages.Advanced, "engine"); Press(Find("engine.test")); Shot("advanced-testing"); tested = new LocalOutcome { Ok = true, ModelId = "example-model", Backend = "vulkan", LoadMs = 1240, RunMs = 86 }; hold.Set(); Pump(300); Shot("advanced-tested");
             tested = new LocalOutcome { ModelId = "example-model", Error = AsrError.InsufficientMemory, Message = "The graphics card has too little free memory." }; Press(Find("engine.test")); Pump(300); Shot("advanced-test-failed");

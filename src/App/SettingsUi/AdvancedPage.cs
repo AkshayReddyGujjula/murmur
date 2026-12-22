@@ -247,6 +247,10 @@ namespace Murmur.App.SettingsUi
             LocalMemory.TryGetSystem(out total, out free);
             LocalPlan plan = usable.Count == 0 ? null : LocalModelResolver.Resolve(usable, s.LocalModelId, EngineSetup.ForcedBackend(s), LocalHardwareFacts.Unknown(), null, EngineSetup.ToLocalModelPreset(s.LocalModelMode), free, total);
             Tell(inUse, EngineSetup.DescribeResolved(plan), "Mut");
+            // The new model is the one in use already, so there is nothing left to press.
+            ModelInstall.ModelActivation ready = Host.Work.Ready;
+            if (plan != null && plan.Model != null && ready != null && ready.RuntimeOverride == null && String.Equals(plan.Model.Id, ready.Id, StringComparison.OrdinalIgnoreCase))
+                Host.Work.Used(UiText.Say("models.installedInUse", "model", ready.Id));
         }
 
         private void ShowCatalogue(bool show)
@@ -259,14 +263,17 @@ namespace Murmur.App.SettingsUi
             {
                 if (!ModelInstall.IsDownloadable(each)) continue;
                 ModelEntry entry = each;
-                Button get = Make.Button(UiText.Say("models.download"), delegate { Download(entry); });
-                get.Named(UiText.Say("models.download") + " " + entry.DisplayName);
+                bool here = false;
+                foreach (InstalledModel m in installed.List.Items) here |= m.Id == entry.Id;
+                string verb = UiText.Say(here ? "models.downloadAgain" : "models.download");
+                Button get = Make.Button(verb, delegate { Download(entry); });
+                get.Named(verb + ", " + entry.DisplayName);
                 get.IsEnabled = !Host.Work.Busy;
                 Button licence = Make.Button(UiText.Say("models.licence"), delegate { Host.OpenUrl(entry.LicenseUrl); }, "Quiet");
                 licence.Named(UiText.Say("models.licence") + ", " + entry.DisplayName);
                 string about = entry.Kind == DiarizationModelPin.Kind ? "models.forSpeakers" : entry.Kind == VadModelPin.Kind ? "models.forSilence" : null;
                 string detail = ModelInstall.FormatSize(entry.SizeBytes) + "  \u00B7  " + entry.License + (about == null ? "" : "  \u00B7  " + UiText.Say(about));
-                foreach (InstalledModel m in installed.List.Items) if (m.Id == entry.Id) detail += "  \u00B7  " + UiText.Say("models.alreadyHere");
+                if (here) detail += "  \u00B7  " + UiText.Say("models.alreadyHere");
                 FrameworkElement row = ListPanel.Row(entry.DisplayName, detail, Make.Line(licence, get));
                 catalogue.Children.Add(new Border { Child = row, Padding = new Thickness(0, 8, 0, 8), BorderThickness = new Thickness(0, 1, 0, 0) }.Colour(Border.BorderBrushProperty, "Line"));
             }

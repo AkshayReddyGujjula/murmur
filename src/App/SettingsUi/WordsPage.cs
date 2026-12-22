@@ -94,18 +94,30 @@ namespace Murmur.App.SettingsUi
             list.Toggle = delegate(object rule)
             {
                 if (!usable(rule)) return;
-                int index = WordEntry.List(shown, kind).IndexOf(rule);
-                Host.SaveRules(delegate(TextRules r) { new WordEntry(kind, WordEntry.List(r, kind)[index]).Switch(); return null; }, true);
+                Host.SaveRules(delegate(TextRules r)
+                {
+                    object now = WordEntry.Find(r, kind, rule);
+                    if (now == null) return UiText.Say("words.changedMeanwhile");
+                    new WordEntry(kind, now).Switch();
+                    return null;
+                });
             };
             if (kind != WordKind.Command)
             {
                 list.Button(UiText.Say("words.addButton"), delegate { WordEntryView.Open(Host, kind, null); }, 0);
                 list.Remove = delegate
                 {
-                    List<int> rows = new List<int>();
-                    foreach (object rule in list.SelectedAll) rows.Add(WordEntry.List(shown, kind).IndexOf(rule));
-                    rows.Sort();
-                    Host.SaveRules(delegate(TextRules r) { for (int i = rows.Count - 1; i >= 0; i--) WordEntry.List(r, kind).RemoveAt(rows[i]); return null; }, true);
+                    System.Collections.IList chosen = list.SelectedAll;
+                    Host.SaveRules(delegate(TextRules r)
+                    {
+                        foreach (object rule in chosen)
+                        {
+                            object now = WordEntry.Find(r, kind, rule);
+                            if (now == null) return UiText.Say("words.changedMeanwhile");
+                            WordEntry.List(r, kind).Remove(now);
+                        }
+                        return null;
+                    });
                 };
             }
             list.Button(UiText.Say("words.editButton"), delegate { list.Main(list.Selected); }, 1);
@@ -185,6 +197,18 @@ namespace Murmur.App.SettingsUi
             return kind == WordKind.Vocabulary ? rules.Vocabulary : kind == WordKind.Replacement ? rules.Replacements : kind == WordKind.Snippet ? (System.Collections.IList)rules.Snippets : rules.VoiceCommands;
         }
 
+        // The same row in the lists as they are now, found by what it says. Null when it was changed or removed.
+        internal static object Find(TextRules rules, WordKind kind, object rule)
+        {
+            WordEntry old = new WordEntry(kind, rule);
+            foreach (object each in List(rules, kind))
+            {
+                WordEntry now = new WordEntry(kind, each);
+                if (now.First == old.First && now.Second == old.Second && now.On == old.On && now.Anywhere == old.Anywhere) return each;
+            }
+            return null;
+        }
+
         internal string First
         {
             get { return kind == WordKind.Vocabulary ? ((VocabularyRule)rule).Term : kind == WordKind.Replacement ? ((ReplacementRule)rule).From : kind == WordKind.Snippet ? ((SnippetRule)rule).Trigger : VoiceCommandRule.Label(((VoiceCommandRule)rule).Command); }
@@ -228,7 +252,7 @@ namespace Murmur.App.SettingsUi
     {
         private readonly SettingsWindow host;
         private readonly WordKind kind;
-        private readonly int index;   // -1: a new one
+        private readonly object shown;   // as it was when this was opened; null: a new one
         private readonly TextBox first = new TextBox { MaxLength = TextRules.MaxPhraseLength }, second = new TextBox();
         private readonly CheckBox anywhere = new CheckBox();
         private readonly TextBlock problem = Make.Live("Err");
@@ -254,7 +278,7 @@ namespace Murmur.App.SettingsUi
             this.host = host;
             this.kind = kind;
             added = rule == null;
-            index = rule == null ? -1 : WordEntry.List(host.Rules.Current, kind).IndexOf(rule);
+            shown = rule;
             WordEntry entry = rule == null ? null : new WordEntry(kind, rule);
             string texts = "words." + (kind == WordKind.Vocabulary ? "vocabulary" : kind == WordKind.Replacement ? "replacement" : kind == WordKind.Snippet ? "snippet" : "command");
             string title = kind == WordKind.Command ? entry.First : UiText.Say(texts + (rule == null ? "AddTitle" : "EditTitle"));
@@ -325,23 +349,25 @@ namespace Murmur.App.SettingsUi
             {
                 if (kind == WordKind.Vocabulary && added) return VocabularyTeaching.AddSoundsLike(rules, one, parts);
                 System.Collections.IList list = WordEntry.List(rules, kind);
-                if (kind == WordKind.Vocabulary) { VocabularyRule rule = (VocabularyRule)list[index]; rule.Term = one; rule.SoundsLike = parts; }
-                else if (kind == WordKind.Command) ((VoiceCommandRule)list[index]).Phrases = parts;
+                object now = added ? null : WordEntry.Find(rules, kind, shown);
+                if (!added && now == null) return UiText.Say("words.changedMeanwhile");
+                if (kind == WordKind.Vocabulary) { VocabularyRule rule = (VocabularyRule)now; rule.Term = one; rule.SoundsLike = parts; }
+                else if (kind == WordKind.Command) ((VoiceCommandRule)now).Phrases = parts;
                 else if (kind == WordKind.Replacement)
                 {
-                    ReplacementRule rule = added ? new ReplacementRule { Enabled = true } : (ReplacementRule)list[index];
+                    ReplacementRule rule = added ? new ReplacementRule { Enabled = true } : (ReplacementRule)now;
                     rule.From = one; rule.To = two;
                     if (added) list.Add(rule);
                 }
                 else
                 {
-                    SnippetRule rule = added ? new SnippetRule() : (SnippetRule)list[index];
+                    SnippetRule rule = added ? new SnippetRule() : (SnippetRule)now;
                     rule.Trigger = one; rule.Text = two; rule.Anywhere = anywhere.IsChecked == true;
                     if (added) list.Add(rule);
                 }
                 return null;
-            }, !added);
-            if (wrong != null) { Say(wrong, "Err"); return; }
+            });
+            if (wrong != null) { host.WordsChanged(); Say(wrong, "Err"); return; }
             host.CloseOverlay();
             host.WordsChanged();
             host.Saved(UiText.Say(added ? "words.added" : "words.saved"));

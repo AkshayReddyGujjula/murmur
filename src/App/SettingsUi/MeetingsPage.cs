@@ -95,7 +95,7 @@ namespace Murmur.App.SettingsUi
 
             Group("Speaker labels", "speakers");
             download = Make.Button(UiText.Say("models.download"), DownloadSpeakerModel);
-            download.Named(UiText.Of(SpeakerModel).Label);
+            download.Named(UiText.Say("models.download") + ", " + UiText.Of(SpeakerModel).Label);
             speakerInstalled.Text = UiText.Say("models.installedMark");
             speakerInstalled.VerticalAlignment = VerticalAlignment.Center;
             Row(SpeakerModel, Make.Line(download, speakerInstalled));

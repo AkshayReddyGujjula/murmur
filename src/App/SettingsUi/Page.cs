@@ -214,7 +214,7 @@ namespace Murmur.App.SettingsUi
             AppSettings trial = AppSettings.Load(Store.SettingsPath);
             set(trial);
             string error = ShortcutValidation.Check(trial.DictationShortcut, trial.PasteLastShortcut, trial.MeetingShortcut);
-            Tell(problem, error, "Err");
+            Tell(problem, error == null ? null : error + " " + UiText.Say("shortcut.kept"), "Err");
             if (error == null) Host.Save(set);
             Reload();
         }

@@ -29,7 +29,7 @@ namespace Murmur.App.SettingsUi
         private readonly Button help = Make.Button("", delegate { });
         private ITake take;
         private string idle = "", problem;
-        private bool closed, blocked;
+        private bool closed, blocked, asking;
 
         internal event Action<string> Heard;      // the text of one recording
         internal event Action PhaseChanged;
@@ -52,7 +52,7 @@ namespace Murmur.App.SettingsUi
             Children.Add(bar.At(0, 0, 0, 8));
             Children.Add(help.At(0, 0, 0, 8));
             slow.Tick += delegate { slow.Stop(); if (State == Phase.Checking) Make.Say(status, UiText.Say("teach.step2.checkingFirstLoad")); };
-            Loaded += delegate { Prepare(); };
+            Loaded += delegate { Ask(false); };
             Set(Phase.Idle);
         }
 
@@ -62,14 +62,40 @@ namespace Murmur.App.SettingsUi
         // The line shown while nothing happens.
         internal void Idle(string text) { idle = text; if (State == Phase.Idle && problem == null) Make.Say(status, idle); }
 
-        private void Prepare()
+        // Is there a model, and is Murmur free? The tray can take a moment to answer, so not on this thread.
+        // record: start recording when it is.
+        private void Ask(bool record)
         {
             if (blocked) return;
-            string missing = host.Speech.Prepare();
-            if (missing == null) return;
+            if (record) asking = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string wrong;
+                try { wrong = host.Speech.Prepare(record); } catch (Exception) { wrong = "teach.errors.engineUnavailable"; }
+                Dispatcher.BeginInvoke(new Action(delegate { Answer(record, wrong); }));
+            });
+        }
+
+        private void Answer(bool record, string wrong)
+        {
+            if (record) asking = false;
+            if (record && (closed || wrong != null)) SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);   // nobody records now
+            if (closed) return;
+            if (!record && State != Phase.Idle) return;   // the button was pressed meanwhile and asks again
+            if (wrong != null)
+            {
+                if (record) Set(Phase.Idle);
+                if (wrong == "teach.errors.modelMissing") NoModel(); else Problem(UiText.Say(wrong));
+            }
+            else if (record) take.Start(sentence ? RecordingStopPolicy.TestMaxMs : RecordingStopPolicy.MaxMs, sentence ? RecordingStopPolicy.TestQuietMs : RecordingStopPolicy.QuietMs);
+        }
+
+        private void NoModel()
+        {
+            if (blocked) return;
             blocked = true;
             button.IsEnabled = false;
-            Problem(UiText.Say(missing));
+            Problem(UiText.Say("teach.errors.modelMissing"));
             help.Content = UiText.Say("teach.errors.modelMissingButton");
             help.Click += delegate { while (host.HasOverlay) host.CloseOverlay(); host.Go(SettingsPages.Advanced, "models"); };
             Make.Visible(help, true);
@@ -79,7 +105,7 @@ namespace Murmur.App.SettingsUi
 
         internal void Press()
         {
-            if (blocked) return;
+            if (blocked || asking) return;
             if (State == Phase.Listening || State == Phase.Starting) { take.Stop(); return; }
             if (State != Phase.Idle) return;
             if (take == null)
@@ -92,7 +118,7 @@ namespace Murmur.App.SettingsUi
             }
             problem = null;
             Set(Phase.Starting);
-            take.Start(sentence ? RecordingStopPolicy.TestMaxMs : RecordingStopPolicy.MaxMs, sentence ? RecordingStopPolicy.TestQuietMs : RecordingStopPolicy.QuietMs);
+            Ask(true);
         }
 
         private void Check(float[] sound)

@@ -151,7 +151,7 @@ namespace Murmur.App.SettingsUi
                 Make.Visible(again, model.MayTry);
                 page.Children.Add(again.At(0, 12, 0, 0));
             }
-            else page.Children.Add(PhraseChoice());
+            else page.Children.Add(PhraseChoice(title));
 
             StackPanel left2 = Make.Line(Make.Button(UiText.Say("teach.step2.backButton"), delegate { more = false; Draw(0); }, "Quiet"));
             if (model.Tries.Count == 0) left2.Children.Add(Make.Button(UiText.Say("teach.step2.skipButton"), delegate { Draw(2); }, "Quiet"));
@@ -179,7 +179,7 @@ namespace Murmur.App.SettingsUi
         }
 
         // Some words are only misheard inside a sentence.
-        private FrameworkElement PhraseChoice()
+        private FrameworkElement PhraseChoice(TextBlock title)
         {
             StackPanel panel = new StackPanel { Margin = new Thickness(0, 14, 0, 0), HorizontalAlignment = HorizontalAlignment.Center };
             CheckBox inPhrase = new CheckBox { Content = UiText.Say("teach.step2.phraseSwitch"), IsChecked = model.Phrase != null, HorizontalAlignment = HorizontalAlignment.Center };
@@ -187,7 +187,13 @@ namespace Murmur.App.SettingsUi
             phrase.Named(UiText.Say("teach.step2.phraseLabel"));
             Make.Visible(phrase, model.Phrase != null);
             Make.OnSwitched(inPhrase, delegate { model.Phrase = inPhrase.IsChecked == true ? "open " + model.Word : null; Draw(1); });
-            phrase.LostKeyboardFocus += delegate { if (phrase.Text.Trim().Length > 0 && phrase.Text.Trim() != model.Phrase) { model.Phrase = phrase.Text.Trim(); Draw(1); } };
+            // Only the title says it, so nothing is drawn anew: the click that took the focus still counts.
+            phrase.LostKeyboardFocus += delegate
+            {
+                if (phrase.Text.Trim().Length == 0 || model.Phrase == null) return;
+                model.Phrase = phrase.Text.Trim();
+                title.Text = UiText.Say("teach.step2.phraseTitle", "phrase", model.Phrase);
+            };
             panel.Children.Add(inPhrase);
             panel.Children.Add(phrase);
             return panel;

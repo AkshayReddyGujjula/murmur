@@ -151,7 +151,7 @@ namespace Murmur.App.Files
             else if (hr == unchecked((int)0xC00D36B4)) detail = "Windows doesn't support this audio/video format";
             else if (hr == unchecked((int)0x80070002)) detail = "the file could not be found";
             else if (hr == unchecked((int)0x80070005)) detail = "access was denied (the file may be locked or protected)";
-            else detail = "Windows Media Foundation could not decode it - the format may be unsupported, the file may be damaged, or it may be protected (DRM)";
+            else detail = "the file could not be read. It may be damaged, protected or in a format Windows does not know";
             return new MediaDecodeException(
                 "Murmur can't transcribe " + file + ": " + detail + " (0x" + hr.ToString("X8") + ").", hr);
         }

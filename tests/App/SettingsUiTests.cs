@@ -8,6 +8,7 @@ using System.Windows.Automation;
 using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -56,11 +57,12 @@ namespace Murmur.Tests.App
             internal Take Last;
             internal string Missing, Problem;
             internal bool Model = true, NoMic;
+            internal int Asked;
             internal Speech(SettingsStore store) : base(store) { }
             internal override string Microphone(out bool missing) { missing = NoMic; return "Desk Microphone"; }
             internal override bool HasModel() { return Model; }
             internal override ITake NewTake() { return Last = new Take { Problem = Problem }; }
-            internal override string Prepare() { return Missing; }
+            internal override string Prepare(bool record) { if (record) Interlocked.Increment(ref Asked); return Missing; }
             internal override LocalOutcome Transcribe(float[] sound)
             {
                 string answer = Answers[0];
@@ -92,6 +94,8 @@ namespace Murmur.Tests.App
                 TeachingWithoutAWindow();
                 SpeechThroughTheTray();
                 SpeechFromAnotherProcess();
+                AFreshStart();
+                QuestionsKeepTheKeys();
                 TheWindow();
                 TeachAWord();
                 FixAWord();
@@ -192,14 +196,15 @@ namespace Murmur.Tests.App
                 short[] sound = { 1, -2, 32767, -32768 };
                 int calls = 0;
                 SettingsIpc.TrayOverride = delegate { return tray.Handle; };
-                Check(SettingsIpc.AskPrepareSpeech() == false, "a tray without a model says so");
-                tray.PrepareSpeech = delegate { return true; };
-                Check(SettingsIpc.AskPrepareSpeech() == true, "a tray with a model says so");
+                Check(SettingsIpc.AskPrepareSpeech(0) == SettingsIpc.SpeechMissing, "a tray without a model says so");
+                int recorder = -1;
+                tray.PrepareSpeech = delegate(int process) { recorder = process; return SettingsIpc.SpeechReady; };
+                Check(SettingsIpc.AskPrepareSpeech(77) == SettingsIpc.SpeechReady && recorder == 77, "a tray with a model says so and learns who records");
                 tray.Transcribe = delegate(IntPtr window, int number, short[] pcm) { calls++; };
                 Check(!SettingsIpc.IsOurWindow(here.Handle) && !SettingsIpc.IsOurWindow(IntPtr.Zero), "a window of this very process is not another Murmur");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, sound) && calls == 0, "audio is only taken from another Murmur process");
                 using (SpeechSource source = new SpeechSource(new SettingsStore(root)))
-                    Check(source.Prepare() == "teach.errors.modelMissing", "and only given to one: a window with the tray's title is not enough");
+                    Check(source.Prepare(false) == "teach.errors.modelMissing", "and only given to one: a window with the tray's title is not enough");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, new short[16000 * 31]), "too long a recording is not sent");
 
                 int gotNumber = 0; bool gotOk = false; string gotText = null; short[] gotSound = null;
@@ -215,7 +220,7 @@ namespace Murmur.Tests.App
                 Check(SettingsIpc.SendSpeech(here.Handle, IntPtr.Zero, 10, sound) && gotNumber == 10 && gotSound.SequenceEqual(sound), "the sound arrives whole");
                 Check(!SettingsIpc.SendCopyData(here.Handle, new UIntPtr(0x4D525733u), new byte[6]), "a short answer is refused");
                 SettingsIpc.TrayOverride = delegate { return IntPtr.Zero; };
-                Check(SettingsIpc.AskPrepareSpeech() == null, "no tray, no answer");
+                Check(SettingsIpc.AskPrepareSpeech(0) == 0, "no tray, no answer");
             }
         }
 
@@ -224,13 +229,18 @@ namespace Murmur.Tests.App
         {
             using (TrayMessageWindow tray = new TrayMessageWindow())
             {
-                tray.PrepareSpeech = delegate { return true; };
+                int answer = SettingsIpc.SpeechReady, recorder = 0;
+                tray.PrepareSpeech = delegate(int process) { recorder = process; return answer; };
                 tray.Transcribe = delegate(IntPtr window, int number, short[] pcm)
                 {
-                    ThreadPool.QueueUserWorkItem(delegate { SettingsIpc.SendSpeechReply(window, number, true, pcm.Length + " samples, " + pcm[1]); });
+                    ThreadPool.QueueUserWorkItem(delegate { SettingsIpc.SendSpeechReply(window, number, true, pcm.Length + " samples, " + pcm[1] + ", " + recorder); });
                 };
                 Console.WriteLine(tray.Handle.ToInt64());
-                ThreadPool.QueueUserWorkItem(delegate { Console.ReadLine(); Environment.Exit(0); });   // ends with the test
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    for (string line; (line = Console.ReadLine()) != null; Console.WriteLine("ok")) answer = Int32.Parse(line);
+                    Environment.Exit(0);   // with the test
+                });
                 Dispatcher.Run();
             }
             return 0;
@@ -247,14 +257,21 @@ namespace Murmur.Tests.App
                 SettingsIpc.TrayOverride = delegate { return tray; };
                 using (SpeechSource source = new SpeechSource(new SettingsStore(root)))
                 {
-                    Check(source.Prepare() == null, "the tray's model is used");
+                    Check(source.Prepare(true) == null, "the tray's model is used");
+                    int me = System.Diagnostics.Process.GetCurrentProcess().Id;
                     for (int i = 1; i <= 2; i++)
                     {
                         LocalOutcome outcome = null;
                         int length = i * 1600;
                         ThreadPool.QueueUserWorkItem(delegate { outcome = source.Transcribe(Enumerable.Repeat(0.5f, length).ToArray()); });
                         for (int wait = 0; wait < 250 && outcome == null; wait++) Pump(20);
-                        Check(outcome != null && outcome.Ok && outcome.Text == length + " samples, 16384", "the text of recording " + i + " comes back");
+                        Check(outcome != null && outcome.Ok && outcome.Text == length + " samples, 16384, " + me, "the text of recording " + i + " comes back");
+                    }
+                    string[] answers = { "teach.errors.noAnswer", null, "teach.errors.modelMissing", "teach.errors.busy" };
+                    for (int i = 3; i >= 0; i--)
+                    {
+                        peer.StandardInput.WriteLine(i); peer.StandardOutput.ReadLine();
+                        Check(source.Prepare(true) == answers[i], "answer " + i + " of the tray; a silent one is busy and no second model is loaded");
                     }
                 }
             }
@@ -268,10 +285,58 @@ namespace Murmur.Tests.App
             SettingsStore store = new SettingsStore(data) { TextRulesPath = Path.Combine(data, "text-rules.json") };
             speech = new Speech(store);
             SettingsWindow window = new SettingsWindow(store, speech) { WindowStartupLocation = WindowStartupLocation.Manual, Left = -30000, Top = -30000, Width = width, Height = height, ShowActivated = false, ShowInTaskbar = false };
-            window.Go(SettingsPages.Get(0));
-            window.Show();
+            SettingsUiProgram.Open(window, 0);
             Pump(120);
             return window;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr window, string name);
+
+        private static bool Busy(SettingsWindow window) { return GetProp(new WindowInteropHelper(window).Handle, SettingsIpc.BusyProperty) != IntPtr.Zero; }
+
+        // Murmur.exe --settings <name> with no window open yet.
+        private static void AFreshStart()
+        {
+            foreach (string name in SettingsPages.Names)
+            {
+                string data = Path.Combine(root, Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(data);
+                SettingsStore store = new SettingsStore(data) { TextRulesPath = Path.Combine(data, "text-rules.json") };
+                SettingsWindow window = new SettingsWindow(store, new Speech(store)) { WindowStartupLocation = WindowStartupLocation.Manual, Left = -30000, Top = -30000, ShowActivated = false, ShowInTaskbar = false };
+                SettingsPages.Place place = SettingsPages.Get(SettingsPages.Find(name));
+                SettingsUiProgram.Open(window, SettingsPages.Find(name)); Pump(60);
+                bool view = place.Group == SettingsPages.TeachWord || place.Group == SettingsPages.FixWord;
+                Check(window.CurrentPage != null && Texts(window).Contains(SettingsPages.Titles[place.Page]) && window.HasOverlay == view, "a fresh start with " + name);
+                Check(Busy(window) == view, name + ": an update waits exactly while a view is open");
+                if (view) { window.CloseOverlay(); Check(!Busy(window), "and no longer"); }
+                window.Close();
+            }
+        }
+
+        // The arrow keys must not reach the page behind a question.
+        private static void QuestionsKeepTheKeys()
+        {
+            Speech speech;
+            SettingsWindow window = Open(out speech);
+            window.Saved();
+            TextBlock saved = All<TextBlock>(window).Single(delegate(TextBlock t) { return t.Text == "\u2713  Saved"; });
+            Check(saved.Opacity == 1, "Saved is shown");
+            window.Alert("That was not saved", "The disk is full."); Pump(30);
+            Check(saved.Opacity == 0, "a failure never stands beside Saved");
+            window.CloseOverlay();
+            window.Confirm("Delete all?", "This cannot be undone.", "Delete", "Cancel", delegate { }); Pump(60);
+            Button[] own = { Find(window, "Delete"), Find(window, "Cancel") };
+            foreach (Button button in own)
+                foreach (FocusNavigationDirection way in new FocusNavigationDirection[] { FocusNavigationDirection.Left, FocusNavigationDirection.Right, FocusNavigationDirection.Up, FocusNavigationDirection.Down })
+                {
+                    DependencyObject next = button.PredictFocus(way);
+                    Check(next == null || own.Contains(next), way + " stays in the question");
+                }
+            window.FitTo(683, 344);
+            Check(window.MinWidth == 683 && window.MinHeight == 344, "the smallest size fits a small screen");
+            window.FitTo(1366, 720);
+            Check(window.MinWidth == 700 && window.MinHeight == 460, "and is the usual one elsewhere");
+            window.Close();
         }
 
         private static void TheWindow()
@@ -281,8 +346,16 @@ namespace Murmur.Tests.App
             SettingsStore store = window.Store;
             Check(window.Title == SettingsProgram.WindowTitle, "the title other parts look for");
             Check(Texts(window).Contains(UiText.Say("home.notRunning")), "without a tray Home says so");
+            HomePage home = (HomePage)window.CurrentPage;
+            HomePage.Patience = 2;
+            home.WaitForMurmur(); home.Reload(); Pump(300);
+            Check(Texts(window).Contains(UiText.Say("home.starting")), "Murmur is starting");
+            Pump(2200);
+            Check(Texts(window).Contains(UiText.Say("home.notStarted")) && Find(window, UiText.Say("home.notRunningButton")).IsVisible, "after a while it says what to do");
+            HomePage.Patience = 25;
+            home.WaitForMurmur();
             SettingsIpc.TrayOverride = delegate { return new IntPtr(-1); };
-            window.CurrentPage.Reload(); Pump(120);
+            Pump(1300);
             Check(Texts(window).Contains("Murmur is ready") && Texts(window).Any(delegate(string t) { return t.Contains("Desk Microphone"); }), "ready, with the microphone's name");
             speech.NoMic = true; window.CurrentPage.Reload(); Pump(120);
             Check(Texts(window).Contains(UiText.Say("home.noMicrophone")), "no microphone");
@@ -370,9 +443,28 @@ namespace Murmur.Tests.App
 
             speech.Problem = "teach.errors.micBlocked";
             view = TeachView.Open(window, "Murmur"); Pump(60);
-            view.Speak.Press();
+            view.Speak.Press(); Pump(60);
             Check(view.Speak.State == SpeakPanel.Phase.Idle && view.Speak.Status == UiText.Say("teach.errors.micBlocked"), "a blocked microphone is explained");
             window.CloseOverlay();
+            speech.Problem = null; speech.Missing = "teach.errors.busy"; speech.Asked = 0;
+            view = TeachView.Open(window, "Murmur"); Pump(60);
+            Check(view.Speak.Status == UiText.Say("teach.errors.busy") && view.Speak.RecordButton.IsEnabled, "during a dictation or meeting it says so");
+            view.Speak.Press(); Pump(60);
+            Check(speech.Asked == 1 && view.Speak.State == SpeakPanel.Phase.Idle && view.Speak.Status == UiText.Say("teach.errors.busy"), "Murmur is asked before each recording, and nothing is recorded");
+            speech.Missing = null; view.Speak.Press(); Pump(60);
+            Check(speech.Asked == 2 && view.Speak.State == SpeakPanel.Phase.Listening, "once it is free the same button records");
+            window.CloseOverlay();
+
+            // The phrase box: leaving it changes the title and keeps the page, so a click on a button is not lost.
+            view = TeachView.Open(window, "Murmur"); Pump(60);
+            All<CheckBox>(view).Single().IsChecked = true; Pump(60);
+            TextBox phrase = All<TextBox>(view).Single();
+            Button record = view.Speak.RecordButton;
+            phrase.Text = "start Murmur now";
+            phrase.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice, 0, phrase, null) { RoutedEvent = Keyboard.LostKeyboardFocusEvent });
+            Check(view.Speak.RecordButton == record && view.Model.Phrase == "start Murmur now" && Texts(view).Any(delegate(string t) { return t.Contains("start Murmur now"); }), "a new phrase is taken over in place");
+            window.CloseOverlay();
+
             speech.Missing = "teach.errors.modelMissing";
             view = TeachView.Open(window, "Murmur"); Pump(60);
             Check(!view.Speak.RecordButton.IsEnabled && view.Speak.Status == UiText.Say("teach.errors.modelMissing"), "without a model there is nothing to press");
@@ -382,6 +474,7 @@ namespace Murmur.Tests.App
         private static void Record(TeachView view, Speech speech)
         {
             view.Speak.Press();
+            for (int i = 0; i < 100 && view.Speak.State == SpeakPanel.Phase.Starting; i++) Pump(10);
             Check(view.Speak.State == SpeakPanel.Phase.Listening, "listening");
             view.Speak.Press();
             Check(view.Speak.State == SpeakPanel.Phase.Checking, "checking");
@@ -546,10 +639,74 @@ namespace Murmur.Tests.App
             list.Remove(); Pump(20);
             while (window.HasOverlay) { Click(All<Button>(window).Last(delegate(Button b) { return b.IsVisible && (b.Content as string) != "Cancel"; })); Pump(20); }
             Check(TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Count == 0 && list.Empty != null, "and it is deleted");
+            RowsAreFoundByWhatTheySay(window, page);
             File.WriteAllText(path, "{ broken"); File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5)); window.WordsChanged(); Pump(20);
             Check(Texts(window).Contains(UiText.Say("words.unreadable")), "an unreadable file is explained");
             Check(!window.SaveRules(delegate(TextRules r) { r.UseVoiceCommands = true; return null; }) && File.ReadAllText(path) == "{ broken", "and never overwritten");
             window.Close();
+        }
+
+        private static int later = 10;
+
+        // The tray or a text editor changes the file while the lists or an entry are on screen.
+        private static void Outside(SettingsWindow window, Action<TextRules> change)
+        {
+            TextRules rules;
+            Check(TextRules.TryLoad(window.Store.TextRulesPath, null, out rules), "readable");
+            change(rules);
+            rules.Save(window.Store.TextRulesPath);
+            File.SetLastWriteTimeUtc(window.Store.TextRulesPath, DateTime.UtcNow.AddSeconds(later++));
+        }
+
+        private static string All(SettingsWindow window, WordKind kind)
+        {
+            TextRules rules;
+            Check(TextRules.TryLoad(window.Store.TextRulesPath, null, out rules), "readable");
+            return String.Join(",", WordEntry.List(rules, kind).Cast<object>().Select(delegate(object r) { return new WordEntry(kind, r).First; }));
+        }
+
+        private static void RowsAreFoundByWhatTheySay(SettingsWindow window, WordsPage page)
+        {
+            foreach (WordKind kind in new WordKind[] { WordKind.Vocabulary, WordKind.Replacement, WordKind.Snippet })
+            {
+                Outside(window, delegate(TextRules r)
+                {
+                    foreach (string name in new string[] { "Alpha", "Beta", "Gamma", "Delta" })
+                        if (kind == WordKind.Vocabulary) r.Vocabulary.Add(new VocabularyRule { Term = name, SoundsLike = new string[0] });
+                        else if (kind == WordKind.Replacement) r.Replacements.Add(new ReplacementRule { From = name, To = "x", Enabled = true });
+                        else r.Snippets.Add(new SnippetRule { Trigger = name, Text = "x" });
+                });
+                window.WordsChanged(); Pump(20);
+                ListPanel list = page.Of(kind);
+                WordEntryView view = WordEntryView.Open(window, kind, list.List.Items[1]); Pump(20);
+                Outside(window, delegate(TextRules r) { WordEntry.List(r, kind).RemoveAt(0); });
+                window.WordsChanged();   // as after a look at another window
+                view.First.Text = "Better"; Click(Find(window, UiText.Say("words.saveButton"))); Pump(20);
+                Check(!window.HasOverlay && All(window, kind) == "Better,Gamma,Delta", kind + ": the edited row is changed, not the one at its old place");
+
+                view = WordEntryView.Open(window, kind, list.List.Items[1]); Pump(20);
+                Outside(window, delegate(TextRules r) { WordEntry.List(r, kind).RemoveAt(1); });
+                for (int i = 0; i < 2; i++)
+                {
+                    view.First.Text = "Wrong"; Click(Find(window, UiText.Say("words.saveButton"))); Pump(20);
+                    Check(window.HasOverlay && view.Problem == UiText.Say("words.changedMeanwhile") && All(window, kind) == "Better,Delta", kind + ": a row that is gone is refused each time");
+                }
+                window.CloseOverlay(); Pump(20);
+
+                // A failed Add reads the file again; the rows on screen still work.
+                view = WordEntryView.Open(window, kind, null); Pump(20);
+                using (new FileStream(window.Store.TextRulesPath, FileMode.Open, FileAccess.Read, FileShare.Read)) { view.First.Text = "New"; view.Second.Text = "x"; Click(Find(window, UiText.Say("words.addButton"))); }
+                Check(window.HasOverlay && view.Problem.Length > 0, kind + ": a failed Add says so");
+                window.CloseOverlay(); Pump(20);
+                view = WordEntryView.Open(window, kind, list.List.Items[1]); Pump(20);
+                view.First.Text = "Last"; Click(Find(window, UiText.Say("words.saveButton"))); Pump(20);
+                Check(!window.HasOverlay && All(window, kind) == "Better,Last", kind + ": Edit works after a failed Add");
+
+                list.List.SelectedIndex = 1;
+                Outside(window, delegate(TextRules r) { WordEntry.List(r, kind).RemoveAt(0); });
+                list.Remove(); Pump(20);
+                Check(!window.HasOverlay && All(window, kind) == "", kind + ": Remove takes the chosen row, wherever it is now");
+            }
         }
 
         private static void TheHistory()
@@ -617,12 +774,16 @@ namespace Murmur.Tests.App
             Check(page.Work.Items[0].State == "done" && page.Work.Items[1].State == "failed" && page.Work.Items[1].Problem.Length > 0 && stopped == 1, "one done, one failed with its reason, the model is let go");
             Check(Directory.GetFiles(texts).Length == 3 && page.Work.LastResult.EndsWith(".md", StringComparison.Ordinal) && File.ReadAllText(page.Work.LastResult).Contains("Hello from a file"), "three formats, the readable one opens");
             Check(page.Work.Text == UiText.Say("files.someDone", "done", "1", "count", "2"), "the end says how many");
+            string late = Path.Combine(folder, "late.wav"); Tone(late);
+            engine.Go.Reset(); page.Work.Start(FileOutputFormats.Txt, texts); Pump(400); page.Work.Add(new string[] { late }); Check(page.List.List.Items.Count == 3, "files can be added during a run");
+            engine.Go.Set(); Wait(page.Work); Check(page.Work.Items[2].State == "queued", "and wait for the next one");
+            page.Work.Remove(new object[] { page.Work.Items[2] });
             engine.Go.Reset(); page.Work.Start(FileOutputFormats.Txt, texts); Pump(400); page.Work.Cancel(); Wait(page.Work);
             Check(page.Work.Items.All(delegate(FileItem i) { return i.State == "cancelled"; }) && page.Work.Text == UiText.Say("files.cancelled"), "Cancel stops all");
             engine.Stopped = false; engine.Go.Set(); engine.Ready = false; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
             Check(page.Work.Items[0].State == "failed" && page.Work.Items[1].State == "skipped", "without an engine the rest is skipped");
             problem = "Not enough memory"; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
-            Check(page.Message == problem, "too little memory is said before anything starts");
+            Check(page.Message == problem && Texts(page).Contains(UiText.Say("files.notStarted")) && !Texts(page).Any(delegate(string t) { return t.EndsWith(UiText.Say("files.ready"), StringComparison.Ordinal); }), "too little memory is said before anything starts, and nothing says Ready");
             Check(FileWork.PrimaryOutput(new List<string> { "a.srt", "a.txt" }) == "a.txt" && FileWork.PrimaryOutput(new List<string>()) == null, "which file is opened");
             Check(FileWork.Describe(new FileTranscriptionProgress { Stage = "Transcribing", ChunksDone = 3, ChunksTotal = 9, Eta = TimeSpan.FromSeconds(200) }) == "Turning speech into text, part 3 of 9. About 4 minutes left", "progress in words");
             page.List.List.SelectAll(); page.List.Remove(); Check(page.Work.Items.Count == 0, "Remove empties the list");

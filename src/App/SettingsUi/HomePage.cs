@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Murmur.App.Core;
 using Murmur.App.Settings;
 
@@ -19,6 +20,9 @@ namespace Murmur.App.SettingsUi
         private Action onAct;
         private readonly FrameworkElement working;   // a download that goes on
         private int check;
+        internal static int Patience = 25;   // seconds for Murmur to start; tests: shorter
+        private readonly DispatcherTimer starting = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        private int waited;
 
         internal static void FakeAutostart(bool on) { autostart = on; }
 
@@ -44,6 +48,7 @@ namespace Murmur.App.SettingsUi
             Put(hero);
             working = Put(new WorkView(Host.Work, null));
             Host.Work.Changed += ShowWork;
+            starting.Tick += delegate { LookForMurmur(); };
             ShowWork();
 
             Group(null);
@@ -77,7 +82,7 @@ namespace Murmur.App.SettingsUi
             CheckReady();
         }
 
-        internal override void Closed() { Host.Work.Changed -= ShowWork; ((WorkView)((Border)working).Child).Leave(); }
+        internal override void Closed() { starting.Stop(); Host.Work.Changed -= ShowWork; ((WorkView)((Border)working).Child).Leave(); }
 
         private void ShowWork()
         {
@@ -104,9 +109,28 @@ namespace Murmur.App.SettingsUi
         {
             if (!model) Show("Warn", UiText.Say("home.noModel"), UiText.Say("home.noModelDetail"), UiText.Say("home.noModelButton"), delegate { Host.Go(SettingsPages.Advanced, "models"); });
             else if (noMicrophone) Show("Warn", UiText.Say("home.noMicrophone"), UiText.Say("home.noMicrophoneDetail"), UiText.Say("home.noMicrophoneButton"), delegate { Host.OpenUrl("ms-settings:sound"); });
-            else if (!running) Show("Warn", UiText.Say("home.notRunning"), UiText.Say("home.notRunningDetail"), UiText.Say("home.notRunningButton"), delegate { if (Host.StartMurmur("--background")) Show("Work", UiText.Say("home.starting"), "", null, null); });
+            else if (!running && starting.IsEnabled) return;   // it says "Starting" and looks again soon
+            else if (!running) Show("Warn", UiText.Say("home.notRunning"), UiText.Say("home.notRunningDetail"), UiText.Say("home.notRunningButton"), StartMurmur);
             else Show("Ok", UiText.Of("home-ready-state").Label, String.IsNullOrEmpty(microphone) ? UiText.Say("home.readyDetailNoName") : UiText.Say("home.readyDetail", "microphone", microphone),
                 UiText.Of("home-try-it-now").Label, delegate { TryItView.Open(Host); });
+        }
+
+        private void StartMurmur() { if (Host.StartMurmur("--background")) WaitForMurmur(); }
+
+        internal void WaitForMurmur()
+        {
+            waited = 0;
+            starting.Start();
+            Show("Work", UiText.Say("home.starting"), "", null, null);
+        }
+
+        private void LookForMurmur()
+        {
+            bool there = SettingsIpc.FindTray() != IntPtr.Zero;
+            if (!there && ++waited < Patience) return;
+            starting.Stop();
+            if (there) CheckReady();
+            else Show("Warn", UiText.Say("home.notStarted"), UiText.Say("home.notStartedDetail"), UiText.Say("home.notRunningButton"), StartMurmur);
         }
 
         private void Show(string state, string title, string text, string button, Action action)

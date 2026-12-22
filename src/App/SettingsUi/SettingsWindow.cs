@@ -57,8 +57,7 @@ namespace Murmur.App.SettingsUi
             FontSize = 14;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            MinWidth = 700;
-            MinHeight = 460;
+            FitTo(SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             RestoreSize();
 
@@ -100,7 +99,19 @@ namespace Murmur.App.SettingsUi
             Activated += delegate { OnReturned(); };
             PreviewKeyDown += OnKeys;
             SystemParameters.StaticPropertyChanged += OnSystemChanged;
-            DpiChanged += delegate(object sender, DpiChangedEventArgs e) { SetTextMode(e.NewDpi.PixelsPerDip); };
+            DpiChanged += delegate(object sender, DpiChangedEventArgs e)
+            {
+                SetTextMode(e.NewDpi.PixelsPerDip);
+                System.Drawing.Rectangle area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+                FitTo(area.Width / e.NewDpi.DpiScaleX, area.Height / e.NewDpi.DpiScaleY);
+            };
+        }
+
+        // The smallest size. A screen can be smaller still: 1366 x 768 at 200 %.
+        internal void FitTo(double width, double height)
+        {
+            MinWidth = Math.Min(700, width);
+            MinHeight = Math.Min(460, height);
         }
 
         private Border BuildNav()
@@ -202,9 +213,9 @@ namespace Murmur.App.SettingsUi
         }
 
         // One change to the word rules, saved at once.
-        internal bool SaveRules(Func<TextRules, string> edit, bool row = false)
+        internal bool SaveRules(Func<TextRules, string> edit)
         {
-            string error = Rules.Change(edit, row);
+            string error = Rules.Change(edit);
             if (error == null) Saved(); else Alert("That was not saved", error);
             if (CurrentPage != null) CurrentPage.Returned();
             return error == null;
@@ -245,6 +256,7 @@ namespace Murmur.App.SettingsUi
             card.Margin = new Thickness(20);
             card.VerticalAlignment = VerticalAlignment.Center;
             KeyboardNavigation.SetTabNavigation(root, KeyboardNavigationMode.Cycle);
+            KeyboardNavigation.SetDirectionalNavigation(root, KeyboardNavigationMode.Cycle);   // the arrow keys stay in here too
             root.Children.Add(card);
             overlay.Root = root;
             foreach (Overlay under in open) under.Root.IsEnabled = false;
@@ -286,7 +298,12 @@ namespace Murmur.App.SettingsUi
             FocusSoon(overlay.Before as FrameworkElement ?? nav.ItemContainerGenerator.ContainerFromIndex(Math.Max(0, nav.SelectedIndex)) as FrameworkElement);
         }
 
-        internal void Alert(string heading, string message) { Ask(heading, message, null, "OK", null); }
+        internal void Alert(string heading, string message)
+        {
+            savedTimer.Stop();
+            Look.Fade(saved, 0, 0);   // an earlier "Saved" beside a failure would be misleading
+            Ask(heading, message, null, "OK", null);
+        }
 
         internal void Confirm(string heading, string message, string yes, string no, Action accepted, Action declined = null) { Ask(heading, message, accepted, yes, no, declined); }
 
@@ -318,12 +335,13 @@ namespace Murmur.App.SettingsUi
                 e.Handled = true;
                 CloseOverlay();
             }
-            else if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && open.Count == 0)
+            else if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
             {
+                e.Handled = true;
+                if (open.Count > 0) return;
                 int step = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? views.Length - 1 : 1;
                 nav.SelectedIndex = (nav.SelectedIndex + step) % views.Length;
                 FocusNav();
-                e.Handled = true;
             }
         }
 
@@ -337,7 +355,9 @@ namespace Murmur.App.SettingsUi
         {
             if (e.PropertyName != "HighContrast") return;
             Look.Paint(Resources, SystemParameters.HighContrast);
-            if (handle != IntPtr.Zero) Look.DarkTitle(handle, !SystemParameters.HighContrast);
+            if (handle == IntPtr.Zero) return;
+            Look.DarkTitle(handle, !SystemParameters.HighContrast);
+            HwndSource.FromHwnd(handle).CompositionTarget.BackgroundColor = Back;
         }
 
         // Whole-pixel letters are crisper at 100 %, real widths look better on dense screens.
@@ -353,11 +373,21 @@ namespace Murmur.App.SettingsUi
             handle = source.Handle;
             Look.DarkTitle(handle, !SystemParameters.HighContrast);
             SetTextMode(VisualTreeHelper.GetDpi(this).PixelsPerDip);
+            source.CompositionTarget.BackgroundColor = Back;
             source.AddHook(OnMessage);
         }
 
+        private Color Back { get { return ((SolidColorBrush)FindResource("Win")).Color; } }
+
         private IntPtr OnMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            // Before the first picture and while the window grows Windows shows this; without it, white.
+            if (message == 0x0014 /* WM_ERASEBKGND */ && wParam != IntPtr.Zero)
+            {
+                using (System.Drawing.Graphics surface = System.Drawing.Graphics.FromHdc(wParam)) surface.Clear(System.Drawing.Color.FromArgb(Back.R, Back.G, Back.B));
+                handled = true;
+                return new IntPtr(1);
+            }
             if (showPlace != 0 && (uint)message == showPlace)
             {
                 handled = true;
@@ -497,9 +527,15 @@ namespace Murmur.App.SettingsUi
                 Dispatcher.CurrentDispatcher.InvokeShutdown();
             };
             window.Closed += delegate { Dispatcher.CurrentDispatcher.InvokeShutdown(); };
-            window.Go(SettingsPages.Get(place) ?? SettingsPages.Get(0));
-            window.Show();
+            Open(window, place);
             Dispatcher.Run();
+        }
+
+        // Shown first: a group can only be scrolled to, and an update only be told to wait, once there is a window.
+        internal static void Open(SettingsWindow window, int place)
+        {
+            window.Show();
+            window.Go(SettingsPages.Get(place) ?? SettingsPages.Get(0));
         }
     }
 }

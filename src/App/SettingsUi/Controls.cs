@@ -37,11 +37,13 @@ namespace Murmur.App.SettingsUi
             return block;
         }
 
-        internal static void Say(TextBlock live, string text, string colour = "Mut")
+        // aloud: a screen reader says it. Not for something that changes many times a minute.
+        internal static void Say(TextBlock live, string text, string colour = "Mut", bool aloud = true)
         {
             live.Colour(TextBlock.ForegroundProperty, colour);
             if (live.Text == text) return;
             live.Text = text;
+            if (!aloud) return;
             AutomationPeer peer = UIElementAutomationPeer.FromElement(live);
             if (peer != null) peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
@@ -308,7 +310,7 @@ namespace Murmur.App.SettingsUi
             for (int i = 0; i < bars.Length; i++)
             {
                 if (live) bars[i].Fill = Brushes.White; else bars[i].Colour(Shape.FillProperty, "On");
-                double to = 36 * (level < 0 ? Rest[i] : Math.Max(0.16, Math.Min(1, level * (0.75 + 0.5 * Rest[(i * 2 + Environment.TickCount / 90) % 5]))));
+                double to = 36 * (level < 0 ? Rest[i] : Math.Max(0.16, Math.Min(1, level * (0.75 + 0.5 * Rest[(i * 2 + (Environment.TickCount & Int32.MaxValue) / 90) % 5]))));
                 if (Look.Animate) bars[i].BeginAnimation(HeightProperty, new DoubleAnimation(to, new Duration(TimeSpan.FromMilliseconds(70))));
                 else bars[i].Height = to;
             }

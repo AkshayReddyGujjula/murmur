@@ -715,6 +715,7 @@ namespace Murmur.App
         private RegisteredWaitHandle _signalWait;
         private Murmur.App.Settings.TrayMessageWindow _messages; // settings-window messages
         private bool _shortcutsSuspended;                         // a shortcut is being recorded
+        private bool _settingsRecords;                            // Settings has the microphone (Teach a word, Try it); ends with the pause of the shortcuts
         private int _suspendGeneration;
         private Process _suspendedBy;
         private bool _hotkeyReady;
@@ -1444,7 +1445,7 @@ namespace Murmur.App
             if (_shortcutsSuspended) return;
             _shortcutsSuspended = true;
             PauseShortcutInput();
-            _log.Info("Shortcuts paused while Settings records a shortcut.");
+            _log.Info("Shortcuts paused while Settings records.");
         }
 
         private void PauseShortcutInput()
@@ -1464,6 +1465,7 @@ namespace Murmur.App
         private void ResumeShortcuts()
         {
             _suspendGeneration++;
+            _settingsRecords = false;
             if (_suspendedBy != null) { _suspendedBy.Dispose(); _suspendedBy = null; }
             if (!_shortcutsSuspended || _disposed) return;
             _shortcutsSuspended = false;
@@ -1508,6 +1510,7 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Recording pill unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
                 return;
             }
+            if (_settingsRecords && _takeId == 0) { NotifySettingsRecords(); return; }
             if (IsMeetingRecording)
             {
                 if (_tray != null) _tray.Notify("Dictation paused during meeting", "Stop the meeting recording (" + _settings.MeetingShortcut.Label + ") before dictating.");
@@ -3124,6 +3127,11 @@ namespace Murmur.App
             StartMeeting();
         }
 
+        private void NotifySettingsRecords()
+        {
+            if (_tray != null) _tray.Notify("Murmur Settings is recording", "Wait until that short recording has ended, then start again.");
+        }
+
         private void StartMeeting()
         {
             if (IsMeetingActive) return; // a prompt click and the shortcut can both ask for one
@@ -3133,6 +3141,7 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
                 return;
             }
+            if (_settingsRecords) { NotifySettingsRecords(); return; }
             ClearQueuedStart();
             LocalTranscriber local = EnsureLocal();
             ConfigureLocal();
@@ -3526,12 +3535,19 @@ namespace Murmur.App
 
         // The Settings window teaches words and tests the microphone with the model that is already loaded
         // here, so there is never a second one in memory.
-        private bool PrepareSpeechForSettings()
+        // recorder: the process that records next. Until it is done no take and no meeting starts.
+        private int PrepareSpeechForSettings(int recorder)
         {
             LocalTranscriber local;
-            if (_disposed || !PrepareLocalForExtraWork(out local)) return false;
+            if (_disposed || DictationOrMeetingActive()) return Murmur.App.Settings.SettingsIpc.SpeechBusy;
+            if (!PrepareLocalForExtraWork(out local)) return Murmur.App.Settings.SettingsIpc.SpeechMissing;
             local.Prewarm();
-            return true;
+            if (recorder != 0)
+            {
+                SuspendShortcuts(recorder);
+                _settingsRecords = _shortcutsSuspended;
+            }
+            return Murmur.App.Settings.SettingsIpc.SpeechReady;
         }
 
         private void TranscribeForSettings(IntPtr window, int number, short[] pcm)

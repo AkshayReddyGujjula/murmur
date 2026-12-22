@@ -30,13 +30,11 @@ namespace Murmur.App.SettingsUi
 
         internal void ReadIfChanged() { if (current == null || SettingsStore.Stamp(store.TextRulesPath) != stamp) Read(); }
 
-        // Null when it was saved. row: the change names a row by its number, so it must be the list on screen.
-        internal string Change(Func<TextRules, string> edit, bool row = false)
+        // Null when it was saved. The file may have changed since it was shown: find a row with WordEntry.Find.
+        internal string Change(Func<TextRules, string> edit)
         {
-            bool changed = current != null && SettingsStore.Stamp(store.TextRulesPath) != stamp;
             Read();
             if (!readable) return UiText.Say("words.unreadable");
-            if (row && changed) return UiText.Say("words.changedMeanwhile");
             string problem = edit(current);
             if (problem == null && (current.Vocabulary.Count > TextRules.MaxEntries || current.Replacements.Count > TextRules.MaxEntries || current.Snippets.Count > TextRules.MaxEntries))
                 problem = "Each list can hold at most " + TextRules.MaxEntries + " entries.";

@@ -43,7 +43,7 @@ namespace Murmur.App.Settings
 
         internal static string DescribeTest(LocalOutcome outcome)
         {
-            if (!outcome.Ok) return "Failed" + (String.IsNullOrEmpty(outcome.ModelId) ? "" : " (" + outcome.ModelId + ")") + ": " + outcome.Error + ". " + outcome.Message;
+            if (!outcome.Ok) return "Failed" + (String.IsNullOrEmpty(outcome.ModelId) ? "" : " (" + outcome.ModelId + ")") + ": " + (String.IsNullOrEmpty(outcome.Message) ? outcome.Error + "." : outcome.Message);
             return "OK: " + outcome.ModelId + " on " + (outcome.Backend == "vulkan" ? "GPU (Vulkan)" : "CPU")
                 + ", loaded in " + Math.Round(outcome.LoadMs) + " ms, 1 s of audio in " + Math.Round(outcome.RunMs) + " ms.";
         }

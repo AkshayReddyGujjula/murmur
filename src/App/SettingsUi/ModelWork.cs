@@ -48,7 +48,7 @@ namespace Murmur.App.SettingsUi
                     cancel = null;
                     Busy = false;
                     Ready = result;
-                    Show(text, 0, failed);
+                    Show(result == null ? text : text.Replace("{model}", result.Id), 0, failed);
                 }));
             });
         }
@@ -68,8 +68,20 @@ namespace Murmur.App.SettingsUi
         internal void Report(ModelDownloadProgress progress)
         {
             int part = ModelInstall.Permille(progress.Bytes, progress.TotalBytes);
-            string text = ModelInstall.DescribeProgress(progress);
+            string text = Describe(progress);
             dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate { if (Busy) Show(text, part >= 1000 ? -1 : part); }));
+        }
+
+        private static ModelCatalog known;
+
+        private static string Describe(ModelDownloadProgress progress)
+        {
+            if (progress.Bytes >= progress.TotalBytes) return ModelInstall.DescribeProgress(progress);
+            if (known == null) known = EmbeddedModelCatalog.Create();
+            ModelEntry entry = Array.Find(known.Entries, delegate(ModelEntry e) { return e.Id == progress.ModelId; });
+            string what = progress.ModelId == EmbeddedModelCatalog.RuntimeId ? UiText.Say("work.engine") : progress.ModelId == DiarizationModelPin.Id ? UiText.Say("work.speakers")
+                : UiText.Say("work.model", "model", entry == null ? progress.ModelId : entry.DisplayName);
+            return what + "  \u00B7  " + ModelInstall.DescribeAmount(progress);
         }
 
         internal void Report(string text, int part) { dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate { if (Busy) Show(text, part); })); }
@@ -93,6 +105,7 @@ namespace Murmur.App.SettingsUi
         private readonly Button cancel;
         private readonly Spinner busy = new Spinner(16);
         private int last = -2;
+        private bool wasBusy;
 
         internal WorkView(ModelWork work, string area)
         {
@@ -123,12 +136,13 @@ namespace Murmur.App.SettingsUi
         {
             bool mine = work.Text != null && (area == null ? work.Busy : work.Area == area);
             Make.Visible(this, mine);
-            if (!mine) { last = -2; return; }
+            if (!mine) { last = -2; wasBusy = false; return; }
             Make.Visible(bar, work.Busy && work.Part >= 0);
             Make.Visible(percent, work.Busy && work.Part >= 0);
             Make.Visible(busy, work.Busy && work.Part < 0);
             Make.Visible(cancel, work.MayCancel);
-            Make.Say(text, work.Text, work.Failed ? "Err" : work.Busy ? "Ink" : "Mut");
+            Make.Say(text, work.Text, work.Failed ? "Err" : work.Busy ? "Ink" : "Mut", !(work.Busy && wasBusy));   // aloud: only the start, the end and errors
+            wasBusy = work.Busy;
             if (work.Part >= 0) percent.Text = work.Part / 10 + " %";
             if (work.Part >= 0 && last >= 0 && work.Part > last) Look.Glide(bar, work.Part); else Look.Glide(bar, Math.Max(0, work.Part), true);
             last = work.Part;

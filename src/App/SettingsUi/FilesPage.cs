@@ -34,7 +34,6 @@ namespace Murmur.App.SettingsUi
             Work = new FileWork(Store);
             Group("Turn recordings into text", "files");
             getModel = Make.Button(UiText.Say("home.noModelButton"), delegate { Host.Go(SettingsPages.Advanced, "models"); });
-            ready.Text = "\u2713  " + UiText.Say("files.ready");
             ready.VerticalAlignment = VerticalAlignment.Center;
             StackPanel state = Make.Line(checking, ready.At(0, 0, 0, 0), getModel.At(0, 0, 0, 0));
             Row("files-model-status", state);
@@ -109,7 +108,7 @@ namespace Murmur.App.SettingsUi
             view.AllowDrop = true;
             DragEventHandler over = delegate(object sender, DragEventArgs e)
             {
-                bool files = !Work.Running && e.Data.GetDataPresent(DataFormats.FileDrop);
+                bool files = e.Data.GetDataPresent(DataFormats.FileDrop);
                 e.Effects = files ? DragDropEffects.Copy : DragDropEffects.None;
                 queue.Hot = files;
                 e.Handled = true;
@@ -121,7 +120,7 @@ namespace Murmur.App.SettingsUi
             {
                 queue.Hot = false;
                 string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (files != null && !Work.Running) Work.Add(files);
+                if (files != null) Work.Add(files);   // also during a run: they wait for the next one
             };
         }
 
@@ -186,6 +185,7 @@ namespace Murmur.App.SettingsUi
         }
 
         private int last;
+        private bool wasRunning;
 
         private void Draw(bool rows)
         {
@@ -196,7 +196,8 @@ namespace Murmur.App.SettingsUi
             Make.Visible(percent, bars);
             Make.Visible(busy, Work.Running && !bars);
             Make.Visible(text, Work.Text != null);
-            Make.Say(text, Work.Text ?? "", Work.Running ? "Ink" : "Mut");
+            Make.Say(text, Work.Text ?? "", Work.Running ? "Ink" : "Mut", !(Work.Running && wasRunning));
+            wasRunning = Work.Running;
             Tell(problem, Work.Problem, "Err");
             if (bars) { percent.Text = Work.Part / 10 + " %"; Look.Glide(bar, Work.Part, last <= 0); }
             last = Work.Part;
@@ -206,6 +207,7 @@ namespace Murmur.App.SettingsUi
         private void ShowState()
         {
             bool idle = !Work.Running;
+            Make.Say(ready, Work.Problem == null ? "\u2713  " + UiText.Say("files.ready") : UiText.Say("files.notStarted"), Work.Problem == null ? "Ok" : "Warn");
             start.IsEnabled = modelReady && Work.Items.Count > 0;
             Make.Visible(start, idle);
             Make.Visible(cancel, !idle);

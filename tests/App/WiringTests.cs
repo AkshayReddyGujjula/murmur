@@ -7343,6 +7343,20 @@ namespace Murmur.Tests.App
                 Check(!take.Flag("_queuedStart"), "locking drops it");
                 Call(take.App, "EndSessionLock");
 
+                // Settings has the microphone: neither a take nor a meeting starts, until it says it is done.
+                Set(take.App, "_settingsRecords", true);
+                string pill = take.Overlay.AccessibleName;
+                take.Shortcut(ShortcutAction.Start);
+                Check(!take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "a press while Settings records starts nothing and leaves the pending paste alone");
+                Call(take.App, "StartMeeting");
+                Check(take.Overlay.AccessibleName == pill && !take.Log.Contains("Meeting start blocked"), "a meeting is refused before anything is looked at");
+                Call(take.App, "ResumeShortcuts");
+                Check(!take.Flag("_settingsRecords"), "the end of the recording ends the block");
+                Set(take.App, "_takeId", 5);
+                Check((int)Call(take.App, "PrepareSpeechForSettings", 0) == Murmur.App.Settings.SettingsIpc.SpeechBusy, "Settings may not record during a take");
+                Set(take.App, "_takeId", 0);
+                Check((int)Call(take.App, "PrepareSpeechForSettings", 0) == Murmur.App.Settings.SettingsIpc.SpeechMissing && !take.Flag("_settingsRecords"), "without a model nothing is blocked");
+
                 Set(take.App, "_overlayFailed", true);
                 take.Shortcut(ShortcutAction.Start);
                 Check(!take.Flag("_queuedStart") && Get<Timer>(take.App, "_pasteTimer") == paste, "a refused press leaves the pending paste alone");

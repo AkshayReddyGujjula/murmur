@@ -122,7 +122,7 @@ tip = On by default, which is best for most people.
 ; Dictation / Shortcuts
 [paste-last-shortcut]
 label = Paste last dictation
-hint = Press Backspace while recording to turn off.
+hint = To turn it off, click Change and press Backspace.
 what = Sets a shortcut to paste your most recent dictation into the active window again.
 good = Useful if you forgot to click a text box before speaking.
 bad = Can clash with another app if both use the same keys.
@@ -131,7 +131,7 @@ tip = The default, Ctrl+Alt+V, works well for most people.
 ; Dictation / Shortcuts
 [meeting-shortcut]
 label = Start or stop a meeting
-hint = Press Backspace while recording to turn off.
+hint = To turn it off, click Change and press Backspace.
 what = Sets a shortcut to start or stop recording a local meeting from anywhere.
 good = Starts meeting recording in one press without opening Murmur.
 bad = Can start a recording by mistake if you hit the keys accidentally.
@@ -383,7 +383,7 @@ tip = Off by default. Turn on if you like editing while you speak.
 ; My words / Voice commands
 [fix-self-corrections]
 label = Fix spoken self-corrections
-hint = Turns on Tuesday, no, Wednesday into on Wednesday.
+hint = Turns "on Tuesday, no, Wednesday" into "on Wednesday".
 what = Removes the part you took back when you correct yourself mid-sentence. Works when voice commands are on.
 good = Lets you fix slips naturally without stopping.
 bad = Can trim text if you genuinely meant to say the word no.
@@ -410,7 +410,7 @@ tip = The default, Documents\Murmur Meetings, is best for most people.
 ; Meetings / Recording
 [meetings-shortcut]
 label = Start or stop a meeting
-hint = Press Backspace while recording to turn off.
+hint = To turn it off, click Change and press Backspace.
 what = Sets the shortcut that starts and stops recording a meeting. Meetings always stay on this PC.
 good = Starts a recording quickly from any call window.
 bad = May clash with another app if both use the same keys.
@@ -469,7 +469,7 @@ tip = All listed apps are on by default once meeting detection is enabled.
 
 ; Meetings / Speaker labels
 [meeting-speaker-model]
-label = Download speaker labels model
+label = Speaker labels model
 hint = Extra 104 MB download, stays on this PC.
 what = Downloads the extra offline model Murmur uses to tell different voices apart on the other side of a call.
 good = Needed once so Murmur can label voices as Them 1, Them 2 and so on.
@@ -855,6 +855,8 @@ teach.errors.micBlocked = Windows blocked access to your microphone. Allow micro
 teach.errors.micUnavailable = Murmur could not start your microphone. Check that your microphone is plugged in and not muted, then try again.
 teach.errors.modelMissing = No offline speech model is installed yet. Open Advanced to download a speech model, then come back here.
 teach.errors.modelMissingButton = Open Advanced
+teach.errors.busy = Murmur is busy with a dictation or a meeting. Finish it first, then press Record.
+teach.errors.noAnswer = Murmur is running but too busy to answer. Wait a moment, then press Record.
 teach.errors.modelLoading = The speech model is still loading. Wait a few seconds and press Record again.
 teach.errors.engineUnavailable = The offline speech engine is not ready right now. Open Advanced and click Test speech engine to check what is missing.
 teach.errors.transcriptionFailed = Murmur could not turn that recording into text. Try saying the word again, or test the speech engine in Advanced.
@@ -911,6 +913,8 @@ home.noMicrophoneButton = Open sound settings
 home.notRunning = Murmur is not running
 home.notRunningDetail = Your shortcut works again once it is started.
 home.notRunningButton = Start Murmur
+home.notStarted = Murmur has not started yet
+home.notStartedDetail = Press Start Murmur to try again. If that does not help, start Murmur from the Start menu.
 home.starting = Starting Murmur
 home.fixButton = Fix a word
 home.teachButton = Teach a word
@@ -918,7 +922,7 @@ home.tryHint = Press the button and say a sentence. It stops by itself.
 home.tryAgain = That works. Press the button to try again.
 home.tryResult = Murmur wrote
 words.unreadable = Your word rules file could not be read, so changes here are not saved. Open the file to fix it, or delete it to start over.
-words.changedMeanwhile = Your word lists changed in the meantime, so they were read again. Please do it once more.
+words.changedMeanwhile = This entry was changed or removed in the meantime, so nothing was saved. My words shows the lists as they are now. Please do it there once more.
 words.openFileButton = Open file
 words.openFailed = The rules file did not open
 words.reviewButton = Review
@@ -972,6 +976,7 @@ words.yourWord = your word
 folder.change = Change
 folder.standard = Use default
 folder.open = Open folder
+shortcut.kept = The shortcut was not changed.
 folder.notUsed = That folder was not used
 folder.invalid = Please choose a valid folder path.
 folder.link = Please choose a regular folder rather than a symbolic link or junction.
@@ -979,8 +984,12 @@ deleted = Deleted
 work.cancel = Cancel
 work.progress = Progress
 work.starting = Starting the download
+work.model = Downloading a speech model: {model}
+work.speakers = Downloading the speaker labels model
+work.engine = Downloading the speech engine
 work.cancelled = Download cancelled. Start it again and it goes on where it stopped.
 models.download = Download
+models.downloadAgain = Download again
 models.installedMark = ✓  Installed
 meetings.loading = Looking for your meetings
 meetings.none = No meetings yet. Press {keys} to record one.
@@ -1028,6 +1037,7 @@ copied = Copied
 notCopied = That was not copied
 folder.choose = Choose folder
 files.ready = Ready
+files.notStarted = Could not start, see below
 files.noModel = There is no speech model on this PC yet. Get one first.
 files.noEngine = The speech engine is missing. Download a model to install it again.
 files.browse = Browse
@@ -1138,7 +1148,8 @@ models.badFolder = It cannot hold models. {why}
 models.choosing = Checking which model suits this PC
 models.starting = Checking space for {model}
 models.installed = {model} is checked and installed.
-models.readyToUse = The model is checked and installed. Press Use this model to dictate with it.
+models.readyToUse = {model} is checked and installed. Press Use this model to dictate with it.
+models.installedInUse = {model} is checked and installed. Murmur uses it now.
 models.using = Murmur uses {model} now.
 models.folderChanged = The models folder or the engine folder changed meanwhile. Download or choose the model again.
 engine.test = Test engine

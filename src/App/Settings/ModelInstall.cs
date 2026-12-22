@@ -99,11 +99,15 @@ namespace Murmur.App.Settings
 
         internal static string DescribeProgress(ModelDownloadProgress progress)
         {
-            string speed = progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond) + "/s" : "";
             return progress.Bytes >= progress.TotalBytes
                 ? (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Verifying or installing the speech runtime…" : "Verifying the model…")
                 : (progress.ModelId == EmbeddedModelCatalog.RuntimeId ? "Speech runtime" : "Model")
-                    + " · " + FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + speed;
+                    + " · " + DescribeAmount(progress);
+        }
+
+        internal static string DescribeAmount(ModelDownloadProgress progress)
+        {
+            return FormatSize(progress.Bytes) + " of " + FormatSize(progress.TotalBytes) + (progress.BytesPerSecond > 0 ? " · " + FormatSize((long)progress.BytesPerSecond) + "/s" : "");
         }
 
         internal static int Permille(long done, long total)

@@ -23,7 +23,8 @@ namespace Murmur.App.Settings
         internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
         internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
         internal const string UpdateNow = "Murmur.UpdateNow";                 // the same as clicking Update Murmur in the tray menu
-        internal const string PrepareSpeech = "Murmur.PrepareSpeech";         // loads the speech model; 0 = there is none
+        internal const string PrepareSpeech = "Murmur.PrepareSpeech";         // loads the speech model; wParam = settings process id when it records right after this
+        internal const int SpeechReady = 1, SpeechMissing = 2, SpeechBusy = 3;   // the answers; 0 = none
         internal const string ShowPlace = "Murmur.ShowSettingsPlace";         // to the Settings window: wParam = SettingsPages number
         internal const string BusyProperty = "Murmur.Busy";                   // set on the Settings window while it asks something
         internal const string TrayWindowTitle = "Murmur.TrayMessages.v1";
@@ -78,15 +79,14 @@ namespace Murmur.App.Settings
             return tray != IntPtr.Zero && id != 0 && PostMessage(tray, id, wParam, IntPtr.Zero);
         }
 
-        // True when the tray's speech model is there (and loads now), false when it has none, null when
-        // no tray answered or it does not know the question.
-        internal static bool? AskPrepareSpeech()
+        // SpeechReady: the tray's speech model is there and loads now. recorder: the process that records
+        // next, so that no dictation or meeting starts meanwhile, until it posts ResumeShortcuts or ends.
+        internal static int AskPrepareSpeech(int recorder)
         {
             IntPtr tray = FindTray(), result;
             uint id = Id(PrepareSpeech);
-            if (tray == IntPtr.Zero || id == 0) return null;
-            if (SendMessageTimeout(tray, id, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero || result == IntPtr.Zero) return null;
-            return result == new IntPtr(1);
+            if (tray == IntPtr.Zero || id == 0) return 0;
+            return SendMessageTimeout(tray, id, new IntPtr(recorder), IntPtr.Zero, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero ? 0 : result.ToInt32();
         }
 
         // Waits for the tray to finish (bounded). Null when no tray answered.
@@ -217,7 +217,7 @@ namespace Murmur.App.Settings
         public Action OpenCorrectionReview;
         public Action OpenBackupRecovery;
         public Action UpdateNow;
-        public Func<bool> PrepareSpeech;                  // false when no speech model is installed
+        public Func<int, int> PrepareSpeech;              // the process that records next, or 0; a Speech... answer
         public Action<IntPtr, int, short[]> Transcribe;   // window to answer, number, audio; answers later
         public Action PowerSuspended = null;
         public Action PowerResumed = null;   // runs twice when the user wakes the PC (automatic, then user resume)
@@ -288,7 +288,7 @@ namespace Murmur.App.Settings
                 if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
                 if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
-                if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech != null && PrepareSpeech() ? 1 : 2); return; }
+                if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech == null ? SettingsIpc.SpeechMissing : PrepareSpeech(unchecked((int)m.WParam.ToInt64()))); return; }
                 if (msg == _updateNow) { if (UpdateNow != null) UpdateNow(); return; }
             }
             base.WndProc(ref m);
