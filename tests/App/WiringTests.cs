@@ -42,6 +42,8 @@ namespace Murmur.Tests.App
                 IdleTimerStopsWhenIdle();
                 MeetingsIgnoreVoiceCommands();
                 FinishingMeetingBlocksDictation();
+                LateMeetingStopLeavesTheTakeAlone();
+                ExtraWorkMayUseTheGoodModelAgain();
                 BuildLocalConfigMapsPreset();
                 CaretFormattingConsistencyAndPasswordSkip();
                 VerifiedTailCapAndForeignGenerationAbort();
@@ -5484,6 +5486,64 @@ namespace Murmur.Tests.App
                 throw new Exception("finishing overlay message");
         }
 
+        // The stop of a meeting can be reported seconds later, during the next take.
+        private static void LateMeetingStopLeavesTheTakeAlone()
+        {
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                Murmur.App.Meetings.MeetingSession meeting =
+                    (Murmur.App.Meetings.MeetingSession)FormatterServices.GetUninitializedObject(typeof(Murmur.App.Meetings.MeetingSession));
+                typeof(Murmur.App.Meetings.MeetingSession).GetField("stateLock", Private).SetValue(meeting, new object());
+                typeof(Murmur.App.Meetings.MeetingSession).GetField("state", Private).SetValue(meeting, Murmur.App.Meetings.MeetingSessionState.Finishing);
+                Set(take.App, "_meeting", meeting);
+                take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Recording, "");
+                Call(take.App, "OnMeetingFinishing", meeting);
+                Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Recording, "the pill of a running take stays");
+                Call(take.App, "EndTakeUi", true, false);
+                Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Hidden, "and goes when that take ends");
+                take.Overlay.ShowMode(Murmur.App.Ui.OverlayMode.Meeting, "01:02");
+                Call(take.App, "OnMeetingFinishing", meeting);
+                Check(take.Overlay.Mode == Murmur.App.Ui.OverlayMode.Hidden, "without a take the meeting's pill goes");
+                Set(take.App, "_meeting", null);
+            }
+        }
+
+        // The small model that a take took for want of memory is not kept for later work.
+        private static void ExtraWorkMayUseTheGoodModelAgain()
+        {
+            FieldInfo keep = typeof(LocalTranscriber).GetField("keepSmaller", Private);
+            string folder = TempFolder();
+            try
+            {
+                string meeting = Path.Combine(folder, "2026-12-20 1000");
+                Directory.CreateDirectory(meeting);
+                new Murmur.App.Meetings.MeetingManifest { Id = "x", StartUtc = DateTime.UtcNow }.Save(Path.Combine(meeting, Murmur.App.Meetings.MeetingPaths.ManifestName));
+                foreach (bool dictating in new[] { true, false })
+                {
+                    using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                    {
+                        Set(take.App, "_takeId", dictating ? 5 : 0);
+                        keep.SetValue(take.Local, true);
+                        bool ran = false;
+                        Func<long, LocalOutcome> work = delegate { ran = true; return new LocalOutcome(); };
+                        Call(take.App, "RunExtraTranscription", take.Local, work);
+                        Check(ran == !dictating && (bool)keep.GetValue(take.Local) == dictating, "retry and teaching start a new job only without a take");
+
+                        keep.SetValue(take.Local, true);
+                        take.Settings.MeetingsDirectory = folder;
+                        Call(take.App, "StartMeetingMaintenance");
+                        for (int i = 0; i < 500 && !take.Log.Contains("local engine is not ready"); i++) Thread.Sleep(10);
+                        Check(take.Log.Contains("local engine is not ready") && (bool)keep.GetValue(take.Local) == dictating, "so does the recovery of a meeting");
+                    }
+                }
+            }
+            finally
+            {
+                // The maintenance may still be reading the folder.
+                try { Directory.Delete(folder, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
         private static void MeetingsIgnoreVoiceCommands()
         {
             Murmur.App.Core.TextRules rules = new Murmur.App.Core.TextRules();
@@ -6186,6 +6246,7 @@ namespace Murmur.Tests.App
                     throw new Exception("BuildLocalConfig must map " + modes[i] + " to " + presets[i] + " (got " + preset + ")");
                 if (!Murmur.App.Settings.EngineSetup.ToLocalModelPreset(modes[i]).Equals(presets[i]))
                     throw new Exception("preset mapping for " + modes[i]);
+                Check(Murmur.App.Files.FileTranscriptionEngine.BuildConfig(settings, null, "unused.exe").Preset == presets[i], "files use the same choice: " + modes[i]);
             }
         }
 

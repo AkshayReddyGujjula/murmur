@@ -255,8 +255,21 @@ namespace Murmur.App.Meetings
                     try { vocab = vocabularyProvider(); }
                     catch (Exception) { vocab = null; }
                 }
-                TranscribeTrackTail("You", micPath, micSamples, maxYouEndMs, lastYouText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
-                TranscribeTrackTail("Them", sysPath, sysSamples, maxThemEndMs, lastThemText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
+                Action<string, string, long, long, string> transcribeRest = delegate(string track, string wavPath, long samples, long fromMs, string lastText)
+                {
+                    // Without the parts already listed as not transcribed: each has its own turn below.
+                    List<MeetingGap> listed = manifest.Gaps.FindAll(delegate(MeetingGap g) { return g.IsNotTranscribed && IsThem(g) == (track == "Them") && g.EndMs > fromMs; });
+                    listed.Sort(delegate(MeetingGap a, MeetingGap b) { return a.StartMs.CompareTo(b.StartMs); });
+                    foreach (MeetingGap gap in listed)
+                    {
+                        TranscribeTrackTail(track, wavPath, Math.Min(samples, gap.StartMs * CrashSafeWavWriter.SampleRate / 1000L), fromMs, lastText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
+                        fromMs = Math.Max(fromMs, gap.EndMs);
+                        lastText = "";
+                    }
+                    TranscribeTrackTail(track, wavPath, samples, fromMs, lastText, jsonlPath, manifest, transcriber, postProcessText, vocab, log);
+                };
+                transcribeRest("You", micPath, micSamples, maxYouEndMs, lastYouText);
+                transcribeRest("Them", sysPath, sysSamples, maxThemEndMs, lastThemText);
 
                 // Parts that failed during the meeting or just now. Right after Windows starts memory is often short.
                 for (int round = 0; ; round++)
@@ -271,7 +284,8 @@ namespace Murmur.App.Meetings
                         spec.ReadSampleCount = (int)(spec.CoreEndSample + MeetingChunker.ReadPaddingSamples - spec.ReadStartSample);
                         string noText = "";
                         manifest.Gaps.Remove(gap);     // added again if it fails again
-                        if (!TranscribeRecoveredChunk(spec, gap.Track == "Them" ? sysPath : micPath, jsonlPath, manifest, transcriber, postProcessText, vocab, ref noText, log)) break;
+                        if (!TranscribeRecoveredChunk(spec, IsThem(gap) ? sysPath : micPath, jsonlPath, manifest, transcriber, postProcessText, vocab, ref noText, log)) break;
+                        manifest.Save(manifestPath);   // after the text: ending in between doubles a line, but loses none
                     }
                     if (round >= RetryDelaysMs.Length || !manifest.Gaps.Exists(delegate(MeetingGap g) { return g.IsNotTranscribed; })) break;
                     Thread.Sleep(RetryDelaysMs[round]);
@@ -348,6 +362,11 @@ namespace Murmur.App.Meetings
             worker.Start();
         }
 
+        private static bool IsThem(MeetingGap gap)
+        {
+            return string.Equals(gap.Track, "Them", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void TranscribeTrackTail(
             string track,
             string wavPath,
@@ -415,6 +434,7 @@ namespace Murmur.App.Meetings
                     log("Recovery chunk failed (" + spec.Track + "): " + outcome.ErrorMessage);
                 }
                 manifest.Gaps.Add(new MeetingGap { Track = spec.Track, StartMs = spec.StartMs, EndMs = spec.EndMs, Reason = MeetingGap.NotTranscribed });
+                manifest.Save(Path.Combine(Path.GetDirectoryName(jsonlPath), MeetingPaths.ManifestName));   // the next start must find it
                 lastText = "";
                 return false;
             }
