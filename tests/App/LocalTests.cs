@@ -42,7 +42,6 @@ namespace Murmur.Tests.App
                 TestVocabularyAndContract();
                 TestBenchStore();
                 TestTranscriberPolicy();
-                TestClaudeHealth();
                 TestModelScanAndRuntime();
                 TestRuntimeSecurityOffline();
                 TestRuntimeCopyVerification();
@@ -72,6 +71,9 @@ namespace Murmur.Tests.App
                 TestIntegratedGpuWiring();
                 TestVulkanVerifiedWorkingGate();
                 TestPreviewErrorStreak();
+                TestLivePreviewUnderLoad();
+                TestVerySlowCatchUp();
+                TestWordsAtTheEndOfAPart();
                 TestRecycleAfterResume();
                 TestNoteWorkerModelUnloaded();
                 TestPreviewDropRepliesCancelled();
@@ -85,8 +87,10 @@ namespace Murmur.Tests.App
                 TestVadFastSkipMargins();
                 TestHardeningBucketA();
                 TestSegmentWriterFailureRetiresWorker();
+                TestSupersededWriterKeepsPipeInStep();
                 TestStreamDeltaInvalidation();
                 TestSystemPressurePolicy();
+                TestWorkUnderSystemPressure();
                 Console.WriteLine("PASS: local ASR protocol, chunker, guards, worker process, client policies and live preview.");
             }
             catch (Exception error)
@@ -582,21 +586,6 @@ namespace Murmur.Tests.App
 
         private static void TestTranscriberPolicy()
         {
-            // RouteAtStart(claudeAllowed, localAllowed, claudeUsable, localReady)
-            Check(TranscriberPolicy.RouteAtStart(true, true, true, true) == TakeRoute.Claude, "Auto + healthy Claude -> Claude");
-            Check(TranscriberPolicy.RouteAtStart(true, true, false, true) == TakeRoute.Local, "Auto + Claude missing/offline -> Local");
-            Check(TranscriberPolicy.RouteAtStart(true, true, false, false) == TakeRoute.Claude, "Auto + nothing local -> Claude reports its own problem");
-            Check(TranscriberPolicy.RouteAtStart(false, true, true, true) == TakeRoute.Local, "Local only never starts Claude");
-            Check(TranscriberPolicy.RouteAtStart(false, true, true, false) == TakeRoute.None, "Local only without a model -> None (not Claude)");
-            Check(TranscriberPolicy.RouteAtStart(true, false, false, true) == TakeRoute.Claude, "Claude only ignores a ready local engine");
-            Check(TranscriberPolicy.RouteAtStart(true, false, true, true) == TakeRoute.Claude, "Claude only + healthy -> Claude");
-            // ShouldRescue(localAllowed, localReady, cancelledByUser, audioSeconds, hasSound)
-            Check(TranscriberPolicy.ShouldRescue(true, true, false, 4, true), "Auto + failed take -> rescue");
-            Check(!TranscriberPolicy.ShouldRescue(false, true, false, 4, true), "Claude only -> no fallback");
-            Check(!TranscriberPolicy.ShouldRescue(true, false, false, 4, true), "no local model -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, true, 4, true), "user cancel -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 0.1, true), "a tap -> no rescue");
-            Check(!TranscriberPolicy.ShouldRescue(true, true, false, 4, false), "silence -> no rescue");
             float[] quiet = new float[16000];
             for (int i = 0; i < quiet.Length; i++) quiet[i] = 0.001f * (i % 2 == 0 ? 1 : -1);
             Check(!TranscriberPolicy.HasSound(quiet), "-60 dBFS is silence");
@@ -617,23 +606,6 @@ namespace Murmur.Tests.App
             clickOnly[0] = 0.9f; clickOnly[1] = -0.9f; clickOnly[2] = 0.9f;
             Check(!TranscriberPolicy.HasSpeechLevelSound(clickOnly), "a click alone is not speech-level");
             Check(!TranscriberPolicy.HasSpeechLevelSound(null) && TranscriberPolicy.SpeechLevelSoundMs(new float[0]) == 0, "no audio has no speech-level sound");
-        }
-
-        private static void TestClaudeHealth()
-        {
-            ClaudeHealth health = new ClaudeHealth();
-            DateTime now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
-            string why;
-            Check(health.IsUsable(now, out why) && why == null, "healthy by default");
-            health.Suspect("offline", now);
-            Check(!health.IsUsable(now.AddMinutes(1), out why) && why == "offline", "cooldown after a failed start");
-            Check(health.IsUsable(now + ClaudeHealth.Cooldown, out why), "cooldown expires");
-            health.Block("sign in");
-            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a block is sticky");
-            health.Suspect("offline", now);
-            Check(!health.IsUsable(now.AddDays(1), out why) && why == "sign in", "a cooldown never shortens a block");
-            health.Clear();
-            Check(health.IsUsable(now, out why), "clear restores Claude");
         }
 
         private static string LocalScratch()
@@ -958,8 +930,6 @@ namespace Murmur.Tests.App
                     bool ready = local.IsReady(out why);
                     Check(!ready && why != null && why.Contains(RuntimeSecurity.VerificationFailedMessage),
                         "LocalTranscriber marks local unavailable after verification failure: " + why);
-                    Check(TranscriberPolicy.RouteAtStart(true, true, false, ready) == TakeRoute.Claude,
-                        "Auto transcriber treats local as unavailable when verification failed");
                 }
                 File.WriteAllBytes(copyDll, originalDll);
 
@@ -1261,13 +1231,13 @@ namespace Murmur.Tests.App
 
         private static string fakeModel;
 
-        private static AsrClient Fake(string mode, string extra = null)
+        private static AsrClient Fake(string mode, string extra = null, int transcribeTimeoutMs = 1500)
         {
             AsrClientOptions options = new AsrClientOptions();
             options.WorkerPath = self;
             options.WorkerArguments = extra == null ? new[] { "--fake-worker", mode } : new[] { "--fake-worker", mode, extra };
             options.RuntimeDirectory = "fake-runtime";
-            options.MinTranscribeTimeoutMs = 1500;
+            options.MinTranscribeTimeoutMs = transcribeTimeoutMs;
             options.TranscribeTimeoutPerAudioSecond = 0.01;
             options.ConnectTimeoutMs = 10000;
             return new AsrClient(options);
@@ -1316,6 +1286,14 @@ namespace Murmur.Tests.App
                 client.Prewarm(LoadFor(AsrBackend.Cpu));
                 Check(client.Transcribe(new float[16000], null).Ok, "transcribe after prewarm");
                 Check(client.WorkerProcessId == pid, "prewarm with the same model reuses the worker");
+                using (Process worker = Process.GetProcessById(pid))
+                {
+                    int raised = 0;
+                    foreach (ProcessThread thread in worker.Threads)
+                        if (thread.PriorityLevel == ThreadPriorityLevel.AboveNormal) raised++;
+                    Check(worker.PriorityClass == ProcessPriorityClass.Normal && raised == 2,
+                        "only the two request threads run above normal: " + worker.PriorityClass + ", " + raised);
+                }
                 Check(client.Unload() == AsrError.Ok, "unload");
                 AsrTranscription reload = client.Transcribe(new float[16000], null);
                 Check(reload.Ok, "transcribe after unload reloads the last model");
@@ -2425,7 +2403,7 @@ namespace Murmur.Tests.App
 
             LivePreviewProfile gpu2B = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000);
             Check(gpu2B.Allowed && gpu2B.WindowMs == 3500 && gpu2B.MaxWindowMs == 4500 && gpu2B.StrideMs == 360 && gpu2B.FirstPreviewMs == 600
-                && gpu2B.OverlapMs == 1000 && gpu2B.PollIntervalMs == 30 && gpu2B.TailStabilityMarginMs == 320 && Math.Abs(gpu2B.NominalRtf - 0.045) < 1e-9, "2B on fast Vulkan keeps its cadence with a 320 ms stability margin");
+                && gpu2B.OverlapMs == 1000 && gpu2B.PollIntervalMs == 30 && gpu2B.TailStabilityMarginMs == 320, "2B on fast Vulkan keeps its cadence with a 320 ms stability margin");
             LivePreviewProfile gpu2BUnknown = LivePreviewScheduler.SelectProfile(LocalModelTier.Cohere2B, AsrBackend.Vulkan, -1);
             Check(gpu2BUnknown.Allowed && gpu2BUnknown.WindowMs == 3500 && gpu2BUnknown.MaxWindowMs == 4500 && gpu2BUnknown.StrideMs == 360 && gpu2BUnknown.FirstPreviewMs == 600, "2B on Vulkan with unknown VRAM uses the 3.5s/360ms cadence");
             Check(LivePreviewScheduler.MaxDuty == 0.45, "duty cap is 45%");
@@ -2514,36 +2492,13 @@ namespace Murmur.Tests.App
             for (int i = 0; i < 15; i++) dutySched.RecordObservation(80, 1100, true, false);
             Check(dutySched.CurrentStrideMs == initialStride, "healthy decodes recover from one-time session warm-up");
 
-            LivePreviewScheduler overBudget = new LivePreviewScheduler(power, false);
-            Check(overBudget.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "window backoff test start");
-            overBudget.RecordObservation(2400, 5000, true, false);
-            Check(overBudget.CurrentWindowMs == 3500 && !overBudget.DisabledForTake, "shrinks the window (to its 3500 ms floor) when stride hits its cap");
-            overBudget.RecordObservation(2400, 3750, true, false);
-            overBudget.RecordObservation(2400, 3500, true, false);
-            Check(overBudget.DisabledForTake, "exhausting stride and window headroom disables preview");
-
-            // Short initial windows must calibrate cleanly despite fixed overhead.
-            LivePreviewScheduler calibSched = new LivePreviewScheduler(power, false);
-            Check(calibSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "calib test start");
-            calibSched.RecordObservation(400.0, 2500.0, true, false); // update 1: calibrates (0.08) & backs off stride for >45% duty
-            calibSched.RecordObservation(380.0, 3800.0, true, false); // update 2: refines baseline to 0.076
-            Check(!calibSched.DisabledForTake && calibSched.CurrentStrideMs > 800, "calibration adapts without false drift disable");
-            // Sustained mild drift (> 1.5x calibrated) for 3 consecutive updates backs off stride.
-            int strideBeforeMild = calibSched.CurrentStrideMs;
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // 0.13 > 0.114 (streak 1)
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 2
-            calibSched.RecordObservation(650.0, 5000.0, true, false); // streak 3 -> backoff
-            Check(calibSched.CurrentStrideMs > strideBeforeMild, "3x mild drift backs off stride");
-            int backedOffStride = calibSched.CurrentStrideMs;
-            for (int i = 0; i < 5; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == backedOffStride, "five healthy decodes leave the sustained backoff in place");
-            calibSched.RecordObservation(500.0, 5000.0, true, false);
-            for (int i = 0; i < 5; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == backedOffStride, "an intervening slow decode resets the healthy streak");
-            calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == (int)Math.Floor(backedOffStride / 1.35), "six healthy decodes step the stride floor down");
-            for (int i = 0; i < 60; i++) calibSched.RecordObservation(140.0, 5000.0, true, false);
-            Check(calibSched.CurrentStrideMs == gpu2B.StrideMs, "sustained recovery returns to the profile stride");
+            // However slow every decode is, the preview goes on at the pace it can carry, and one cheap decode ends the wait.
+            LivePreviewScheduler slowPc = new LivePreviewScheduler(power, false);
+            Check(slowPc.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "slow PC test start");
+            for (int i = 0; i < 20; i++) slowPc.RecordObservation(2400, 5000, true, false);
+            Check(!slowPc.DisabledForTake && slowPc.CurrentStrideMs == 5334, "twenty slow decodes only pay the duty cooldown, stride=" + slowPc.CurrentStrideMs);
+            slowPc.RecordObservation(80, 4500, true, false);
+            Check(slowPc.CurrentStrideMs == 350, "the first cheap decode restores the cadence, stride=" + slowPc.CurrentStrideMs);
 
             LivePreviewScheduler coverage = new LivePreviewScheduler(power, false);
             Check(coverage.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "coverage test start");
@@ -2553,11 +2508,13 @@ namespace Murmur.Tests.App
             Check(expanded.ShouldRun && expanded.WindowStartMs == 0 && expanded.SampleCount == 62400, "window grows beyond 3.5 seconds without sliding");
             PreviewWindowPlan cap = coverage.PlanNext(4500, 0, false, false);
             Check(cap.ShouldRun && cap.WindowStartMs == 0 && cap.SampleCount == 72000, "force-commit window covers the entire first 4.5 seconds");
+            coverage.RecordObservation(150.0, 4500.0, true, false);
             LocalAgreementCommitter stalled = new LocalAgreementCommitter(coverage.TailStabilityMarginMs);
             stalled.Update(new[] { Word(100, 800, "alpha") }, null, expanded.WindowStartMs, expanded.WindowEndMs, coverage.MaxWindowMs);
             LiveAgreementUpdate forced = stalled.Update(new[] { Word(100, 800, "beta") }, null, cap.WindowStartMs, cap.WindowEndMs, coverage.MaxWindowMs);
             Check(forced.ForcedCommit && forced.CommittedText == "beta", "first-word disagreement still has audio available at force commit");
             Check(coverage.PlanNext(4920, 800, false, false).WindowStartMs == 420, "expansion retains useful overlap behind a nonzero frontier");
+            coverage.RecordObservation(150.0, 4500.0, true, false);
             Check(coverage.PlanNext(5380, 800, false, false).WindowStartMs == 800, "first stride past the force deadline still covers the frontier");
 
             // A cheap first window must not make normal full windows look like a slowdown.
@@ -2578,16 +2535,6 @@ namespace Murmur.Tests.App
             Check(afterSpike.ShouldRun && afterSpike.WindowStartMs == 7900, "a late decode reaches back to the commit frontier, start=" + afterSpike.WindowStartMs);
             spike.RecordObservation(200.0, 6900.0, true, false);
             Check(spike.CurrentStrideMs == 450 && !spike.DisabledForTake, "one cheap decode restores the cadence: stride=" + spike.CurrentStrideMs);
-
-            // Sustained severe RTF drift (> 2.5x calibrated) disables after 2 updates.
-            LivePreviewScheduler driftSched = new LivePreviewScheduler(power, false);
-            Check(driftSched.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 6000, false, out reason), "drift test start");
-            driftSched.RecordObservation(140.0, 5000.0, true, false); // calibrate at 0.028 (baseline floored at nominal 0.045)
-            driftSched.RecordObservation(140.0, 5000.0, true, false);
-            driftSched.RecordObservation(700.0, 5000.0, true, false); // 0.14 > 2.5 x 0.045 (streak 1)
-            Check(!driftSched.DisabledForTake, "single spike does not kill session");
-            driftSched.RecordObservation(700.0, 5000.0, true, false); // streak 2 -> disabled
-            Check(driftSched.DisabledForTake, "2 consecutive > 2.5x RTF spikes disable preview");
 
             // CancelLastTrigger reverts the trigger so a silent window does not burn the stride, and
             // sets a 150 ms silence backoff so silent polls do not re-snapshot every 30 ms.
@@ -3019,32 +2966,146 @@ namespace Murmur.Tests.App
         {
             LivePreviewScheduler sched = new LivePreviewScheduler(new FakePowerProvider(), false);
             string reason;
-            Check(LivePreviewScheduler.ConsecutiveErrorLimit == 3, "three failures in a row end live preview");
             Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "error-streak take begins");
             int stride = sched.CurrentStrideMs;
-            double rtf = sched.CalibratedRtf;
-            sched.RecordObservation(9000, 1100, false, false);
-            Check(!sched.DisabledForTake, "one worker error does not pause live preview");
-            sched.RecordObservation(9000, 1100, false, false);
-            Check(!sched.DisabledForTake && sched.CurrentStrideMs == stride && sched.CalibratedRtf == rtf,
-                "two errors neither pause live preview nor feed the speed statistics");
+            sched.RecordObservation(0, 1100, false, false);
+            Check(sched.CurrentStrideMs == stride, "one worker error does not slow live preview down");
+            for (int i = 0; i < 40; i++) sched.RecordObservation(0, 1100, false, false);
+            Check(!sched.DisabledForTake && sched.CurrentStrideMs == LivePreviewScheduler.MaxErrorWaitMs, "errors never end it, it tries every two seconds: " + sched.CurrentStrideMs);
             sched.RecordObservation(80, 1100, true, false);
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(!sched.DisabledForTake, "a success between errors restarts the streak");
-            sched.RecordObservation(80, 1100, false, true);
-            Check(!sched.DisabledForTake, "an aborted preview does not count as an error");
-            sched.RecordObservation(80, 1100, false, false);
-            Check(sched.DisabledForTake && sched.DisabledReason == "Live preview paused after repeated worker errors.",
-                "three errors in a row pause live preview: " + sched.DisabledReason);
+            Check(sched.CurrentStrideMs == stride, "a success ends the wait");
+            sched.RecordObservation(8000, 0, false, false);
+            Check(sched.CurrentStrideMs == 17778, "a decode that timed out is paid for: " + sched.CurrentStrideMs);
+        }
 
-            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "next take begins");
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(sched.BeginTake(LocalModelTier.CohereNano, AsrBackend.Vulkan, 6000, false, out reason), "another take begins");
-            sched.RecordObservation(80, 1100, false, false);
-            sched.RecordObservation(80, 1100, false, false);
-            Check(!sched.DisabledForTake, "the error streak does not carry over to the next take");
+        // One word every 400 ms for 60 s. The engine is slow for a while or always, or gone for a while.
+        private static void TestLivePreviewUnderLoad()
+        {
+            // Letters: a word with a digit waits for the one after it.
+            Func<int, string> name = delegate(int i) { return "w" + (char)('a' + i / 26) + (char)('a' + i % 26); };
+            foreach (bool cpu in new[] { false, true })
+            foreach (double factor in new[] { 1.0, 3, 5, 10, 0 })   // 0: the model is gone
+            foreach (int loadMs in new[] { 5000, 20000, 60000 })
+            {
+                if (factor == 0 && loadMs == 60000) continue;
+                string about = " (" + factor + "x for " + loadMs + " ms, " + (cpu ? "CPU" : "GPU") + ")", reason;
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(cpu ? LocalModelTier.CohereNano : LocalModelTier.Cohere2B, cpu ? AsrBackend.Cpu : AsrBackend.Vulkan, 6000, false, out reason);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int from = loadMs == 60000 ? 0 : 12000, to = from + loadMs, decodesAfter = 0;
+                double busyMs = 0;
+                for (int now = 30; now <= 60000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    bool load = now >= from && now < to;
+                    if (load && factor == 0) { scheduler.RecordObservation(0, 0, false, false); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = (60 + audioMs * (cpu ? 0.056 : 0.035)) * (load ? factor : 1);
+                    Check(runMs < 8000, "a decode ends before its time limit: " + runMs + about);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
+                        if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, name(i)));
+                    now += (int)(runMs / 30) * 30;
+                    busyMs += runMs;
+                    scheduler.RecordObservation(runMs, audioMs, true, false);
+                    Hear(scheduler, committer, plan, heard);
+                    if (now > to && ++decodesAfter == 5)
+                        Check(now - committer.CommittedEndMs < 4000 && scheduler.CurrentStrideMs < 900, "it has caught up five decodes after the load: " + (now - committer.CommittedEndMs) + " ms behind" + about);
+                }
+                Check(!scheduler.DisabledForTake && busyMs < 0.47 * 60000 + 4000, "it goes on, within its share of the time: " + busyMs + about);
+                string[] got = committer.LatestHypothesisText.Split(' ');
+                for (int i = 0; i < got.Length; i++) Check(got[i] == name(i), "word " + i + " is " + got[i] + about);
+                Check(got.Length > (loadMs == 60000 && factor > 3 ? 60 : 130), "live words go on: " + got.Length + about);
+            }
+        }
+
+        // As OnLivePreviewResult does it.
+        private static void Hear(LivePreviewScheduler scheduler, LocalAgreementCommitter committer, PreviewWindowPlan plan, List<AsrWord> heard)
+        {
+            if (scheduler.HeardPart) committer.UpdatePart(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs, false, true);
+            else committer.Update(heard.ToArray(), null, plan.WindowStartMs, plan.WindowEndMs, scheduler.MaxWindowMs);
+            scheduler.UnsettledFromMs = committer.TentativeStartMs;
+        }
+
+        // A part of the audio ends within a word, and the recognizer puts the half word earlier than it was said.
+        private static void TestWordsAtTheEndOfAPart()
+        {
+            LocalAgreementCommitter committer = new LocalAgreementCommitter();
+            LiveAgreementUpdate update = committer.UpdatePart(new[] { Word(500, 900, "an"), Word(3000, 3400, "inter") }, null, 0, 4000, 30000, false, true);
+            Check(update.CommittedText == "an" && update.CommittedChanged && update.NewlyCommittedText.Length > 0 && update.TentativeText == "inter", "a half word at the cut waits: " + update.CommittedText);
+            update = committer.UpdatePart(new[] { Word(500, 900, "an"), Word(3000, 4300, "international"), Word(4400, 4800, "team"), Word(5000, 5400, "met") }, null, 0, 6500, 30000, false, true);
+            Check(update.CommittedText == "an international team met", "the next part has all of it: " + update.CommittedText);
+
+            // After 27 s unheard: everything in the first part is said in its last second, or it is one long word.
+            foreach (int first in new[] { 0, 600, 5000, 7900, 8100, 8600 })
+            foreach (int length in new[] { 350, 3000, 8300 })
+            {
+                string reason, about = " (first word at " + first + " ms, " + length + " ms long)";
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, 6000, false, out reason);
+                committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int parts = 0, same = 0;
+                long start = -1;
+                for (int now = 750; now <= 90000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    if (now > 3000 && now < 30000) { scheduler.RecordObservation(0, 0, false, true); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs;
+                    scheduler.RecordObservation(audioMs * 0.7, audioMs, true, false);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; first + i * (length + 50) < plan.WindowEndMs - 100; i++)
+                    {
+                        int from = first + i * (length + 50), to = from + length;
+                        if (to > plan.WindowStartMs + 100) heard.Add(Word((int)Math.Max(from, plan.WindowStartMs), (int)Math.Min(to, plan.WindowEndMs), "w" + (char)('a' + i / 26) + (char)('a' + i % 26)));
+                    }
+                    if (scheduler.HeardPart)
+                    {
+                        parts++;
+                        same = plan.WindowStartMs == start ? same + 1 : 0;
+                        start = plan.WindowStartMs;
+                        Check(same < 2, "the same part is not heard again and again" + about);
+                    }
+                    Hear(scheduler, committer, plan, heard);
+                    now += (int)(audioMs * 0.7);
+                }
+                Check(parts > 1 && committer.CommittedEndMs > 20000, "it goes on: " + parts + " parts, to " + committer.CommittedEndMs + about);
+            }
+        }
+
+        // Decoding takes almost as long as the audio, after a gap of 12 s: a part has to be short enough to be finished in time.
+        private static void TestVerySlowCatchUp()
+        {
+            foreach (double cost in new[] { 0.9, 1.2 })
+            {
+                string reason;
+                LivePreviewScheduler scheduler = new LivePreviewScheduler(new FakePowerProvider(), false);
+                scheduler.BeginTake(LocalModelTier.CohereNano, AsrBackend.Cpu, 6000, false, out reason);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                int late = 0;
+                long gapEnd = 0;
+                for (int now = 30; now <= 180000; now += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(now, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    if (now > 8000 && now < 20000) { scheduler.RecordObservation(0, 0, false, true); continue; }
+                    double audioMs = plan.WindowEndMs - plan.WindowStartMs, runMs = audioMs * (now < 8000 ? 0.1 : cost);
+                    if (now >= 20000 && gapEnd == 0) gapEnd = committer.CommittedEndMs;
+                    now += (int)Math.Min(runMs, 8000);
+                    if (runMs > 8000)
+                    {
+                        late++;
+                        scheduler.RecordObservation(8000, 0, false, false);
+                        continue;
+                    }
+                    scheduler.RecordObservation(runMs, audioMs, true, false);
+                    List<AsrWord> heard = new List<AsrWord>();
+                    for (int i = 0; i * 400 + 350 <= plan.WindowEndMs; i++)
+                        if (i * 400 >= plan.WindowStartMs) heard.Add(Word(i * 400, i * 400 + 350, "w" + (char)('a' + i / 26) + (char)('a' + i % 26)));
+                    Hear(scheduler, committer, plan, heard);
+                }
+                Check(late <= 3 && committer.CommittedEndMs > gapEnd + 20000, "the same audio is not decoded for ever: " + late + " decodes given up, words from " + gapEnd + " to " + committer.CommittedEndMs + " (" + cost + ")");
+            }
         }
 
         // A LocalTranscriber on one scripted fake worker, so behaviour changes between takes
@@ -3729,6 +3790,43 @@ namespace Murmur.Tests.App
             }
         }
 
+        // A take can end after the frame header went out, or between the two pieces of a window with a
+        // pause cut out. The frame is completed, so the same worker goes on serving.
+        private static void TestSupersededWriterKeepsPipeInStep()
+        {
+            short[] speech = FloatsToInt16(LoudSpeech(48000));
+            foreach (int firstPiece in new[] { 0, 9000 })
+            {
+                Int16SegmentWriter superseded = delegate(Action<short[], int, int> emit)
+                {
+                    if (firstPiece > 0) emit(speech, 0, firstPiece);
+                    throw new OperationCanceledException("Take superseded.");
+                };
+                PreviewRequest request = new PreviewRequest { Id = 7, Pcm16Segments = superseded, Pcm16SegmentSampleCount = speech.Length, Vocabulary = new[] { "murmur" } };
+                MemoryStream wire = new MemoryStream();
+                request.WriteTo(wire);
+                wire.Position = 0;
+                PreviewRequest decoded = PreviewRequest.Decode(FrameIo.Read(wire));
+                Check(request.Superseded && wire.Position == wire.Length && decoded.Pcm.Length == speech.Length && decoded.Vocabulary.Length == 1,
+                    "superseded frame is complete");
+                Check(decoded.Pcm.Skip(firstPiece).All(v => v == 0f), "the missing part is silence");
+
+                using (AsrClient client = Fake("stream-evolve"))
+                {
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "superseded load");
+                    int pid = client.WorkerProcessId;
+                    AsrPreviewResult preview = client.PreviewInt16(superseded, speech.Length, 0, 1, null, 5000);
+                    Check(preview.Error == AsrError.Cancelled, "superseded preview is cancelled: " + preview.Error);
+                    Check(client.PreviewInt16(speech, 0, speech.Length, 0, 2, null, 5000).Ok, "the next preview gets its own reply");
+                    Check(client.Transcribe(superseded, speech.Length, null).Error == AsrError.Cancelled, "superseded transcription is cancelled");
+                    Check(client.StreamBegin(new StreamBeginRequest()).Ok, "stream begins after a superseded transcription");
+                    Check(client.StreamFeed(superseded, speech.Length).Error == AsrError.Cancelled, "superseded feed is cancelled");
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "the next transcription gets its own reply");
+                    Check(client.WorkerProcessId == pid, "no superseded request costs a worker restart");
+                }
+            }
+        }
+
         // P1 #3: a delta-base mismatch invalidates the reconstructed stream; further feeds are
         // rejected client-side until a fresh StreamBegin/StreamReset resyncs the base.
         private static void TestStreamDeltaInvalidation()
@@ -3780,37 +3878,63 @@ namespace Murmur.Tests.App
             }
         }
 
-        // P1 #7: system RAM pressure policy - idle unload at >= 93%, 5 s busy escalation,
-        // and recovery below 90% only while idle and under the private cap.
+        // System RAM pressure policy: work goes on, an unused model is unloaded at >= 93%, a run is
+        // stopped only at >= 97% for 5 s, and recovery needs an idle worker under the private cap.
         private static void TestSystemPressurePolicy()
         {
-            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 0) == AsrWorker.SystemPressureAction.UnloadIdle,
-                "idle model at 93% system RAM unloads immediately");
-            Check(AsrWorker.EvaluateSystemPressure(100, false, true, 6000) == AsrWorker.SystemPressureAction.UnloadIdle,
-                "idle unload does not wait out the busy grace period");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 0) == AsrWorker.SystemPressureAction.TripAndWait,
-                "busy decode at 93% trips the abort flag first");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 4999) == AsrWorker.SystemPressureAction.TripAndWait,
-                "busy decode still trips (not exits) just before 5 s");
-            Check(AsrWorker.EvaluateSystemPressure(93, true, true, 5000) == AsrWorker.SystemPressureAction.ExitBusy,
-                "busy decode at 93% for 5 continuous seconds escalates to exit");
-            Check(AsrWorker.EvaluateSystemPressure(92, true, true, 60000) == AsrWorker.SystemPressureAction.None,
-                "92% system RAM is below the critical threshold");
-            Check(AsrWorker.EvaluateSystemPressure(95, false, false, 0) == AsrWorker.SystemPressureAction.None,
-                "no loaded model means nothing to unload or trip");
-            Check(AsrWorker.EvaluateSystemPressure(95, true, false, 60000) == AsrWorker.SystemPressureAction.None,
-                "no loaded model never escalates");
+            Check(!AsrWorker.HoldsSystemRam(null) && AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Cpu }), "a CPU model takes system RAM");
+            Check(AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan, IntegratedGpu = true }), "so does a model on a graphics chip that shares it");
+            Check(!AsrWorker.HoldsSystemRam(new AsrLoadRequest { Backend = AsrBackend.Vulkan }), "a model on a graphics card with its own memory stays loaded");
+            const AsrWorker.SystemPressureAction none = AsrWorker.SystemPressureAction.None, unload = AsrWorker.SystemPressureAction.UnloadIdle;
+            Check(AsrWorker.EvaluateSystemPressure(96, true, true, 0, 0) == none, "a run goes on while RAM is nearly full");
+            Check(AsrWorker.EvaluateSystemPressure(96, false, true, 59999, 0) == none, "a model used in the last minute stays loaded");
+            Check(AsrWorker.EvaluateSystemPressure(93, false, true, 60000, 0) == unload, "an unused model is unloaded at 93%");
+            Check(AsrWorker.EvaluateSystemPressure(92, false, true, 600000, 0) == none, "92% is no pressure");
+            Check(AsrWorker.EvaluateSystemPressure(100, true, true, 0, 4999) == none, "a spike to 100% stops nothing");
+            Check(AsrWorker.EvaluateSystemPressure(97, false, true, 0, 5000) == unload, "RAM running out unloads the model at once");
+            Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 5000) == AsrWorker.SystemPressureAction.TripAndWait, "and asks a run to stop");
+            Check(AsrWorker.EvaluateSystemPressure(97, true, true, 0, 10000) == AsrWorker.SystemPressureAction.ExitBusy, "and ends one that does not");
+            Check(AsrWorker.EvaluateSystemPressure(100, false, false, 600000, 60000) == none, "no model in RAM means nothing to do");
 
-            Check(AsrWorker.ShouldRecoverFromSystemPressure(89, false, 100, 1000),
-                "idle below 90% under the private cap recovers");
-            Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0),
-                "idle with no cap set recovers");
-            Check(!AsrWorker.ShouldRecoverFromSystemPressure(90, false, 100, 1000),
-                "90% is not below the recovery threshold");
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(92, false, 100, 1000), "idle below 93% under the private cap recovers");
+            Check(AsrWorker.ShouldRecoverFromSystemPressure(0, false, 0, 0), "idle with no cap set recovers");
+            Check(!AsrWorker.ShouldRecoverFromSystemPressure(93, false, 100, 1000), "no recovery while RAM is nearly full");
             Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, true, 100, 1000),
                 "no recovery while a run is active");
             Check(!AsrWorker.ShouldRecoverFromSystemPressure(89, false, 2000, 1000),
                 "no recovery while private bytes exceed the cap");
+        }
+
+        // The same through a real worker process whose memory reading comes from a file.
+        private static void TestWorkUnderSystemPressure()
+        {
+            string percent = Path.Combine(Path.GetTempPath(), "murmur-pressure-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(percent, "95");
+            try
+            {
+                using (AsrClient client = Fake("pressure", percent, 15000))
+                {
+                    short[] speech = FloatsToInt16(LoudSpeech(16000));
+                    Check(client.Load(LoadFor(AsrBackend.Cpu)).Ok, "pressure load");
+                    int pid = client.WorkerProcessId;
+                    for (int i = 0; i < 5; i++)
+                    {
+                        Thread.Sleep(300);
+                        AsrPreviewResult live = client.PreviewInt16(speech, 0, speech.Length, 0, (ulong)i + 1, null, 5000);
+                        Check(live.Ok, "live decodes go on at 95%: " + live.Error);
+                    }
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "a final decode works at 95%");
+                    File.WriteAllText(percent, "98");
+                    Stopwatch clock = Stopwatch.StartNew();
+                    AsrTranscription stopped = client.Transcribe(new short[17 * 16000], 0, 17 * 16000, null);
+                    Check(stopped.Error == AsrError.MemoryLimit && clock.ElapsedMilliseconds >= 4500 && clock.ElapsedMilliseconds < 9000,
+                        "98% for 5 s stops a run: " + stopped.Error + " after " + clock.ElapsedMilliseconds + " ms");
+                    File.WriteAllText(percent, "80");
+                    Check(client.Transcribe(speech, 0, speech.Length, null).Ok, "the next run reloads the model once RAM is back");
+                    Check(client.WorkerProcessId == pid, "the worker lived through it");
+                }
+            }
+            finally { File.Delete(percent); }
         }
 
         private static void TestSpeechPauseDetector()
@@ -4119,6 +4243,8 @@ namespace Murmur.Tests.App
         {
             mode = args[1];
             marker = args.Length > 3 ? args[2] : null;
+            if (mode == "pressure")
+                AsrWorker.SystemLoadPercent = delegate { try { return Int32.Parse(File.ReadAllText(marker)); } catch (IOException) { return 0; } catch (FormatException) { return 0; } };
         }
 
         public bool Loaded { get; private set; }
@@ -4176,7 +4302,7 @@ namespace Murmur.Tests.App
                 for (int i = 0; i < hog.Length; i += 4096) hog[i] = 1;
                 if (mode == "hog-hang") Thread.Sleep(Timeout.Infinite);
             }
-            if (mode == "slow" || mode == "hog-slow")
+            if (mode == "slow" || mode == "hog-slow" || (mode == "pressure" && count > 16 * 16000))
             {
                 for (int i = 0; i < 200; i++)
                 {

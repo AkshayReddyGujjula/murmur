@@ -56,6 +56,8 @@ namespace Murmur.App
         private string _liveQueuedCommittedText;
         private LiveInputSender _liveSenderOverride;
         private const int ReloadKickIntervalMs = 5000;
+        private const int PreviewTimeoutMs = 8000;
+        private int _liveCrashes;       // of the worker since the last decode that worked
         private int _liveLastReloadKickTick;
         // Pause while the target window is away, verified resume and chunked catch-up.
         internal delegate void LiveClickInspector(int x, int y, IntPtr targetWindow, out IntPtr rootWindow, out bool inTargetClientRect);
@@ -128,6 +130,10 @@ namespace Murmur.App
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
         private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
+        private long _liveAnswerTriedAtMs;        // the last try of those
+        private long _liveAnswerWaitSinceMs;      // since when no words went out as the app is too slow to answer; 0: they do
+        private LateTailRead _liveLateRead;       // a read of the box that is still waiting for its answer, or has one to use
+        private long _liveTailWrongSinceMs;       // since when the box has not ended with the typed text; 0: it does
         // Test seams; null in production.
         private Func<LiveTypingTarget, bool, bool, LiveSendResult> _liveCheckTargetOverride;
         private Func<long> _livePauseClockOverride;
@@ -213,6 +219,7 @@ namespace Murmur.App
 
         private const int ChunkCacheThresholdSamples = 552000; // 34.5 s at 16 kHz
         private const int ChunkPauseGraceSamples = 3 * TranscribeRequest.SampleRate;
+        private const int SlowChunkWaitSamples = 15 * TranscribeRequest.SampleRate, SlowChunkMs = 5000;
         private readonly List<CachedChunkEntry> _cachedChunks = new List<CachedChunkEntry>();
         private object _cachedChunkLock = new object();
         private int _cachedChunkNextCoreStart;
@@ -267,6 +274,7 @@ namespace Murmur.App
         }
         private bool _liveTypingEligible;
         private bool _liveTargetAsleep;           // not eligible only because a Chromium app has not built its text yet
+        private bool _liveTargetUnchecked;        // no target only because the password check was too slow
         private bool _liveTypingFocusLost;
         private bool _liveTypingPausedForCommand;
         private bool _liveTypingDiverged;
@@ -356,10 +364,12 @@ namespace Murmur.App
                 catch (Exception) { }
                 _liveCommandGuard = new LiveTypingCommandGuard(_textRules);
                 string targetReason;
+                UiaPasswordCheck.ForgetTakeAnswers();
                 _liveTarget = _takeTarget != null
                     ? UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out targetReason)
                     : UnicodeTextInjector.CaptureAndCheck(out targetReason);
                 _liveTypingEligible = _liveTarget != null;
+                _liveTargetUnchecked = _takeTarget != null && targetReason == LiveTypingGuard.PasswordCheckTooSlow;
                 if (_takeTarget != null && _takeTarget.EditUnfinished)
                 {
                     _liveTypingEligible = false;
@@ -404,6 +414,24 @@ namespace Murmur.App
             // Without the hook there is no foreign-input detection (RegisterHotKey fallback):
             // committed-only typing, zero mid-speech backspaces.
             _liveUseSpeculative = speculativeSetting && _liveTargetTier != LiveTargetTier.TierC_CommittedOnly && _input != null;
+        }
+
+        // The app was too slow to say at take start whether its box is a password box. Its answer is kept when it comes
+        // (see UiaPasswordCheck), so this asks for it again until then, unless the user has left or touched anything.
+        private void CheckLiveTargetAgain()
+        {
+            if (_stopping || _takeTarget == null || CurrentForeignGeneration() != _liveTakeStartForeignGeneration || QueryLiveForeground() != _takeTarget.Window)
+            {
+                _liveTargetUnchecked = false;
+                return;
+            }
+            if (!UiaPasswordCheck.HasTakeAnswer(_takeTarget.Window, _takeTarget.Focus)) return;
+            _liveTargetUnchecked = false;
+            string reason;
+            _liveTarget = UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out reason, true);
+            _liveTypingEligible = _liveTarget != null && !_takeTarget.EditUnfinished;
+            ReadLiveTarget(_takeId);
+            if (_liveTypingEligible) _log.Info("Live typing starts after all in take " + _takeId + ": the app has answered.");
         }
 
         // The app has built its text only after live typing looked: look once more, unless the user has left or
@@ -572,6 +600,8 @@ namespace Murmur.App
                 return;
             }
 
+            // No caption, and live typing never began in this box: the text comes with the final pass only.
+            _liveScheduler.Unseen = _liveActiveMode == LivePreviewMode.TypeLive && !_liveTypingEligible && !_liveTargetAsleep && !HasLiveTypedText();
             PreviewWindowPlan plan = _liveScheduler.PlanNext(totalAudioMs, _liveCommitter.CommittedEndMs, false, IsMeetingActive, _livePauseDetected);
             if (!plan.ShouldRun)
             {
@@ -644,7 +674,7 @@ namespace Murmur.App
                     writer = TakeAudioSegmentWriter(takeId, plan.StartSample, plan.CutStart - plan.StartSample);
                     writer += TakeAudioSegmentWriter(takeId, rest, totalSamplesAtPlan - rest);
                 }
-                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, 8000, cancellation, false, styleOverride);
+                result = local.PreviewInt16(writer, plan.SampleCount - plan.CutCount, plan.WindowStartMs, revision, vocabulary, PreviewTimeoutMs, cancellation, false, styleOverride);
             }
             catch (Exception error)
             {
@@ -1111,7 +1141,8 @@ namespace Murmur.App
         private void KickLocalReloadAfterWorkerError(LocalTranscriber local)
         {
             int now = Environment.TickCount;
-            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs) return;
+            // A worker that keeps crashing is loaded less often: after 5, 10 and then every 15 s. A load that memory refuses costs nothing.
+            if (unchecked(now - _liveLastReloadKickTick) < ReloadKickIntervalMs * Math.Max(1, Math.Min(3, _liveCrashes))) return;
             _liveLastReloadKickTick = now;
             local.NoteWorkerModelUnloaded();
         }
@@ -1125,19 +1156,16 @@ namespace Murmur.App
                 return;
             if (result == null || result.Revision <= _liveLastAppliedRevision)
                 return;
-            if (!result.Aborted && IsLostModelError(result.Error))
+            if (IsLostModelError(result.Error)) // also when a memory problem stopped the decode: the model is gone
             {
                 _liveLastAppliedRevision = result.Revision;
+                if (result.Error == AsrError.WorkerCrashed) _liveCrashes++;
                 KickLocalReloadAfterWorkerError(EnsureLocal());
                 // Before the first preview of a take the model may just be loading still, which can
                 // take longer than three previews.
                 if (result.Error == AsrError.NotLoaded && _liveRunCount == 0) return;
                 _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, false, false);
-                if (_liveScheduler.DisabledForTake)
-                {
-                    _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                    StopLocalLivePreviewTimers();
-                }
+                _liveVadUsed = false;
                 return;
             }
             if (result.Aborted || result.Error == AsrError.Cancelled)
@@ -1147,13 +1175,7 @@ namespace Murmur.App
             }
 
             _liveLastAppliedRevision = result.Revision;
-            _liveScheduler.RecordObservation(result.RunMs, result.AudioMs, result.Ok, result.Aborted);
-            if (_liveScheduler.DisabledForTake)
-            {
-                _log.Info("Live preview paused mid-take: " + _liveScheduler.DisabledReason);
-                StopLocalLivePreviewTimers();
-                return;
-            }
+            _liveScheduler.RecordObservation(result.Error == AsrError.Timeout ? PreviewTimeoutMs : result.RunMs, result.AudioMs, result.Ok, result.Aborted);
             if (result.RunMs > 0) _liveLastDecodeMs = result.RunMs;
             // Record the latest Silero verdict: the tick's activity handling respects
             // VadUsed && !VadHasSpeech, otherwise trusts the O(1) activity snapshot.
@@ -1190,11 +1212,16 @@ namespace Murmur.App
                 }
             }
             if (!result.Ok) return;
+            _liveCrashes = 0;
             _liveRunCount++;
             _liveRunMsTotal += result.RunMs;
 
-            LiveAgreementUpdate update = _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, _liveScheduler.MaxWindowMs + (int)result.LeftOutMs,
-                _livePauseDetected, result.Words != null && result.Words.Length > 0);
+            int maxWindowMs = _liveScheduler.MaxWindowMs + (int)result.LeftOutMs;
+            bool realTimes = result.Words != null && result.Words.Length > 0;
+            LiveAgreementUpdate update = _liveScheduler.HeardPart
+                ? _liveCommitter.UpdatePart(result.Words, result.Text, windowStartMs, windowEndMs, maxWindowMs, _livePauseDetected, realTimes)
+                : _liveCommitter.Update(result.Words, result.Text, windowStartMs, windowEndMs, maxWindowMs, _livePauseDetected, realTimes);
+            _liveScheduler.UnsettledFromMs = _liveCommitter.TentativeStartMs;
             update.HeardMs = windowEndMs;
             if (update.CommittedChanged)
             {
@@ -1616,19 +1643,23 @@ namespace Murmur.App
             if (patch.Backspaces > 0 && _liveTargetTier == LiveTargetTier.TierA_Verified)
             {
                 string typedText = _liveTypedBuilder.ToString();
-                UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                    _liveTarget.WindowHandle, _liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
+                UiaTextTailResult tail = ReadTailOrLater(_liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
                 bool tailVerified;
                 bool tailDiverged;
                 int verifiedChars;
                 VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out verifiedChars);
+                if (tailVerified) _liveTailWrongSinceMs = 0;
                 if (tailDiverged)
                 {
                     // A click or window switch that is not classified yet explains the mismatch.
                     if (DeferLiveSendForForeignInput() || PauseIfLiveTargetLeft()) return;
+                    // So does a busy app that has not shown the last words yet: only what stays wrong is wrong.
+                    if (_liveTailWrongSinceMs == 0 || PauseClockMs() - _liveTailWrongSinceMs > 4 * LiveTailWrongMs) _liveTailWrongSinceMs = PauseClockMs();
+                    string problem = CaretProblem(tail, _liveTarget.EditorRuntimeId);
+                    if ((problem == "OtherText" || problem == "EmptyBox") && PauseClockMs() - _liveTailWrongSinceMs < LiveTailWrongMs) return;
                     _liveTypingDiverged = true;
                     StopLiveTypeTimer();
-                    NoteLiveTypingStopped(CaretProblem(tail, _liveTarget.EditorRuntimeId), "the box no longer ends with the typed text.");
+                    NoteLiveTypingStopped(problem, "the box no longer ends with the typed text.");
                     return;
                 }
                 if (!tailVerified)
@@ -1663,6 +1694,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true; // only now does the document depend on it
                 _liveModifierWaitWatch = null;
+                _liveAnswerWaitSinceMs = 0;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
                 _liveTypedBuilder.Append(_livePatcher.TypedText);
@@ -1676,11 +1708,65 @@ namespace Murmur.App
                 if (_liveModifierWaitWatch.ElapsedMilliseconds >= LiveModifierWaitLimitMs) PauseForHeldModifier();
                 return;
             }
-            if (HandleLiveSendInterrupted(result)) return;
+            if (HandleLiveSendInterrupted(result, partialInsert)) return;
             StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
         }
 
-        // SendInput failed, or the target refused: never retried here, as that could duplicate text.
+        private const int LiveTailWrongMs = 3000;
+        private const int LateReadMs = 2500;
+        private const int LateReadKeptMs = 500;   // the box may change without a key or a click
+
+        private sealed class LateTailRead
+        {
+            public IntPtr Focus;
+            public string Typed;
+            public int Chars;
+            public bool WithTextAfter;
+            public long Generation;
+            public bool Answered;
+            public long AnsweredAtMs;
+            public UiaTextTailResult Tail;
+        }
+
+        // Waits for the box no longer than timeoutMs. A slow one (a busy PC) answers later, and the next call gets that
+        // answer, if it is new and nothing was typed, pressed or clicked since the question. Until then every call says TimedOut at once.
+        private UiaTextTailResult ReadTailOrLater(IntPtr focus, int tailChars, int timeoutMs, bool withTextAfter)
+        {
+            string typed = _liveTypedBuilder.ToString();
+            long generation = CurrentForeignGeneration();
+            LateTailRead late = _liveLateRead;
+            if (late != null && !late.Answered) return new UiaTextTailResult(false, false, "", true);
+            _liveLateRead = null;
+            if (late != null && PauseClockMs() - late.AnsweredAtMs < LateReadKeptMs && late.Generation == generation && late.Focus == focus && late.Chars == tailChars
+                && late.WithTextAfter == withTextAfter && late.Typed == typed) return late.Tail;
+
+            LateTailRead read = new LateTailRead();
+            read.Focus = focus;
+            read.Typed = typed;
+            read.Chars = tailChars;
+            read.WithTextAfter = withTextAfter;
+            read.Generation = generation;
+            bool answersLater;
+            UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, timeoutMs, false, withTextAfter,
+                LateReadMs, delegate(UiaTextTailResult answer) { Post(delegate { OnLateTailRead(read, answer); }); }, out answersLater);
+            if (answersLater) _liveLateRead = read;
+            return tail;
+        }
+
+        // The words that waited for this answer go out now, not with the next words that are recognized.
+        private void OnLateTailRead(LateTailRead read, UiaTextTailResult answer)
+        {
+            if (_liveLateRead != read) return; // another take
+            read.Answered = true;
+            read.AnsweredAtMs = PauseClockMs();
+            read.Tail = answer;
+            if (answer.TimedOut) _liveLateRead = null;
+            else if (PauseGate.IsPaused) PauseGate.VerifySoon();
+            else if (!_stopping && !_liveCatchUpFlushing && _liveUseSpeculative && _livePatcher != null && _liveHasLatestUpdate && IsLiveTypingUsable() && !HasForeignInputNow())
+                ApplySpeculativeUpdate(_liveLastCleanCommitted, _liveLastCleanTentative);
+        }
+
+        // The target refused, or input failed and stayed so. Never retried here, as that could duplicate text.
         private void StopLiveTypingAfterSend(LiveSendResult result, bool partialInsert, int backspaces, string text, string error)
         {
             ClearLiveTypingQueues();
@@ -1866,6 +1952,7 @@ namespace Murmur.App
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveCaretContextLocked = true;
                 _liveModifierWaitWatch = null;
+                _liveAnswerWaitSinceMs = 0;
                 _liveTypedBuilder.Append(chunk);
                 _liveCaretLeadingSpacePending = false;
                 _liveTypeOffset += runLength;
@@ -1899,7 +1986,7 @@ namespace Murmur.App
                 return;
             }
 
-            if (HandleLiveSendInterrupted(result)) return;
+            if (HandleLiveSendInterrupted(result, partialInsert)) return;
             StopLiveTypingAfterSend(result, partialInsert, 0, chunk, error);
         }
 
@@ -2303,20 +2390,38 @@ namespace Murmur.App
 
         // Sends that stopped only because the user did something: nothing was typed, so the take
         // waits instead of ending.
-        private bool HandleLiveSendInterrupted(LiveSendResult result)
+        private bool HandleLiveSendInterrupted(LiveSendResult result, bool partialInsert)
         {
             if (result == LiveSendResult.Aborted)
             {
                 DeferLiveSendForForeignInput();
                 return true;
             }
-            // A slow answer says nothing about the target: look again, as after a click.
+            // A slow answer says nothing about the target: look again, as after a click. In a box that cannot be read the
+            // words wait for the answer, which is kept when it comes.
             if (result == LiveSendResult.UiaTimeout && CanVerifyLiveCaret && !_stopping)
             {
                 EnterLiveTypingPendingClickVerify("PasswordCheckTimeout");
                 return true;
             }
+            // The same goes for input that did not go in at all: Notepad did not answer in time.
+            if ((result == LiveSendResult.UiaTimeout || (result == LiveSendResult.InputFailed && !partialInsert)) && !_stopping && _input != null && AppMayStillAnswer())
+            {
+                if (_liveTypeTimer != null) _liveTypeTimer.Interval = 100;
+                return true;
+            }
             return (result == LiveSendResult.FocusLost || result == LiveSendResult.TargetChanged) && PauseForLostTarget();
+        }
+
+        private const int LiveAnswerWaitMs = 5000;
+        private const int LiveAnswerPauseMs = 2000;   // no try for so long (silence, a pause): the wait starts again
+
+        private bool AppMayStillAnswer()
+        {
+            long now = PauseClockMs();
+            if (_liveAnswerWaitSinceMs == 0 || now - _liveAnswerTriedAtMs > LiveAnswerPauseMs) _liveAnswerWaitSinceMs = now;
+            _liveAnswerTriedAtMs = now;
+            return now - _liveAnswerWaitSinceMs < LiveAnswerWaitMs;
         }
 
         // Foreign input the pause gate has not accounted for: either still to be classified or,
@@ -2355,11 +2460,13 @@ namespace Murmur.App
         private void PollLiveTypingPauseResume()
         {
             if (_liveActiveMode != LivePreviewMode.TypeLive && _liveActiveMode != LivePreviewMode.Both) return;
+            if (_liveTargetUnchecked) CheckLiveTargetAgain();
             if (_liveTarget == null || _liveCatchUpFlushing || !IsLiveTypingUsable()) return;
 
             IntPtr currentFocus;
             bool inFront = IsLiveTargetInFront(_liveTarget, out currentFocus);
             LivePauseResumeGate gate = PauseGate;
+            if (inFront && !gate.IsPaused) UiaPasswordCheck.RenewTakeCache(_liveTarget.WindowHandle);
             if (_liveTextAfterReadsLeft > 0 && inFront && !gate.IsPaused) ReadTextAfterFirstWords();
             bool wasPaused = gate.IsPaused;
             LiveResumeAction action = gate.EvaluateTick(PauseClockMs(), inFront, UnicodeTextInjector.IsModifierHeld(),
@@ -2399,7 +2506,7 @@ namespace Murmur.App
             ThreadPool.QueueUserWorkItem(delegate
             {
                 UiaTextTailResult tail;
-                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, UiaPasswordCheck.MaxTailChars, 500, true, true); }
+                try { tail = UiaPasswordCheck.TryReadTailBeforeCaret(window, focus, UiaPasswordCheck.MaxTailChars, 1500, true, true); }
                 catch (Exception) { return; }
                 Post(delegate { if (takeId == _takeId) OnTextAfterFirstWords(tail, typed, generation); });
             });
@@ -2473,6 +2580,11 @@ namespace Murmur.App
             }
 
             LivePauseResumeGate gate = PauseGate;
+            if (_liveLateRead != null && !_liveLateRead.Answered)
+            {
+                gate.OnVerifyTimedOutOrUnsupported(); // nothing to ask before the box has answered the last question
+                return;
+            }
             // Read before any wait below: input during a check must count as new.
             long candidateGen = CurrentForeignGeneration();
             IntPtr focus = currentFocus != IntPtr.Zero ? currentFocus : _liveTarget.FocusHandle;
@@ -2487,13 +2599,9 @@ namespace Murmur.App
                 return;
             }
             if (check == LiveSendResult.ModifierHeld) return;
-            if (check == LiveSendResult.UiaTimeout)
-            {
-                NoteCaretProblem("PasswordCheckTimeout");
-                gate.OnVerifyTimedOutOrUnsupported();
-                return;
-            }
-            if (check != LiveSendResult.Sent)
+            // The read of the box below asks that same box whether it takes a password, before it reads any text.
+            if (check == LiveSendResult.UiaTimeout) NoteCaretProblem("PasswordCheckTimeout");
+            else if (check != LiveSendResult.Sent)
             {
                 gate.NoteFocusLeft();
                 return;
@@ -2590,8 +2698,9 @@ namespace Murmur.App
         // at the end of the take there is no next check, so it waits (patient).
         private UiaTextTailResult ReadLiveTail(IntPtr focus, int tailChars, bool withTextAfter, bool patient)
         {
+            if (!patient) return ReadTailOrLater(focus, tailChars, 60, withTextAfter);
             UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, 60, false, withTextAfter);
-            return patient && tail.TimedOut
+            return tail.TimedOut
                 ? UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, focus, tailChars, PatientReadMs, false, withTextAfter) : tail;
         }
 
@@ -3286,6 +3395,7 @@ namespace Murmur.App
             {
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveModifierWaitWatch = null;
+                _liveAnswerWaitSinceMs = 0;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
                 _liveTypedBuilder.Append(_livePatcher.TypedText);
@@ -3302,7 +3412,7 @@ namespace Murmur.App
             else if (result == LiveSendResult.Aborted) PauseIfLiveTargetLeft(); // else the queued classifier decides
             else if (result == LiveSendResult.InputFailed)
             {
-                StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
+                if (!HandleLiveSendInterrupted(result, partialInsert)) StopLiveTypingAfterSend(result, partialInsert, patch.Backspaces, patch.InsertText, error);
             }
             else EnterLiveTypingPauseAway(); // focus, modifier key or a slow check: resume from here
         }
@@ -3311,8 +3421,7 @@ namespace Murmur.App
         private int ReadVerifiedLiveTailChars()
         {
             string typedText = _liveTypedBuilder.ToString();
-            UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(_liveTarget.WindowHandle, _liveTarget.FocusHandle,
-                TailProbeChars(typedText), 40, false);
+            UiaTextTailResult tail = ReadTailOrLater(_liveTarget.FocusHandle, TailProbeChars(typedText), 40, false);
             bool verified;
             bool diverged;
             int verifiedChars;
@@ -3341,7 +3450,7 @@ namespace Murmur.App
             // can read may still be reconciled in place, when the user is back already.
             bool pausedAway = PauseGate.IsPaused;
             bool focusLost = _liveTypingFocusLost || (pausedAway && !CanVerifyLiveCaret);
-            bool targetValid = false;
+            bool targetValid = false, passwordCheckSlow = false;
             bool targetPassword = _liveTypingPasswordDetected;
             bool inputDiverged = _liveTypingDiverged || _liveMenuOpen;
             if (!LiveTakeSealed || typedText.Length > 0) _liveCaretProblem = "NotChecked";
@@ -3349,7 +3458,9 @@ namespace Murmur.App
             {
                 string reason;
                 LiveSendResult liveCheck = CheckLiveTarget(_liveTarget, false, false, out reason);
-                if (liveCheck == LiveSendResult.Sent) targetValid = true;
+                passwordCheckSlow = liveCheck == LiveSendResult.UiaTimeout;
+                // Then the read below decides: it asks the same box, and waits longer.
+                if (liveCheck == LiveSendResult.Sent || (passwordCheckSlow && typedText.Length > 0)) targetValid = true;
                 else if (liveCheck == LiveSendResult.PasswordField) targetPassword = true;
                 else if (liveCheck == LiveSendResult.FocusLost || liveCheck == LiveSendResult.TargetChanged) focusLost = true;
                 if (liveCheck != LiveSendResult.Sent) _liveCaretProblem = liveCheck.ToString();
@@ -3385,6 +3496,7 @@ namespace Murmur.App
                     if (lost || DropLostWords(tail, true)) return PlanLiveReconciliation(_liveTypedBuilder.ToString(), final);
                     VerifyLiveTail(typedText, tail, _liveTarget.EditorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                 }
+                if (tail.IsPassword) targetPassword = true;
                 // Also a control that turned read-only or a button that has the focus now.
                 bool editable = LiveTypingGuard.EvaluateEditable(tail, _liveTarget.ProcessName, _liveTarget.ClassName) != LiveTargetEditableState.NotEditable;
                 // After a stop a word or two could also stand elsewhere, unless they are all there is in the box.
@@ -3406,6 +3518,7 @@ namespace Murmur.App
             }
             if (!tailVerifiedByUia)
             {
+                if (passwordCheckSlow) targetValid = false;
                 // The rest must not be pasted at a caret the user moved inside the target.
                 if (_liveCaretUnverified && typedText.Length > 0) inputDiverged = true;
                 if (pausedAway)
@@ -3442,7 +3555,7 @@ namespace Murmur.App
         // Returns true if live typing handled final delivery (exact match, tail patch, paste/deliver
         // remainder, empty-take erase/notice, or clipboard fallback). Returns false when nothing was
         // typed live so Deliver() runs normally.
-        private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool rescued, bool pressEnter, bool hasLineBreakCommand)
+        private bool TryDeliverLiveTypedTake(int id, string finalText, TakeTarget origin, bool pressEnter, bool hasLineBreakCommand)
         {
             if (id != _livePreviewTakeId) return false;
             // Final delivery owns the caret now: no queued run may interleave with reconciliation.
@@ -3466,15 +3579,7 @@ namespace Murmur.App
             if (plan.ClipboardText != null && !CanResumeAfterEdit) plan.ClipboardText = WithoutLeadingStop(plan.ClipboardText);
             string ending = _liveTypingDiverged ? "Stopped" : PauseGate.IsPaused ? "Paused" : HasForeignInputNow() ? "LateInput" : "NotConfirmed";
 
-            string note = rescued ? " · transcribed locally" : "";
-            string pendingNote = _resultNote;
-            if (!String.IsNullOrEmpty(pendingNote))
-            {
-                string suffix = pendingNote;
-                if (rescued && suffix.StartsWith(" · transcribed locally", StringComparison.Ordinal))
-                    suffix = suffix.Substring(" · transcribed locally".Length);
-                note += suffix;
-            }
+            string note = _resultNote ?? "";
             LiveTypingTarget target = _liveTarget;
             string finalCaption = HasLiveCaptionForTake(id) ? final : null;
             // Foreign-input detection must not have a gap: the delivery watch goes on BEFORE
@@ -3482,7 +3587,6 @@ namespace Murmur.App
             bool tailPatch = plan.Action == ReconcileAction.TailPatch;
             if (tailPatch && _input != null) _input.SetDeliveryWatch(true);
             EndTakeUi(false, tailPatch);
-            if (rescued && final.Length > 0) NoteRescue();
             string transcript = _takeWholeText ?? final;
             if (!_settings.KeepHistory && transcript.Length > 0) _lastTranscript = transcript;
 
@@ -3556,7 +3660,6 @@ namespace Murmur.App
                 _takeAudio.Discard();
                 _rescueExpiresUtc = null;
             }
-            UnloadIfOnDemand();
             ScheduleIdleCheck();
             return true;
         }
@@ -3610,6 +3713,8 @@ namespace Murmur.App
             patchTimer.Interval = 25;
             Stopwatch elapsed = Stopwatch.StartNew();
             TailPatchDelivery delivery = new TailPatchDelivery();
+            bool asked = false, askedAgain = false, slowPasswordCheck = false;
+            UiaTextTailResult? read = null;
 
             EventHandler attempt = delegate
             {
@@ -3622,13 +3727,21 @@ namespace Murmur.App
                 if (shouldAbort()) abortError = "Foreign input during final tail patch.";
                 else if (plan.Backspaces > 0 && target != null)
                 {
-                    UiaTextTailResult tail = UiaPasswordCheck.TryReadTailBeforeCaret(
-                        target.WindowHandle, target.FocusHandle,
-                        Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40);
+                    // One question, however long the answer takes; any input since then has changed the generation.
+                    if (!asked)
+                    {
+                        asked = true;
+                        bool answersLater;
+                        UiaTextTailResult now = UiaPasswordCheck.TryReadTailBeforeCaret(target.WindowHandle, target.FocusHandle,
+                            Math.Min(Math.Max(plan.Backspaces + 16, 32), 160), 40, false, false, LateReadMs,
+                            delegate(UiaTextTailResult answer) { Post(delegate { read = answer; if (!askedAgain) elapsed.Restart(); }); }, out answersLater);
+                        if (!answersLater) read = now;
+                    }
+                    if (read == null) return; // the next tick looks again
+                    UiaTextTailResult tail = read.Value;
                     bool tailVerified;
                     bool tailDiverged;
                     int tailVerifiedChars;
-                    if (tail.TimedOut && elapsed.ElapsedMilliseconds < TailPatchDelivery.DeadlineMilliseconds) return; // the next tick tries again
                     VerifyLiveTail(typedText, tail, editorRuntimeId, out tailVerified, out tailDiverged, out tailVerifiedChars);
                     if (tailDiverged) abortError = "UIA tail mismatch during final tail patch.";
                     else if (!tailVerified) abortError = "UIA tail unverified during final tail patch.";
@@ -3650,12 +3763,26 @@ namespace Murmur.App
                 TailPatchProgress progress = delivery.Attempt(elapsed.ElapsedMilliseconds,
                     delegate(out string message)
                     {
-                        return UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, false, out partialInsert, out message, shouldAbort);
+                        // An answer that came too late for the last try is kept, and counts now.
+                        LiveSendResult sent = UnicodeTextInjector.SendPatch(target, plan.Backspaces, plan.TypeText, slowPasswordCheck,
+                            out partialInsert, out message, shouldAbort);
+                        slowPasswordCheck = sent == LiveSendResult.UiaTimeout;
+                        return sent;
                     },
                     out sendResult, out patchError);
                 string onScreen = partialInsert
                     ? UnicodeTextInjector.AfterPartialSend(typedText, plan.Backspaces, plan.TypeText, UnicodeTextInjector.LastSentInputs) : typedText;
-                if (progress == TailPatchProgress.WaitingForKeys) return;
+                if (progress == TailPatchProgress.WaitingForKeys)
+                {
+                    // Without the hook nobody tells what was typed until the next try: the box is read again.
+                    if (inputAtPatch == null)
+                    {
+                        askedAgain = true;
+                        asked = false;
+                        read = null;
+                    }
+                    return;
+                }
                 _pendingDeliveryTakeId = 0;
                 _pendingLivePatch = null; // settled here
                 CancelPendingLivePatch();
@@ -3910,7 +4037,7 @@ namespace Murmur.App
             _liveTargetInputAtMs = 0;
             _liveEditGapMs = -1;
             _liveWordsAtRest = 0;
-            _liveMenuOpen = _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveOnNewLine = false;
+            _liveMenuOpen = _liveCaretMoving = _liveEditDisturbed = _livePauseSeen = _liveWordsSeen = _liveTargetAsleep = _liveTargetUnchecked = _liveOnNewLine = false;
             _liveWentOnAtMs = _liveLastWordHeardMs = 0;
             _liveWordsHeard = _liveWordsAtPause = 0;
             _livePauseHeardMs = _liveEditAudioMs = 0;
@@ -3943,8 +4070,11 @@ namespace Murmur.App
             _liveCaretLeadingSpacePending = false;
             _liveStopReasonsLogged = 0;
             _liveTailUnverifiedLogged = false;
+            _liveLateRead = null;
+            _liveTailWrongSinceMs = _liveAnswerWaitSinceMs = 0;
             _liveSenderOverride = null;
             _liveLastReloadKickTick = unchecked(Environment.TickCount - ReloadKickIntervalMs); // the first kick always runs
+            _liveCrashes = 0;
             _liveStreamingWanted = false;
             _liveStreamingBegun = false;
             _liveStreamingFailed = false;
@@ -4189,7 +4319,11 @@ namespace Murmur.App
                 int padSamples = ChunkPadSamples();
                 int maxCoreSamples = Math.Max(1, maxChunkSamples - 2 * padSamples);
                 // Only seal a chunk whose full right padding is already captured.
-                if (!ShouldStartChunkDecode(totalSamples, nextCoreStart + maxCoreSamples + padSamples, _livePauseDetected)) return false;
+                int readyAt = nextCoreStart + maxCoreSamples + padSamples;
+                if (!ShouldStartChunkDecode(totalSamples, readyAt, _livePauseDetected)) return false;
+                // No live word comes while a chunk is decoded: on a PC that is slow just now it waits for better times first.
+                if (totalSamples - readyAt < SlowChunkWaitSamples && _liveScheduler != null
+                    && _liveScheduler.ExpectedRunMs(maxChunkSamples * 1000L / TranscribeRequest.SampleRate) > SlowChunkMs) return false;
                 // Never contend with a speculative pause decode on the same worker gate.
                 SpeculativeFinalRun speculative = _speculativeFinal;
                 if (speculative != null && !speculative.Completed && !speculative.Cancelled) return false;

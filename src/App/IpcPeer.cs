@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using Murmur.App.Setup;
 
 namespace Murmur.App
 {
@@ -13,7 +12,6 @@ namespace Murmur.App
     internal static class IpcPeer
     {
         private const uint QueryLimitedInformation = 0x1000;
-        private const uint GaRoot = 2;
 
         internal static bool IsSibling(int peerPid, int selfPid, string peerImage, string selfImage)
         {
@@ -28,19 +26,6 @@ namespace Murmur.App
         {
             using (Process self = Process.GetCurrentProcess())
                 return IsSibling(processId, self.Id, ImagePath(processId), ImagePath(self.Id));
-        }
-
-        // A top-level window titled like the setup wizard, owned by a sibling process.
-        internal static bool IsSetupWindow(IntPtr window)
-        {
-            if (window == IntPtr.Zero || !IsWindow(window)) return false;
-            if (GetAncestor(window, GaRoot) != window) return false;
-            StringBuilder title = new StringBuilder(64);
-            GetWindowText(window, title, title.Capacity);
-            if (!String.Equals(title.ToString(), SetupProgram.WindowTitle, StringComparison.Ordinal)) return false;
-            uint pid;
-            GetWindowThreadProcessId(window, out pid);
-            return IsSiblingProcess(unchecked((int)pid));
         }
 
         internal static string ImagePath(int processId)
@@ -64,17 +49,5 @@ namespace Murmur.App
 
         [DllImport("kernel32.dll")]
         private static extern bool CloseHandle(IntPtr handle);
-
-        [DllImport("user32.dll")]
-        private static extern bool IsWindow(IntPtr window);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     }
 }

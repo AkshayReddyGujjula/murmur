@@ -9,8 +9,8 @@ using Murmur.App.Ui;
 
 namespace Murmur.App.Settings
 {
-    // Murmur.exe --settings: a short-lived window process. It never takes the tray's mutex,
-    // never self-installs and never starts Claude. One per user session: a second launch
+    // Murmur.exe --settings: a short-lived window process. It never takes the tray's mutex
+    // and never self-installs. One per user session: a second launch
     // brings the open window forward and exits.
     internal static class SettingsProgram
     {
@@ -51,6 +51,9 @@ namespace Murmur.App.Settings
                         FocusExisting(WindowTitle);
                         return 0;
                     }
+                    // .NET keeps the names of the methods this window needs and prepares them on another core next time.
+                    System.Runtime.ProfileOptimization.SetProfileRoot(dataDirectory);
+                    System.Runtime.ProfileOptimization.StartProfile("settings.jit");
                     EnableDpiAwareness();
                     Theme.EnableProcessDarkMode();
                     Application.EnableVisualStyles();

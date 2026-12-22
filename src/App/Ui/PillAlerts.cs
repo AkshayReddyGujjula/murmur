@@ -14,7 +14,7 @@ namespace Murmur.App.Ui
         WindowChangedRecent,
         TranscriptionFailed, TranscriptionTimeout, TranscriptionMemory, TranscriptionModel, RetryFailed, DictationFailed,
         MicNotStarted, MicMissing, MicStopped, MicStuck,
-        NoModel, EngineNotReady, ClaudeMissing, ClaudeSignIn, ClaudeSetup, ClaudeSignInOpen, ClaudeFailed,
+        NoModel, EngineNotReady,
         MeetingFinishing, MeetingNeedsModel, MeetingNotStarted, MeetingAudioNotSaved
     }
 
@@ -92,11 +92,6 @@ namespace Murmur.App.Ui
                 case PillAlert.MicStuck: return "Microphone is stuck, restart Murmur";
                 case PillAlert.NoModel: return "No speech model yet, see Settings > Models";
                 case PillAlert.EngineNotReady: return "Speech engine isn't ready, see Settings > Engine";
-                case PillAlert.ClaudeMissing: return "Claude Code not found, open the tray menu";
-                case PillAlert.ClaudeSignIn: return "Claude is signed out, see Account in the tray menu";
-                case PillAlert.ClaudeSetup: return "Claude needs setup, see Account in the tray menu";
-                case PillAlert.ClaudeSignInOpen: return "Finish the Claude sign-in window first";
-                case PillAlert.ClaudeFailed: return "Claude couldn't finish, try again";
                 case PillAlert.MeetingFinishing: return "Still finishing the meeting, try again soon";
                 case PillAlert.MeetingNeedsModel: return "Meetings need a model, see Settings > Models";
                 case PillAlert.MeetingNotStarted: return "Couldn't start the meeting recording, try again";
@@ -135,15 +130,6 @@ namespace Murmur.App.Ui
             "Microphone did not start", PillAlert.MicNotStarted,
             "Microphone meter could not release its device", PillAlert.MicStuck,
             "Microphone ", PillAlert.MicStopped,
-            "Sign in needed", PillAlert.ClaudeSignIn,
-            "Claude needs one-time setup", PillAlert.ClaudeSetup,
-            "Finish the Claude sign-in window first", PillAlert.ClaudeSignInOpen,
-            "Claude Code not found - ", null, // the launch hint already names the next step
-            "Claude Code not found", PillAlert.ClaudeMissing,
-            "Claude ", PillAlert.ClaudeFailed,
-            "Dictation did not finish", PillAlert.ClaudeFailed,
-            "Murmur engine error", PillAlert.ClaudeFailed,
-            "Could not export the transcript", PillAlert.ClaudeFailed,
             "No local model installed", PillAlert.NoModel,
             "Local engine ", PillAlert.EngineNotReady,
             "The local engine ", PillAlert.EngineNotReady,

@@ -42,7 +42,7 @@ namespace Murmur.Tests.App
                 CheckLiveCaptionLayoutAndAnimation();
                 CheckLiveCaptionTailParity();
                 CheckLiveCaptionSharesStockPill();
-                CheckCaptionLayoutMatchesClaudeMode();
+                CheckCaptionLayoutMatchesPlainPill();
                 CheckCaptionCardAtRestIsNotDrawnAgain();
                 CheckRecordingWarning();
                 CheckLoudBarsStayInThePill();
@@ -1470,9 +1470,9 @@ namespace Murmur.Tests.App
             return max;
         }
 
-        // Every live-preview mode keeps the Claude-mode recording pill (same rect, same pixels);
+        // Every live-preview mode keeps the plain recording pill (same rect, same pixels);
         // the caption is a separate card under it, capped at two lines, with a muted tentative tail.
-        private static void CheckCaptionLayoutMatchesClaudeMode()
+        private static void CheckCaptionLayoutMatchesPlainPill()
         {
             const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
             Type type = typeof(OverlayWindow);
@@ -1480,15 +1480,15 @@ namespace Murmur.Tests.App
             const string tentative = "everyone for feedback";
             foreach (bool top in new[] { true, false })
             {
-                using (OverlayWindow claude = RecordingOverlayForTests(top, false))
+                using (OverlayWindow plain = RecordingOverlayForTests(top, false))
                 using (OverlayWindow caption = RecordingOverlayForTests(top, false))
                 {
-                    RectangleF claudePill = OnScreen(claude, claude.PillRect(claude.Width, 4.0));
-                    Check(claude.Width == 136 && claude.Height == 46, "Claude-mode recording surface is the stock 136x46");
+                    RectangleF plainPill = OnScreen(plain, plain.PillRect(plain.Width, 4.0));
+                    Check(plain.Width == 136 && plain.Height == 46, "the plain recording surface is the stock 136x46");
                     caption.SetLiveCaption(committed, tentative, 0);
                     RectangleF captionPill = OnScreen(caption, caption.PillRect(caption.Width, 4.0));
-                    Check(captionPill.Size == claudePill.Size && captionPill.X == claudePill.X,
-                        "live caption keeps the Claude-mode pill size and horizontal position (" + (top ? "top" : "bottom") + ")");
+                    Check(captionPill.Size == plainPill.Size && captionPill.X == plainPill.X,
+                        "live caption keeps the plain pill size and horizontal position (" + (top ? "top" : "bottom") + ")");
                     LiveCaptionBlock block = (LiveCaptionBlock)type.GetField("liveBlock", fields).GetValue(caption);
                     Check(block.Lines.Count == 2 && block.TrimmedOlder, "a long caption is capped at two lines and drops the oldest (" + block.Lines.Count + ")");
                     LiveCaptionLine last = block.Lines[1];
@@ -1501,9 +1501,9 @@ namespace Murmur.Tests.App
                     Check(Math.Abs(card.Left + card.Width / 2f - (captionPill.Left + captionPill.Width / 2f)) < 0.01f,
                         "card centred under the pill");
                     if (top)
-                        Check(captionPill.Y == claudePill.Y, "at the top of the screen the pill does not move and the card goes below");
+                        Check(captionPill.Y == plainPill.Y, "at the top of the screen the pill does not move and the card goes below");
                     else
-                        Check(captionPill.Y < claudePill.Y && card.Bottom <= 900 - 22, "at the bottom the pill moves up so the card stays on-screen");
+                        Check(captionPill.Y < plainPill.Y && card.Bottom <= 900 - 22, "at the bottom the pill moves up so the card stays on-screen");
 
                     // Tentative styling: committed words bright (Text), the tentative tail Muted.
                     using (Bitmap frame = new Bitmap(caption.Width, caption.Height, PixelFormat.Format32bppArgb))
@@ -1526,7 +1526,7 @@ namespace Murmur.Tests.App
                 }
             }
 
-            // Live typing only: no caption is ever sent, so the surface is exactly the Claude-mode one.
+            // Live typing only: no caption is ever sent, so the surface is exactly the plain one.
             using (OverlayWindow typing = RecordingOverlayForTests(false, false))
                 Check(typing.Width == 136 && typing.Height == 46 && type.GetField("liveBlock", fields).GetValue(typing) == null,
                     "live-typing-only recording shows the stock pill with no caption");
@@ -1682,9 +1682,9 @@ namespace Murmur.Tests.App
             Check(PillAlerts.ForMessage(true, "Copied - press Ctrl+Shift+V to paste").Text == "Copied, press Ctrl+Shift+V", "the paste keys of the app in front are named");
             Check(PillAlerts.ForMessage(true, "Copied - press Shift+Insert to paste \u00B7 input clipped").Text == "Copied, press Shift+Insert", "a note after it changes nothing");
             Check(PillAlerts.Get(PillAlert.Copied, "my secret").Text == "Copied, press Ctrl+V", "only known keys get into a text");
-            foreach (string fine in new[] { "Copied", "Pasted", "Typed", "Copied \u00B7 transcribed locally", "Ctrl+Space to dictate", "", null })
+            foreach (string fine in new[] { "Copied", "Pasted", "Typed", "Copied \u00B7 input clipped", "Ctrl+Space to dictate", "", null })
                 Check(PillAlerts.ForMessage(true, fine) == null, "a normal result needs no alert: " + fine);
-            foreach (string hint in new[] { "Claude Code not found - open tray menu", "No local model - open Settings", "Shortcut unavailable - use tray menu" })
+            foreach (string hint in new[] { "No local model - open Settings", "Shortcut unavailable - use tray menu" })
                 Check(PillAlerts.ForMessage(false, hint) == null, "a launch hint keeps its own words: " + hint);
         }
 
@@ -1820,7 +1820,7 @@ namespace Murmur.Tests.App
                 Check(rig.Window.Mode == OverlayMode.Hidden, "and then goes away as a whole");
 
                 rig.Window.ShowMode(OverlayMode.Starting, "");
-                rig.Window.ShowMode(OverlayMode.Error, "Claude Code not found");
+                rig.Window.ShowMode(OverlayMode.Error, "No local model installed - see Settings > Models");
                 Check(rig.Window.AlertShowing && rig.Target == (float)Math.Round(OverlayMotion.Height * 1.75f), "a refused start looks the same");
                 rig.Window.ShowMode(OverlayMode.Starting, "");
                 Check(!rig.Window.AlertShowing && rig.Alerts.Widest == 0f, "the next take starts with a plain pill");
@@ -1863,7 +1863,7 @@ namespace Murmur.Tests.App
             // Long text without an alert is limited by the screen, no longer by a fixed width.
             using (PillRig rig = new PillRig(PillScreen, 1f))
             {
-                string sentence = "Claude needs one-time setup \u2014 open the tray menu and choose Account, then Run Claude first-time setup";
+                string sentence = "This is a long sentence without an alert \u2014 open the tray menu and choose Settings, then look for the right page";
                 rig.Window.ShowMode(OverlayMode.Error, sentence);
                 using (OverlayDrawCache cache = new OverlayDrawCache())
                     Check(rig.Target > 500f && rig.Target >= cache.MeasureTextWidth(sentence, 1f) + 24f, "a long error is shown whole");

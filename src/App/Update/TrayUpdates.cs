@@ -35,7 +35,7 @@ namespace Murmur.App
         }
 
         // What to do before updating, or null when Murmur is idle.
-        internal static string Describe(bool dictation, bool recordingMeeting, bool finishingMeeting, bool claudeSetup, bool dialog, Func<string, bool> held)
+        internal static string Describe(bool dictation, bool recordingMeeting, bool finishingMeeting, bool dialog, Func<string, bool> held)
         {
             if (dictation) return "Finish the dictation first";
             if (recordingMeeting) return "Stop the meeting recording first";
@@ -44,7 +44,6 @@ namespace Murmur.App
             if (held(Name(Models))) return "Wait for the model download to finish";
             if (held(Name(Files))) return "Wait for the file transcription to finish";
             if (held(Name(Labels))) return "Wait for the speaker labels to finish";
-            if (claudeSetup) return "Finish setting up Claude first";
             if (dialog) return "Close the open Murmur window first";
             return null;
         }
@@ -136,7 +135,7 @@ namespace Murmur.App
             bool dictation = _takeId != 0 || _stopping || _queuedStart || DeliveryPending || _returnTimer != null
                 || _retryRunning || Volatile.Read(ref _extraTranscriptions) > 0;
             return UpdateBusy.Describe(dictation, IsMeetingRecording, IsMeetingFinishing,
-                _installProcess != null || AccountBusy(), _trayDialog != null, UpdateBusy.IsHeld);
+                _trayDialog != null, UpdateBusy.IsHeld);
         }
 
         // A dictation or meeting started now would be cut off by the restart.

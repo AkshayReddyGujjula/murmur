@@ -163,14 +163,13 @@ namespace Murmur.App.Settings
         private static extern bool UnregisterSuspendResumeNotification(IntPtr registration);
 
         private IntPtr _powerRegistration;
-        private readonly uint _changed, _suspend, _resume, _delete, _clear, _setup, _statsReset;
+        private readonly uint _changed, _suspend, _resume, _delete, _clear, _statsReset;
         private readonly uint _openTeachWord, _openCorrectionReview, _openBackupRecovery, _updateNow;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
         public Action ResumeShortcuts;
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
-        public Action<int, IntPtr> SetupRequest;   // Murmur.SetupRequest: action code, wizard window
         public Func<bool> ResetStats;
         public Action OpenTeachWord;
         public Action OpenCorrectionReview;
@@ -189,7 +188,6 @@ namespace Murmur.App.Settings
             _resume = SettingsIpc.Id(SettingsIpc.ResumeShortcuts);
             _delete = SettingsIpc.Id(SettingsIpc.HistoryDelete);
             _clear = SettingsIpc.Id(SettingsIpc.HistoryClear);
-            _setup = SettingsIpc.Id(Murmur.App.Setup.SetupIpc.SetupRequest);
             _statsReset = SettingsIpc.Id(SettingsIpc.StatsReset);
             _openTeachWord = SettingsIpc.Id(SettingsIpc.OpenTeachWord);
             _openCorrectionReview = SettingsIpc.Id(SettingsIpc.OpenCorrectionReview);
@@ -242,7 +240,6 @@ namespace Murmur.App.Settings
                 if (msg == _resume) { if (ResumeShortcuts != null) ResumeShortcuts(); return; }
                 if (msg == _delete) { m.Result = new IntPtr(DeleteHistory != null && DeleteHistory(m.LParam.ToInt64()) ? 1 : 0); return; }
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
-                if (msg == _setup) { if (SetupRequest != null) SetupRequest(unchecked((int)m.WParam.ToInt64()), m.LParam); return; }
                 if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
                 if (msg == _openTeachWord) { if (OpenTeachWord != null) OpenTeachWord(); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }

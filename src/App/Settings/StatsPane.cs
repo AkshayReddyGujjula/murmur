@@ -13,7 +13,7 @@ namespace Murmur.App.Settings
     internal sealed class StatsPane : SettingsPane
     {
         private CheckBox _keep;
-        private Label _today, _week, _all, _speed, _saved, _dictations, _share, _status;
+        private Label _today, _week, _all, _speed, _saved, _dictations, _status;
         private NumericUpDown _wpm;
         private StatsChart _chart;
         private Button _reset;
@@ -38,8 +38,6 @@ namespace Murmur.App.Settings
             Row("Average speaking speed", _speed);
             _dictations = Value();
             Row("Dictations", _dictations);
-            _share = Value();
-            Row("Claude vs Local", _share);
 
             Section("Estimated time saved");
             _wpm = Number("Typing speed", 10, 200, 5, delegate(int value)
@@ -101,18 +99,6 @@ namespace Murmur.App.Settings
             int wpm = (int)_wpm.Value;
             _saved.Text = FormatDuration(UsageStats.TimeSavedMs(snapshot.AllTime.Words, snapshot.AllTime.DurationMs, wpm));
             long takes = snapshot.AllTime.Takes;
-            if (takes <= 0)
-            {
-                _share.Text = "No dictations yet";
-            }
-            else
-            {
-                long claude = Math.Min(takes, snapshot.AllTime.ClaudeTakes);
-                long local = Math.Min(takes - claude, snapshot.AllTime.LocalTakes);
-                int claudePercent = (int)Math.Round(100.0 * claude / takes);
-                int localPercent = 100 - claudePercent;
-                _share.Text = "Claude " + claudePercent + "% · Local " + localPercent + "%";
-            }
             _status.Text = Host.Current.KeepStats
                 ? (takes == 0 ? "No dictations recorded yet." : "")
                 : "Usage stats are off. Turn them on to record new dictations.";

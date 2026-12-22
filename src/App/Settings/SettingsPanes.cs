@@ -19,7 +19,7 @@ namespace Murmur.App.Settings
     internal abstract class SettingsPane : Panel
     {
         protected readonly SettingsForm Host;
-        protected readonly TableLayoutPanel Stack;
+        internal readonly TableLayoutPanel Stack;
 
         protected SettingsPane(SettingsForm host)
         {
@@ -665,17 +665,6 @@ namespace Murmur.App.Settings
 
     internal sealed class EnginePane : SettingsPane
     {
-        // Indexed by TranscriberMode (Auto, Claude, Local).
-        internal static readonly string[] TranscriberNotes = {
-            "Opt-in. Uses Claude, and this PC transcribes when Claude is unavailable (not installed, signed out, offline) or a take fails. Anthropic's terms may not allow this use of Claude Code.",
-            "Opt-in. Only Claude transcribes; a failed take is kept for 10 minutes but never transcribed on this PC. Anthropic's terms may not allow this use of Claude Code.",
-            "The default. Everything stays on this PC and Claude is never started. Needs an offline model (see Models).",
-        };
-
-        // The transcriber list shows Local first; each entry maps to its TranscriberMode.
-        internal static readonly TranscriberMode[] TranscriberOrder = { TranscriberMode.Local, TranscriberMode.Claude, TranscriberMode.Auto };
-        internal static readonly string[] TranscriberLabels = { "Local only (recommended)", "Claude only (opt-in)", "Auto: Claude first, local fallback (opt-in)" };
-
         // The local model picker: three presets, plus Specific to pin one downloaded model.
         internal static readonly LocalModelMode[] ModelModeOrder = { LocalModelMode.Auto, LocalModelMode.Fastest, LocalModelMode.BestQuality, LocalModelMode.Specific };
         internal static readonly string[] ModelModeLabels = {
@@ -701,30 +690,6 @@ namespace Murmur.App.Settings
         internal static string BackupRoot(string dataDirectory)
         {
             return String.IsNullOrEmpty(dataDirectory) ? "backups" : Path.Combine(dataDirectory, "backups");
-        }
-
-        // Shown before Claude or Auto is first turned on, in Settings and in setup. Claude dictation
-        // runs Claude Code's voice mode with the user's own Claude.ai account and never submits a
-        // prompt; Anthropic's terms may not allow that, so it is never on without this yes.
-        internal const string ClaudeOptInWarning =
-            "Turn on Claude transcription?\r\n\r\n" +
-            "Murmur would run Claude Code's voice dictation in a hidden window with your Claude.ai account and copy out the text, " +
-            "without ever sending it to Claude as a prompt. Anthropic's terms may not allow this kind of automated use: " +
-            "your Claude account could be limited or suspended, and Claude Code updates may break it at any time.\r\n\r\n" +
-            "Your voice is sent to Anthropic whenever Claude transcribes. Local keeps everything on this PC.";
-        internal const string ClaudeOptInYes = "Turn on Claude";
-        internal const string ClaudeOptInNo = "Keep Local";
-
-        // True when Claude may be used: already opted in, or the user accepts the warning now.
-        internal static bool ConfirmClaude(IWin32Window owner, bool alreadyOptedIn)
-        {
-            return alreadyOptedIn || Theme.ShowConfirm(owner, ClaudeOptInWarning, ClaudeOptInYes, ClaudeOptInNo);
-        }
-
-        internal static int TranscriberIndex(TranscriberMode mode)
-        {
-            int index = Array.IndexOf(TranscriberOrder, mode);
-            return index < 0 ? 0 : index;
         }
 
         internal static int ModelModeIndex(LocalModelMode mode)
@@ -754,12 +719,11 @@ namespace Murmur.App.Settings
             if (plan == null || plan.Model == null) return "No speech model installed yet — download one in Models.";
             return "Currently resolves to: " + LocalModels.Describe(plan.Model);
         }
-        private RadioButton _always, _sleep, _demand;
-        private NumericUpDown _minutes, _localIdle;
-        private ComboBox _transcriber, _modelMode, _model, _backend, _style, _livePreview, _backupPolicy;
+        private NumericUpDown _localIdle;
+        private ComboBox _modelMode, _model, _backend, _style, _livePreview, _backupPolicy;
         private NumericUpDown _backupRetentionDays;
         private CheckBox _liveSpeculativeTyping, _adaptiveMicDsp;
-        private Label _transcriberNote, _modelResolvedNote, _modelCaption, _runtime, _runtimeProblem, _minutesInline, _testResult, _backupRetentionCaption, _backupRetentionInline;
+        private Label _modelResolvedNote, _modelCaption, _runtime, _runtimeProblem, _testResult, _backupRetentionCaption, _backupRetentionInline;
         private FlowLayoutPanel _modelRow;
         private Button _test;
         private readonly List<string> _modelIds = new List<string>();
@@ -770,30 +734,6 @@ namespace Murmur.App.Settings
 
         public override void Build()
         {
-            Section("Transcriber");
-            _transcriber = Combo("Transcriber", TranscriberLabels, delegate(int index) { ChooseTranscriber(TranscriberOrder[index]); });
-            Row("Transcribe with", _transcriber);
-            _transcriberNote = Note(TranscriberNotes[(int)TranscriberMode.Local]);
-
-            Section("Claude lifetime");
-            _always = Radio("Always ready", EngineMode.AlwaysReady);
-            Add(_always);
-            Note("Starts instantly. Claude stays loaded and uses memory while idle.");
-            _sleep = Radio("Sleep after", EngineMode.UnloadWhenIdle);
-            _minutes = Number("Minutes idle before Claude sleeps", 1, 240, 5, delegate(int value) { Host.UpdateSettings(delegate(AppSettings s) { s.IdleUnloadMinutes = value; }); });
-            FlowLayoutPanel sleepRow = Flow();
-            _sleep.Margin = new Padding(0, Host.Px(4), Host.Px(4), 0);
-            _minutes.Margin = new Padding(0, Host.Px(2), Host.Px(6), 0);
-            sleepRow.Controls.Add(_sleep);
-            sleepRow.Controls.Add(_minutes);
-            _minutesInline = Inline("minutes idle");
-            sleepRow.Controls.Add(_minutesInline);
-            Add(sleepRow);
-            Note("Frees the memory when you're not dictating. The first take after a sleep starts a little slower.");
-            _demand = Radio("Start on demand", EngineMode.OnDemand);
-            Add(_demand);
-            Note("Least memory: Claude starts for each take and closes afterwards.");
-
             Section("Local engine");
             _modelMode = Combo("Local model mode", ModelModeLabels, delegate(int index)
             {
@@ -827,7 +767,7 @@ namespace Murmur.App.Settings
                 delegate(int index) { Host.UpdateSettings(delegate(AppSettings s) { s.LivePreview = (LivePreviewMode)index; }); SetLivePreviewEnabled((LivePreviewMode)index); });
             Row("Live preview (offline)", _livePreview);
             _liveSpeculativeTyping = Check("Type words as I speak and correct in place", delegate(bool on) { Host.UpdateSettings(delegate(AppSettings s) { s.LiveSpeculativeTyping = on; }); });
-            Note("Offline mode only (Claude mode has no interim text). Runs identically on AC and battery.");
+            Note("Runs identically on AC and battery.");
             Section("Backup recordings");
             _backupPolicy = Combo("Backup recordings", BackupPolicyLabels, delegate(int index)
             {
@@ -869,42 +809,6 @@ namespace Murmur.App.Settings
             Note("Loads the model and transcribes one second of a test tone. No microphone audio is used.");
         }
 
-        // Claude and Auto are opt-in: the first switch to either asks for an explicit yes. A no keeps
-        // the saved choice and puts the list back.
-        private void ChooseTranscriber(TranscriberMode mode)
-        {
-            AppSettings current = Host.Current;
-            bool optedIn = current != null && current.ClaudeOptIn;
-            if (mode != TranscriberMode.Local && !ConfirmClaude(FindForm(), optedIn))
-            {
-                Reload();
-                return;
-            }
-            if (!Host.UpdateSettings(delegate(AppSettings s)
-            {
-                s.Transcriber = mode;
-                if (mode != TranscriberMode.Local) s.ClaudeOptIn = true;
-            }))
-            {
-                Reload();
-                return;
-            }
-            _transcriberNote.Text = TranscriberNotes[(int)mode];
-        }
-
-        private RadioButton Radio(string text, EngineMode mode)
-        {
-            RadioButton radio = new RadioButton { Text = text, AutoSize = true };
-            radio.CheckedChanged += delegate
-            {
-                if (Host.Loading || !radio.Checked) return;
-                Host.UpdateSettings(delegate(AppSettings s) { s.Engine = mode; });
-                _minutes.Enabled = mode == EngineMode.UnloadWhenIdle;
-                DimHint(_minutesInline, _minutes.Enabled);
-            };
-            return radio;
-        }
-
         public override void Reload()
         {
             AppSettings s = Host.Current;
@@ -912,14 +816,6 @@ namespace Murmur.App.Settings
             Host.Loading = true;
             try
             {
-                _always.Checked = s.Engine == EngineMode.AlwaysReady;
-                _sleep.Checked = s.Engine == EngineMode.UnloadWhenIdle;
-                _demand.Checked = s.Engine == EngineMode.OnDemand;
-                SetNumber(_minutes, s.IdleUnloadMinutes);
-                _minutes.Enabled = s.Engine == EngineMode.UnloadWhenIdle;
-                DimHint(_minutesInline, _minutes.Enabled);
-                Select(_transcriber, TranscriberIndex(s.Transcriber));
-                _transcriberNote.Text = TranscriberNotes[(int)s.Transcriber];
                 Select(_backend, (int)s.LocalBackend);
                 Select(_style, (int)s.LocalStyle);
                 Select(_livePreview, (int)s.LivePreview);
@@ -1113,7 +1009,7 @@ namespace Murmur.App.Settings
             brand.Controls.Add(name);
             Add(brand);
             Note("Version " + Version());
-            Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed on this PC by an offline model, or by Claude Code if you turn that on in Engine.");
+            Note("Dictation for Windows. Press a shortcut, speak, and your words are copied (and pasted if you like). Speech is transcribed on this PC by an offline model.");
             Section("Links");
             Add(Link("Read me and help", RepositoryUrl + "#readme"));
             Section("Updates");
@@ -1132,7 +1028,6 @@ namespace Murmur.App.Settings
             status = Note("");
             Section("Licenses");
             Note("Murmur is built with the .NET Framework and Windows only: it bundles no third-party code. " +
-                 "Claude Code is installed separately and is covered by Anthropic's terms. " +
                  "Speech models you import keep their own licenses.");
         }
 

@@ -40,7 +40,7 @@ namespace Murmur.App.Settings
         public override void Build()
         {
             Section("Transcribe a file");
-            Note("Transcribe a recording or video offline with your local speech model. The audio stays on this PC; Claude is never used. Long files are decoded and transcribed in short chunks, one after another.");
+            Note("Transcribe a recording or video offline with your local speech model. The audio stays on this PC. Long files are decoded and transcribed in short chunks, one after another.");
             _modelStatus = NoteLabel("");
             Add(_modelStatus);
             _goModels = MakeButton("Go to Models…", delegate { Host.ShowPaneByName("Models"); });

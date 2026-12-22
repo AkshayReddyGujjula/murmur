@@ -2582,8 +2582,15 @@ namespace Murmur.Tests.App
                 last = d.Attempt(t, send, out res, out error);
             Check(last == TailPatchProgress.Failed && t <= TailPatchDelivery.DeadlineMilliseconds + 50, "tail patch times out after ~1 s");
 
-            // Non-modifier failures stop immediately without retrying.
-            foreach (LiveSendResult fatal in new[] { LiveSendResult.FocusLost, LiveSendResult.PasswordField, LiveSendResult.UiaTimeout, LiveSendResult.InputFailed })
+            // A password check that is too slow is asked again, within the same second.
+            d = new TailPatchDelivery();
+            calls = 0;
+            TailPatchSender slow = delegate(out string msg) { msg = null; return ++calls < 3 ? LiveSendResult.UiaTimeout : LiveSendResult.Sent; };
+            Check(d.Attempt(0, slow, out res, out error) == TailPatchProgress.WaitingForKeys && d.Attempt(150, slow, out res, out error) == TailPatchProgress.WaitingForKeys
+                && d.Attempt(300, slow, out res, out error) == TailPatchProgress.Sent, "a slow password check delays the tail patch only");
+
+            // Other failures stop immediately without retrying.
+            foreach (LiveSendResult fatal in new[] { LiveSendResult.FocusLost, LiveSendResult.PasswordField, LiveSendResult.InputFailed })
             {
                 d = new TailPatchDelivery();
                 LiveSendResult current = fatal;
@@ -2795,9 +2802,23 @@ namespace Murmur.Tests.App
                 sw.Stop();
                 Check(tail.Supported && tail.TailText == "ok tail" && sw.ElapsedMilliseconds < 400,
                     "hung password probe does not block a tail read");
+                // A new take begins while this question of the last one is still open: its answer may be about another box.
+                UiaPasswordCheck.ForgetTakeAnswers();
                 releasePwd.Set();
                 Check(pwdCaller.Join(1500), "password caller finishes after release");
                 Check(hungPwd == PasswordCheckResult.NotPassword, "password result returned independently");
+                int asked = 0;
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { asked++; return PasswordCheckResult.IsPassword; };
+                for (int i = 0; i < 20; i++)
+                {
+                    Check(!UiaPasswordCheck.HasTakeAnswer(w1, f1), "an answer from before the take does not count");
+                    Thread.Sleep(5);
+                }
+                Check(asked == 1, "the box is asked again, but not all the time (" + asked + ")");
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { return PasswordCheckResult.NotPassword; };
+                Stopwatch later = Stopwatch.StartNew();
+                while (!UiaPasswordCheck.HasTakeAnswer(w1, f1) && later.ElapsedMilliseconds < 3000) Thread.Sleep(20);
+                Check(UiaPasswordCheck.HasTakeAnswer(w1, f1), "an answer from this take does");
             }
             finally
             {
@@ -3107,6 +3128,18 @@ namespace Murmur.Tests.App
                     Check(send(2, "x") == LiveSendResult.InputFailed && !partial && content == before, "Notepad: a message that fails changes nothing");
                     Check(from == content.Length && to == from, "Notepad: no selection is left behind");
                 }
+
+                // The selection is not answered in time but happens all the same, and is taken back only later.
+                failing = NotepadTyping.EmSetSel;
+                from = to = content.Length;
+                Check(send(2, "x") == LiveSendResult.InputFailed, "Notepad: the selection timed out");
+                failing = 0;
+                from = content.Length - 2;
+                Check(send(0, " more") == LiveSendResult.InputFailed && content == before && from == to, "Notepad: a try that only adds text does not replace it");
+                Check(send(0, " more") == LiveSendResult.Sent && content == before + " more", "Notepad: the next one adds the text");
+                Check(send(5, "") == LiveSendResult.Sent && content == before, "Notepad: and it goes again");
+                from = content.Length - 1;
+                Check(send(0, before.Substring(before.Length - 1)) == LiveSendResult.Sent && content == before, "Notepad: words said over the user's own selection replace it");
 
                 // The insert is not answered in time.
                 failing = NotepadTyping.EmReplaceSel;

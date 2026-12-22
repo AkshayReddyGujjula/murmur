@@ -609,6 +609,12 @@ namespace Murmur.App.Local
         private const uint LOAD_LIBRARY_SEARCH_USER_DIRS = 0x00000400;
         private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
 
+        // The runtime reads its variables with getenv, which does not see a change made through
+        // Environment.SetEnvironmentVariable. An empty value removes the variable.
+        [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi, BestFitMapping = false)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int _putenv_s(string name, string value);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetDefaultDllDirectories(uint flags);
@@ -654,8 +660,7 @@ namespace Murmur.App.Local
             if (module != IntPtr.Zero) return null;
 
             // Prevent ggml from loading an out-of-tree backend DLL via environment override.
-            try { Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", null); }
-            catch (System.Security.SecurityException) { }
+            _putenv_s("GGML_BACKEND_PATH", "");
 
             VerifiedRuntimeLock verified;
             string problem = RuntimeSecurity.VerifyAndLock(runtimeDirectory, out verified);
@@ -764,8 +769,7 @@ namespace Murmur.App.Local
         // ggml-cpu-*.dll / ggml-vulkan.dll (whose FileShare.Read handles are still held open).
         internal static string PrepareBackendInit(string directory)
         {
-            try { Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", null); }
-            catch (System.Security.SecurityException) { }
+            _putenv_s("GGML_BACKEND_PATH", "");
             // Fail closed: backend DLLs may only load while their verified FileShare.Read locks are held.
             if (backendLock == null)
                 return RuntimeSecurity.VerificationFailedMessage + ": backend DLLs are no longer locked; restart the worker.";

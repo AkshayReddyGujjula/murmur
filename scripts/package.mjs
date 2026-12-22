@@ -28,16 +28,13 @@ WHAT YOU NEED
 Windows 10 or 11 (64-bit), a microphone, and internet access once to download the
 offline speech model. No account is needed: your speech is transcribed on your PC.
 
-Claude Code is an optional extra, off by default. To use it, turn it on in
-Settings > Engine and accept the warning. It needs a Claude.ai account.
-
 INSTALL
 1. Extract this entire ZIP to a folder.
 2. Double-click Murmur.exe. If Windows says "Windows protected your PC",
    click More info, then Run anyway. Murmur is unsigned beta software.
    Murmur copies itself to %LOCALAPPDATA%\\Murmur, adds a Start menu shortcut
    and starts. No administrator access is needed.
-3. Follow the setup window. Keep Local only selected, check your microphone and
+3. Follow the setup window. Check your microphone and
    download the offline speech model.
 4. Click a text field, press Ctrl+Space, wait for the bars, and speak.
    Press Ctrl+Space again to finish. Ctrl+V pastes the result.
@@ -49,20 +46,13 @@ Alternative: open PowerShell in the extracted folder and run
 To update, choose Update Murmur in the tray menu: Murmur downloads the newest release,
 replaces itself and restarts. It also looks for a new version once a day and tells you
 once; turn this off in Settings > About. Updating needs the GitHub CLI (gh), signed in
-on this PC. Without it, download Murmur-Setup.exe from the releases page below, quit
+on this PC with any GitHub account. Without it, download Murmur-Setup.exe from the releases page below, quit
 Murmur and run it.
-Updates preserve existing Murmur data and sign-in. Fresh installs store data
-under %LOCALAPPDATA%\\Murmur\\data. This ZIP contains no account or transcript data.
-
-Only if you turned Claude on: when Murmur says Claude needs one-time setup, open the
-tray menu > Account > Run Claude first-time setup. Answer its questions; for the
-folder question choose "Yes, I trust this folder" (press Down, then Enter). When the
-window shows an empty box to type in, just close it.
+Updates preserve existing Murmur data. Fresh installs store data
+under %LOCALAPPDATA%\\Murmur\\data. This ZIP contains no transcript data.
 
 PRIVACY AND LIMITS
-By default your voice never leaves your PC. Only if you turn Claude on does Claude
-Code send dictation audio to Anthropic. Murmur uses its own Claude profile and never
-submits the transcript as a prompt.
+Your voice never leaves your PC.
 Murmur writes the result to the Windows clipboard. Recent history is encrypted for
 your Windows user. No transcript text is written to Murmur's log.
 Murmur keeps a recording of each dictation for 3 days as a plain WAV file that only

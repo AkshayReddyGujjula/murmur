@@ -451,6 +451,7 @@ namespace Murmur.App.Local
                 }
                 finally { Interlocked.Exchange(ref activePreviewId, 0); }
                 Touch();
+                if (request.Superseded && error == AsrError.Ok) { error = AsrError.Cancelled; message = "Take superseded."; }
                 if (error != AsrError.Ok) return AsrPreviewResult.Failure(id, revision, windowStartMs, error, message);
                 AsrPreviewResult result;
                 try { result = AsrPreviewResult.Decode(reply); }
@@ -585,6 +586,7 @@ namespace Murmur.App.Local
                 StreamFeedRequest template = request;
                 StreamUpdateResult result = StreamRoundTripCore(delegate(Stream pipe) { template.WriteTo(pipe); },
                     MessageType.StreamFeedReply, timeout, id);
+                if (template.Superseded && result.Ok) result = StreamUpdateResult.Failure(id, AsrError.Cancelled, "Take superseded.");
                 Touch();
                 return result;
             }
@@ -816,6 +818,7 @@ namespace Murmur.App.Local
                 return AsrTranscription.Failure(id, AsrError.Protocol, e.Message);
             }
             finally { Interlocked.Exchange(ref activeId, 0); }
+            if (request.Superseded && error == AsrError.Ok) { error = AsrError.Cancelled; message = "Take superseded."; }
             if (error != AsrError.Ok) return AsrTranscription.Failure(id, error, message);
             AsrTranscription result;
             try { result = AsrTranscription.Decode(reply); }
@@ -966,8 +969,9 @@ namespace Murmur.App.Local
             try { lock (writeLock) writeRequest(w.Pipe); }
             catch (Exception error)
             {
-                // Cancellation is raised before any frame bytes are written (preview key-up);
-                // the pipe is still clean, so let the caller map it without retiring the worker.
+                // Cancellation is raised before any frame bytes are written (preview key-up; a segment
+                // writer that gives up later still completes its frame, see StreamSegments): the pipe
+                // is clean, so let the caller map it without retiring the worker.
                 if (error is OperationCanceledException) throw;
                 if (error is IOException || error is ObjectDisposedException || error is InvalidOperationException)
                     return Crashed(w, out message);

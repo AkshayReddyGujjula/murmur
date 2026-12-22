@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -70,6 +71,9 @@ namespace Murmur.Tests.App
                 SpokenCorrectionsTypeCorrected();
                 VoiceCommandsOffTypeEverything();
                 TypedTextOnlyGrows();
+                SlowBoxKeepsTyping();
+                SlowPasswordAnswersKeepTyping();
+                FailedInputIsTriedAgain();
                 ThinkingPauses();
                 StopGoesWithItsWord();
                 HeldStopAndTheUser();
@@ -122,6 +126,7 @@ namespace Murmur.Tests.App
                 ResumeRecyclesTheWorkerOnce();
                 NextTakeWaitsForThisOne();
                 QueuedStartIsUsedOnce();
+                OldEngineSettingsRunLocally();
                 QueuedTakeReadsTheCaretLater();
                 SecondMeetingIsRefused();
                 PillAlertsReplaceTrayNotices();
@@ -129,6 +134,7 @@ namespace Murmur.Tests.App
                 PillAlertWordsMatchTheApp();
                 PillAlertWordsMatchTheSource();
                 InterruptedTailPatchKeepsTheText();
+                SlowBoxGetsTheFinalCorrection();
                 CapWarnsAndContinuesOnlyForASpeaker();
                 OnlyEditableElementsGetLiveTyping();
                 TakeStartChecksTheFocusedElement();
@@ -139,6 +145,9 @@ namespace Murmur.Tests.App
                 QuietWordsAreNotSilence();
                 BreathsInAPauseAreSilence();
                 RefusedDecodesAreNotLate();
+                PartsOfALongGapAreTypedAtOnce();
+                SlowPcPutsOffTheChunkDecode();
+                UnseenWordsAreDecodedSeldom();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -407,6 +416,7 @@ namespace Murmur.Tests.App
             public long Now = 1000;
             public int TailReads;
             public int SlowReads;           // this many reads time out first
+            public int ReadMs;              // how long the box needs for each answer
             public LiveSendResult? FailNextSend;
             public int PartialInputs = -1;  // the next send gets only this many events through
             public Action AfterSend;
@@ -453,7 +463,8 @@ namespace Murmur.Tests.App
                 {
                     TailReads++;
                     if (TailTimesOut || SlowReads-- > 0) return new UiaTextTailResult(false, false, "", true);
-                    string text = Document.ToString();
+                    if (ReadMs > 0) Thread.Sleep(ReadMs);
+                    string text = Text;
                     if (text.Length > maxChars) text = text.Substring(text.Length - maxChars);
                     UiaTextTailResult result = new UiaTextTailResult(true, Selection, text, false, PasswordTail, true, EditorId);
                     result.TextAfter = After == null || After.Length <= UiaPasswordCheck.MaxTextAfterChars ? After : After.Substring(0, UiaPasswordCheck.MaxTextAfterChars);
@@ -533,8 +544,11 @@ namespace Murmur.Tests.App
                     PartialInputs = -1;
                     return LiveSendResult.InputFailed;
                 }
-                Document.Length -= backspaces;
-                Document.Append(text);
+                lock (Document)
+                {
+                    Document.Length -= backspaces;
+                    Document.Append(text);
+                }
                 Sent.Add(backspaces + "|" + text);
                 Action after = AfterSend;
                 AfterSend = null;
@@ -553,7 +567,7 @@ namespace Murmur.Tests.App
                 }
             }
 
-            public string Text { get { return Document.ToString(); } }
+            public string Text { get { lock (Document) return Document.ToString(); } }
             public string Recorded { get { return Get<StringBuilder>(App, "_liveTypedBuilder").ToString(); } }
             public LivePauseResumeGate Gate { get { return (LivePauseResumeGate)typeof(TrayApp).GetProperty("PauseGate", Private).GetValue(App, null); } }
             public bool Paused { get { return Gate.IsPaused; } }
@@ -577,17 +591,31 @@ namespace Murmur.Tests.App
                 LiveAgreementUpdate update = LiveUpdate(committed, tentative, committed, committed.Length > 0);
                 update.OpenFrom = OpenFrom;
                 Call(App, "ApplyLivePreviewUpdate", update);
+                LateAnswer();
             }
 
             public void Poll(int advanceMs)
             {
                 Now += advanceMs;
-                Call(App, "PollLiveTypingPauseResume");
-                while (Flag("_liveCaretMoving"))
+                do
                 {
-                    System.Threading.Thread.Sleep(1);
-                    Application.DoEvents();
+                    Call(App, "PollLiveTypingPauseResume");
+                    while (Flag("_liveCaretMoving"))
+                    {
+                        System.Threading.Thread.Sleep(1);
+                        Application.DoEvents();
+                    }
                 }
+                while (LateAnswer());
+            }
+
+            // On a busy PC even this box may need too long for a read: its answer comes through the message loop.
+            private bool LateAnswer()
+            {
+                object read = ReadMs > 0 ? null : typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(App);
+                if (read == null) return false;
+                Settle(this);
+                return true;
             }
 
             public void Leave()
@@ -611,6 +639,7 @@ namespace Murmur.Tests.App
                 {
                     if (Flag("_liveUseSpeculative")) Call(App, "RunLiveCatchUpStep");
                     else App.SendNextLiveTypeRun(Send);
+                    LateAnswer();
                 }
                 Check(!Flag("_liveCatchUpFlushing"), "a catch-up always ends");
                 Check(Recorded.Length == 0 || Text.EndsWith(Recorded, StringComparison.Ordinal), "the typed record matches the document");
@@ -674,6 +703,251 @@ namespace Murmur.Tests.App
                 ui.Dispose();
                 ResetLiveSeams();
                 try { File.Delete(logPath); } catch (IOException) { }
+            }
+        }
+
+        private const string SlowWords = "we walked along the river until the evening and then the others came back with bread and cheese for all of us";
+
+        // Speech at an even pace into a box that needs readMs for each answer; every third word is first heard wrong.
+        // Real time. Reports the longest time in which nothing was typed, the longest time the UI thread was held up,
+        // and the words missing when the last one was heard.
+        private static void SpeakIntoSlowBox(AwayHarness take, int readMs, int strideMs, string[] words, out long still, out long held, out int missing)
+        {
+            take.ReadMs = readMs;
+            Stopwatch time = Stopwatch.StartNew(), call = new Stopwatch();
+            long lastSent = 0;
+            int sends = 0;
+            still = held = 0;
+            for (int i = 1; i <= words.Length; i++)
+            {
+                string tentative = words[i - 1] + (i % 3 == 0 && i < words.Length ? "ly" : "");
+                call.Restart();
+                take.Now = 1000 + time.ElapsedMilliseconds;
+                take.Say(String.Join(" ", words, 0, i - 1), tentative);
+                held = Math.Max(held, call.ElapsedMilliseconds);
+                while (time.ElapsedMilliseconds < i * strideMs)
+                {
+                    call.Restart();
+                    Application.DoEvents();
+                    take.Now = 1000 + time.ElapsedMilliseconds;
+                    Call(take.App, "PollLiveTypingPauseResume");
+                    held = Math.Max(held, call.ElapsedMilliseconds);
+                    if (take.Sent.Count > sends)
+                    {
+                        sends = take.Sent.Count;
+                        lastSent = time.ElapsedMilliseconds;
+                    }
+                    still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                    Thread.Sleep(10);
+                }
+            }
+            missing = words.Length - take.Text.Split(' ').Length;
+        }
+
+        private static void SlowBoxKeepsTyping()
+        {
+            string measure = Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS"); // one longer case, with numbers
+            foreach (int readMs in measure != null ? new[] { Int32.Parse(measure) } : new[] { 60, 300 })
+            {
+                using (AwayHarness take = VerifiedTake())
+                {
+                    long still, held;
+                    int missing;
+                    string[] words = SlowWords.Split(' ');
+                    if (measure == null) Array.Resize(ref words, 11);
+                    SpeakIntoSlowBox(take, readMs, measure == null ? 100 : 200, words, out still, out held, out missing);
+                    if (measure != null)
+                        Console.WriteLine("  box answers in {0} ms: nothing typed for {1} ms, UI held up {2} ms, {3} words missing, {4} sends, {5} reads{6}",
+                            readMs, still, held, missing, take.Sent.Count, take.TailReads, take.Flag("_liveTypingDiverged") ? ", STOPPED" : take.Paused ? ", paused" : "");
+                    // Nobody says anything more: the answer alone brings the words that waited for it.
+                    for (int i = 0; i < 300 && take.Text != String.Join(" ", words); i++)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(10);
+                    }
+                    Check(take.Text == String.Join(" ", words) || measure != null, "a box that answers in " + readMs + " ms gets every word (" + take.Text + ")");
+                }
+            }
+            // An answer that comes after a key says nothing about the text any more.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                take.ReadMs = 100;
+                take.Say("hello world", "abc");
+                int sends = take.Sent.Count;
+                take.HoldInput = true;
+                take.Key(0x41);
+                Pump(300);
+                Check(take.Sent.Count == sends && take.TailReads == 1, "nothing is removed after a key");
+            }
+            // An answer nobody needed when it came is not kept: half a minute later the box may say something else.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                take.ReadMs = 100;
+                take.Say("hello world", "abc");
+                take.Say("hello world", "xyz");
+                Settle(take);
+                Check(take.Sent.Count == 1 && take.TailReads == 1, "the answer came when there was nothing to correct");
+                take.ReadMs = 0;
+                take.Now += 30000;
+                take.Edit("hello world, my own");
+                take.Say("hello world", "abc");
+                Check(take.Text == "hello world, my own" && take.TailReads == 2, "an old answer removes nothing (" + take.Text + ")");
+            }
+            // The app has not shown the last words yet: that is no edit, and typing goes on when it has.
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello world", "xyz");
+                string all = take.Text;
+                take.Edit("hello wor");
+                take.Say("hello world", "abc");
+                Settle(take);
+                Check(take.Sent.Count == 1 && !take.Flag("_liveTypingDiverged"), "a box that lags behind is no stop");
+                take.Edit(all);
+                take.Now += 1000;
+                take.Say("hello world", "abc");
+                Settle(take);
+                Check(take.Text == "hello world abc", "it goes on when the box has caught up (" + take.Text + ")");
+                take.Edit("something else entirely");
+                take.Say("hello world", "def");
+                Settle(take);
+                take.Now += 3100;
+                take.Say("hello world", "def");
+                Settle(take);
+                Check(take.Text == "something else entirely" && take.Flag("_liveTypingDiverged"), "a text that stays different ends live typing");
+            }
+        }
+
+        // Notepad did not answer in time and got nothing: the words go out with the next ones, but not for ever.
+        private static void FailedInputIsTriedAgain()
+        {
+            foreach (LiveTargetTier tier in Tiers)
+            {
+                bool speculative = tier != LiveTargetTier.TierC_CommittedOnly;
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
+                    take.FailNextSend = LiveSendResult.InputFailed;
+                    take.Say("one two three", "");
+                    Check(take.Text == "one two", tier + ": the send has failed");
+                    Speak(take, "one two three four");
+                    Check(take.Text == "one two three four" && take.Recorded == take.Text, tier + ": the next one brings all words once (" + take.Text + ")");
+                    for (int i = 0; i < 12; i++)
+                    {
+                        take.Now += 500;
+                        take.FailNextSend = LiveSendResult.InputFailed;
+                        take.Say("one two three four five" + new string('x', i), "");
+                    }
+                    take.FailNextSend = null;
+                    Speak(take, "one two three four five six");
+                    Check(take.Text == "one two three four" && !(take.Flag("_liveTypingEligible") && !take.Flag("_liveTypingDiverged")), tier + ": an app that never takes them ends live typing (" + take.Text + ")");
+                }
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
+                    foreach (string words in new[] { "one two three", "one two three four" })
+                    {
+                        take.FailNextSend = LiveSendResult.InputFailed;
+                        take.Say(words, "");
+                        take.Now += 6000;
+                    }
+                    Speak(take, "one two three four five");
+                    Check(take.Text == "one two three four five", tier + ": two failures with a silence in between are not five seconds of them (" + take.Text + ")");
+                }
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
+                    take.PartialInputs = 3;
+                    take.Say("one two three", "");
+                    Check(take.Flag("_liveTypingDiverged"), tier + ": a send that went in partly is never repeated");
+                }
+            }
+        }
+
+        // An app that needs answerMs to say that the focus is in no password box. The clock of the kept answer runs
+        // five times as fast, so its five seconds end several times in this take.
+        private static void SlowPasswordAnswersKeepTyping()
+        {
+            foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierB_Guarded })
+                foreach (int answerMs in new[] { 20, 300 })
+                    using (AwayHarness take = new AwayHarness(tier, true))
+                    {
+                        Stopwatch time = Stopwatch.StartNew();
+                        long waited = 0, longest = 0, still = 0, lastSent = 0;
+                        int refused = 0, probes = 0;
+                        UiaPasswordCheck.ResetCacheForTests();
+                        UiaPasswordCheck.ClockOverride = delegate { return 1000 + time.ElapsedMilliseconds * 5; };
+                        UiaPasswordCheck.ProbeOverride = delegate { probes++; Thread.Sleep(answerMs); return PasswordCheckResult.NotPassword; };
+                        Set(take.App, "_liveSenderOverride", new TrayApp.LiveInputSender(
+                            delegate(LiveTypingTarget target, int backspaces, string text, bool cache, out bool partial, out string error)
+                            {
+                                Stopwatch wait = Stopwatch.StartNew();
+                                PasswordCheckResult answer = UiaPasswordCheck.CheckForeground(FakeTarget, FakeFocus, cache,
+                                    UiaPasswordCheck.DefaultTimeoutMilliseconds, UiaPasswordCheck.TakeBurstCacheMilliseconds);
+                                waited += wait.ElapsedMilliseconds;
+                                longest = Math.Max(longest, wait.ElapsedMilliseconds);
+                                if (answer == PasswordCheckResult.NotPassword)
+                                {
+                                    still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                                    lastSent = time.ElapsedMilliseconds;
+                                    return take.Send(target, backspaces, text, cache, out partial, out error);
+                                }
+                                refused++;
+                                partial = false;
+                                error = "slow";
+                                return LiveSendResult.UiaTimeout;
+                            }));
+                        try
+                        {
+                            string[] words = SlowWords.Split(' ');
+                            UiaPasswordCheck.CheckForeground(FakeTarget, FakeFocus, false); // at take start, as InspectTarget does
+                            for (int i = 1; i <= words.Length; i++)
+                            {
+                                take.Now = 1000 + time.ElapsedMilliseconds;
+                                take.Say(String.Join(" ", words, 0, i), "");
+                                for (int j = 0; j < 4; j++)
+                                {
+                                    Pump(20);
+                                    take.Now = 1000 + time.ElapsedMilliseconds;
+                                    Call(take.App, "PollLiveTypingPauseResume");
+                                }
+                            }
+                            still = Math.Max(still, time.ElapsedMilliseconds - lastSent);
+                            int missing = words.Length - take.Text.Split(' ').Length;
+                            if (Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS") != null)
+                                Console.WriteLine("  {0}, password answer in {1} ms: UI waited {2} ms (longest {3}), {4} sends refused, nothing typed for {5} ms, {6} words missing, {7} questions{8}",
+                                    tier, answerMs, waited, longest, refused, still, missing, probes, take.Flag("_liveTypingUiaTimedOut") ? ", STOPPED" : take.Paused ? ", paused" : "");
+                            else Check(missing <= 1 && !take.Flag("_liveTypingUiaTimedOut"), tier + ", " + answerMs + " ms: slow answers stop nothing (" + take.Text + ")");
+                        }
+                        finally
+                        {
+                            Pump(answerMs + 50); // the last question has its answer
+                            UiaPasswordCheck.ProbeOverride = null;
+                            UiaPasswordCheck.ClockOverride = null;
+                            UiaPasswordCheck.ResetCacheForTests();
+                        }
+                    }
+        }
+
+        // A busy PC may need more than the 40 ms for a read.
+        private static void Settle(AwayHarness take)
+        {
+            for (int i = 0; i < 300; i++)
+            {
+                object read = typeof(TrayApp).GetField("_liveLateRead", Private).GetValue(take.App);
+                if (read == null || (bool)read.GetType().GetField("Answered").GetValue(read)) return;
+                Pump(10);
+            }
+        }
+
+        private static void Pump(int ms)
+        {
+            Stopwatch time = Stopwatch.StartNew();
+            while (time.ElapsedMilliseconds < ms)
+            {
+                Application.DoEvents();
+                Thread.Sleep(5);
             }
         }
 
@@ -1422,14 +1696,24 @@ namespace Murmur.Tests.App
                 int checks = 0;
                 Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
                     delegate { checks++; return LiveSendResult.UiaTimeout; }));
+                take.TailTimesOut = true;
                 take.Leave();
                 take.Foreground = FakeTarget;
                 for (int i = 0; i < 60; i++) take.Poll(120);
                 Check(checks >= LivePauseResumeGate.DefaultMaxVerifyAttempts && checks <= 13 && take.Paused && !take.Flag("_liveTypingUiaTimedOut"),
                     "slow password checks are retried, then only now and then (got " + checks + ")");
-                Set(take.App, "_liveCheckTargetOverride", null);
+                take.TailTimesOut = false;
                 take.Poll((int)LivePauseResumeGate.SlowVerifyRetryMs);
-                Check(!take.Paused, "a check that answers again resumes without leaving once more");
+                Check(!take.Paused && take.Text == "hello", "the box itself says that it takes no password: typing resumes without leaving once more");
+            }
+            using (AwayHarness take = VerifiedTake())
+            {
+                take.Say("hello", "");
+                Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(delegate { return LiveSendResult.UiaTimeout; }));
+                take.PasswordTail = true;
+                take.Leave();
+                take.Return();
+                Check(take.Flag("_liveTypingPasswordDetected"), "a password box is refused also when only the box itself says so");
             }
             // A password check that answers too late during a send says nothing about the target.
             using (AwayHarness take = VerifiedTake())
@@ -4259,7 +4543,7 @@ namespace Murmur.Tests.App
                 take.Return();
                 Check(take.Paused && take.Sent.Count == 0, "a caret that is not where the take began gets nothing");
                 Set(take.App, "_stopping", true);
-                Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Hello world", null, false, false, false),
+                Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Hello world", null, false, false),
                     "nothing typed live: the normal delivery runs");
             }
             using (AwayHarness take = VerifiedTake())
@@ -4565,7 +4849,7 @@ namespace Murmur.Tests.App
         // Back in the original window, the rest must never reach Deliver: it would paste at once.
         private static void UnconfirmedCaretGetsNoRemainder()
         {
-            foreach (string fault in new[] { "timeout", "editor", "selection", "caret", "check" })
+            foreach (string fault in new[] { "timeout", "editor", "selection", "caret", "check", "check and box" })
             {
                 foreach (LiveTargetTier tier in new[] { LiveTargetTier.TierA_Verified, LiveTargetTier.TierC_CommittedOnly })
                 {
@@ -4581,7 +4865,16 @@ namespace Murmur.Tests.App
                         else if (fault == "caret") take.Document.Append(" moved");
                         else Set(take.App, "_liveCheckTargetOverride", new Func<LiveTypingTarget, bool, bool, LiveSendResult>(
                             delegate { return LiveSendResult.UiaTimeout; }));
+                        if (fault == "check and box") take.TailTimesOut = true;
                         ReconcilePlan plan = take.Finish("hello world again");
+                        if (fault == "check")
+                        {
+                            // The box has shown the typed text and that it takes no password; that is asked again before typing.
+                            Check(plan.Action == ReconcileAction.TailPatch && plan.Backspaces == 0 && plan.TypeText == " again", tier + ": the rest is typed (got " + plan.Action + ")");
+                            take.PasswordTail = true;
+                            Check(take.Finish("hello world again").Action == ReconcileAction.RefusePassword, tier + ": never into a password box");
+                            continue;
+                        }
                         Check(plan.Action == ReconcileAction.DivergedClipboardOnly && plan.ClipboardText == " again",
                             tier + "/" + fault + ": the rest is left to copy (got " + plan.Action + ")");
                     }
@@ -4889,7 +5182,7 @@ namespace Murmur.Tests.App
                 int inputs = 0;
                 UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
                 Set(take.App, "_stopping", true);
-                Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world again", null, false, false, false), "the final patch is handled");
+                Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world again", null, false, false), "the final patch is handled");
                 Check(inputs == " again".Length * 2, "the final patch is sent (got " + inputs + " inputs)");
             }
         }
@@ -5120,13 +5413,15 @@ namespace Murmur.Tests.App
 
         private static void RejectLateTranscript(int current, int delivered, string scenario)
         {
-            // Deliberately leave every dependency null. A stale callback must return
+            // Deliberately leave every dependency but the log null. A stale callback must return
             // before touching the meter, history, clipboard, overlay, or engine.
-            // No real app, audio device, clipboard, or provider is created here.
+            // No real app, audio device or clipboard is created here.
             TrayApp app = (TrayApp)FormatterServices.GetUninitializedObject(typeof(TrayApp));
             typeof(TrayApp).GetField("_takeId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, current);
-            MethodInfo callback = typeof(TrayApp).GetMethod("OnTakeTranscript", BindingFlags.Instance | BindingFlags.NonPublic);
-            try { callback.Invoke(app, new object[] { delivered, "late transcript" }); }
+            Set(app, "_takeLocal", current != 0);
+            Set(app, "_log", new AppLog(Path.Combine(Path.GetTempPath(), "murmur-late.log")));
+            MethodInfo callback = typeof(TrayApp).GetMethod("OnLocalResult", BindingFlags.Instance | BindingFlags.NonPublic);
+            try { callback.Invoke(app, new object[] { delivered, new LocalOutcome { Ok = true, Text = "late transcript" } }); }
             catch (TargetInvocationException error)
             {
                 throw new Exception(scenario + " reached side effects", error.InnerException);
@@ -5621,7 +5916,7 @@ namespace Murmur.Tests.App
                 if (queue.Count != 0 || typeTimer.Enabled)
                     throw new Exception("early foreign input stops queued live typing");
                 MethodInfo deliver = type.GetMethod("TryDeliverLiveTypedTake", fields);
-                object handled = deliver.Invoke(app, new object[] { 5, "final words", null, false, false, false });
+                object handled = deliver.Invoke(app, new object[] { 5, "final words", null, false, false });
                 if ((bool)handled)
                     throw new Exception("with nothing typed live, final delivery must run normally");
 
@@ -5644,6 +5939,15 @@ namespace Murmur.Tests.App
         // Findings #4/#10: strict UIA tail verification gates every TierA backspace patch.
         // Mismatch and a 1-char tail diverge; unsupported/unverified skips without diverging
         // and a later verified read sends the same patch.
+        // A busy app may show the last words later, so only a box that stays different ends live typing.
+        private static void AgainAfterTheWait(TrayApp app, LiveAgreementUpdate update)
+        {
+            Check(!Get<bool>(app, "_liveTypingDiverged"), "one different read is no stop yet");
+            long since = Get<long>(app, "_liveTailWrongSinceMs");
+            Set(app, "_livePauseClockOverride", new Func<long>(delegate { return since + 3500; }));
+            Call(app, "ApplyLivePreviewUpdate", update);
+        }
+
         private static void UiaTailMismatchBlocksBackspaces()
         {
             const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -5671,6 +5975,9 @@ namespace Murmur.Tests.App
                     apply.Invoke(app, new object[] { LiveUpdate("hello world", "abc", "", false) });
                     if (captured.Count != 1)
                         throw new Exception("UIA tail mismatch must block destructive backspaces");
+                    AgainAfterTheWait(app, LiveUpdate("hello world", "abc", "", false));
+                    if (captured.Count != 1)
+                        throw new Exception("UIA tail mismatch must go on blocking them");
                     if (!(bool)type.GetField("_liveTypingDiverged", fields).GetValue(app))
                         throw new Exception("UIA tail mismatch must mark live typing diverged");
                 }
@@ -5690,6 +5997,7 @@ namespace Murmur.Tests.App
                         return new UiaTextTailResult(true, false, "z", false, false, true);
                     };
                     apply.Invoke(shortApp, new object[] { LiveUpdate("hello world", "abc", "", false) });
+                    AgainAfterTheWait(shortApp, LiveUpdate("hello world", "abc", "", false));
                     if (shortCaptured.Count != 1
                         || !(bool)type.GetField("_liveTypingDiverged", fields).GetValue(shortApp))
                         throw new Exception("a 1-char UIA tail must block backspaces and diverge");
@@ -6269,7 +6577,7 @@ namespace Murmur.Tests.App
             MethodInfo schedule = typeof(TrayApp).GetMethod("ScheduleIdleCheck", BindingFlags.Instance | BindingFlags.NonPublic);
             FieldInfo timerField = typeof(TrayApp).GetField("_idleTimer", BindingFlags.Instance | BindingFlags.NonPublic);
 
-            // Completely idle (no Claude engine Ready, no rescue audio) -> no timer created/enabled.
+            // Completely idle (no rescue audio) -> no timer created/enabled.
             schedule.Invoke(app, null);
             Timer t = (Timer)timerField.GetValue(app);
             if (t != null && t.Enabled) throw new Exception("idle timer must stay stopped when nothing needs expiry");
@@ -6624,6 +6932,7 @@ namespace Murmur.Tests.App
             private readonly Murmur.App.Audio.MicLevelMeter mic;
             private readonly Control ui = new Control();
             private Murmur.App.Ui.OverlayWindow indicator;
+            private LocalTranscriber ready;
             private readonly string root = Path.Combine(Path.GetTempPath(), "murmur-take-" + Guid.NewGuid().ToString("N"));
 
             public TakeHarness(ShortcutMode mode)
@@ -6645,7 +6954,6 @@ namespace Murmur.Tests.App
                 Set(App, "_ui", ui);
                 Set(App, "_input", Hook);
                 Set(App, "_dedup", new ShortcutDeduper());
-                Set(App, "_claudeHealth", new ClaudeHealth());
                 Set(App, "_clipboardRestore", new ClipboardRestore());
                 Set(App, "_localLock", new object());
                 Set(App, "_cachedChunkLock", new object());
@@ -6700,14 +7008,16 @@ namespace Murmur.Tests.App
             }
 
             // From here on a new take gets past every check and then stops, because the voice
-            // indicator fails: the target is chosen, but no engine and no microphone is started.
+            // indicator fails: the target is chosen, but no worker and no microphone is started.
             public void LetTakesBegin()
             {
-                string claude = Path.Combine(root, "claude.exe");
-                File.WriteAllText(claude, "");
-                Settings.Transcriber = TranscriberMode.Claude;
-                Settings.ClaudeOptIn = true;
-                Set(App, "_claudePath", claude);
+                string models = WriteChunkTestModels(root, "parakeet-unified-en-0.6b-Q8_0.gguf");
+                ready = new LocalTranscriber(delegate { return LocalHardwareFacts.Unknown(); });
+                ready.Configure(new LocalEngineConfig { WorkerPath = "unused.exe", WorkerArguments = new[] { "--fake-worker" }, ModelsRoot = models });
+                string why;
+                Check(ready.IsReady(out why), "the test now has a speech model");
+                Set(App, "_local", ready);
+                Set(App, "_localConfigured", true);
                 indicator = new Murmur.App.Ui.OverlayWindow();
                 indicator.VisibleChanged += delegate { Set(App, "_overlayFailed", true); };
                 Set(App, "_overlay", indicator);
@@ -6744,6 +7054,7 @@ namespace Murmur.Tests.App
                 Hook.Dispose();
                 mic.Dispose();
                 Local.Dispose();
+                if (ready != null) ready.Dispose();
                 Overlay.Dispose();
                 if (indicator != null) indicator.Dispose();
                 ui.Dispose();
@@ -6920,6 +7231,38 @@ namespace Murmur.Tests.App
                 Call(take.App, "CancelPendingPaste");
                 Check(take.StartTried, "Hybrid: and starts hands-free");
             }
+        }
+
+        // Settings of Murmur up to 0.4.1 that name another engine: a press uses the local engine, and
+        // without a speech model it says so like on any other PC.
+        private static void OldEngineSettingsRunLocally()
+        {
+            string folder = TempFolder();
+            try
+            {
+                foreach (string choice in new[] { "Claude", "Auto" })
+                {
+                    string path = Path.Combine(folder, "settings.ini");
+                    File.WriteAllText(path, "ShortcutMode=Toggle\r\nEngine=OnDemand\r\nTranscriber=" + choice + "\r\nClaudeOptIn=True\r\nKeepHistory=False\r\nModelsDirectory=" + folder + "\r\n");
+                    foreach (bool model in new[] { false, true })
+                    {
+                        using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                        {
+                            Set(take.App, "_settings", AppSettings.Load(path));
+                            Set(take.App, "_takeId", 0);
+                            Set(take.App, "_takeLocal", false);
+                            take.Hook.SetTakeActive(false);
+                            if (model) take.LetTakesBegin();
+                            else Check((string)Call(take.App, "LaunchHint") == "No local model - open Settings", choice + ": the launch hint names the missing model");
+                            take.Shortcut(ShortcutAction.Start);
+                            if (model) Check(take.BegunTarget != null, choice + ": with a model the take begins");
+                            else Check(take.StartTried && Murmur.App.Ui.PillAlerts.ForMessage(false, take.Overlay.AccessibleName) != null, choice + ": without a model the pill says what is missing");
+                            Check(take.Log.IndexOf("ERROR", StringComparison.OrdinalIgnoreCase) < 0, choice + ": nothing fails");
+                        }
+                    }
+                }
+            }
+            finally { Directory.Delete(folder, true); }
         }
 
         private static void QueuedStartIsUsedOnce()
@@ -7168,8 +7511,7 @@ namespace Murmur.Tests.App
         // The sentences the app really uses must all reach an alert, also after someone rewords them.
         private static void PillAlertWordsMatchTheApp()
         {
-            foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, Murmur.App.Engine.DictationEngine.SignInMessage, Murmur.App.Engine.DictationEngine.SetupMessage,
-                MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
+            foreach (string failure in new[] { LiveTypingMessages.LeftInPlace, MeetingDictationGate.FinishingMessage, "Microphone disconnected or changed.", "Microphone stopped delivering audio.", "Microphone did not start (no audio received).",
                 "No local model installed - see Settings > Models", "Meetings need a local model - see Settings > Models", "Could not start meeting recording", "Local engine runtime not found - see Settings > Engine" })
                 Check(Murmur.App.Ui.PillAlerts.ForMessage(false, failure) != null, "has an alert: " + failure);
             Check(Murmur.App.Ui.PillAlerts.ForMessage(false, "Microphone meter could not release its device; restart Murmur before trying again.").Alert == Murmur.App.Ui.PillAlert.MicStuck
@@ -7190,14 +7532,14 @@ namespace Murmur.Tests.App
             string[] normal = { "Copied", "Pasted", "Typed", "Ctrl+V" }; // the last one is CopiedNotice's shortcut
             System.Text.RegularExpressions.Regex shown = new System.Text.RegularExpressions.Regex(
                 @"(_overlay\.(ShowResult\((?<done>true|false)?|ShowMode\(OverlayMode\.Error)|OverlayMessage =|_lastResultNotice =|\bnotice =|const string \w+Message =|public const string (" + LiveMessageNames() + @") =|"
-                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =|return ClaudeAllowed \?))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
+                + @"(FailLocalTake|FailTake|RaiseFailed|EndAllLiveTakesFailure|EndPipelineTakeFailure|FailStartup|RaiseErrorIfLive|FailWaveInStart)\(|(?<other>\breason =))(""(?:[^""\\]|\\.)*""|[^;{""])*;");
             System.Text.RegularExpressions.Regex literal = new System.Text.RegularExpressions.Regex("\"(?<text>[A-Z](?:[^\"\\\\]|\\\\.)*)\"(?<more>\\s*\\+)?");
             object[][] tables = { AlertTable("CopiedResults"), AlertTable("Failures") };
             List<string> used = new List<string>();
             string wrong = "";
             int messages = 0;
             string root = Path.Combine(Environment.CurrentDirectory, "src", "App");
-            foreach (string folder in new[] { "", "Audio", "Core", "Engine", "Local" })
+            foreach (string folder in new[] { "", "Audio", "Core", "Local" })
                 foreach (string file in Directory.GetFiles(Path.Combine(root, folder), "*.cs"))
                     foreach (System.Text.RegularExpressions.Match statement in shown.Matches(File.ReadAllText(file, Encoding.UTF8)))
                         foreach (System.Text.RegularExpressions.Match match in literal.Matches(statement.Value))
@@ -7258,6 +7600,62 @@ namespace Murmur.Tests.App
         }
 
         // Whatever interrupts a tail patch that still waits for keys, its text is not lost.
+        // The final text replaces "typed" with "types" in a box that needs a while for the read before it.
+        private static void SlowBoxGetsTheFinalCorrection()
+        {
+            LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "421.7");
+            foreach (int readMs in new[] { 0, 60, 300 })
+            {
+                using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+                {
+                    int inputs = 0, reads = 0;
+                    UiaPasswordCheck.TailProbeOverride = delegate
+                    {
+                        reads++;
+                        Thread.Sleep(readMs);
+                        return new UiaTextTailResult(true, false, "he typed", false, false, true, "421.7");
+                    };
+                    UnicodeTextInjector.ModifierHeldOverride = delegate { return false; };
+                    UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                    ReconcilePlan plan = AppendPlan("s");
+                    plan.Backspaces = 1;
+                    Stopwatch time = Stopwatch.StartNew();
+                    Call(take.App, "EndTakeUi", false, true);
+                    Call(take.App, "BeginLiveTailPatch", 5, target, plan, "he typed", "he types", null, "", false, false, null, take.Hook.ForeignInputGeneration);
+                    for (int i = 0; i < 400 && Get<Timer>(take.App, "_livePatchTimer") != null; i++) Pump(5);
+                    if (Environment.GetEnvironmentVariable("MURMUR_TEST_READ_MS") != null)
+                        Console.WriteLine("  final correction, box answers in {0} ms: {1} after {2} ms, {3} reads", readMs, inputs == 4 ? "typed" : "NOT TYPED", time.ElapsedMilliseconds, reads);
+                    else Check(inputs == 4 && reads == 1 && Count(take.Log, "aborted") == 0, "a box that answers in " + readMs + " ms gets the correction");
+                }
+            }
+            // The stop shortcut is still held, there is no keyboard hook, and the user types meanwhile.
+            using (TakeHarness take = new TakeHarness(ShortcutMode.Toggle))
+            {
+                bool held = true;
+                string box = "he typed";
+                int inputs = 0;
+                UiaPasswordCheck.TailProbeOverride = delegate { return new UiaTextTailResult(true, false, box, false, false, true, "421.7"); };
+                UnicodeTextInjector.ModifierHeldOverride = delegate { return held; };
+                UnicodeTextInjector.SendInputOverride = delegate(int count) { inputs += count; return (uint)count; };
+                ReconcilePlan plan = AppendPlan("s");
+                plan.Backspaces = 1;
+                Call(take.App, "EndTakeUi", false, true);
+                ShortcutHook hook = take.Hook;
+                Set(take.App, "_input", null);
+                try
+                {
+                    Call(take.App, "BeginLiveTailPatch", 5, target, plan, "he typed", "he types", null, "", false, false, null, 0L);
+                    Check(Get<Timer>(take.App, "_livePatchTimer") != null, "the correction waits for the keys");
+                    box = "he typed my own";
+                    held = false;
+                    for (int i = 0; i < 400 && Get<Timer>(take.App, "_livePatchTimer") != null; i++) Pump(5);
+                    Check(inputs == 0, "without the hook the box is read before every try");
+                }
+                finally { Set(take.App, "_input", hook); }
+            }
+            UiaPasswordCheck.TailProbeOverride = null;
+        }
+
         private static void InterruptedTailPatchKeepsTheText()
         {
             LiveTypingTarget target = new LiveTypingTarget(FakeTarget, FakeFocus, null, "app.exe", "Editor", "421.7");
@@ -7369,8 +7767,11 @@ namespace Murmur.Tests.App
                 Set(take.App, "_liveVadTrailingSilenceMs", 10000L);
                 Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "ten seconds of silence do not");
                 Set(take.App, "_liveVadTrailingSilenceMs", 0L);
-                for (int i = 0; i < LivePreviewScheduler.ConsecutiveErrorLimit; i++) scheduler.RecordObservation(0, 0, false, false);
-                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "nor does the last verdict of a preview that has stopped");
+                Set(take.App, "_localConfigured", true);
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, AsrPreviewResult.Failure(1, 1, 0, AsrError.NotLoaded, "test"));
+                Set(take.App, "_liveRunCount", 1);
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, AsrPreviewResult.Failure(1, 2, 0, AsrError.NotLoaded, "test"));
+                Check(!(bool)Call(take.App, "IsSpeakingAtCap"), "nor does the last verdict of a preview that has lost its model");
             }
             foreach (ShortcutMode mode in new[] { ShortcutMode.Toggle, ShortcutMode.Hybrid }) // Hybrid: hands-free
             {
@@ -7465,7 +7866,7 @@ namespace Murmur.Tests.App
                     Call(take.App, "CheckLiveTargetEditable", arguments);
                     Call(take.App, "ApplyLivePreviewUpdate", LiveUpdate("hello world", "", "hello world", true));
                     Check(take.Flag("_liveShownCaption") && Get<StringBuilder>(take.App, "_liveTypedBuilder").Length == 0, "the caption still shows the words");
-                    Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world", null, false, false, false), "the final text is delivered normally");
+                    Check(!(bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "hello world", null, false, false), "the final text is delivered normally");
                     Check(take.Log.IndexOf("Live typing skipped for take 5: focused element is not editable.", StringComparison.Ordinal) > 0
                         && take.Log.IndexOf("hello", StringComparison.Ordinal) < 0, "the log says why, without any text");
                 }
@@ -7699,7 +8100,25 @@ namespace Murmur.Tests.App
                 fail(AsrError.WorkerCrashed);
                 Check(LoadedKey(take.Local) == "model" && !scheduler.DisabledForTake, "at most one reload in five seconds, and two failures are tolerated");
                 fail(AsrError.NotLoaded);
-                Check(scheduler.DisabledForTake, "the third failure in a row ends the preview for the take");
+                for (int i = 0; i < 20; i++) fail(AsrError.NotLoaded);
+                Check(!scheduler.DisabledForTake, "a model that stays away does not end the preview");
+                Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - 16000));
+                AsrPreviewResult tripped = AsrPreviewResult.Failure(1, ++revision, 0, AsrError.MemoryLimit, "test");
+                tripped.Aborted = true;
+                Call(take.App, "OnLivePreviewResult", 5, 0L, 1000L, tripped);
+                Check(LoadedKey(take.Local) == null, "a decode stopped because memory ran out reloads the model at once");
+                loadedKey.SetValue(take.Local, "model");
+                Func<AsrError, int, bool> reloads = delegate(AsrError error, int secondsAfterLast)
+                {
+                    loadedKey.SetValue(take.Local, "model");
+                    Set(take.App, "_liveLastReloadKickTick", unchecked(Environment.TickCount - secondsAfterLast * 1000 - 100));
+                    fail(error);
+                    return LoadedKey(take.Local) == null;
+                };
+                for (int i = 0; i < 4; i++) Check(reloads(AsrError.NotLoaded, 5), "while memory is short a load is tried every 5 s");
+                fail(AsrError.WorkerCrashed);
+                fail(AsrError.WorkerCrashed);
+                Check(!reloads(AsrError.WorkerCrashed, 10) && !reloads(AsrError.NotLoaded, 10) && reloads(AsrError.NotLoaded, 15), "a worker that keeps crashing is loaded less often");
                 Call(take.App, "ClearLiveTakeState");
                 Call(take.App, "KickLocalReloadAfterWorkerError", take.Local);
                 Check(LoadedKey(take.Local) == null, "the next take may reload at once");
@@ -7818,6 +8237,92 @@ namespace Murmur.Tests.App
                         AudioMs = busy ? 0 : 3500, RunMs = busy ? 0 : revision == 4 ? 660 : 140, Text = "", Words = new AsrWord[0], Aborted = busy, Error = busy ? AsrError.Cancelled : AsrError.Ok });
                 }
                 Check(refused.Count > 8 && !scheduler.DisabledForTake, "the attempts go on (" + refused.Count + ")");
+            }
+        }
+
+        // The PC is slow and the engine is busy for 20 s: what was said meanwhile comes in parts, each typed after one decode.
+        private static void PartsOfALongGapAreTypedAtOnce()
+        {
+            using (AwayHarness take = VerifiedTake())
+            using (LocalTranscriber local = new LocalTranscriber(null))
+            {
+                LivePreviewScheduler scheduler = StartedScheduler();
+                Murmur.App.Audio.TakeAudioBuffer audio = new Murmur.App.Audio.TakeAudioBuffer();
+                audio.Begin(5);
+                audio.Append(new short[16000 * 40], 0, 16000 * 40);
+                LocalAgreementCommitter committer = new LocalAgreementCommitter(scheduler.TailStabilityMarginMs);
+                Set(take.App, "_takeAudio", audio);
+                Set(take.App, "_localLock", new object());
+                Set(take.App, "_local", local);
+                Set(take.App, "_localConfigured", true);
+                Set(take.App, "_takeLocal", true);
+                Set(take.App, "_liveScheduler", scheduler);
+                Set(take.App, "_liveCommitter", committer);
+                ulong revision = 0;
+                int parts = 0;
+                for (int at = 600; at <= 38000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, committer.CommittedEndMs, false, false);
+                    if (!plan.ShouldRun) continue;
+                    bool busy = at > 8000 && at < 28000;
+                    List<AsrWord> words = new List<AsrWord>();
+                    for (int i = 0; i * 1000 + 700 <= plan.WindowEndMs; i++)
+                        if (i * 1000 >= plan.WindowStartMs) words.Add(new AsrWord { Text = "word" + (char)('a' + i / 26) + (char)('a' + i % 26), StartMs = i * 1000, EndMs = i * 1000 + 700 });
+                    double length = plan.WindowEndMs - plan.WindowStartMs;
+                    bool part = !busy && scheduler.HeardPart;
+                    string before = take.Text;
+                    Call(take.App, "OnLivePreviewResult", 5, plan.WindowStartMs, plan.WindowEndMs, new AsrPreviewResult { Id = 1, Revision = ++revision, WindowStartMs = plan.WindowStartMs,
+                        AudioMs = length, RunMs = busy ? 0 : length * 0.4, Text = "", Words = words.ToArray(), Aborted = busy, Error = busy ? AsrError.Cancelled : AsrError.Ok });
+                    take.TypeQueued();
+                    if (!part) continue;
+                    parts++;
+                    Check(committer.CommittedEndMs > plan.WindowEndMs - 2000 && take.Text.Length > before.Length, "a part is typed after one decode (" + committer.CommittedEndMs + " of " + plan.WindowEndMs + ")");
+                }
+                Check(parts >= 1, "a slow PC takes the gap in parts");
+                string[] typed = take.Text.Split(' ');
+                for (int i = 0; i < typed.Length; i++) Check(typed[i] == "word" + (char)('a' + i / 26) + (char)('a' + i % 26), "no word is missing or doubled: " + i + " is " + typed[i]);
+                Check(typed.Length > 20, "and it goes on (" + typed.Length + ")");
+            }
+        }
+
+        private static void SlowPcPutsOffTheChunkDecode()
+        {
+            foreach (string pc in new[] { "fast", "slow", "slow for too long" })
+            {
+                TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+                Set(app, "_livePreviewTakeId", 5);
+                Set(app, "_takeId", 6);   // the decode itself ends at once
+                Set(app, "_cachedChunks", NewCachedEntryList(typeof(TrayApp).GetNestedType("CachedChunkEntry", BindingFlags.NonPublic)));
+                Set(app, "_cachedChunkLock", new object());
+                Set(app, "_takeVocabulary", new string[0]);
+                Set(app, "_livePauseDetected", true);
+                LivePreviewScheduler scheduler = StartedScheduler();
+                scheduler.RecordObservation(pc == "fast" ? 200 : 900, 3500, true, false);
+                Set(app, "_liveScheduler", scheduler);
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                    Check((bool)Call(app, "MaybeStartBackgroundChunkDecode", 5, (pc == "slow for too long" ? 51 : 40) * 16000, local) == (pc != "slow"), pc + ": when the chunk is decoded");
+            }
+        }
+
+        // No caption, and live typing is not possible in this box.
+        private static void UnseenWordsAreDecodedSeldom()
+        {
+            LivePreviewScheduler scheduler = StartedScheduler();
+            foreach (bool unseen in new[] { false, true })
+            {
+                string reason;
+                scheduler.BeginTake(LocalModelTier.Cohere2B, AsrBackend.Vulkan, 12000, false, out reason);
+                Check(!scheduler.Unseen, "a take starts with words that are seen");
+                scheduler.Unseen = unseen;
+                int decodes = 0;
+                for (int at = 30; at < 60000; at += 30)
+                {
+                    PreviewWindowPlan plan = scheduler.PlanNext(at, Math.Max(0, at - 1500), false, false, at % 5000 > 4000);
+                    if (!plan.ShouldRun) continue;
+                    decodes++;
+                    scheduler.RecordObservation(150, plan.WindowEndMs - plan.WindowStartMs, true, false);
+                }
+                Check(unseen ? decodes <= 30 : decodes > 140, "decodes in a minute: " + decodes + (unseen ? ", unseen" : ""));
             }
         }
 
@@ -8076,7 +8581,7 @@ namespace Murmur.Tests.App
                     Get<StringBuilder>(take.App, "_liveTypedBuilder").Append("we use wasapi");
                     Set(take.App, "_liveTypingDiverged", true);
                     Set(take.App, "_stopping", true);
-                    Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Today we use WASAPI here", null, false, false, false), "the diverged take is handled");
+                    Check((bool)Call(take.App, "TryDeliverLiveTypedTake", 5, "Today we use WASAPI here", null, false, false), "the diverged take is handled");
                     Timer poll = Get<Timer>(take.App, "_correctionTimer");
                     if (poll != null) poll.Dispose();
                     if (editorId == null) Check(learner.PendingChecks.Count == 0, "an unknown editor is not watched");

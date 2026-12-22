@@ -48,7 +48,7 @@ internal static class TrayDiagnostic
     {
         if (args.Length != 1 || args[0] != "--show")
         {
-            Console.WriteLine("Tray-only diagnostic. --show requires manual-test approval; adds three labelled icons for 15 seconds, then removes them. No audio/Claude/clipboard.");
+            Console.WriteLine("Tray-only diagnostic. --show requires manual-test approval; adds three labelled icons for 15 seconds, then removes them. No audio/clipboard.");
             return args.Length == 0 || (args.Length == 1 && args[0] == "--help") ? 0 : 2;
         }
         Application.EnableVisualStyles();

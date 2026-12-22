@@ -28,8 +28,6 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Offline checks
         run: node scripts/build.mjs test
-      - name: Native ConPTY regression
-        run: node scripts/test-conpty.mjs
       - name: Build release package
         run: node scripts/package.mjs
       - name: Publish GitHub release
@@ -56,13 +54,13 @@ jobs:
 
           1. Download **Murmur-Setup.exe** below.
           2. Double-click it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. Your browser may also ask you to **Keep** the file.
-          3. Follow the setup window: keep **Local only** selected, check your microphone and download the offline speech model.
+          3. Follow the setup window: check your microphone and download the offline speech model.
 
           Then click into any text box, press **Ctrl+Space**, speak, press **Ctrl+Space** again, and paste with **Ctrl+V**.
 
-          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC. **From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe.** Your settings are kept. Murmur also looks for a new version once a day and tells you once.
+          To update, click the Murmur icon and choose **Update Murmur**: it downloads this release, replaces itself and restarts. This needs the GitHub CLI (gh), signed in on your PC with any GitHub account. **From 0.3.0 or older, or without gh, quit Murmur and run the new Murmur-Setup.exe.** Your settings are kept. Murmur also looks for a new version once a day and tells you once.
 
-          Murmur transcribes on your PC with an offline speech model by default: your voice stays on your computer and no account is needed. Transcribing with Claude Code is opt-in only (Settings > Engine), because Anthropic's terms may not allow that automated use of Claude Code. Updating from 0.2.x moves installs that used Claude to the offline model, with a one-time notice. Murmur is not affiliated with Anthropic.
+          Murmur transcribes on your PC with an offline speech model: your voice stays on your computer and no account is needed.
 
           The ZIP contains the same app with a PowerShell installer, for people who prefer it. SHA-256 checksums are attached.
           "@

@@ -97,7 +97,7 @@ namespace Murmur.App.Core
                 finished = true;
                 return TailPatchProgress.Sent;
             }
-            if (result == LiveSendResult.ModifierHeld)
+            if (result == LiveSendResult.ModifierHeld || result == LiveSendResult.UiaTimeout) // a slow app may answer yet
                 return TailPatchProgress.WaitingForKeys;
             finished = true;
             return TailPatchProgress.Failed;
@@ -150,6 +150,8 @@ namespace Murmur.App.Core
             return tail.ControlTypeId != 0 ? LiveTargetEditableState.NotEditable : LiveTargetEditableState.Unknown;
         }
 
+        internal const string PasswordCheckTooSlow = "Live typing skipped: password check timed out.";
+
         public static bool CheckStart(IntPtr window, IntPtr focus, PasteDecision decision, out string reason)
         {
             return CheckStart(window, focus, null, decision, out reason);
@@ -174,7 +176,7 @@ namespace Murmur.App.Core
             }
             if (info != null && info.PasswordCheckUnknown)
             {
-                reason = "Live typing skipped: password check timed out.";
+                reason = PasswordCheckTooSlow;
                 return false;
             }
             if (decision.Route == PasteRoute.ClipboardOnlyElevated)
@@ -405,6 +407,12 @@ namespace Murmur.App.Core
         {
             // VerifyNow already consumed an attempt. Keep that count and retry delay.
             State = LivePauseState.PausedAway;
+        }
+
+        // The box has answered after all: no need to wait for the next retry.
+        public void VerifySoon()
+        {
+            verifyRetryDelayMs = 0;
         }
 
         private void ResetReturnTracking()
@@ -2275,9 +2283,9 @@ namespace Murmur.App.Core
             return InspectTarget(hwnd, focus, out reason);
         }
 
-        public static LiveTypingTarget InspectTarget(IntPtr hwnd, IntPtr focus, out string reason)
+        public static LiveTypingTarget InspectTarget(IntPtr hwnd, IntPtr focus, out string reason, bool allowPasswordCache = false)
         {
-            PasteTargetInfo info = AutoPaste.Inspect(hwnd);
+            PasteTargetInfo info = AutoPaste.Inspect(hwnd, allowPasswordCache);
             PasteDecision decision = AutoPaste.Decide(info);
             if (!LiveTypingGuard.CheckStart(hwnd, focus, info, decision, out reason)) return null;
             return new LiveTypingTarget(hwnd, focus, decision, info.ProcessName, info.ClassName);

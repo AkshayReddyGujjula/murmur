@@ -668,7 +668,7 @@ namespace Murmur.App.Ui
             return new Size(width + (surfaceWidened ? wider / 2 * 2 : 0), Math.Min(height, available.Height));
         }
 
-        // The voice pill keeps the stock Claude-mode canvas at the top of the surface. With a caption,
+        // The voice pill keeps the stock canvas at the top of the surface. With a caption,
         // the surface grows to reserve the card slot below it: at the top of the screen it grows down;
         // at the bottom it grows up so the card stays on-screen, and the pill glides up (glide = true)
         // instead of jumping. The reservation lasts until the overlay hides, so the pill never drops back mid-take.
@@ -862,7 +862,7 @@ namespace Murmur.App.Ui
             }
         }
 
-        // Surface-relative voice pill: the stock Claude-mode geometry, plus any glide offset.
+        // Surface-relative voice pill: the stock geometry, plus any glide offset.
         internal RectangleF PillRect(int width, double seconds)
         {
             RectangleF pill = OverlayMotion.Bounds(width, voiceCanvasHeight, fromSize, targetSize, seconds, animate);
