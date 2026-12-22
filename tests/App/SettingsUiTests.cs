@@ -787,7 +787,7 @@ namespace Murmur.Tests.App
             engine.Stopped = false; engine.Go.Set(); engine.Ready = false; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
             Check(page.Work.Items[0].State == "failed" && page.Work.Items[1].State == "skipped", "without an engine the rest is skipped");
             problem = "Not enough memory"; page.Work.Start(FileOutputFormats.Txt, texts); Wait(page.Work);
-            Check(page.Message == problem && Texts(page).Contains(UiText.Say("files.notStarted")) && !Texts(page).Any(delegate(string t) { return t.EndsWith(UiText.Say("files.ready"), StringComparison.Ordinal); }), "too little memory is said before anything starts, and nothing says Ready");
+            Check(page.Message == problem && All<TextBlock>(page).Exists(delegate(TextBlock t) { return t.Text == UiText.Say("files.notStarted"); }) && !All<TextBlock>(page).Exists(delegate(TextBlock t) { return t.Text.EndsWith(UiText.Say("files.ready"), StringComparison.Ordinal); }), "too little memory is said before anything starts, and nothing says Ready");
             Check(FileWork.PrimaryOutput(new List<string> { "a.srt", "a.txt" }) == "a.txt" && FileWork.PrimaryOutput(new List<string>()) == null, "which file is opened");
             Check(FileWork.Describe(new FileTranscriptionProgress { Stage = "Transcribing", ChunksDone = 3, ChunksTotal = 9, Eta = TimeSpan.FromSeconds(200) }) == "Turning speech into text, part 3 of 9. About 4 minutes left", "progress in words");
             page.List.List.SelectAll(); page.List.Remove(); Check(page.Work.Items.Count == 0, "Remove empties the list");

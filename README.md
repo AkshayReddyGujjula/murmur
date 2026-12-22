@@ -24,9 +24,9 @@ Murmur is a beta Windows app that sits quietly next to the clock until you need 
 ## Why people like it
 
 - **Offline and private:** speech is turned into text on your own PC with a local speech model. Your voice never leaves your computer.
-- **Live typing:** see your words on the recording pill as you speak, or have them typed straight into your app. In 0.4.2, live typing keeps going and catches up on a busy PC instead of stopping.
+- **Live typing:** see your words on the recording pill as you speak, or have them typed straight into your app. Live typing keeps going and catches up on a busy PC instead of stopping.
 - **Works in any app:** click into an email, document, chat or terminal, press your shortcut, and speak.
-- **Meetings and files:** record meetings locally or drop audio and video files to transcribe them offline. In 0.4.2, failed parts of meetings and files are tried again and never silently missing.
+- **Meetings and files:** record meetings locally or drop audio and video files to transcribe them offline. Failed parts of meetings and files are tried again and never silently missing.
 - **Free and open source:** no subscription, no ads, and released under the MIT licence.
 
 ## What you need
