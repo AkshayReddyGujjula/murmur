@@ -215,6 +215,7 @@ namespace Murmur.App
 
         private const int ChunkCacheThresholdSamples = 552000; // 34.5 s at 16 kHz
         private const int ChunkPauseGraceSamples = 3 * TranscribeRequest.SampleRate;
+        private const int SlowChunkWaitSamples = 15 * TranscribeRequest.SampleRate, SlowChunkMs = 5000;
         private readonly List<CachedChunkEntry> _cachedChunks = new List<CachedChunkEntry>();
         private object _cachedChunkLock = new object();
         private int _cachedChunkNextCoreStart;
@@ -4196,7 +4197,11 @@ namespace Murmur.App
                 int padSamples = ChunkPadSamples();
                 int maxCoreSamples = Math.Max(1, maxChunkSamples - 2 * padSamples);
                 // Only seal a chunk whose full right padding is already captured.
-                if (!ShouldStartChunkDecode(totalSamples, nextCoreStart + maxCoreSamples + padSamples, _livePauseDetected)) return false;
+                int readyAt = nextCoreStart + maxCoreSamples + padSamples;
+                if (!ShouldStartChunkDecode(totalSamples, readyAt, _livePauseDetected)) return false;
+                // No live word comes while a chunk is decoded: on a PC that is slow just now it waits for better times first.
+                if (totalSamples - readyAt < SlowChunkWaitSamples && _liveScheduler != null
+                    && _liveScheduler.ExpectedRunMs(maxChunkSamples * 1000L / TranscribeRequest.SampleRate) > SlowChunkMs) return false;
                 // Never contend with a speculative pause decode on the same worker gate.
                 SpeculativeFinalRun speculative = _speculativeFinal;
                 if (speculative != null && !speculative.Completed && !speculative.Cancelled) return false;

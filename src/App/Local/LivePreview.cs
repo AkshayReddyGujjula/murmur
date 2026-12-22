@@ -143,6 +143,8 @@ namespace Murmur.App.Local
         // A catch-up window is not settled by force: two decodes agree on it like on any other, full stops included.
         public int MaxWindowMs { get { return profile == null ? 10000 : catchUpLeft > 0 ? PreviewRequest.MaxSamples / (TranscribeRequest.SampleRate / 1000)
             : profile.MaxWindowMs; } }
+        // How long a decode of this much audio would take at the speed of the last one; 0: not known yet.
+        public double ExpectedRunMs(double audioMs) { return costPerMs * audioMs; }
         public long SilenceCooldownUntilAudioMs { get { return silenceCooldownUntilAudioMs; } }
 
         // Pure tier selection (benchmarked on Lunar Lake / Arc 140V: short windows decode in

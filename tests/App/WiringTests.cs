@@ -140,6 +140,7 @@ namespace Murmur.Tests.App
                 BreathsInAPauseAreSilence();
                 RefusedDecodesAreNotLate();
                 PartsOfALongGapAreTypedAtOnce();
+                SlowPcPutsOffTheChunkDecode();
                 ChunkCacheRetriesAfterAWhile();
                 DivergedTakeIsStillLearnedFrom();
                 PasteLastInTheTrayMenu();
@@ -7885,6 +7886,25 @@ namespace Murmur.Tests.App
                 string[] typed = take.Text.Split(' ');
                 for (int i = 0; i < typed.Length; i++) Check(typed[i] == "word" + (char)('a' + i / 26) + (char)('a' + i % 26), "no word is missing or doubled: " + i + " is " + typed[i]);
                 Check(typed.Length > 20, "and it goes on (" + typed.Length + ")");
+            }
+        }
+
+        private static void SlowPcPutsOffTheChunkDecode()
+        {
+            foreach (string pc in new[] { "fast", "slow", "slow for too long" })
+            {
+                TrayApp app = NewBareTrayApp(typeof(TrayApp), Private);
+                Set(app, "_livePreviewTakeId", 5);
+                Set(app, "_takeId", 6);   // the decode itself ends at once
+                Set(app, "_cachedChunks", NewCachedEntryList(typeof(TrayApp).GetNestedType("CachedChunkEntry", BindingFlags.NonPublic)));
+                Set(app, "_cachedChunkLock", new object());
+                Set(app, "_takeVocabulary", new string[0]);
+                Set(app, "_livePauseDetected", true);
+                LivePreviewScheduler scheduler = StartedScheduler();
+                scheduler.RecordObservation(pc == "fast" ? 200 : 900, 3500, true, false);
+                Set(app, "_liveScheduler", scheduler);
+                using (LocalTranscriber local = new LocalTranscriber(null))
+                    Check((bool)Call(app, "MaybeStartBackgroundChunkDecode", 5, (pc == "slow for too long" ? 51 : 40) * 16000, local) == (pc != "slow"), pc + ": when the chunk is decoded");
             }
         }
 

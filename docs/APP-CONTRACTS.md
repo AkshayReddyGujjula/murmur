@@ -1789,6 +1789,8 @@ Offline mode only (Claude mode has no interim text; Settings > Engine states thi
   the authoritative final runs.
 - **Background chunk cache (long rolling takes > 34.5 s / 552,000 samples).** At most one background chunk
   decode runs between previews, single-flight and never contending with stream/preview/speculative work.
+  Live words stop while a chunk is decoded, so while it would take over 5 s at the speed of the last preview
+  (`SlowChunkMs`) it waits, at most 15 s.
   Chunks are planned like the worker (34 s for Cohere/≥ 34 s max audio, else 30 s; 0.25 s pad; quiet-split
   search over the last 5 s materialized only for the small search window), streamed as Int16 segments, and
   sealed as contiguous core ranges with guarded text (no PCM) only when neither suspect nor truncated. At
