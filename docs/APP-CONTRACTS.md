@@ -2129,7 +2129,8 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
 
 - **Capture.** Two independent streams on dedicated MTA threads sharing one wall-clock/QPC anchor:
   default capture endpoint (`eConsole`) = `You`; default render endpoint in shared-mode WASAPI loopback
-  (`AUDCLNT_STREAMFLAGS_LOOPBACK`, polled every 15 ms) = `Them`. Both resample to 16 kHz mono s16 via
+  (`AUDCLNT_STREAMFLAGS_LOOPBACK`, polled every 15 ms) = `Them`. Both have a 1 s buffer, because the capture thread
+  also writes the WAV and its flushes. Both resample to 16 kHz mono s16 via
   `PcmResampler`. Loopback silence (no packets) and device outages are zero-filled against the shared
   anchor (`TrackTimelineAligner`, 80 ms jitter tolerance). On `AUDCLNT_E_DEVICE_INVALIDATED` or open/read
   failure, the affected track reopens the current default with exponential backoff (250 ms..4 s), records
