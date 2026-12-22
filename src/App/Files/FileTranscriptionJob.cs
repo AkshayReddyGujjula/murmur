@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Murmur.App.Core;
 using Murmur.App.Local;
 using Murmur.App.Meetings;
@@ -59,6 +60,7 @@ namespace Murmur.App.Files
     {
         public bool Ok;
         public bool Cancelled;
+        public bool MayWorkLater;      // failed for a reason that can pass, such as short memory
         public string Text = "";
         public string Message = "";
         public string ModelId = "";
@@ -97,6 +99,7 @@ namespace Murmur.App.Files
             }
             mapped.Ok = outcome.Ok;
             mapped.Cancelled = outcome.Error == AsrError.Cancelled;
+            mapped.MayWorkLater = LocalMeetingTranscriber.MayWorkLater(outcome);
             mapped.Text = outcome.Text ?? "";
             mapped.Message = outcome.Message ?? "";
             mapped.ModelId = outcome.ModelId ?? "";
@@ -161,11 +164,16 @@ namespace Murmur.App.Files
     public sealed class FileTranscriptionJob
     {
         private volatile bool cancelled;
+        private readonly ManualResetEvent cancelSignal = new ManualResetEvent(false);
         private IFileTranscriber transcriber;
+
+        // Waits before a chunk that failed for a passing reason is tried again.
+        internal int[] RetryDelaysMs = { 0, 5000, 15000, 40000 };
 
         public void Cancel()
         {
             cancelled = true;
+            cancelSignal.Set();
             IFileTranscriber current = transcriber;
             if (current != null)
             {
@@ -275,6 +283,12 @@ namespace Murmur.App.Files
                         float[] pcm = CrashSafeWavWriter.ReadSamplesAsFloat(scratchWav, spec.ReadStartSample, spec.ReadSampleCount);
                         if (pcm.Length == 0) continue;
                         FileTranscribeOutcome outcome = engine.Transcribe(pcm, options.Vocabulary);
+                        for (int retry = 0; retry < RetryDelaysMs.Length && outcome != null && !outcome.Ok
+                            && outcome.MayWorkLater && !outcome.Cancelled; retry++)
+                        {
+                            if (cancelSignal.WaitOne(RetryDelaysMs[retry])) break;
+                            outcome = engine.Transcribe(pcm, options.Vocabulary);
+                        }
                         runMs += outcome == null ? 0 : outcome.RunMs;
                         if (outcome == null || !outcome.Ok)
                         {

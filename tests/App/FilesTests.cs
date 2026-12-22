@@ -42,6 +42,7 @@ namespace Murmur.Tests.App
                 TestCliParsingAndExits();
                 TestJobWithFakeTranscriber();
                 TestQuietFileTrimsOverlap();
+                TestFailedChunkIsTriedAgain();
                 TestCancel();
                 TestScratchLocationAndSweep();
                 TestMeetingRetryPolicy();
@@ -371,6 +372,8 @@ namespace Murmur.Tests.App
             public int Calls;
             public Action OnTranscribe;
             public string[] Texts;
+            public int FailCalls;          // the first calls fail
+            public bool MayWorkLater;
 
             public FakeTranscriber() : this(true) { }
             public FakeTranscriber(bool ready) { this.ready = ready; }
@@ -386,7 +389,8 @@ namespace Murmur.Tests.App
                 Calls++;
                 if (OnTranscribe != null) OnTranscribe();
                 FileTranscribeOutcome outcome = new FileTranscribeOutcome();
-                outcome.Ok = true;
+                outcome.Ok = Calls > FailCalls;
+                outcome.MayWorkLater = MayWorkLater;
                 outcome.Text = Texts != null ? Texts[Calls - 1] : "chunk speech " + Calls;
                 outcome.ModelId = "fake-model";
                 outcome.RunMs = 50;
@@ -468,6 +472,32 @@ namespace Murmur.Tests.App
             Check(result.Ok && fake.Calls == 2, "a quiet 30 s file is transcribed as two tiles (got " + fake.Calls + ")");
             Check(result.Segments.Count == 2 && result.Segments[0].Text == "one two three" && result.Segments[1].Text == "four",
                 "words heard by both tiles appear once");
+        }
+
+        private static void TestFailedChunkIsTriedAgain()
+        {
+            string dir = Path.Combine(scratch, "failed");
+            Directory.CreateDirectory(dir);
+            string wav = Path.Combine(dir, "failed.wav");
+            using (CrashSafeWavWriter writer = new CrashSafeWavWriter(wav)) WriteSeconds(writer, 3, true);
+            FileTranscriptionOptions options = new FileTranscriptionOptions();
+            options.SourcePath = wav;
+            options.OutputDirectory = dir;
+            options.ScratchDirectory = Path.Combine(scratch, "scratch");
+
+            FakeTranscriber passing = new FakeTranscriber { FailCalls = 3, MayWorkLater = true };
+            FileTranscriptionResult result = new FileTranscriptionJob { RetryDelaysMs = new[] { 0, 1, 1, 1 } }.Run(passing, options, null);
+            Check(result.Ok && passing.Calls == 4 && result.Segments.Count == 1, "a chunk that failed for a passing reason is tried again (" + passing.Calls + ")");
+            FakeTranscriber lasting = new FakeTranscriber { FailCalls = 99, MayWorkLater = true };
+            result = new FileTranscriptionJob { RetryDelaysMs = new[] { 0, 1, 1, 1 } }.Run(lasting, options, null);
+            Check(result.Status == FileTranscriptionStatus.EngineFailed && lasting.Calls == 5, "and then the job fails (" + lasting.Calls + ")");
+            FakeTranscriber broken = new FakeTranscriber { FailCalls = 99 };
+            result = new FileTranscriptionJob().Run(broken, options, null);
+            Check(result.Status == FileTranscriptionStatus.EngineFailed && broken.Calls == 1, "a chunk the engine cannot take fails at once");
+            FileTranscriptionJob waiting = new FileTranscriptionJob { RetryDelaysMs = new[] { 60000 } };
+            FakeTranscriber stuck = new FakeTranscriber { FailCalls = 99, MayWorkLater = true };
+            stuck.OnTranscribe = delegate { ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(100); waiting.Cancel(); }); };
+            Check(waiting.Run(stuck, options, null).Status == FileTranscriptionStatus.Cancelled, "cancel works while waiting");
         }
 
         private static void WriteSeconds(CrashSafeWavWriter writer, int seconds, bool loud)

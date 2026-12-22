@@ -2429,7 +2429,9 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   `IFileTranscriber` (`LocalFileTranscriber` adapts `LocalTranscriber`); chunk text gets the
   faithful meeting rules (`MeetingTextRules.CreateSafePipeline`: replacements + vocabulary on,
   snippets/fillers/self-corrections off) via the caller's post-processor, and contiguous chunks
-  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). Progress is reported
+  drop up to 3 repeated leading words (`MeetingExporter.TrimOverlapPrefix`). A chunk that failed for a passing
+  reason (`MayWorkLater`: short memory, or a crash not already repeated on CPU) is tried again at once and after
+  5, 15 and 40 s; only then does the job fail. Progress is reported
   as `FileTranscriptionProgress` (stage, overall fraction with decode weighted 25%, ETA, chunk
   counts) on the job thread. `Cancel()` is thread-safe: it stops the decode, cancels the engine
   run in flight, and abandons the job before any output is written.
