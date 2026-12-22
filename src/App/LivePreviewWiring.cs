@@ -130,6 +130,7 @@ namespace Murmur.App
         private bool _liveWaitingShown;           // ... and asks for a click back into the text
         private bool _liveStopShown;              // ... and has said that live typing ended
         private long _liveWaitingSinceMs = -1;    // since when new words wait for the caret; -1: they don't
+        private long _liveAnswerTriedAtMs;        // the last try of those
         private long _liveAnswerWaitSinceMs;      // since when no words went out as the app is too slow to answer; 0: they do
         private LateTailRead _liveLateRead;       // a read of the box that is still waiting for its answer, or has one to use
         private long _liveTailWrongSinceMs;       // since when the box has not ended with the typed text; 0: it does
@@ -2413,11 +2414,14 @@ namespace Murmur.App
         }
 
         private const int LiveAnswerWaitMs = 5000;
+        private const int LiveAnswerPauseMs = 2000;   // no try for so long (silence, a pause): the wait starts again
 
         private bool AppMayStillAnswer()
         {
-            if (_liveAnswerWaitSinceMs == 0) _liveAnswerWaitSinceMs = PauseClockMs();
-            return PauseClockMs() - _liveAnswerWaitSinceMs < LiveAnswerWaitMs;
+            long now = PauseClockMs();
+            if (_liveAnswerWaitSinceMs == 0 || now - _liveAnswerTriedAtMs > LiveAnswerPauseMs) _liveAnswerWaitSinceMs = now;
+            _liveAnswerTriedAtMs = now;
+            return now - _liveAnswerWaitSinceMs < LiveAnswerWaitMs;
         }
 
         // Foreign input the pause gate has not accounted for: either still to be classified or,
@@ -3391,6 +3395,7 @@ namespace Murmur.App
             {
                 _liveEditGapMs = -1; // what the user changes from now on is another edit
                 _liveModifierWaitWatch = null;
+                _liveAnswerWaitSinceMs = 0;
                 _livePatcher.RecordApplied(patch.Backspaces, patch.InsertText);
                 _liveTypedBuilder.Length = 0;
                 _liveTypedBuilder.Append(_livePatcher.TypedText);

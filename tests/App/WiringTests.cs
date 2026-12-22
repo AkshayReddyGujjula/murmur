@@ -845,6 +845,18 @@ namespace Murmur.Tests.App
                 using (AwayHarness take = new AwayHarness(tier, speculative))
                 {
                     Speak(take, "one two");
+                    foreach (string words in new[] { "one two three", "one two three four" })
+                    {
+                        take.FailNextSend = LiveSendResult.InputFailed;
+                        take.Say(words, "");
+                        take.Now += 6000;
+                    }
+                    Speak(take, "one two three four five");
+                    Check(take.Text == "one two three four five", tier + ": two failures with a silence in between are not five seconds of them (" + take.Text + ")");
+                }
+                using (AwayHarness take = new AwayHarness(tier, speculative))
+                {
+                    Speak(take, "one two");
                     take.PartialInputs = 3;
                     take.Say("one two three", "");
                     Check(take.Flag("_liveTypingDiverged"), tier + ": a send that went in partly is never repeated");
