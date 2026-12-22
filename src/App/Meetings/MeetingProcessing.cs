@@ -266,7 +266,7 @@ namespace Murmur.App.Meetings
         }
 
         // Frames before the middle of the longest quiet stretch from the given frame on, or before the end of the
-        // quietest frame when there is none of 0.3 s.
+        // quietest frame when there is none of 0.2 s.
         private int FindCut(int from)
         {
             List<float> sorted = chunkEnergies.GetRange(from, chunkEnergies.Count - from);
