@@ -278,6 +278,7 @@ namespace Murmur.App.Core
             public readonly IntPtr Focus;
             public readonly Func<IntPtr, IntPtr, PasswordCheckResult> CustomProbe;
             public readonly long AskedAtMs = NowMs();
+            public readonly int Take = takeCount;         // made under Sync
             public bool Completed;
             public PasswordCheckResult Result = PasswordCheckResult.Unknown;
 
@@ -367,6 +368,9 @@ namespace Murmur.App.Core
         private static long cachedAtMs;
         private static PasswordCheckResult cachedResult;
         private static bool hasCache;
+        private static int takeCount;
+        private static long askedAgainAtMs;
+        private const int AskAgainMilliseconds = 1000;
 
         private static long NowMs()
         {
@@ -397,10 +401,32 @@ namespace Murmur.App.Core
             }
         }
 
-        // Whether the app has said lately that no password box has the focus.
-        internal static bool HasTakeAnswer(IntPtr window)
+        // A new take: an answer to a question of the last one may be about another box of the same page.
+        internal static void ForgetTakeAnswers()
         {
-            lock (Sync) { return hasCache && cachedWindow == window && NowMs() - cachedAtMs < TakeBurstCacheMilliseconds; }
+            lock (Sync)
+            {
+                takeCount++;
+                askedAgainAtMs = NowMs() - AskAgainMilliseconds;
+                hasCache = false;
+            }
+        }
+
+        // Whether the app has said lately, and in this take, that no password box has the focus. If not, it is asked
+        // again, once a second at most.
+        internal static bool HasTakeAnswer(IntPtr window, IntPtr focus)
+        {
+            lock (Sync)
+            {
+                long now = NowMs();
+                if (hasCache && cachedWindow == window && now - cachedAtMs < TakeBurstCacheMilliseconds) return true;
+                if (!workerBusy && now - askedAgainAtMs >= AskAgainMilliseconds)
+                {
+                    askedAgainAtMs = now;
+                    StartProbeLocked(new ProbeRequest(window, focus, ProbeOverride));
+                }
+                return false;
+            }
         }
 
         private static void StartProbeLocked(ProbeRequest request)
@@ -483,6 +509,7 @@ namespace Murmur.App.Core
             long completedAt = NowMs();
             lock (Sync)
             {
+                if (request.Take != takeCount) return result; // a new take has begun: not kept
                 if (result == PasswordCheckResult.NotPassword)
                 {
                     cachedWindow = window;
@@ -547,11 +574,14 @@ namespace Murmur.App.Core
                         if (activeRequest == req) activeRequest = null;
                         workerBusy = false;
                         // Kept also when nobody waits for it any more; it is as old as its question.
-                        hasCache = req.Result == PasswordCheckResult.NotPassword;
-                        cachedWindow = req.Window;
-                        cachedFocus = req.Focus;
-                        cachedAtMs = req.AskedAtMs;
-                        cachedResult = req.Result;
+                        if (req.Take == takeCount)
+                        {
+                            hasCache = req.Result == PasswordCheckResult.NotPassword;
+                            cachedWindow = req.Window;
+                            cachedFocus = req.Focus;
+                            cachedAtMs = req.AskedAtMs;
+                            cachedResult = req.Result;
+                        }
                         Monitor.PulseAll(Sync);
                     }
                     req.Signal();

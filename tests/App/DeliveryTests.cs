@@ -2802,9 +2802,23 @@ namespace Murmur.Tests.App
                 sw.Stop();
                 Check(tail.Supported && tail.TailText == "ok tail" && sw.ElapsedMilliseconds < 400,
                     "hung password probe does not block a tail read");
+                // A new take begins while this question of the last one is still open: its answer may be about another box.
+                UiaPasswordCheck.ForgetTakeAnswers();
                 releasePwd.Set();
                 Check(pwdCaller.Join(1500), "password caller finishes after release");
                 Check(hungPwd == PasswordCheckResult.NotPassword, "password result returned independently");
+                int asked = 0;
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { asked++; return PasswordCheckResult.IsPassword; };
+                for (int i = 0; i < 20; i++)
+                {
+                    Check(!UiaPasswordCheck.HasTakeAnswer(w1, f1), "an answer from before the take does not count");
+                    Thread.Sleep(5);
+                }
+                Check(asked == 1, "the box is asked again, but not all the time (" + asked + ")");
+                UiaPasswordCheck.ProbeOverride = delegate(IntPtr w, IntPtr f) { return PasswordCheckResult.NotPassword; };
+                Stopwatch later = Stopwatch.StartNew();
+                while (!UiaPasswordCheck.HasTakeAnswer(w1, f1) && later.ElapsedMilliseconds < 3000) Thread.Sleep(20);
+                Check(UiaPasswordCheck.HasTakeAnswer(w1, f1), "an answer from this take does");
             }
             finally
             {

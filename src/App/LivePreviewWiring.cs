@@ -363,6 +363,7 @@ namespace Murmur.App
                 catch (Exception) { }
                 _liveCommandGuard = new LiveTypingCommandGuard(_textRules);
                 string targetReason;
+                UiaPasswordCheck.ForgetTakeAnswers();
                 _liveTarget = _takeTarget != null
                     ? UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out targetReason)
                     : UnicodeTextInjector.CaptureAndCheck(out targetReason);
@@ -423,7 +424,7 @@ namespace Murmur.App
                 _liveTargetUnchecked = false;
                 return;
             }
-            if (!UiaPasswordCheck.HasTakeAnswer(_takeTarget.Window)) return;
+            if (!UiaPasswordCheck.HasTakeAnswer(_takeTarget.Window, _takeTarget.Focus)) return;
             _liveTargetUnchecked = false;
             string reason;
             _liveTarget = UnicodeTextInjector.InspectTarget(_takeTarget.Window, _takeTarget.Focus, out reason, true);
