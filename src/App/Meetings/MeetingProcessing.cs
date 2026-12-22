@@ -46,7 +46,7 @@ namespace Murmur.App.Meetings
         public const int LongPauseFrames = 60;      // 6 s of silence ends a piece
         public const int HardMaxFrames = 300;       // 30 s
         public const int SearchBackFrames = 150;    // 15 s before the cap in which the cut is looked for
-        public const float MinSpeechRms = 0.0012f;  // ~-58 dBFS
+        public const float MinSpeechRms = 0.0006f;  // ~-64 dBFS
         public const float FloorFactor = 3f;        // speech is this much louder than the background
         internal const int ReadPaddingSamples = 4000; // 0.25 s read padding
 

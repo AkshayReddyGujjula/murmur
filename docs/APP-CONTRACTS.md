@@ -2034,7 +2034,7 @@ Test file: `tests/App/MeetingsTests.cs` (group `Meetings`). Uses `Murmur.App.Aud
   in RAM). Pieces are long, because the engine punctuates like dictation only with context: a piece ends after
   6 s of silence, or at 30 s in the middle of the longest quiet stretch of its last 15 s (the quietest frame if
   there is none), with 0.25 s read padding. A frame is speech from 3 times the tracked noise floor, at least
-  0.0012 and at most 0.008 RMS, so quiet voices count. A chunker resumed at a sample offset keeps its frame boundaries
+  0.0006 and at most 0.008 RMS, so quiet voices count. A chunker resumed at a sample offset keeps its frame boundaries
   aligned to the original track by the sub-frame remainder. Every piece is decoded with word times, and
   `TranscriptLines.Split` writes it as shorter segments: a new one after a pause of 1.5 s, and after a sentence
   end once the segment is 6 s long. `DiskBackedChunkQueue` keeps at most 128

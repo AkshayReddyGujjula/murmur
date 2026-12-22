@@ -578,7 +578,7 @@ namespace Murmur.Tests.App
             // 4) Quiet speech is heard over a quiet room, a steady fan just as loud is not.
             MeetingChunker far = new MeetingChunker("You"), fan = new MeetingChunker("You");
             List<MeetingChunkSpec> heard = new List<MeetingChunkSpec>();
-            short[] room = MakeTone(16000, 300.0, 0.0005), quietTone = MakeTone(16000, 300.0, 0.006);
+            short[] room = MakeTone(16000, 300.0, 0.0003), quietTone = MakeTone(16000, 300.0, 0.0012);
             for (int i = 0; i < 20; i++)
             {
                 heard.AddRange(far.Feed(i < 10 || i > 12 ? room : quietTone, 0, 16000) ?? new List<MeetingChunkSpec>());
