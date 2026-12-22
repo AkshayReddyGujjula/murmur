@@ -192,6 +192,8 @@ namespace Murmur.App.SettingsUi
             {
                 if (phrase.Text.Trim().Length == 0 || model.Phrase == null) return;
                 model.Phrase = phrase.Text.Trim();
+                title.Height = title.ActualHeight;   // a longer phrase must not move the button under the pointer
+                title.TextTrimming = TextTrimming.CharacterEllipsis;
                 title.Text = UiText.Say("teach.step2.phraseTitle", "phrase", model.Phrase);
             };
             panel.Children.Add(inPhrase);

@@ -46,7 +46,7 @@ namespace Murmur.Tests.App
             public event Action<string> Failed;
             internal float[] Sound;
             internal string Problem;
-            public void Start(int mostMs, int quietMs) { if (Problem != null) { Failed(Problem); return; } Started(); Level(0.6f); }
+            public void Start(int recording, int mostMs, int quietMs) { if (Problem != null) { Failed(Problem); return; } Started(); Level(0.6f); }
             public void Stop() { Sound = Enumerable.Repeat(0.4f, 3200).ToArray(); Finished(Sound); }
             public void Dispose() { }
         }
@@ -62,7 +62,7 @@ namespace Murmur.Tests.App
             internal override string Microphone(out bool missing) { missing = NoMic; return "Desk Microphone"; }
             internal override bool HasModel() { return Model; }
             internal override ITake NewTake() { return Last = new Take { Problem = Problem }; }
-            internal override string Prepare(bool record) { if (record) Interlocked.Increment(ref Asked); return Missing; }
+            internal override string Prepare(int recording) { if (recording != 0) Interlocked.Increment(ref Asked); return Missing; }
             internal override LocalOutcome Transcribe(float[] sound)
             {
                 string answer = Answers[0];
@@ -198,13 +198,17 @@ namespace Murmur.Tests.App
                 SettingsIpc.TrayOverride = delegate { return tray.Handle; };
                 Check(SettingsIpc.AskPrepareSpeech(0) == SettingsIpc.SpeechMissing, "a tray without a model says so");
                 int recorder = -1;
-                tray.PrepareSpeech = delegate(int process) { recorder = process; return SettingsIpc.SpeechReady; };
-                Check(SettingsIpc.AskPrepareSpeech(77) == SettingsIpc.SpeechReady && recorder == 77, "a tray with a model says so and learns who records");
+                tray.PrepareSpeech = delegate(int process, int recording) { recorder = recording; return SettingsIpc.SpeechReady; };
+                int ended = -1;
+                tray.ResumeShortcuts = delegate(int recording) { ended = recording; };
+                SettingsIpc.Post(SettingsIpc.ResumeShortcuts, new IntPtr(77)); Pump(30);
+                Check(ended == 77, "the end of a recording carries its number");
+                Check(SettingsIpc.AskPrepareSpeech(77) == SettingsIpc.SpeechReady && recorder == 77, "a tray with a model says so and learns which recording comes");
                 tray.Transcribe = delegate(IntPtr window, int number, short[] pcm) { calls++; };
                 Check(!SettingsIpc.IsOurWindow(here.Handle) && !SettingsIpc.IsOurWindow(IntPtr.Zero), "a window of this very process is not another Murmur");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, sound) && calls == 0, "audio is only taken from another Murmur process");
                 using (SpeechSource source = new SpeechSource(new SettingsStore(root)))
-                    Check(source.Prepare(false) == "teach.errors.modelMissing", "and only given to one: a window with the tray's title is not enough");
+                    Check(source.Prepare(0) == "teach.errors.modelMissing", "and only given to one: a window with the tray's title is not enough");
                 Check(!SettingsIpc.SendSpeech(tray.Handle, here.Handle, 7, new short[16000 * 31]), "too long a recording is not sent");
 
                 int gotNumber = 0; bool gotOk = false; string gotText = null; short[] gotSound = null;
@@ -230,7 +234,7 @@ namespace Murmur.Tests.App
             using (TrayMessageWindow tray = new TrayMessageWindow())
             {
                 int answer = SettingsIpc.SpeechReady, recorder = 0;
-                tray.PrepareSpeech = delegate(int process) { recorder = process; return answer; };
+                tray.PrepareSpeech = delegate(int process, int recording) { recorder = process; return answer; };
                 tray.Transcribe = delegate(IntPtr window, int number, short[] pcm)
                 {
                     ThreadPool.QueueUserWorkItem(delegate { SettingsIpc.SendSpeechReply(window, number, true, pcm.Length + " samples, " + pcm[1] + ", " + recorder); });
@@ -257,7 +261,7 @@ namespace Murmur.Tests.App
                 SettingsIpc.TrayOverride = delegate { return tray; };
                 using (SpeechSource source = new SpeechSource(new SettingsStore(root)))
                 {
-                    Check(source.Prepare(true) == null, "the tray's model is used");
+                    Check(source.Prepare(1) == null, "the tray's model is used");
                     int me = System.Diagnostics.Process.GetCurrentProcess().Id;
                     for (int i = 1; i <= 2; i++)
                     {
@@ -271,7 +275,7 @@ namespace Murmur.Tests.App
                     for (int i = 3; i >= 0; i--)
                     {
                         peer.StandardInput.WriteLine(i); peer.StandardOutput.ReadLine();
-                        Check(source.Prepare(true) == answers[i], "answer " + i + " of the tray; a silent one is busy and no second model is loaded");
+                        Check(source.Prepare(1) == answers[i], "answer " + i + " of the tray; a silent one is busy and no second model is loaded");
                     }
                 }
             }

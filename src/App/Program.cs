@@ -715,7 +715,7 @@ namespace Murmur.App
         private RegisteredWaitHandle _signalWait;
         private Murmur.App.Settings.TrayMessageWindow _messages; // settings-window messages
         private bool _shortcutsSuspended;                         // a shortcut is being recorded
-        private bool _settingsRecords;                            // Settings has the microphone (Teach a word, Try it); ends with the pause of the shortcuts
+        private int _settingsRecording;                           // the number of the recording Settings makes now (Teach a word, Try it), 0 = none; ends with the pause of the shortcuts
         private int _suspendGeneration;
         private Process _suspendedBy;
         private bool _hotkeyReady;
@@ -1265,7 +1265,7 @@ namespace Murmur.App
                 _messages = new Murmur.App.Settings.TrayMessageWindow();
                 _messages.SettingsChanged = OnSettingsFileChanged;
                 _messages.SuspendShortcuts = SuspendShortcuts;
-                _messages.ResumeShortcuts = ResumeShortcuts;
+                _messages.ResumeShortcuts = ResumeShortcutsFor;
                 _messages.DeleteHistory = delegate(long ticks)
                 {
                     bool removed = EnsureHistory().Remove(ticks);
@@ -1462,10 +1462,14 @@ namespace Murmur.App
             _hotkeys.Unregister();
         }
 
+        // recording: the one that ended, or 0 for a recorded shortcut. A late word about an older recording
+        // must not end the block of the one that runs now.
+        private void ResumeShortcutsFor(int recording) { if (recording == 0 || recording == _settingsRecording) ResumeShortcuts(); }
+
         private void ResumeShortcuts()
         {
             _suspendGeneration++;
-            _settingsRecords = false;
+            _settingsRecording = 0;
             if (_suspendedBy != null) { _suspendedBy.Dispose(); _suspendedBy = null; }
             if (!_shortcutsSuspended || _disposed) return;
             _shortcutsSuspended = false;
@@ -1510,7 +1514,7 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Recording pill unavailable", "Restart Murmur before dictating again. Details are in the logs folder.");
                 return;
             }
-            if (_settingsRecords && _takeId == 0) { NotifySettingsRecords(); return; }
+            if (_settingsRecording != 0 && _takeId == 0) { NotifySettingsRecords(); return; }
             if (IsMeetingRecording)
             {
                 if (_tray != null) _tray.Notify("Dictation paused during meeting", "Stop the meeting recording (" + _settings.MeetingShortcut.Label + ") before dictating.");
@@ -3141,7 +3145,7 @@ namespace Murmur.App
                 if (_tray != null) _tray.Notify("Dictation in progress", "Finish dictation before starting a meeting recording.");
                 return;
             }
-            if (_settingsRecords) { NotifySettingsRecords(); return; }
+            if (_settingsRecording != 0) { NotifySettingsRecords(); return; }
             ClearQueuedStart();
             LocalTranscriber local = EnsureLocal();
             ConfigureLocal();
@@ -3216,9 +3220,10 @@ namespace Murmur.App
                 });
             };
 
-            if (IsMeetingActive) // another one started while the consent dialog was open
+            if (IsMeetingActive || _settingsRecording != 0) // another one, or a recording in Settings, started while a question was open
             {
                 session.Dispose();
+                if (_settingsRecording != 0) NotifySettingsRecords();
                 return;
             }
             try
@@ -3535,17 +3540,17 @@ namespace Murmur.App
 
         // The Settings window teaches words and tests the microphone with the model that is already loaded
         // here, so there is never a second one in memory.
-        // recorder: the process that records next. Until it is done no take and no meeting starts.
-        private int PrepareSpeechForSettings(int recorder)
+        // recording: that process records next, under this number. Until it is done no take and no meeting starts.
+        private int PrepareSpeechForSettings(int process, int recording)
         {
             LocalTranscriber local;
             if (_disposed || DictationOrMeetingActive()) return Murmur.App.Settings.SettingsIpc.SpeechBusy;
             if (!PrepareLocalForExtraWork(out local)) return Murmur.App.Settings.SettingsIpc.SpeechMissing;
             local.Prewarm();
-            if (recorder != 0)
+            if (recording != 0)
             {
-                SuspendShortcuts(recorder);
-                _settingsRecords = _shortcutsSuspended;
+                SuspendShortcuts(process);
+                if (_shortcutsSuspended) _settingsRecording = recording;
             }
             return Murmur.App.Settings.SettingsIpc.SpeechReady;
         }

@@ -247,9 +247,10 @@ namespace Murmur.App.SettingsUi
             LocalMemory.TryGetSystem(out total, out free);
             LocalPlan plan = usable.Count == 0 ? null : LocalModelResolver.Resolve(usable, s.LocalModelId, EngineSetup.ForcedBackend(s), LocalHardwareFacts.Unknown(), null, EngineSetup.ToLocalModelPreset(s.LocalModelMode), free, total);
             Tell(inUse, EngineSetup.DescribeResolved(plan), "Mut");
-            // The new model is the one in use already, so there is nothing left to press.
+            // The new model is the chosen one already, so there is nothing left to press. Only then: in the other
+            // modes the tray also looks at the graphics card and may take another model.
             ModelInstall.ModelActivation ready = Host.Work.Ready;
-            if (plan != null && plan.Model != null && ready != null && ready.RuntimeOverride == null && String.Equals(plan.Model.Id, ready.Id, StringComparison.OrdinalIgnoreCase))
+            if (s.LocalModelMode == LocalModelMode.Specific && plan != null && plan.Model != null && ready != null && ready.RuntimeOverride == null && String.Equals(plan.Model.Id, ready.Id, StringComparison.OrdinalIgnoreCase))
                 Host.Work.Used(UiText.Say("models.installedInUse", "model", ready.Id));
         }
 

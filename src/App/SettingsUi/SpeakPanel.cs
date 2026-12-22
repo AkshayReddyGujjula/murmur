@@ -29,7 +29,9 @@ namespace Murmur.App.SettingsUi
         private readonly Button help = Make.Button("", delegate { });
         private ITake take;
         private string idle = "", problem;
-        private bool closed, blocked, asking;
+        private static int recordings;   // each gets its own number, over all panels
+        private volatile bool closed;
+        private bool blocked, asking;
 
         internal event Action<string> Heard;      // the text of one recording
         internal event Action PhaseChanged;
@@ -68,18 +70,21 @@ namespace Murmur.App.SettingsUi
         {
             if (blocked) return;
             if (record) asking = true;
+            int recording = record ? ++recordings : 0;
             ThreadPool.QueueUserWorkItem(delegate
             {
+                if (closed) return;
                 string wrong;
-                try { wrong = host.Speech.Prepare(record); } catch (Exception) { wrong = "teach.errors.engineUnavailable"; }
-                Dispatcher.BeginInvoke(new Action(delegate { Answer(record, wrong); }));
+                try { wrong = host.Speech.Prepare(recording); } catch (Exception) { wrong = "teach.errors.engineUnavailable"; }
+                Dispatcher.BeginInvoke(new Action(delegate { Answer(recording, wrong); }));
             });
         }
 
-        private void Answer(bool record, string wrong)
+        private void Answer(int recording, string wrong)
         {
+            bool record = recording != 0;
             if (record) asking = false;
-            if (record && (closed || wrong != null)) SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);   // nobody records now
+            if (record && (closed || wrong != null)) SettingsIpc.Post(SettingsIpc.ResumeShortcuts, new IntPtr(recording));   // nobody records now
             if (closed) return;
             if (!record && State != Phase.Idle) return;   // the button was pressed meanwhile and asks again
             if (wrong != null)
@@ -87,7 +92,7 @@ namespace Murmur.App.SettingsUi
                 if (record) Set(Phase.Idle);
                 if (wrong == "teach.errors.modelMissing") NoModel(); else Problem(UiText.Say(wrong));
             }
-            else if (record) take.Start(sentence ? RecordingStopPolicy.TestMaxMs : RecordingStopPolicy.MaxMs, sentence ? RecordingStopPolicy.TestQuietMs : RecordingStopPolicy.QuietMs);
+            else if (record) take.Start(recording, sentence ? RecordingStopPolicy.TestMaxMs : RecordingStopPolicy.MaxMs, sentence ? RecordingStopPolicy.TestQuietMs : RecordingStopPolicy.QuietMs);
         }
 
         private void NoModel()

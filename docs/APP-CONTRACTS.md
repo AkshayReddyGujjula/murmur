@@ -976,12 +976,12 @@ reloads what changed, so tray-menu changes appear when the window is re-activate
 |---|---|---|
 | `Murmur.SettingsChanged` | PostMessage | reload settings.ini and text rules; re-apply `SettingsDiff.Compare(old, new)` |
 | `Murmur.SuspendShortcuts` | PostMessage, wParam = settings PID | configure the hook with no bindings (or unregister the RegisterHotKey fallback). Resumes on `ResumeShortcuts`, when that process exits, or after 60 s. Ignored unless the PID is another process (never the tray itself) whose full image path equals the tray's (`IpcPeer.IsSiblingProcess`) |
-| `Murmur.ResumeShortcuts` | PostMessage | re-apply the current shortcuts |
+| `Murmur.ResumeShortcuts` | PostMessage, wParam = number of the recording that ended, 0 after a recorded shortcut | re-apply the current shortcuts; ignored for an older recording |
 | `Murmur.HistoryDelete` | SendMessageTimeout (3 s), lParam = entry UTC ticks | `TranscriptHistory.Remove(ticks)`; result 1 when removed |
 | `Murmur.HistoryClear` | SendMessageTimeout (3 s) | `TranscriptHistory.Clear()`; result 1 |
 | `Murmur.UpdateNow` | PostMessage | the same as clicking Update Murmur in the tray menu (see Updates); the tray shows the result |
 | `Murmur.SetupRequest` | PostMessage, wParam = action, lParam = setup window | see First-run setup; ignored unless the window is a top-level window titled `SetupProgram.WindowTitle` ("Murmur Setup") owned by another process whose full image path equals the tray's (`IpcPeer.IsSetupWindow`), so the tray's own message window and look-alike exes are refused |
-| `Murmur.PrepareSpeech` | SendMessageTimeout (3 s, from a background thread), wParam = settings PID right before a recording, else 0 | loads the speech model for Teach a word and Try it. 1 = ready, 2 = no model installed, 3 = busy with a dictation or meeting. With a PID it also pauses the shortcuts like `SuspendShortcuts` and refuses new takes and meetings until `ResumeShortcuts`, the end of that process or 60 s. No answer from a running tray counts as busy: Settings never loads a second model beside it |
+| `Murmur.PrepareSpeech` | SendMessageTimeout (3 s, from a background thread), wParam = settings PID, lParam = number of the recording that starts next, else 0 | loads the speech model for Teach a word and Try it. 1 = ready, 2 = no model installed, 3 = busy with a dictation or meeting. With a number it also pauses the shortcuts like `SuspendShortcuts` and refuses new takes and meetings until `ResumeShortcuts` with that number, the end of that process or 60 s. No answer from a running tray counts as busy: Settings never loads a second model beside it |
 | `Murmur.OpenCorrectionReview` | PostMessage | opens the tray-hosted `CorrectionReviewDialog` for target-grouped Auto-Learn suggestions |
 | `Murmur.OpenBackupRecovery` | PostMessage | opens the tray-hosted `BackupRecoveryDialog` for manual backup recovery/copy |
 

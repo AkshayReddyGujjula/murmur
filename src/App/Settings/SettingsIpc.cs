@@ -16,14 +16,14 @@ namespace Murmur.App.Settings
     {
         internal const string SettingsChanged = "Murmur.SettingsChanged";
         internal const string SuspendShortcuts = "Murmur.SuspendShortcuts";   // wParam = settings process id
-        internal const string ResumeShortcuts = "Murmur.ResumeShortcuts";
+        internal const string ResumeShortcuts = "Murmur.ResumeShortcuts";      // wParam = the recording that ended, 0 after a shortcut was recorded
         internal const string HistoryDelete = "Murmur.HistoryDelete";         // lParam = entry time in UTC ticks
         internal const string HistoryClear = "Murmur.HistoryClear";
         internal const string StatsReset = "Murmur.StatsReset";
         internal const string OpenCorrectionReview = "Murmur.OpenCorrectionReview";
         internal const string OpenBackupRecovery = "Murmur.OpenBackupRecovery";
         internal const string UpdateNow = "Murmur.UpdateNow";                 // the same as clicking Update Murmur in the tray menu
-        internal const string PrepareSpeech = "Murmur.PrepareSpeech";         // loads the speech model; wParam = settings process id when it records right after this
+        internal const string PrepareSpeech = "Murmur.PrepareSpeech";         // loads the speech model; wParam = settings process id, lParam = number of the recording that starts right after this, or 0
         internal const int SpeechReady = 1, SpeechMissing = 2, SpeechBusy = 3;   // the answers; 0 = none
         internal const string ShowPlace = "Murmur.ShowSettingsPlace";         // to the Settings window: wParam = SettingsPages number
         internal const string BusyProperty = "Murmur.Busy";                   // set on the Settings window while it asks something
@@ -79,14 +79,14 @@ namespace Murmur.App.Settings
             return tray != IntPtr.Zero && id != 0 && PostMessage(tray, id, wParam, IntPtr.Zero);
         }
 
-        // SpeechReady: the tray's speech model is there and loads now. recorder: the process that records
-        // next, so that no dictation or meeting starts meanwhile, until it posts ResumeShortcuts or ends.
-        internal static int AskPrepareSpeech(int recorder)
+        // SpeechReady: the tray's speech model is there and loads now. recording: the number of the
+        // recording that starts next, so that no dictation or meeting starts meanwhile, until it posts ResumeShortcuts or ends.
+        internal static int AskPrepareSpeech(int recording)
         {
             IntPtr tray = FindTray(), result;
             uint id = Id(PrepareSpeech);
             if (tray == IntPtr.Zero || id == 0) return 0;
-            return SendMessageTimeout(tray, id, new IntPtr(recorder), IntPtr.Zero, SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero ? 0 : result.ToInt32();
+            return SendMessageTimeout(tray, id, new IntPtr(System.Diagnostics.Process.GetCurrentProcess().Id), new IntPtr(recording), SMTO_ABORTIFHUNG, SendTimeoutMs, out result) == IntPtr.Zero ? 0 : result.ToInt32();
         }
 
         // Waits for the tray to finish (bounded). Null when no tray answered.
@@ -210,14 +210,14 @@ namespace Murmur.App.Settings
         private readonly uint _openCorrectionReview, _openBackupRecovery, _updateNow, _prepareSpeech;
         public Action SettingsChanged;
         public Action<int> SuspendShortcuts;
-        public Action ResumeShortcuts;
+        public Action<int> ResumeShortcuts;               // the recording that ended, or 0
         public Func<long, bool> DeleteHistory;
         public Func<bool> ClearHistory;
         public Func<bool> ResetStats;
         public Action OpenCorrectionReview;
         public Action OpenBackupRecovery;
         public Action UpdateNow;
-        public Func<int, int> PrepareSpeech;              // the process that records next, or 0; a Speech... answer
+        public Func<int, int, int> PrepareSpeech;         // process, number of its next recording or 0; a Speech... answer
         public Action<IntPtr, int, short[]> Transcribe;   // window to answer, number, audio; answers later
         public Action PowerSuspended = null;
         public Action PowerResumed = null;   // runs twice when the user wakes the PC (automatic, then user resume)
@@ -282,13 +282,13 @@ namespace Murmur.App.Settings
             {
                 if (msg == _changed) { if (SettingsChanged != null) SettingsChanged(); return; }
                 if (msg == _suspend) { if (SuspendShortcuts != null) SuspendShortcuts(unchecked((int)m.WParam.ToInt64())); return; }
-                if (msg == _resume) { if (ResumeShortcuts != null) ResumeShortcuts(); return; }
+                if (msg == _resume) { if (ResumeShortcuts != null) ResumeShortcuts(unchecked((int)m.WParam.ToInt64())); return; }
                 if (msg == _delete) { m.Result = new IntPtr(DeleteHistory != null && DeleteHistory(m.LParam.ToInt64()) ? 1 : 0); return; }
                 if (msg == _clear) { m.Result = new IntPtr(ClearHistory != null && ClearHistory() ? 1 : 0); return; }
                 if (msg == _statsReset) { m.Result = new IntPtr(ResetStats != null && ResetStats() ? 1 : 0); return; }
                 if (msg == _openCorrectionReview) { if (OpenCorrectionReview != null) OpenCorrectionReview(); return; }
                 if (msg == _openBackupRecovery) { if (OpenBackupRecovery != null) OpenBackupRecovery(); return; }
-                if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech == null ? SettingsIpc.SpeechMissing : PrepareSpeech(unchecked((int)m.WParam.ToInt64()))); return; }
+                if (msg == _prepareSpeech) { m.Result = new IntPtr(PrepareSpeech == null ? SettingsIpc.SpeechMissing : PrepareSpeech(unchecked((int)m.WParam.ToInt64()), unchecked((int)m.LParam.ToInt64()))); return; }
                 if (msg == _updateNow) { if (UpdateNow != null) UpdateNow(); return; }
             }
             base.WndProc(ref m);

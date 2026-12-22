@@ -32,7 +32,7 @@ namespace Murmur.UiShots
         public event Action<float[]> Finished;
         public event Action<string> Failed;
         internal string Fail;
-        public void Start(int mostMs, int quietMs) { if (Fail != null) Failed(Fail); }
+        public void Start(int recording, int mostMs, int quietMs) { if (Fail != null) Failed(Fail); }
         internal void Flow() { Started(); foreach (float level in new float[] { 0.5f, 0.8f }) Level(level); }
         public void Stop() { Finished(new float[] { 0.5f, -0.5f, 0.5f, -0.5f }); }
         public void Dispose() { }
@@ -48,7 +48,7 @@ namespace Murmur.UiShots
         internal override string Microphone(out bool missing) { Look.WaitOne(); missing = NoMic; return Mic; }
         internal override bool HasModel() { return Model; }
         internal override ITake NewTake() { return Take = new FakeTake { Fail = Fail }; }
-        internal override string Prepare(bool record) { return Missing; }
+        internal override string Prepare(int recording) { return Missing; }
         internal override LocalOutcome Transcribe(float[] sound) { Go.WaitOne(); return new LocalOutcome { Ok = Answer != null, Text = Answer ?? "", Message = Answer == null ? UiText.Say("teach.errors.transcriptionFailed") : "" }; }
         public override void Dispose() { }
     }

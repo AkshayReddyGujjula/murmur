@@ -17,7 +17,7 @@ namespace Murmur.App.SettingsUi
         event Action<float> Level;        // 0..1, about 20 times a second
         event Action<float[]> Finished;   // the sound, 16 kHz
         event Action<string> Failed;      // a key of Texts.txt
-        void Start(int mostMs, int quietMs);
+        void Start(int recording, int mostMs, int quietMs);   // recording: as asked with SpeechSource.Prepare
         void Stop();
     }
 
@@ -33,7 +33,7 @@ namespace Murmur.App.SettingsUi
         private MicLevelMeter mic;
         private RecordingStopPolicy policy;
         private float peak;
-        private int number, mostMs, quietMs;
+        private int number, recording, mostMs, quietMs;
         private bool running, flowing;
 
         public event Action Started;
@@ -43,7 +43,7 @@ namespace Murmur.App.SettingsUi
 
         internal MicTake(bool dsp) { this.dsp = dsp; timer.Tick += delegate { Tick(); }; }
 
-        public void Start(int mostMs, int quietMs)
+        public void Start(int recording, int mostMs, int quietMs)
         {
             if (running) return;
             if (mic == null)
@@ -53,6 +53,7 @@ namespace Murmur.App.SettingsUi
                 mic.CaptureStarted += delegate { ui.BeginInvoke(new Action(OnFlowing)); };
                 mic.Error += delegate { ui.BeginInvoke(new Action(delegate { if (running) { End(); if (Failed != null) Failed(MicProblem()); } })); };
             }
+            this.recording = recording;
             this.mostMs = mostMs; this.quietMs = quietMs;
             running = true; flowing = false;
             peak = 0;
@@ -95,7 +96,7 @@ namespace Murmur.App.SettingsUi
             buffer.End();
             float[] sound = buffer.IsAvailable ? buffer.SnapshotFloat32() : new float[0];
             buffer.Discard();
-            SettingsIpc.Post(SettingsIpc.ResumeShortcuts, IntPtr.Zero);   // SpeechSource.Prepare paused them
+            SettingsIpc.Post(SettingsIpc.ResumeShortcuts, new IntPtr(recording));   // SpeechSource.Prepare paused them
             return sound;
         }
 
@@ -158,9 +159,9 @@ namespace Murmur.App.SettingsUi
         internal virtual ITake NewTake() { return new MicTake(store.Current.AdaptiveMicDsp); }
 
         // Null when a model is there; it loads in the background from now on. Otherwise a key of Texts.txt.
-        // record: a recording starts right after this, so the tray starts no dictation and no meeting until
+        // recording: the number of one that starts right after this, or 0. The tray then starts no dictation and no meeting until
         // ResumeShortcuts. Blocks for up to three seconds: call it from a background thread.
-        internal virtual string Prepare(bool record)
+        internal virtual string Prepare(int recording)
         {
             lock (asking)
             {
@@ -169,7 +170,7 @@ namespace Murmur.App.SettingsUi
                 viaTray = SettingsIpc.IsOurWindow(SettingsIpc.FindTray());
                 if (viaTray)
                 {
-                    int answer = SettingsIpc.AskPrepareSpeech(record ? Process.GetCurrentProcess().Id : 0);
+                    int answer = SettingsIpc.AskPrepareSpeech(recording);
                     // A silent tray is busy. An own model beside its model would fill the memory.
                     return answer == SettingsIpc.SpeechReady ? null : answer == SettingsIpc.SpeechMissing ? "teach.errors.modelMissing"
                         : answer == SettingsIpc.SpeechBusy ? "teach.errors.busy" : "teach.errors.noAnswer";
