@@ -35,6 +35,8 @@ namespace Murmur.App.SettingsUi
         private readonly List<Overlay> open = new List<Overlay>();
         private readonly uint showPlace = SettingsIpc.Id(SettingsIpc.ShowPlace);
         private IntPtr handle;
+        private FrameworkElement aim;   // the group that was asked for, until the user scrolls
+        private double aimedAt;
 
         private sealed class Overlay
         {
@@ -93,7 +95,7 @@ namespace Murmur.App.SettingsUi
             Bubble = new InfoBubble(layer);
             Content = shell;
 
-            AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(delegate(object sender, ScrollChangedEventArgs e) { if (e.VerticalChange != 0) Bubble.Close(); }));
+            AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(delegate(object sender, ScrollChangedEventArgs e) { if (e.VerticalChange != 0) Bubble.Close(); KeepAim(e); }));
             SizeChanged += delegate { Bubble.Close(); };
             Deactivated += delegate { Bubble.Close(); };
             Activated += delegate { OnReturned(); };
@@ -148,10 +150,25 @@ namespace Murmur.App.SettingsUi
             {
                 FrameworkElement group = CurrentPage.FindGroup(place.Group);
                 if (group == null) return;
-                ScrollViewer view = views[place.Page];
                 UpdateLayout();
-                view.ScrollToVerticalOffset(view.VerticalOffset + group.TransformToAncestor(view).Transform(new Point()).Y - 4);
+                aim = group;
+                ScrollToAim();
             }
+        }
+
+        private void ScrollToAim()
+        {
+            ScrollViewer view = views[nav.SelectedIndex];
+            aimedAt = Math.Max(0, Math.Min(view.ScrollableHeight, view.VerticalOffset + aim.TransformToAncestor(view).Transform(new Point()).Y - 4));
+            view.ScrollToVerticalOffset(aimedAt);
+        }
+
+        // A list above the group may still be loading and change its height.
+        private void KeepAim(ScrollChangedEventArgs e)
+        {
+            if (aim == null || e.OriginalSource != views[nav.SelectedIndex]) return;
+            if (e.ExtentHeightChange != 0) ScrollToAim();
+            else if (Math.Abs(e.VerticalOffset - aimedAt) > 1) aim = null;
         }
 
         internal void Go(int page, string group = null) { Go(new SettingsPages.Place { Page = page, Group = group }); }
@@ -159,6 +176,7 @@ namespace Murmur.App.SettingsUi
         private void ShowPage(int index)
         {
             Bubble.Close();
+            aim = null;
             if (views[index] == null)
             {
                 Page page = Create(index);

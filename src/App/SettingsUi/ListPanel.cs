@@ -161,7 +161,9 @@ namespace Murmur.App.SettingsUi
         internal CheckBox RowSwitch(object item, bool on, bool enabled = true)
         {
             CheckBox box = new CheckBox { IsChecked = on, Focusable = false, IsEnabled = enabled };
-            box.Click += delegate { Toggle(item); };
+            // Not Click: a screen reader switches it without one.
+            box.Checked += delegate { Toggle(item); };
+            box.Unchecked += delegate { Toggle(item); };
             return box.Named(on ? "On" : "Off");
         }
 

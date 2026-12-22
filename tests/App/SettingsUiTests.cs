@@ -572,6 +572,17 @@ namespace Murmur.Tests.App
                 Check(window.CurrentPage != null && (place.Group == null || window.HasOverlay || window.CurrentPage.FindGroup(place.Group) != null), "the place " + name + " is there");
                 while (window.HasOverlay) window.CloseOverlay();
             }
+            // A list above the group that is loaded later changes the height.
+            window.Go(SettingsPages.Get(SettingsPages.Find("Engine"))); Pump(20);
+            AdvancedPage advanced = (AdvancedPage)window.CurrentPage;
+            FrameworkElement group = advanced.FindGroup("engine");
+            Func<double> top = delegate { window.UpdateLayout(); Pump(20); return group.TransformToAncestor((Visual)advanced.Parent).Transform(new Point()).Y; };
+            double before = top();
+            advanced.Installed.Height = advanced.Installed.ActualHeight + 90;
+            Check(Math.Abs(top() - before) < 2, "the group stays in sight when a list above it grows: " + before + ", " + top());
+            ((ScrollViewer)advanced.Parent).ScrollToVerticalOffset(0); Pump(20);
+            advanced.Installed.Height = Double.NaN;
+            Check(top() > 100 && ((ScrollViewer)advanced.Parent).VerticalOffset == 0, "and the page is left alone once the user scrolled");
             window.Close();
         }
 
@@ -640,6 +651,9 @@ namespace Murmur.Tests.App
             Check(!window.HasOverlay && TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Single().SoundsLike.Length == 2 && list.List.Items.Count == 1, "a word is added with two spellings");
             list.List.SelectedIndex = 0; list.Toggle(list.Selected); Pump(20);
             Check(TextRules.TryLoad(path, null, out rules) && !rules.Vocabulary.Single().Enabled, "its switch is saved");
+            window.UpdateLayout();
+            ((System.Windows.Automation.Provider.IToggleProvider)UIElementAutomationPeer.CreatePeerForElement(All<CheckBox>(list).Single()).GetPattern(PatternInterface.Toggle)).Toggle(); Pump(20);
+            Check(TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Single().Enabled && All<CheckBox>(list).Single().IsChecked == true, "also when a screen reader switches it");
             list.Remove(); Pump(20);
             while (window.HasOverlay) { Click(All<Button>(window).Last(delegate(Button b) { return b.IsVisible && (b.Content as string) != "Cancel"; })); Pump(20); }
             Check(TextRules.TryLoad(path, null, out rules) && rules.Vocabulary.Count == 0 && list.Empty != null, "and it is deleted");
