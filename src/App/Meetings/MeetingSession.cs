@@ -529,11 +529,12 @@ namespace Murmur.App.Meetings
             }
 
             if (elapsedClock != null) elapsedClock.Stop();
+            DiskBackedChunkQueue pieces = queue;   // Dispose clears the field; null when Start failed early
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try { StopCapture(); }
                 catch (Exception error) { Log("Stopping the meeting capture failed: " + error.GetType().Name + "."); }
-                finally { queue.Complete(); }
+                finally { if (pieces != null) pieces.Complete(); }
             });
         }
 
@@ -678,14 +679,23 @@ namespace Murmur.App.Meetings
 
         private void TranscribeLoop()
         {
+            DiskBackedChunkQueue pieces = queue;
             try
             {
                 MeetingChunkJob job;
                 // Wait indefinitely: TryDequeue returns false only once Complete()/Dispose() has
                 // drained the queue (a timed wait would end the meeting during any quiet stretch).
-                while (queue.TryDequeue(out job, Timeout.Infinite))
+                while (pieces.TryDequeue(out job, Timeout.Infinite))
                 {
-                    if (ProcessChunkJob(job) && failedJobs.Count > 0 && queue.Count == 0) RetryFailedJobs(MaxTriesPerPiece - 1);
+                    if (ProcessChunkJob(job) && failedJobs.Count > 0 && pieces.Count == 0) RetryFailedJobs(MaxTriesPerPiece - 1);
+                }
+                if (disposed && queue == null)
+                {
+                    // Dispose gave up waiting and dropped the queue. The manifest on disk still says "recording",
+                    // so the next start of Murmur transcribes the rest.
+                    ExportFailed = true;
+                    Log("Murmur closed before the meeting was transcribed; the next start finishes it.");
+                    return;
                 }
                 for (int i = 0; i < FinalRetryDelaysMs.Length && failedJobs.Count > 0; i++)
                 {
@@ -997,7 +1007,9 @@ namespace Murmur.App.Meetings
             if (systemStream != null) { systemStream.Dispose(); systemStream = null; }
             if (micWav != null) { micWav.Dispose(); micWav = null; }
             if (systemWav != null) { systemWav.Dispose(); systemWav = null; }
-            if (queue != null) { queue.Dispose(); queue = null; }
+            DiskBackedChunkQueue pieces = queue;
+            queue = null;   // first, so the transcriber thread can tell a dropped queue from an empty one
+            if (pieces != null) pieces.Dispose();
         }
 
         private void RaiseWarning(string message)

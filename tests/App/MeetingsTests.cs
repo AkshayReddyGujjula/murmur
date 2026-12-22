@@ -45,6 +45,8 @@ namespace Murmur.Tests.App
                 CheckClaudeSkill();
                 CheckBacklogQueueAndSlowTranscriberSession();
                 CheckFailedPieces();
+                CheckRecoveryKeepsEachPartOnce();
+                CheckClosingEarly();
                 Console.WriteLine("PASS: Meetings timeline alignment, WAV rewrite/repair, manifest, chunker, export, echo dedup, recovery, retention, settings and backlog queue (" + checks + " checks).");
                 return 0;
             }
@@ -1446,6 +1448,165 @@ namespace Murmur.Tests.App
                     && !done.Gaps.Exists(delegate(MeetingGap g) { return g.IsNotTranscribed; }), "the missing part is recovered (" + again.Calls + ")");
             }
             finally { DeleteDirSafe(root); }
+        }
+
+        // Says which part it hears by how loud it is.
+        private sealed class LevelTranscriber : IMeetingTranscriber
+        {
+            public Func<int, bool> Fails = delegate { return false; };
+            public Action Heard = delegate { };
+            public int Calls;
+            public bool IsReady(out string reason) { reason = null; return true; }
+            public void Prewarm() { }
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary)
+            {
+                Calls++;
+                Heard();
+                if (Fails(Calls)) return new MeetingTranscribeOutcome { MayWorkLater = true, ErrorMessage = "scripted" };
+                int loudest = pcm16k.Max(delegate(short s) { return Math.Abs((int)s); });
+                return new MeetingTranscribeOutcome { Ok = true, Text = loudest == 3000 ? "alpha" : loudest == 6000 ? "beta" : loudest == 9000 ? "gamma" : "delta" };
+            }
+        }
+
+        // An interrupted meeting with one part of 2 s at 0 s, 9 s and 18 s on the track.
+        private static string InterruptedMeeting(string root, string name, string wavName, int secondLevel, TranscriptSegment saved, params MeetingGap[] gaps)
+        {
+            string folder = Path.Combine(root, name);
+            Directory.CreateDirectory(folder);
+            using (CrashSafeWavWriter w = new CrashSafeWavWriter(Path.Combine(folder, wavName), 60000))
+                foreach (int level in new[] { 3000, 0, secondLevel, 0, 9000, 0 })
+                {
+                    short[] part = new short[16000 * (level == 0 ? 7 : 2)];
+                    for (int i = 0; i < part.Length; i++) part[i] = (short)(i % 2 == 0 ? level : -level);
+                    w.Write(part, 0, part.Length);
+                }
+            MeetingManifest manifest = new MeetingManifest { Id = name, Title = name, StartUtc = DateTime.UtcNow, Status = MeetingManifest.StatusRecording };
+            foreach (MeetingGap gap in gaps) gap.Reason = MeetingGap.NotTranscribed;
+            manifest.Gaps.AddRange(gaps);
+            manifest.Save(Path.Combine(folder, MeetingPaths.ManifestName));
+            if (saved != null) MeetingTranscriptStore.AppendSegment(Path.Combine(folder, MeetingPaths.TranscriptJsonlName), saved);
+            return folder;
+        }
+
+        private static string SavedTexts(string folder)
+        {
+            List<TranscriptSegment> lines = MeetingTranscriptStore.ReadSegments(Path.Combine(folder, MeetingPaths.TranscriptJsonlName));
+            return string.Join(" ", MeetingExporter.PrepareSegments(lines, false).Select(delegate(TranscriptSegment s) { return s.Text; }).ToArray());
+        }
+
+        private static void CheckRecoveryKeepsEachPartOnce()
+        {
+            string root = NewTempDir("once");
+            try
+            {
+                MeetingRecovery.RetryDelaysMs = new[] { 1, 1, 1 };
+                TranscriptSegment alpha = new TranscriptSegment("You", 0, 2500, "alpha");
+                string[] folders =
+                {
+                    InterruptedMeeting(root, "listed", MeetingPaths.MicWavName, 6000, alpha, new MeetingGap { Track = "You", StartMs = 8700, EndMs = 11500 }),
+                    InterruptedMeeting(root, "all listed", MeetingPaths.MicWavName, 6000, alpha,
+                        new MeetingGap { Track = "You", StartMs = 17700, EndMs = 20500 }, new MeetingGap { Track = "You", StartMs = 8700, EndMs = 11500 }),
+                    InterruptedMeeting(root, "no line", MeetingPaths.SystemWavName, 6000, null, new MeetingGap { Track = "them", StartMs = 0, EndMs = 2500 }),
+                    InterruptedMeeting(root, "begins before the last line", MeetingPaths.MicWavName, 6000, new TranscriptSegment("You", 0, 8900, "alpha"),
+                        new MeetingGap { Track = "You", StartMs = 8700, EndMs = 11500 }),
+                    // The second part has no line and is not listed: its line could not be written.
+                    InterruptedMeeting(root, "unlisted before a gap", MeetingPaths.MicWavName, 6000, alpha, new MeetingGap { Track = "You", StartMs = 17700, EndMs = 20500 }),
+                };
+                foreach (string folder in folders)
+                {
+                    MeetingManifest done = MeetingRecovery.RecoverMeeting(folder, new LevelTranscriber(), null, null, true, null);
+                    Check(done != null && done.Gaps.Count == 0 && SavedTexts(folder) == "alpha beta gamma", Path.GetFileName(folder) + ": every part once (" + SavedTexts(folder) + ")");
+                }
+                string quiet = InterruptedMeeting(root, "quiet", MeetingPaths.SystemWavName, 6, new TranscriptSegment("Them", 0, 2500, "alpha"),
+                    new MeetingGap { Track = "them", StartMs = 8700, EndMs = 11500 });
+                MeetingRecovery.RecoverMeeting(quiet, new LevelTranscriber(), null, null, true, null);
+                Check(SavedTexts(quiet) == "alpha delta gamma", "a listed part too quiet for the chunker is still transcribed (" + SavedTexts(quiet) + ")");
+
+                // What the next start would find if Murmur ended during each call.
+                string ends = InterruptedMeeting(root, "ends", MeetingPaths.MicWavName, 6000, null);
+                List<string> onDisk = new List<string>();
+                LevelTranscriber engine = new LevelTranscriber { Fails = delegate(int n) { return n <= 2; } };
+                engine.Heard = delegate { onDisk.Add(MeetingManifest.Load(Path.Combine(ends, MeetingPaths.ManifestName)).Gaps.Count + ":" + SavedTexts(ends)); };
+                MeetingRecovery.RecoverMeeting(ends, engine, null, null, true, null);
+                Check(string.Join(",", onDisk.ToArray()) == "0:,1:,2:,2:gamma,1:alpha gamma", "failed and repaired parts are saved at once (" + string.Join(",", onDisk.ToArray()) + ")");
+            }
+            finally { DeleteDirSafe(root); }
+        }
+
+        private sealed class NoPrewarm : IMeetingTranscriber
+        {
+            public bool IsReady(out string reason) { reason = null; return true; }
+            public void Prewarm() { throw new InvalidOperationException(); }
+            public MeetingTranscribeOutcome Transcribe(short[] pcm16k, string[] vocabulary) { return null; }
+        }
+
+        private static void CheckClosingEarly()
+        {
+            string root = NewTempDir("closing");
+            UnhandledExceptionEventHandler died = delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                Console.Error.WriteLine("FAIL: closing a meeting ended the app: " + e.ExceptionObject.GetType().Name);
+                Environment.Exit(1);
+            };
+            AppDomain.CurrentDomain.UnhandledException += died;
+            try
+            {
+                // The capture stops only after Dispose has given up and cleaned up.
+                MeetingSession session = new MeetingSession(new MeetingOptions { MeetingsDirectory = root }, new NoPrewarm());
+                bool refused = false;
+                try { session.Start(); }
+                catch (InvalidOperationException) { refused = true; }
+                using (ManualResetEvent closed = new ManualResetEvent(false))
+                using (ManualResetEvent stopped = new ManualResetEvent(false))
+                {
+                    session.Finishing += delegate { closed.WaitOne(10000); stopped.Set(); };
+                    session.Dispose();
+                    closed.Set();
+                    Check(refused && stopped.WaitOne(10000), "the late stop goes on");
+                    Thread.Sleep(500);
+                }
+
+                // Dispose gives up while the first of three parts is still being transcribed.
+                using (ManualResetEvent busy = new ManualResetEvent(false))
+                using (ManualResetEvent release = new ManualResetEvent(false))
+                {
+                    ScriptedTranscriber slow = new ScriptedTranscriber { Reply = delegate { busy.Set(); release.WaitOne(20000); return "first"; } };
+                    MeetingOptions options = new MeetingOptions { MeetingsDirectory = root };
+                    options.MicBackendFactory = delegate
+                    {
+                        FakeStreamBackend b = new FakeStreamBackend("Fake Mic", false);
+                        for (int part = 0; part < 3; part++)
+                        {
+                            for (int i = 0; i < 100; i++) b.QueuePacket((short)((i % 2 == 0) ? 12000 : -12000), 320);
+                            for (int i = 0; i < 350; i++) b.QueuePacket(0, 320);
+                        }
+                        return b;
+                    };
+                    options.LoopbackBackendFactory = delegate { return new FakeStreamBackend("Fake Speakers", false); };
+                    session = new MeetingSession(options, slow);
+                    string log = "";
+                    session.Diagnostic += delegate(string line) { lock (slow) log += line + "\n"; };
+                    session.Start();
+                    WaitForAudio(session, "micChunker", 3 * 144000);
+                    Check(busy.WaitOne(10000) && session.PendingChunks == 2, "two parts wait (" + session.PendingChunks + ")");
+                    const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+                    typeof(MeetingSession).GetField("disposed", fields).SetValue(session, true);   // as Dispose after its 15 s
+                    ((ManualResetEvent)typeof(MeetingSession).GetField("closing", fields).GetValue(session)).Set();
+                    typeof(MeetingSession).GetMethod("CleanupResources", fields).Invoke(session, null);
+                    release.Set();
+                    for (int i = 0; i < 1000 && session.State != MeetingSessionState.Finished; i++) Thread.Sleep(10);
+                    lock (slow) Check(session.State == MeetingSessionState.Finished && !log.Contains("worker failed") && log.Contains("the next start finishes it"), "the transcriber ends on purpose");
+                    Check(session.ExportFailed && slow.Calls == 1 && MeetingRecovery.ScanInterrupted(root).Contains(session.FolderPath), "the meeting stays marked for recovery");
+                }
+                LevelTranscriber later = new LevelTranscriber();
+                MeetingRecovery.RecoverMeeting(session.FolderPath, later, null, null, true, null);
+                Check(later.Calls == 2, "the next start transcribes the other two (" + later.Calls + ")");
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.UnhandledException -= died;
+                DeleteDirSafe(root);
+            }
         }
 
         private static string fineFolder(string root)
