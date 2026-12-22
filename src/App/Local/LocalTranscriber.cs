@@ -17,7 +17,7 @@ namespace Murmur.App.Local
         public LocalModelPreset Preset = LocalModelPreset.Auto;
         public AsrStyle Style = AsrStyle.Clean;
         public int IdleMinutes = 5;
-        public byte MaxSystemRamPercent = 90;
+        public byte MaxSystemRamPercent = MemoryGate.DefaultMaxSystemPercent;
 
         // Settings whose change needs a fresh worker process.
         internal string ProcessKey()

@@ -1219,7 +1219,7 @@ scratch buffer (`WireScratch`, below the 85 KB LOH threshold).
 | Type | Request | Reply |
 |---|---|---|
 | 0x01 Hello | `u32 protocol(=1), str runtimeDir (absolute), u32 idleExitSeconds` | 0x81 `i32 error, str msg, u32 protocol, str runtimeVersion, str commit, i32 pid` |
-| 0x02 Load | `str modelPath, u8 backend(0 cpu, 1 vulkan), i32 threads(0 auto), u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word), u32 memoryLimitMB(0 default), u8 maxSystemRamPercent(0 = 90), bool allowCpuFallback, bool integratedGpu, str vadModelPath` | 0x82 `i32 error, str msg, str backendUsed, bool fellBackToCpu, str arch, f64 loadMs, bool vocab, bool style, u64 privateBytes, bool supportsStreaming, i64 maxAudioMs` |
+| 0x02 Load | `str modelPath, u8 backend(0 cpu, 1 vulkan), i32 threads(0 auto), u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word), u32 memoryLimitMB(0 default), u8 maxSystemRamPercent(0 = 95), bool allowCpuFallback, bool integratedGpu, str vadModelPath` | 0x82 `i32 error, str msg, str backendUsed, bool fellBackToCpu, str arch, f64 loadMs, bool vocab, bool style, u64 privateBytes, bool supportsStreaming, i64 maxAudioMs` |
 | 0x03 Transcribe | `u64 id, u8 format(0 f32, 1 s16), u32 rate(=16000), u32 samples(<= 10 min), bytes pcm, str[] vocabulary(<= 1024), bool hasOverrides, u8 style(0 clean, 1 verbatim), u8 timestamps(0 none, 1 word)` | 0x83 `u64 id, i32 error, str msg, str text, bool suspect, bool truncated, i32 chunks, f64 runMs, f64 audioMs, str backend, u64 peakPrivate, u32 n, (i64 t0Ms, i64 t1Ms, str word) x n` |
 | 0x04 Cancel | `u64 id` (reader thread; no reply; aborts a matching active Transcribe/Preview/StreamFeed/StreamFinalize, and answers a matching queued coalesced Preview with `Cancelled`) | none |
 | 0x05 Unload | empty | 0x85 `i32 error, str msg` |
@@ -1284,7 +1284,9 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
 - **RAM gate before Load:** projected system RAM (used + `MemoryGate.EstimateLoadBytes(size,
   backend, integratedGpu)`: CPU = file size + 384 MiB; Vulkan = file size / 8 + 384 MiB; unified
   memory iGPU Vulkan = file size + 384 MiB because shared VRAM counts against RAM) must be ≤
-  `maxSystemRamPercent` (default 90), else `InsufficientMemory`. One model per worker.
+  `maxSystemRamPercent` (default 95), else `InsufficientMemory`. Above 90 the limit also keeps
+  384 MiB below the watchdog's 97% (16 GB: 94.7%, 8 GB: 92.3%, 31.5 GB: 95%), so a model that was
+  just loaded is not unloaded by its own first run. One model per worker.
 - **Chunking & recovery:** every native call is ≤ 35 s (hard cap; the engine refuses more).
   Cohere models (`arch` starts with `cohere`) and models reporting `maxAudioMs ≥ 34 s` chunk at
   34 s; everything else keeps 30 s. Cuts are at a quiet split (`AudioChunker.FindQuietSplitWithSilence`,
@@ -1342,7 +1344,7 @@ Error codes (`AsrError`): 0 Ok, 1 Protocol, 2 NotLoaded, 3 ModelNotFound, 4 Runt
   stream first. Stream errors map to `BackendUnavailable`, `BadAudio`, `Cancelled`,
   `InsufficientMemory` or `RunFailed`.
 - **Speaker labeling:** Hello checks for the pinned DLL's DIARIZE exports. Diarize unloads any
-  ASR model and VAD, and uses CPU with the existing RAM gate (90% maximum projected physical
+  ASR model and VAD, and uses CPU with its own, stricter RAM gate (`SpeakerLabelMaxSystemPercent`: 90% maximum projected physical
   use) and private
   memory watchdog. It verifies the built-in model size and SHA-256 under a read lock before native
   load, checks the file and folder for untrusted write access, and rejects links. The worker reads the
@@ -2293,7 +2295,7 @@ decoding is Windows Media Foundation, built into Windows 10/11.
   the pane call `FileTranscriptionEngine.CheckMemory`: it resolves the same plan as
   `LocalTranscriber` (`LocalModelResolver` + bench.json), estimates the load with
   `MemoryGate.EstimateLoadBytes`, and refuses with a clear message when the projected system RAM
-  exceeds 90% (`LocalMemory.CheckSystem`) - the same ceiling the worker enforces at Load, so the
+  exceeds the load gate (95%, `LocalMemory.CheckSystem`) - the same ceiling the worker enforces at Load, so the
   tray worker and a file worker cannot both load a 2B model on a tight machine. No model/runtime
   is the same refusal, pointed at Settings > Models/Engine. The pane also stops its worker
   (`LocalTranscriber.Stop`) when its queue finishes.

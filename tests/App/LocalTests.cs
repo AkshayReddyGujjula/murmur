@@ -493,7 +493,28 @@ namespace Murmur.Tests.App
             MemoryGateResult tight = MemoryGate.Check(16 * GB, 2 * GB, (long)GB, 88);
             Check(!tight.Allowed && tight.ProjectedPercent > 93, "93.75% projected is refused");
             Check(!MemoryGate.Check(0, 0, 0, 90).Allowed, "unknown memory is refused");
-            Check(MemoryGate.Check(16 * GB, 2 * GB, 0, 0).ProjectedPercent < 90 == MemoryGate.Check(16 * GB, 2 * GB, 0, 0).Allowed, "default limit 90%");
+            // Faked readings: a PC with 31.5 GB and shared graphics, and the 1.31 GiB model.
+            ulong shared = 63 * GB / 2;
+            long compact = (long)(1.31 * GB), needed = MemoryGate.EstimateLoadBytes(compact, AsrBackend.Vulkan, true);
+            Func<ulong, double, MemoryGateResult> loadAt = delegate(ulong ram, double usedPercent)
+            {
+                return MemoryGate.Check(ram, (ulong)(ram * (100 - usedPercent) / 100), needed, 0);
+            };
+            Check(Math.Abs(loadAt(shared, 85).ProjectedPercent - 90.4) < 0.1, "the model adds 5.4% there: " + loadAt(shared, 85).Message);
+            Check(loadAt(shared, 85).Allowed && loadAt(shared, 89.5).Allowed && !loadAt(shared, 90).Allowed, "it loads with up to 89.5% in use");
+            Check(new LocalEngineConfig().MaxSystemRamPercent == 95 && MemoryGate.DefaultMaxSystemPercent == 95, "dictation and meetings load up to 95%");
+            Check(AsrWorker.SpeakerLabelCeiling(0) == 90 && AsrWorker.SpeakerLabelCeiling(95) == 90 && AsrWorker.SpeakerLabelCeiling(80) == 80, "speaker labels keep to 90%");
+            Check(!MemoryGate.Check(16 * GB, 16 * GB / 100 * 9, 0, 90).Allowed, "a limit of 90% is still 90%");
+            // The guard leaves alone whatever the gate lets in, also once the model really runs (2092 MiB measured).
+            foreach (ulong size in new[] { 8 * GB, 16 * GB, shared, 64 * GB })
+                for (double used = 60; used < 100; used += 0.1)
+                {
+                    MemoryGateResult gate = loadAt(size, used);
+                    double running = used + 100.0 * 2092 * 1024 * 1024 / size;
+                    if (gate.Allowed) Check(running < MemoryGate.ExhaustedSystemMemoryPercent
+                        && AsrWorker.EvaluateSystemPressure((int)running, false, true, 0, 0) == AsrWorker.SystemPressureAction.None, "a model loaded at " + used + "% stays loaded");
+                    else Check(gate.ProjectedPercent > 90, "nothing that 90% let in is refused");
+                }
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L) == 3584 && MemoryGate.DefaultPrivateLimitMB(527797280L) == 1536, "private limits");
             Check(MemoryGate.DefaultPrivateLimitMB(2352361856L, "cpu") == 3584 && MemoryGate.DefaultPrivateLimitMB(2352361856L, "vulkan") == 3584 + 2243 + 1024, "vulkan limit covers the WDDM mirror");
             // Strict budget: models <= 1.6 GiB (Cohere 2B Q4_K_M ~1.31 GiB) cap at 2304 MiB on CPU

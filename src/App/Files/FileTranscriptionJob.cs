@@ -624,10 +624,10 @@ namespace Murmur.App.Files
     // 2B) model, and load the faithful meeting text rules.
     public static class FileTranscriptionEngine
     {
-        // The worker's Load gate uses 90% by default; file transcription uses the same ceiling so
+        // The worker's Load gate uses 95% by default; file transcription uses the same ceiling so
         // the pre-check and the worker agree, and a second model (tray + files) can't both load
         // when RAM is already tight.
-        public const byte MaxSystemRamPercent = 90;
+        public const byte MaxSystemRamPercent = MemoryGate.DefaultMaxSystemPercent;
 
         public static LocalEngineConfig BuildConfig(AppSettings settings, TextRules rules, string workerPath)
         {

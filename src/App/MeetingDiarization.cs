@@ -82,7 +82,7 @@ namespace Murmur.App
             return DiarizationRewrite.Apply(meeting.FolderPath, meeting.Manifest, settings.MeetingEchoDedup, true, delegate(string systemWav)
             {
                 using (var client = new AsrClient(options))
-                    return Turns(client.Diarize(model, systemWav, MemoryGate.DefaultMaxSystemPercent));
+                    return Turns(client.Diarize(model, systemWav, MemoryGate.SpeakerLabelMaxSystemPercent));
             }, delegate(string line) { new AppLog(Path.Combine(dataDirectory, "murmur.log")).Info(line); });
         }
 
