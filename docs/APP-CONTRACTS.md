@@ -1324,7 +1324,9 @@ other users can write.
   case-sensitive) is the first check in `Main`: no tray, mutex, self-install, DPI, window or COM UI.
   The worker opts out of Windows 11 EcoQoS execution-speed throttling (`SetProcessInformation`
   ProcessPowerThrottling, best-effort) so it is never parked on efficiency cores on battery or
-  Battery Saver.
+  Battery Saver. Its process priority stays Normal. Only its two request threads (`asr-reader` and the
+  one that runs the model) are AboveNormal, so a live decode is not held up when other programs use
+  every core; both sleep when there is no request.
 - `Murmur.exe --hardware-facts` (exact, alone) runs `HardwareProbe` and prints `LocalHardwareFacts`
   (`vulkan=0|1`, `integrated=0|1`, `freeVramMiB`, `key=<GPU name>|<vendor:device>` or `cpu|<CPU name>`).
   The tray runs it

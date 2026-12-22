@@ -1318,6 +1318,14 @@ namespace Murmur.Tests.App
                 client.Prewarm(LoadFor(AsrBackend.Cpu));
                 Check(client.Transcribe(new float[16000], null).Ok, "transcribe after prewarm");
                 Check(client.WorkerProcessId == pid, "prewarm with the same model reuses the worker");
+                using (Process worker = Process.GetProcessById(pid))
+                {
+                    int raised = 0;
+                    foreach (ProcessThread thread in worker.Threads)
+                        if (thread.PriorityLevel == ThreadPriorityLevel.AboveNormal) raised++;
+                    Check(worker.PriorityClass == ProcessPriorityClass.Normal && raised == 2,
+                        "only the two request threads run above normal: " + worker.PriorityClass + ", " + raised);
+                }
                 Check(client.Unload() == AsrError.Ok, "unload");
                 AsrTranscription reload = client.Transcribe(new float[16000], null);
                 Check(reload.Ok, "transcribe after unload reloads the last model");

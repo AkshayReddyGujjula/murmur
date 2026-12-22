@@ -85,9 +85,14 @@ namespace Murmur.App.Local
         internal int Serve()
         {
             DisableEcoQoS();
+            // Every live decode is a few hundred short waits for the graphics card. With all cores taken by
+            // other programs each wait ends in the queue for a core, so the two threads that serve requests
+            // go first. They sleep when there is no request.
+            Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             Thread reader = new Thread(ReadLoop);
             reader.IsBackground = true;
             reader.Name = "asr-reader";
+            reader.Priority = ThreadPriority.AboveNormal;
             reader.Start();
             Thread guard = new Thread(GuardLoop);
             guard.IsBackground = true;
