@@ -519,7 +519,7 @@ namespace Murmur.App.Meetings
             Log("Meeting recording started in " + folderPath + ".");
         }
 
-        // Stops capture and flushes final chunks, then finishes transcription backlog asynchronously.
+        // Returns at once: a stuck audio driver can hold the capture threads for seconds, and the caller is the UI thread.
         public void StopAsync()
         {
             lock (stateLock)
@@ -529,6 +529,17 @@ namespace Murmur.App.Meetings
             }
 
             if (elapsedClock != null) elapsedClock.Stop();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { StopCapture(); }
+                catch (Exception error) { Log("Stopping the meeting capture failed: " + error.GetType().Name + "."); }
+                finally { queue.Complete(); }
+            });
+        }
+
+        // Stops capture and queues the last pieces.
+        private void StopCapture()
+        {
             if (micStream != null) micStream.Stop(4000);
             if (systemStream != null) systemStream.Stop(4000);
 
@@ -546,8 +557,6 @@ namespace Murmur.App.Meetings
             int remaining = queue != null ? queue.Count : 0;
             Log("Meeting recording stopped; finishing " + remaining + " pending chunk(s).");
             RaiseFinishing(remaining);
-
-            if (queue != null) queue.Complete();
         }
 
         public bool StopAndWait(int timeoutMs)
